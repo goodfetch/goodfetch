@@ -1126,6 +1126,15 @@ impl<S: Primitives> Driver<S> {
         self.handle_failure(failure)
     }
 
+    /// Records a Run-start probe failure through the driver's retry and
+    /// notification state machine so retryable probe failures start the Sink
+    /// `Behind` on its Standard Webhooks retry schedule instead of permanently
+    /// stopping delivery (ADR 0026).
+    pub(crate) fn record_probe_failure(&mut self, failure: Failure) -> Status {
+        self.delivered = None;
+        self.handle_failure(failure)
+    }
+
     fn push_notification(
         &mut self,
         event: SinkNotificationEvent,

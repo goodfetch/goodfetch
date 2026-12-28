@@ -336,7 +336,7 @@ impl RowStoreDialect for SqliteDialect {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut admitted: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
-            for (record, _) in &prepared.rows {
+            for (record, row_opt) in &prepared.rows {
                 let inserted = admit.execute((
                     config.target,
                     record.delivery_id.as_str(),
@@ -347,6 +347,16 @@ impl RowStoreDialect for SqliteDialect {
                 ))?;
                 if inserted > 0 {
                     admitted.insert(record.delivery_id.as_str());
+                } else if config.mode == WriteMode::Append && row_opt.is_some() {
+                    let present: Option<i64> = transaction
+                        .prepare_cached(&format!(
+                            "SELECT 1 FROM {written_quoted} WHERE _goodfetch_delivery_id = ?1 LIMIT 1"
+                        ))?
+                        .query_row([record.delivery_id.as_str()], |row| row.get(0))
+                        .optional()?;
+                    if present.is_none() {
+                        admitted.insert(record.delivery_id.as_str());
+                    }
                 }
             }
 

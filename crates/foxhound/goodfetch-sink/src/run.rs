@@ -364,6 +364,68 @@ impl Delivery {
         sink.stop();
     }
 
+    fn probe_failure_notification(
+        sink: &Sink,
+        cause: &str,
+        failure: Option<&Failure>,
+    ) -> SinkNotification {
+        let is_auth = failure.is_some_and(|failure| failure.kind() == FailureKind::Auth);
+        tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
+        SinkNotification {
+            sink: sink.name.clone(),
+            run_id: sink.identity.id().as_str().to_owned(),
+            event: if is_auth {
+                SinkNotificationEvent::AuthExpired
+            } else {
+                SinkNotificationEvent::Failed
+            },
+            reason: cause.to_owned(),
+            occurred_at: sink.identity.clock().wall(),
+        }
+    }
+
+    fn record_retryable_probe_failure(
+        sink: &Sink,
+        cause: String,
+        failure: Failure,
+    ) -> (SinkStateRow, Vec<SinkNotification>, Option<String>) {
+        let driver = sink
+            .driver
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .expect("invariant: probe failure came from an opened Sink driver");
+        let mut guard = driver.lock();
+        let status = guard.record_probe_failure(failure);
+        let side_effects = guard.drain_side_effects();
+        let failed_cause = match status {
+            crate::driver::Status::Behind { retry_in, .. } => {
+                tracing::warn!(
+                    sink = %sink.name,
+                    %cause,
+                    ?retry_in,
+                    "a Sink's probe at the Run's start hit a retryable failure: it starts behind"
+                );
+                None
+            }
+            crate::driver::Status::Paused { .. } | crate::driver::Status::Failed(_) => {
+                tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
+                Some(cause)
+            }
+            crate::driver::Status::Complete
+            | crate::driver::Status::CompleteWithRejections
+            | crate::driver::Status::Superseded { .. } => None,
+        };
+        let state_row = SinkStateRow {
+            sink: sink.name.clone(),
+            guarantee_class: guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
+            status: guard.report_status(),
+            paused_reason: guard.paused_reason(),
+            outside_dedup_window: guard.outside_dedup_window(),
+            undeclared_datasets: Vec::new(),
+        };
+        (state_row, side_effects.notifications, failed_cause)
+    }
+
     async fn probe_and_record(&self, sink: &Sink) -> Result<(), CallError> {
         if *sink.phase.borrow() == SinkPhase::Stopped {
             return Ok(());
@@ -384,25 +446,12 @@ impl Delivery {
                 return Ok(());
             }
             Err(ProbeError::Refused(error)) => return Err(error),
-            Err(ProbeError::Failed { cause, is_auth }) => Err((cause, is_auth)),
+            Err(ProbeError::Failed { cause, failure }) => Err((cause, failure)),
         };
-        let probe_notification = probed.as_ref().err().map(|(cause, is_auth)| {
-            tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
-            SinkNotification {
-                sink: sink.name.clone(),
-                run_id: sink.identity.id().as_str().to_owned(),
-                event: if *is_auth {
-                    SinkNotificationEvent::AuthExpired
-                } else {
-                    SinkNotificationEvent::Failed
-                },
-                reason: cause.clone(),
-                occurred_at: sink.identity.clock().wall(),
-            }
-        });
         let probed_cause = probed.as_ref().copied().map_err(|(cause, _)| cause.clone());
         if let Err(error) = guarantee::require(self.minimum, &sink.name, probed_cause) {
-            if let Some(note) = probe_notification {
+            if let Err((cause, failure)) = &probed {
+                let note = Self::probe_failure_notification(sink, cause, failure.as_ref());
                 let persisted = sink
                     .persist_state(
                         SinkStateRow {
@@ -424,31 +473,45 @@ impl Delivery {
             }
             return Err(error);
         }
-        let (initial, failed_cause) = match &probed {
+        let (initial, notifications, failed_cause) = match probed {
             Ok(class) => (
                 SinkStateRow {
                     sink: sink.name.clone(),
-                    guarantee_class: *class,
+                    guarantee_class: class,
                     status: SinkStatus::Complete,
                     paused_reason: None,
                     outside_dedup_window: 0,
                     undeclared_datasets: Vec::new(),
                 },
+                Vec::new(),
                 None,
             ),
-            Err((cause, _)) => (
-                SinkStateRow {
-                    sink: sink.name.clone(),
-                    guarantee_class: GuaranteeClass::AtLeastOnce,
-                    status: SinkStatus::Failed,
-                    paused_reason: None,
-                    outside_dedup_window: 0,
-                    undeclared_datasets: Vec::new(),
-                },
-                Some(cause.clone()),
-            ),
+            Err((cause, Some(failure)))
+                if matches!(
+                    failure.kind(),
+                    FailureKind::Transient
+                        | FailureKind::QuotaExhausted
+                        | FailureKind::Unrecognized
+                ) =>
+            {
+                Self::record_retryable_probe_failure(sink, cause, failure)
+            }
+            Err((cause, failure)) => {
+                let note = Self::probe_failure_notification(sink, &cause, failure.as_ref());
+                (
+                    SinkStateRow {
+                        sink: sink.name.clone(),
+                        guarantee_class: GuaranteeClass::AtLeastOnce,
+                        status: SinkStatus::Failed,
+                        paused_reason: None,
+                        outside_dedup_window: 0,
+                        undeclared_datasets: Vec::new(),
+                    },
+                    vec![note],
+                    Some(cause),
+                )
+            }
         };
-        let notifications: Vec<SinkNotification> = probe_notification.into_iter().collect();
         let persisted = sink
             .persist_state(initial, Vec::new(), notifications, BTreeMap::new(), true)
             .await;
@@ -597,7 +660,10 @@ enum SinkPhase {
 #[derive(Clone, Debug)]
 enum ProbeError {
     Refused(CallError),
-    Failed { cause: String, is_auth: bool },
+    Failed {
+        cause: String,
+        failure: Option<Failure>,
+    },
 }
 
 /// Only the last pass stops the commit listener. An interrupted Run must
@@ -648,7 +714,7 @@ impl Sink {
             OpenError::Refused(call_error) => ProbeError::Refused(call_error),
             OpenError::Failed(cause) => ProbeError::Failed {
                 cause,
-                is_auth: false,
+                failure: None,
             },
         })?;
         let activation = Arc::clone(activation);
@@ -657,8 +723,8 @@ impl Sink {
             .blocking(move || {
                 activation.ensure_live().map_err(ProbeError::Refused)?;
                 driver.lock().probe().map_err(|failure| ProbeError::Failed {
-                    is_auth: failure.kind() == FailureKind::Auth,
                     cause: probe_failed(&failure),
+                    failure: Some(failure),
                 })
             })
             .await
@@ -1360,6 +1426,24 @@ async fn keep_delivering(sink: Arc<Sink>) {
     let clock = sink.identity.clock();
     let owner = sink.identity.owner().clone();
     let mut next_reprobe_at = sink.reprobe_interval.map(|interval| clock.now() + interval);
+    if let Some(wait) = sink
+        .driver
+        .get()
+        .and_then(|res| res.as_ref().ok().and_then(|drv| drv.lock().pending_retry()))
+    {
+        let wait = next_reprobe_at
+            .map(|due| due.saturating_duration_since(clock.now()))
+            .map_or(wait, |reprobe| wait.min(reprobe));
+        tokio::select! {
+            biased;
+            _ = phase.wait_for(|phase| *phase != SinkPhase::Running) => return,
+            () = owner.cancelled() => {
+                sink.stop();
+                return;
+            }
+            () = clock.sleep(wait) => {}
+        }
+    }
     while *phase.borrow_and_update() == SinkPhase::Running {
         let next = sink.deliver(Pass::Live).await;
         if !matches!(next, Next::Stop) && next_reprobe_at.is_some_and(|due| clock.now() >= due) {

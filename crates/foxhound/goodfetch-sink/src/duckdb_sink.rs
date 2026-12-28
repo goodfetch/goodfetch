@@ -406,25 +406,44 @@ impl RowStoreDialect for DuckDbDialect {
             let existing_ids =
                 fetch_existing_delivery_ids(&self.conn, config.target, &prepared.rows)?;
             let mut seen_in_batch = HashSet::with_capacity(prepared.rows.len());
-            let mut admitted_records: Vec<&Delivered> = Vec::with_capacity(prepared.rows.len());
+            let mut newly_logged_records: Vec<&Delivered> = Vec::with_capacity(prepared.rows.len());
             let mut admitted_ids: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
-            for (record, _) in &prepared.rows {
+            let mut logged_append_candidates: Vec<&str> = Vec::new();
+            for (record, row_opt) in &prepared.rows {
                 let id = record.delivery_id.as_str();
-                if existing_ids.contains(id) || !seen_in_batch.insert(id) {
+                if !seen_in_batch.insert(id) {
                     continue;
                 }
-                admitted_records.push(record);
+                if existing_ids.contains(id) {
+                    if config.mode == WriteMode::Append && row_opt.is_some() {
+                        logged_append_candidates.push(id);
+                    }
+                    continue;
+                }
+                newly_logged_records.push(record);
                 admitted_ids.insert(id);
             }
-            if !admitted_records.is_empty() {
+            if !logged_append_candidates.is_empty() {
+                let write_q = quote_ident(&write_table);
+                let present_in_target =
+                    fetch_existing_target_ids(&self.conn, &write_q, &logged_append_candidates)?;
+                for id in logged_append_candidates {
+                    if !present_in_target.contains(id) {
+                        admitted_ids.insert(id);
+                    }
+                }
+            }
+            if !newly_logged_records.is_empty() {
                 append_delivery_log(
                     &self.conn,
                     config.target,
                     &batch.run.run_id,
                     epoch_i64,
                     &batch.dataset,
-                    &admitted_records,
+                    &newly_logged_records,
                 )?;
+            }
+            if !admitted_ids.is_empty() {
                 let planned =
                     plan_admitted_rows(config.mode, &prepared.rows, |id| admitted_ids.contains(id));
                 append_duckdb_rows(
@@ -654,6 +673,31 @@ fn fetch_existing_delivery_ids(
         for (record, _) in chunk {
             params.push(DuckValue::Text(record.delivery_id.as_str().to_owned()));
         }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    Ok(existing)
+}
+
+fn fetch_existing_target_ids(
+    conn: &Connection,
+    write_q: &str,
+    ids: &[&str],
+) -> Result<HashSet<String>, DuckDbError> {
+    let mut existing = HashSet::new();
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT _goodfetch_delivery_id FROM {write_q}
+             WHERE _goodfetch_delivery_id IN ({placeholders})"
+        );
+        let params: Vec<DuckValue> = chunk
+            .iter()
+            .map(|id| DuckValue::Text((*id).to_owned()))
+            .collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
         for row in rows {

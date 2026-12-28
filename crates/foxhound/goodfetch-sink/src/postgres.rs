@@ -472,7 +472,7 @@ impl PostgresDialect {
         }
 
         if !prepared.rows.is_empty() {
-            let admitted = admit_delivery_log_batch(
+            let mut admitted = admit_delivery_log_batch(
                 &tx,
                 &mut self.statements,
                 config.target,
@@ -483,6 +483,12 @@ impl PostgresDialect {
             )
             .await?;
             round_trips += 1;
+
+            if config.mode == WriteMode::Append {
+                round_trips +=
+                    admit_missing_append_rows(&tx, &write_table, &prepared.rows, &mut admitted)
+                        .await?;
+            }
 
             if !admitted.is_empty() {
                 let planned =
@@ -1003,6 +1009,49 @@ async fn admit_delivery_log_batch(
         admitted.insert(row.get::<_, String>(0));
     }
     Ok(admitted)
+}
+
+/// Under `WriteMode::Append`, checks whether any non-discarded delivery ID
+/// already present in `_goodfetch_delivery_log` is missing from `write_table`
+/// (e.g. deleted before `sink.deliver` `redeliver`) and re-admits missing IDs.
+/// Executes zero queries in steady state when every batch ID is newly logged.
+async fn admit_missing_append_rows(
+    tx: &Transaction<'_>,
+    write_table: &str,
+    prepared_records: &[(&Delivered, Option<PreparedRow>)],
+    admitted: &mut HashSet<String>,
+) -> Result<u64, PostgresError> {
+    let mut seen_logged = HashSet::new();
+    let already_logged: Vec<&str> = prepared_records
+        .iter()
+        .filter_map(|(record, row_opt)| {
+            let id = record.delivery_id.as_str();
+            (row_opt.is_some() && !admitted.contains(id) && seen_logged.insert(id)).then_some(id)
+        })
+        .collect();
+    if already_logged.is_empty() {
+        return Ok(0);
+    }
+    let table_q = quote_ident(write_table);
+    let present_rows = tx
+        .query(
+            &format!(
+                "SELECT _goodfetch_delivery_id FROM {table_q}
+                 WHERE _goodfetch_delivery_id = ANY($1)"
+            ),
+            &[&already_logged],
+        )
+        .await?;
+    let present: HashSet<String> = present_rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    for id in already_logged {
+        if !present.contains(id) {
+            admitted.insert(id.to_owned());
+        }
+    }
+    Ok(1)
 }
 
 fn push_user_column_array(

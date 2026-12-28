@@ -1651,3 +1651,116 @@ fn row_store_sink_is_the_sole_sql_primitives_impl_and_exposes_one_finish_seam() 
         "Primitives::finish for RowStoreSink<D> must delegate directly to RowStoreSink::finish_replacement"
     );
 }
+
+/// Under `WriteMode::Append`, redelivering a `delivery_id` still recorded in
+/// `_goodfetch_delivery_log` restores the row if it was deleted from the target
+/// table and deduplicates cleanly on a subsequent redelivery (ADR 0026).
+#[test]
+fn append_redeliver_restores_deleted_target_row_and_deduplicates_across_sqlite_and_duckdb() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = copy("run-redeliver", 1);
+    let rec1 = Delivered {
+        delivery_id: DeliveryId::new("run-redeliver", SINK, "pages", 1),
+        number: 1,
+        committed_at: T1.to_owned(),
+        value: json!({ "url": "https://a.test/1" }),
+        key: None,
+    };
+    let rec2 = Delivered {
+        delivery_id: DeliveryId::new("run-redeliver", SINK, "pages", 2),
+        number: 2,
+        committed_at: T2.to_owned(),
+        value: json!({ "url": "https://a.test/2" }),
+        key: None,
+    };
+    let initial = Batch {
+        run: run.clone(),
+        dataset: "pages".to_owned(),
+        declared_schema: None,
+        records: Arc::from([rec1.clone(), rec2]),
+    };
+    let redeliver = Batch {
+        run: run.clone(),
+        dataset: "pages".to_owned(),
+        declared_schema: None,
+        records: Arc::from([rec1]),
+    };
+
+    // SQLite
+    let sq_path = dir.path().join("redeliver.sqlite");
+    let mut sq_sink = SqliteSink::new(open_sqlite(&sq_path), "records");
+    let _ = sq_sink.probe(&run).unwrap();
+    assert_eq!(sq_sink.write(&initial).unwrap(), Written::Delivered);
+    sq_sink
+        .connection()
+        .execute("DELETE FROM records WHERE _goodfetch_record_number = 1", [])
+        .unwrap();
+    assert_eq!(sq_sink.write(&redeliver).unwrap(), Written::Delivered);
+    assert_eq!(sq_sink.write(&redeliver).unwrap(), Written::Delivered);
+    let sq_count: i64 = sq_sink
+        .connection()
+        .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+        .unwrap();
+    let sq_log_count: i64 = sq_sink
+        .connection()
+        .query_row("SELECT COUNT(*) FROM _goodfetch_delivery_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        sq_count, 2,
+        "sqlite: deleted row must be restored and deduped"
+    );
+    assert_eq!(
+        sq_log_count, 2,
+        "sqlite: delivery log must not duplicate rows"
+    );
+
+    // DuckDB
+    let dk_path = dir.path().join("redeliver.duckdb");
+    let mut dk_sink = DuckDbSink::open(
+        dk_path.to_str().unwrap(),
+        "records",
+        WriteMode::Append,
+        SchemaContract::Evolve,
+        false,
+    )
+    .unwrap();
+    let _ = dk_sink.probe(&run).unwrap();
+    assert_eq!(dk_sink.write(&initial).unwrap(), Written::Delivered);
+    drop(dk_sink);
+    {
+        let conn = duckdb::Connection::open(&dk_path).unwrap();
+        conn.execute("DELETE FROM records WHERE _goodfetch_record_number = 1", [])
+            .unwrap();
+    }
+    let mut dk_sink = DuckDbSink::open(
+        dk_path.to_str().unwrap(),
+        "records",
+        WriteMode::Append,
+        SchemaContract::Evolve,
+        false,
+    )
+    .unwrap();
+    let _ = dk_sink.probe(&run).unwrap();
+    assert_eq!(dk_sink.write(&redeliver).unwrap(), Written::Delivered);
+    assert_eq!(dk_sink.write(&redeliver).unwrap(), Written::Delivered);
+    drop(dk_sink);
+    let conn = duckdb::Connection::open(&dk_path).unwrap();
+    let dk_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+        .unwrap();
+    let dk_log_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM _goodfetch_delivery_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        dk_count, 2,
+        "duckdb: deleted row must be restored and deduped"
+    );
+    assert_eq!(
+        dk_log_count, 2,
+        "duckdb: delivery log must not duplicate rows"
+    );
+}

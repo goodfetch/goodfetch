@@ -5042,3 +5042,214 @@ webhook.secret = "env:SIGNING_KEY"
         assert_eq!(*seen_methods.lock().unwrap(), vec!["sink.probe"]);
     });
 }
+
+const PROBE_TRANSIENT_START: Operation = Operation {
+    name: "test.probe_transient_start",
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    ..SINK_PROBE
+};
+
+/// Run startup `probe_and_record` starts a Sink `Behind` on retryable
+/// (`Transient`) probe failures when `crawl.min_sink_guarantee` is unset
+/// (without stopping delivery or tripping `crawl.on_sink_failure: stop`), and
+/// still refuses Run start with `sink_guarantee_unmet` when a minimum
+/// guarantee is required (ADR 0026).
+#[rstest::rstest]
+#[case::without_minimum(false)]
+#[case::with_minimum(true)]
+fn run_startup_transient_probe_starts_behind_unless_minimum_guarantee_set(
+    #[case] require_fenced: bool,
+) {
+    let env = TestEnv::new();
+    let min_line = if require_fenced {
+        "crawl.min_sink_guarantee = \"fenced\"\n"
+    } else {
+        ""
+    };
+    env.user_configuration(&format!(
+        r#"{min_line}crawl.on_sink_failure = "stop"
+
+[settings.sinks.flaky]
+datasets = ["default"]
+"#
+    ));
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let clock = Clock::system();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_notification::contribution())
+            .with(goodfetch_sink::contribution())
+            .with(
+                Contribution::new("sink-transient-probe")
+                    .with_run_state_tables(goodfetch_dataset::TABLES)
+                    .with_handler(Handler::new(
+                        &PROBE_TRANSIENT_START,
+                        |_params: Value, context: CallContext| async move {
+                            let id = RunId::parse("transient-probe-run").unwrap();
+                            let run = context.runs().live(id).await.unwrap();
+                            let snapshot = context.engine().settings().snapshot().await;
+                            let settings = snapshot.resolved().unwrap();
+                            let host = goodfetch_sink::DeliveryHost {
+                                notification_turns: context.engine().notification_turns(),
+                                daemon: None,
+                                http_listener_origin: None,
+                                home_root: None,
+                            };
+                            let delivery = Sinks::new().deliver(
+                                &run,
+                                settings,
+                                context.runs(),
+                                host,
+                                None,
+                                &BTreeSet::new(),
+                            );
+                            let start_err = delivery
+                                .start()
+                                .await
+                                .err()
+                                .map(|error| error.code().to_owned());
+                            let failure_reason = delivery.failure_reason();
+                            delivery.finish(true).await;
+                            let reports = run
+                                .state
+                                .read(goodfetch_sink::report::reports)
+                                .await
+                                .unwrap();
+                            let notifications = run
+                                .state
+                                .read(goodfetch_sink::report::list_notifications)
+                                .await
+                                .unwrap();
+                            run.end.end(Ending::Finished(Vec::new())).await;
+                            Ok(json!({
+                                "start_err": start_err,
+                                "failure_reason": failure_reason,
+                                "status": reports.first().map(|r| r.status),
+                                "events": notifications.into_iter().map(|n| n.1).collect::<Vec<_>>(),
+                            }))
+                        },
+                    )),
+            );
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            channel: goodfetch_engine::Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition).unwrap();
+        let deps = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            environment: std::collections::BTreeMap::new(),
+            clock,
+            entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: goodfetch_engine::home::RunStateLocation::default(),
+            run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = engine.run_attached(transport::Network::InMemory(network), deps);
+        let client = async move {
+            let connection = dialer.connect().await.unwrap();
+            let (read, mut write) = connection.split();
+            let mut lines = BufReader::new(read).lines();
+
+            let hello = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "handlers": { "sink": ["flaky"] }
+                }
+            });
+            write
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = sink_reply(&mut lines, 1).await;
+
+            let start = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "run.start",
+                "params": { "run_id": "transient-probe-run" }
+            });
+            write
+                .write_all(format!("{start}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = sink_reply(&mut lines, 2).await;
+
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": PROBE_TRANSIENT_START.name,
+                "params": {}
+            });
+            write
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .unwrap();
+
+            loop {
+                let raw = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    assert_eq!(method, "sink.probe");
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "temporary lock",
+                            "data": {
+                                "code": "sink_handler_failed",
+                                "details": { "sink_failure_kind": "transient" }
+                            }
+                        }
+                    });
+                    write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if msg["id"] == 3 {
+                    assert!(msg.get("result").is_some(), "{msg}");
+                    return msg["result"].clone();
+                }
+            }
+        };
+        let (server_res, outcome) = tokio::join!(server, client);
+        server_res.unwrap();
+        if require_fenced {
+            assert_eq!(
+                outcome,
+                json!({
+                    "start_err": "sink_guarantee_unmet",
+                    "failure_reason": Value::Null,
+                    "status": "failed",
+                    "events": ["sink_failed"],
+                })
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                json!({
+                    "start_err": Value::Null,
+                    "failure_reason": Value::Null,
+                    "status": "behind",
+                    "events": ["sink_behind"],
+                })
+            );
+        }
+    });
+}

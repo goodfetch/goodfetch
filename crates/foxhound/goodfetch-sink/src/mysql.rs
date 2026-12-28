@@ -388,8 +388,9 @@ impl MySqlDialect {
             return Ok(Written::Superseded { run_epoch: newer });
         }
 
+        let table_q = quote_ident(&write_table);
         let mut admitted: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
-        for (record, _) in &prepared.rows {
+        for (record, row_opt) in &prepared.rows {
             let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
             tx.exec_drop(
                 "INSERT IGNORE INTO `_goodfetch_delivery_log` (`target`, `delivery_id`, `run_id`, `run_epoch`, `dataset`, `record_number`)
@@ -406,13 +407,24 @@ impl MySqlDialect {
             .await?;
             if tx.affected_rows() > 0 {
                 admitted.insert(record.delivery_id.as_str());
+            } else if config.mode == WriteMode::Append && row_opt.is_some() {
+                let present: Option<i64> = tx
+                    .exec_first(
+                        format!(
+                            "SELECT 1 FROM {table_q} WHERE `_goodfetch_delivery_id` = ? LIMIT 1"
+                        ),
+                        (record.delivery_id.as_str(),),
+                    )
+                    .await?;
+                if present.is_none() {
+                    admitted.insert(record.delivery_id.as_str());
+                }
             }
         }
 
         let planned = plan_admitted_rows(config.mode, &prepared.rows, |id| admitted.contains(id));
 
         if config.mode == WriteMode::History && !planned.history_closes.is_empty() {
-            let table_q = quote_ident(&write_table);
             let close_sql = format!(
                 "UPDATE {table_q} SET `_goodfetch_valid_to` = ?
                  WHERE `_goodfetch_dataset` = ?

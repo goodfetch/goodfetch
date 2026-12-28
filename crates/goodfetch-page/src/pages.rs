@@ -1321,7 +1321,7 @@ struct SettledNav {
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
-    let contribution = contribution
+    contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
             move |params: PageContentParams, context: CallContext| {
@@ -1342,8 +1342,7 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
             },
-        ));
-    crate::convert::with_convert_handler(contribution)
+        ))
 }
 
 /// Answers `call`, a call of the operation named first, from a Client
@@ -4507,27 +4506,8 @@ fn resolve_call_force(
 }
 
 fn validate_html_page_formats(formats: &FormatsRequest) -> Result<(), CallError> {
-    if formats.ocr.is_some() {
-        return Err(crate::convert::map_convert_error(
-            goodfetch_extractor::ConvertError::Unsupported {
-                content_type: None,
-                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::OcrAssetsUnavailable,
-                fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
-            },
-            None,
-        ));
-    }
-    if formats.per_page_markdown.is_some() || formats.layout.is_some() {
-        return Err(crate::convert::map_convert_error(
-            goodfetch_extractor::ConvertError::Unsupported {
-                content_type: Some("text/html".to_owned()),
-                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
-                fix: "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown` or `text` for HTML.".to_owned(),
-            },
-            None,
-        ));
-    }
-    Ok(())
+    goodfetch_extractor::validate_html_page_formats(formats)
+        .map_err(|err| CallError::from_wire(err.into_error_object(None)))
 }
 
 #[cfg(test)]

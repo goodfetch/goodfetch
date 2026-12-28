@@ -1,27 +1,25 @@
-//! Offline `document.convert` execution via a confined process Extractor
-//! Plugin selected by content type (ADRs 0033 and 0119; spec #4755, #4860).
+//! Offline `document.convert` execution primitives via a confined process
+//! Extractor Plugin selected by content type (ADRs 0033, 0087, and 0119;
+//! spec #4755, #4860, #5152).
 //!
-//! Verifies the selected Extractor, declared content type, Plugin index
-//! revocations, Operator admission and permissions, full host confinement
-//! (never reduced or unconfined, never substituting a same-name SDK handler),
-//! and zero-network isolation before handing over any bytes.
+//! Splits selection ([`select_offline_extractor`]) from execution
+//! ([`run_offline_extractor`]) so callers validate `base_url`, formats, and
+//! fields via `goodfetch-extractor` before preparing or starting any Plugin
+//! process, while keeping `PluginInstance`, `prepare`, `admitted`, `set_up`,
+//! and `PluginFetch::offline_conversion` crate-private and keeping
+//! `goodfetch-engine` decoupled from `goodfetch-extractor` (ADR 0087).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
-use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertParams, ConvertResult, ConvertUnsupportedReason,
-};
-use goodfetch_protocol::page::Metadata;
+use goodfetch_protocol::convert::ConvertUnsupportedReason;
 use goodfetch_protocol::plugin::NetworkLevel;
 use goodfetch_protocol::plugin::approvals::{Origin, Permission};
-use goodfetch_protocol::plugin::extractor::{ExtractContentParams, ExtractContentResult};
+use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use goodfetch_protocol::run::PluginConfinement;
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
-use serde_json::Map;
-use url::Url;
 
 use crate::call_error::CallError;
 use crate::composition::CallContext;
@@ -38,70 +36,83 @@ use crate::plugin_kinds::{Accounts, PluginCall};
 use crate::settings::{Layers, Resolved, resolve};
 use crate::tasks::TaskOwner;
 
-/// Validated inputs for attempting offline conversion through a content-type
-/// Extractor Plugin.
-pub struct OfflineConvertRequest<'a> {
-    /// Lowercased `type/subtype` MIME essence of the input bytes.
+/// Validated document payload handed to an already-selected offline process
+/// Extractor Plugin via [`run_offline_extractor`].
+pub struct OfflineDocument<'a> {
+    /// Lowercased `type/subtype` MIME essence of the decoded input bytes.
     pub essence: &'a str,
-    /// Whether `essence` has a built-in offline reader (HTML/XHTML or any
-    /// built-in document family in `goodfetch_extractor`), used to preserve
-    /// the zero-scan fast path and enforce `ExtractorConflict` on implicit
-    /// Plugin claims.
-    pub is_builtin: bool,
-    /// Length of the decoded raw bytes.
-    pub raw_bytes_length: u64,
-    /// Original `document.convert` parameters.
-    pub params: &'a ConvertParams,
+    /// Decoded raw document bytes (Base64-encoded by
+    /// [`ExtractorDriver::content_for_document`]).
+    pub bytes: &'a [u8],
+    /// Optional validated absolute base URL passed as the Extractor's `url`.
+    pub base_url: Option<&'a str>,
+    /// Optional caller-supplied filename hint.
+    pub filename: Option<&'a str>,
 }
 
-/// Attempts offline conversion using an installed, confined process Extractor
-/// Plugin matching `request.essence` (or explicitly named by
-/// `request.params.extractor`).
+/// Selects an installed, confined process Extractor Plugin matching `essence`
+/// (or explicitly named by `explicit_extractor`) without preparing or starting
+/// any Plugin process.
 ///
-/// Returns:
-/// - `Ok(None)` when no Extractor was explicitly requested and none matched
-///   `request.essence` (preserving the built-in HTML/PDF conversion path with
-///   zero `F1.file_opens` when no Plugins are configured).
-/// - `Ok(Some(ConvertResult))` when a confined process Extractor Plugin ran
-///   offline and produced the requested formats.
-/// - `Err(CallError)` on any refusal (absent/incompatible/conflicting type,
-///   same-name SDK handler, missing or reduced confinement, Operator policy or
-///   permission refusal, incompatible formats, cancellation, or handler error).
+/// Returns `Ok(None)` when no Extractor was explicitly requested and none
+/// matched `essence` (preserving the built-in conversion fast path with zero
+/// `F1.file_opens` when no Plugins are configured).
 ///
 /// # Errors
 ///
-/// Protocol `CallError` for every refusal, confinement, cancellation, timeout,
-/// or Plugin execution failure.
+/// Protocol [`CallError`] for absent/incompatible/conflicting content-type
+/// claims, same-name SDK handler non-substitution, or an unknown explicitly
+/// requested Extractor.
+pub async fn select_offline_extractor(
+    context: &CallContext,
+    resolved: Option<&Resolved>,
+    essence: &str,
+    explicit_extractor: Option<&str>,
+    is_builtin: bool,
+) -> Result<Option<Installed>, CallError> {
+    let engine = context.engine();
+    prepare::select_offline_extractor(
+        engine.owner(),
+        engine.home().plugins(),
+        Some(context.sdk_handlers()),
+        resolved,
+        essence,
+        explicit_extractor,
+        is_builtin,
+    )
+    .await
+}
+
+/// Runs a previously selected offline process Extractor Plugin (`installed`)
+/// against `document`, verifying `network_level: none`, Plugin index
+/// revocations, Operator admission and permissions, full host confinement, and
+/// invoking [`ExtractorDriver::content_for_document`] with outbound network
+/// call backs unconditionally forbidden.
+///
+/// Callers must validate `base_url`, formats, and `fields` via
+/// `goodfetch-extractor` before invoking this function so invalid requests
+/// refuse without Plugin startup overhead.
+///
+/// # Errors
+///
+/// Protocol [`CallError`] for policy/permission/confinement refusals,
+/// cancellation, timeout, or Plugin execution failure.
 ///
 /// # Cancel safety
 ///
 /// Dropping the future cancels the task's child [`TaskOwner`], tearing down
 /// any started Plugin instance and its temporary directory.
-pub async fn try_convert_with_plugin(
+pub async fn run_offline_extractor(
     context: &CallContext,
     resolved: Option<&Resolved>,
-    request: OfflineConvertRequest<'_>,
-) -> Result<Option<ConvertResult>, CallError> {
-    let engine = context.engine();
-    let Some(installed) = prepare::select_offline_extractor(
-        engine.owner(),
-        engine.home().plugins(),
-        Some(context.sdk_handlers()),
-        resolved,
-        request.essence,
-        request.params.extractor.as_deref(),
-        request.is_builtin,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    let (parsed_base_url, formats) = validate_convert_request(request.essence, request.params)?;
+    installed: Installed,
+    document: OfflineDocument<'_>,
+) -> Result<ExtractContentResult, CallError> {
     if context.is_cancelled() {
         return Err(cancelled());
     }
 
+    let engine = context.engine();
     let defaults;
     let effective_settings = if let Some(settings) = resolved {
         settings
@@ -115,7 +126,7 @@ pub async fn try_convert_with_plugin(
     let prepared = prepare_offline_plugin(
         engine,
         installed,
-        request.essence,
+        document.essence,
         resolved,
         effective_settings,
     )
@@ -127,22 +138,7 @@ pub async fn try_convert_with_plugin(
         return Err(cancelled());
     }
 
-    let result = run_offline_extractor(
-        context,
-        effective_settings,
-        prepared,
-        parsed_base_url.as_ref(),
-        &request,
-    )
-    .await?;
-
-    Ok(Some(build_convert_result(
-        request.essence,
-        parsed_base_url.map(String::from),
-        formats,
-        request.raw_bytes_length,
-        result,
-    )))
+    execute_offline_extractor(context, effective_settings, prepared, document).await
 }
 
 struct PreparedOfflinePlugin {
@@ -318,12 +314,11 @@ async fn prepare_offline_plugin(
     })
 }
 
-async fn run_offline_extractor(
+async fn execute_offline_extractor(
     context: &CallContext,
     resolved: &Resolved,
     prepared: PreparedOfflinePlugin,
-    parsed_base_url: Option<&Url>,
-    request: &OfflineConvertRequest<'_>,
+    document: OfflineDocument<'_>,
 ) -> Result<ExtractContentResult, CallError> {
     let engine = context.engine();
     let clock = engine.clock();
@@ -354,20 +349,16 @@ async fn run_offline_extractor(
         .with_confinement(PluginConfinement::Full);
     let deadline = Deadline::of_resolved(Some(resolved), &TIMEOUT_PLUGIN);
     let accounts = OfflineConvertAccounts;
-    let params = ExtractContentParams {
-        url: parsed_base_url.map_or_else(String::new, |url| url.as_str().to_owned()),
-        html: String::new(),
-        handler: None,
-        content_type: Some(request.essence.to_owned()),
-        bytes: Some(request.params.bytes.clone()),
-        filename: request.params.filename.clone(),
-    };
 
     let outcome = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
         .with_counted_work(engine.counted_work())
-        .with_forbid_network_callbacks(true)
         .with_cancel(context.child_cancellation())
-        .content_for_params(params)
+        .content_for_document(
+            document.base_url.unwrap_or(""),
+            document.essence,
+            document.bytes,
+            document.filename,
+        )
         .await;
 
     instance.stop().await;
@@ -393,95 +384,6 @@ async fn run_offline_extractor(
                 Err(error)
             }
         }
-    }
-}
-
-fn validate_convert_request(
-    essence: &str,
-    params: &ConvertParams,
-) -> Result<(Option<Url>, ConvertFormats), CallError> {
-    let parsed_base_url = match params.base_url.as_deref() {
-        Some(raw) => Some(Url::parse(raw).map_err(|error| {
-            extractor_unsupported(
-                Some(essence),
-                ConvertUnsupportedReason::InvalidBaseUrl,
-                format!(
-                    "`{raw}` is not a valid absolute URL ({error}); pass an absolute URL such as `https://example.com/page` or omit `base_url`."
-                ),
-            )
-        })?),
-        None => None,
-    };
-
-    let formats = match params.formats {
-        Some(formats) if !formats.is_empty() => formats,
-        _ if !params.fields.is_empty() => ConvertFormats::default(),
-        _ => ConvertFormats {
-            markdown: Some(true),
-            ..ConvertFormats::default()
-        },
-    };
-
-    if formats.ocr == Some(true) {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::OcrAssetsUnavailable,
-            "Local OCR is not available for Extractor Plugin conversion; omit `ocr`.".to_owned(),
-        ));
-    }
-
-    if !params.fields.is_empty()
-        || formats.html.is_some()
-        || formats.links == Some(true)
-        || formats.images == Some(true)
-        || formats.tables == Some(true)
-        || formats.contacts == Some(true)
-        || formats.per_page_markdown == Some(true)
-        || formats.layout == Some(true)
-    {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::IncompatibleFormats,
-            format!(
-                "Extractor Plugin conversion for `{essence}` supports `markdown`, `text`, and `metadata`; omit HTML-only or paginated formats and `fields`."
-            ),
-        ));
-    }
-
-    Ok((parsed_base_url, formats))
-}
-
-fn build_convert_result(
-    essence: &str,
-    base_url: Option<String>,
-    formats: ConvertFormats,
-    raw_bytes_length: u64,
-    result: ExtractContentResult,
-) -> ConvertResult {
-    let metadata = (formats.metadata == Some(true)).then(|| Metadata {
-        title: result.title,
-        meta: result.metadata,
-        ..Metadata::default()
-    });
-    ConvertResult {
-        content_type: essence.to_owned(),
-        encoding: None,
-        encoding_source: None,
-        base_url,
-        main_content: None,
-        markdown: (formats.markdown == Some(true)).then_some(result.markdown),
-        text: (formats.text == Some(true)).then_some(result.text),
-        html: None,
-        links: None,
-        images: None,
-        tables: None,
-        metadata,
-        contacts: None,
-        fields: Map::new(),
-        text_status: None,
-        pages: None,
-        omissions: Vec::new(),
-        raw_bytes_length,
     }
 }
 
@@ -547,57 +449,38 @@ impl Accounts for OfflineConvertAccounts {
     }
 }
 
-/// Maps an [`ExtractContentResult`] from a process Extractor Plugin into a
-/// [`BTreeMap`] of metadata fields (kept for unit verification).
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use goodfetch_protocol::plugin::approvals::Permission;
 
     use super::*;
 
     #[test]
-    fn validate_convert_request_accepts_markdown_text_and_metadata_only() {
-        let ok_params = ConvertParams {
-            bytes: String::new(),
-            content_type: Some("application/x-custom".to_owned()),
-            filename: None,
-            encoding: None,
-            base_url: Some("https://example.test/doc".to_owned()),
-            formats: Some(ConvertFormats {
-                markdown: Some(true),
-                text: Some(true),
-                metadata: Some(true),
-                ..ConvertFormats::default()
+    fn map_offline_env_error_preserves_permission_and_unconfined_codes() {
+        let denied = map_offline_env_error(
+            "custom-ext",
+            "application/x-custom",
+            EnvironmentError::Denied(Permission::Secret {
+                reference: "env:API_KEY".to_owned(),
             }),
-            fields: BTreeMap::new(),
-            max_bytes: None,
-            extractor: Some("custom-ext".to_owned()),
-        };
-        let (url, formats) =
-            validate_convert_request("application/x-custom", &ok_params).expect("valid formats");
-        assert_eq!(
-            url.as_ref().map(Url::as_str),
-            Some("https://example.test/doc")
         );
-        assert_eq!(formats.markdown, Some(true));
-        assert_eq!(formats.text, Some(true));
-        assert_eq!(formats.metadata, Some(true));
+        assert_eq!(denied.code(), "plugin_permission_denied");
 
-        let bad_params = ConvertParams {
-            formats: Some(ConvertFormats {
-                links: Some(true),
-                ..ConvertFormats::default()
-            }),
-            ..ok_params
-        };
-        let err = validate_convert_request("application/x-custom", &bad_params)
-            .expect_err("links unsupported for Extractor Plugin");
-        assert_eq!(err.code(), "convert_format_unsupported");
+        let ungranted = map_offline_env_error(
+            "custom-ext",
+            "application/x-custom",
+            EnvironmentError::Ungranted {
+                variable: "API_KEY".to_owned(),
+                field: "token".to_owned(),
+            },
+        );
+        assert_eq!(ungranted.code(), "convert_format_unsupported");
         assert_eq!(
-            err.details()
+            ungranted
+                .details()
                 .and_then(|d| d.get("reason"))
                 .and_then(|v| v.as_str()),
-            Some("incompatible_formats")
+            Some("extractor_unconfined")
         );
     }
 }

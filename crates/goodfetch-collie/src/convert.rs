@@ -1,34 +1,39 @@
-//! Engine handler for `document.convert` (spec #4755, #4852, #4853; ADR 0119).
+//! Engine handler for `document.convert` (spec #4755, #4852, #4853, #5152;
+//! ADR 0119).
 //!
 //! Converts caller-supplied Base64 bytes offline on the engine's analysis pool
-//! with zero network I/O, zero browser launch, zero Run, zero index/history,
-//! and zero implicit persistence.
+//! (or through a confined offline process Extractor Plugin) with zero network
+//! I/O, zero browser launch, zero Run, zero index/history, and zero implicit
+//! persistence. Registered only in Collie's full composition (inherited by
+//! Foxhound), never in the Browser host composition (ADR 0096).
 
 use data_encoding::BASE64;
-use goodfetch_engine::plugin_convert::{OfflineConvertRequest, try_convert_with_plugin};
+use goodfetch_engine::plugin_convert::{
+    OfflineDocument, run_offline_extractor, select_offline_extractor,
+};
 use goodfetch_engine::plugin_kinds::content_type_extractor::{
     is_html_content_type, settings_has_configured_plugins,
 };
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_extractor::{
     ConvertError, ConvertInput, classify_convert_content_type, convert_bytes,
-    is_builtin_document_content_type,
+    is_builtin_document_content_type, plugin_convert_result, validate_plugin_convert_request,
 };
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::convert::{
-    CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
-    ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
-    ConvertInvalidReason, ConvertParams, ConvertResult, ConvertUnsupportedReason, DOCUMENT_CONVERT,
+    CONVERT_INPUT_INVALID, ConvertInputInvalidDetails, ConvertInvalidReason, ConvertParams,
+    ConvertResult, ConvertUnsupportedReason, DOCUMENT_CONVERT,
 };
-use goodfetch_protocol::page::PASSAGE_INVALID;
 use goodfetch_protocol::response_limits::{
     DEFAULT_MAX_BODY_SIZE, LimitSetting, NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_EXCEEDED,
     ResponseLimitExceededDetails,
 };
 
-/// Registers `document.convert` on `contribution`.
-pub(crate) fn with_convert_handler(contribution: Contribution) -> Contribution {
-    contribution.with_handler(Handler::new(
+/// Contributes the `document.convert` operation handler to Collie's
+/// composition (omitted from the Browser host composition per ADR 0096).
+pub(crate) fn contribution() -> Contribution {
+    Contribution::new("convert").with_handler(Handler::new(
         &DOCUMENT_CONVERT,
         |params: ConvertParams, context: CallContext| async move { handle(params, &context).await },
     ))
@@ -62,12 +67,11 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         if let Some(result) = try_convert_with_plugin(
             context,
             resolved,
-            OfflineConvertRequest {
-                essence: &essence,
-                is_builtin,
-                raw_bytes_length: decoded_len,
-                params: &params,
-            },
+            &essence,
+            is_builtin,
+            &decoded,
+            decoded_len,
+            &params,
         )
         .await?
         {
@@ -75,37 +79,13 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         }
     }
 
-    let work = context.engine().counted_work().clone();
-    let work_for_task = work.clone();
-    let base_url_for_err = params.base_url.clone();
-    let content_type_for_task = params.content_type.clone();
-    let filename_for_task = params.filename.clone();
-    let encoding_for_task = params.encoding.clone();
-    let base_url_for_task = params.base_url.clone();
-    let formats_for_task = params.formats;
-    let fields_for_task = params.fields.clone();
-    let outcome = context
-        .engine()
-        .tasks()
-        .analysis(&work, move || {
-            let input = ConvertInput {
-                bytes: &decoded,
-                content_type: content_type_for_task.as_deref(),
-                filename: filename_for_task.as_deref(),
-                encoding: encoding_for_task.as_deref(),
-                base_url: base_url_for_task.as_deref(),
-                formats: formats_for_task,
-                fields: &fields_for_task,
-                max_bytes: effective_limit,
-            };
-            convert_bytes(&input, &work_for_task)
-        })
-        .await;
+    let (outcome, decoded) = convert_builtin(context, &params, decoded, effective_limit).await;
 
     if context.is_cancelled() {
         return Err(cancelled());
     }
 
+    let base_url_for_err = params.base_url.as_deref();
     match outcome {
         Ok(result) => Ok(result),
         Err(
@@ -122,21 +102,119 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
                 && let Some(result) = try_convert_with_plugin(
                     context,
                     resolved,
-                    OfflineConvertRequest {
-                        essence,
-                        is_builtin: false,
-                        raw_bytes_length: decoded_len,
-                        params: &params,
-                    },
+                    essence,
+                    false,
+                    &decoded,
+                    decoded_len,
+                    &params,
                 )
                 .await?
             {
                 return Ok(result);
             }
-            Err(map_convert_error(err, base_url_for_err.as_deref()))
+            Err(CallError::from_wire(
+                err.into_error_object(base_url_for_err),
+            ))
         }
-        Err(err) => Err(map_convert_error(err, base_url_for_err.as_deref())),
+        Err(err) => Err(CallError::from_wire(
+            err.into_error_object(base_url_for_err),
+        )),
     }
+}
+
+async fn convert_builtin(
+    context: &CallContext,
+    params: &ConvertParams,
+    decoded: Vec<u8>,
+    effective_limit: u64,
+) -> (Result<ConvertResult, ConvertError>, Vec<u8>) {
+    let work = context.engine().counted_work().clone();
+    let work_for_task = work.clone();
+    let content_type = params.content_type.clone();
+    let filename = params.filename.clone();
+    let encoding = params.encoding.clone();
+    let base_url = params.base_url.clone();
+    let formats = params.formats;
+    let fields = params.fields.clone();
+    context
+        .engine()
+        .tasks()
+        .analysis(&work, move || {
+            let outcome = {
+                let input = ConvertInput {
+                    bytes: &decoded,
+                    content_type: content_type.as_deref(),
+                    filename: filename.as_deref(),
+                    encoding: encoding.as_deref(),
+                    base_url: base_url.as_deref(),
+                    formats,
+                    fields: &fields,
+                    max_bytes: effective_limit,
+                };
+                convert_bytes(&input, &work_for_task)
+            };
+            (outcome, decoded)
+        })
+        .await
+}
+
+async fn try_convert_with_plugin(
+    context: &CallContext,
+    resolved: Option<&Resolved>,
+    essence: &str,
+    is_builtin: bool,
+    decoded: &[u8],
+    decoded_len: u64,
+    params: &ConvertParams,
+) -> Result<Option<ConvertResult>, CallError> {
+    let Some(installed) = select_offline_extractor(
+        context,
+        resolved,
+        essence,
+        params.extractor.as_deref(),
+        is_builtin,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let (parsed_base_url, formats) = validate_plugin_convert_request(
+        essence,
+        params.base_url.as_deref(),
+        params.formats,
+        &params.fields,
+    )
+    .map_err(|err| CallError::from_wire(err.into_error_object(params.base_url.as_deref())))?;
+
+    if context.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    let extracted = run_offline_extractor(
+        context,
+        resolved,
+        installed,
+        OfflineDocument {
+            essence,
+            bytes: decoded,
+            base_url: parsed_base_url.as_deref(),
+            filename: params.filename.as_deref(),
+        },
+    )
+    .await?;
+
+    let result = plugin_convert_result(
+        essence,
+        formats,
+        &params.fields,
+        parsed_base_url,
+        decoded_len,
+        &extracted,
+    )
+    .map_err(|err| CallError::from_wire(err.into_error_object(params.base_url.as_deref())))?;
+
+    Ok(Some(result))
 }
 
 /// Validates `max_bytes` and decodes `params.bytes` without allocating past
@@ -217,53 +295,4 @@ fn limit_exceeded_error(base_url: Option<&str>, limit: u64) -> CallError {
             limit,
         },
     )
-}
-
-/// Maps an offline conversion error from `goodfetch-extractor` to its protocol
-/// [`CallError`].
-#[must_use]
-pub fn map_convert_error(err: ConvertError, base_url: Option<&str>) -> CallError {
-    match err {
-        ConvertError::LimitExceeded { limit, .. } => limit_exceeded_error(base_url, limit),
-        ConvertError::EncodingUnresolved { content_type } => CallError::new(
-            &CONVERT_ENCODING_UNRESOLVED,
-            format!(
-                "Could not determine character encoding for `{content_type}` offline without guessing."
-            ),
-            &ConvertEncodingUnresolvedDetails {
-                content_type,
-                fix: "Pass an explicit WHATWG `encoding` label (for example `windows-1252` or `shift_jis`)."
-                    .to_owned(),
-            },
-        ),
-        ConvertError::Unsupported {
-            content_type,
-            reason,
-            fix,
-        } => CallError::new(
-            &CONVERT_FORMAT_UNSUPPORTED,
-            fix.clone(),
-            &ConvertFormatUnsupportedDetails {
-                content_type,
-                reason,
-                fix,
-            },
-        ),
-        ConvertError::Invalid {
-            reason,
-            detail,
-            fix,
-        } => CallError::new(
-            &CONVERT_INPUT_INVALID,
-            detail.clone(),
-            &ConvertInputInvalidDetails {
-                reason,
-                detail,
-                fix,
-            },
-        ),
-        ConvertError::PassageInvalid(details) => {
-            CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
-        }
-    }
 }

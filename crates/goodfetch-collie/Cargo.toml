@@ -13,7 +13,7 @@ readme = "README.md"
 # The executable's own dependencies (ADR 0094): `cargo install
 # goodfetch-collie --locked --features executable` builds Collie's
 # executable; a program embedding the crate never compiles them.
-executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-conformance", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
+executable = ["dep:clap", "dep:goodfetch-conformance", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
 # The program's OpenTelemetry context, read from its current `tracing` span
 # through `tracing-opentelemetry`, in each request it sends (ADR 0132);
 # without it, a request carries none. The engine, which the SDK links,
@@ -28,8 +28,8 @@ test-util = ["dep:tempfile", "goodfetch-collie-client/test-util"]
 # The command line both executables carry (ADR 0090): owned names and help,
 # which the catalog gives at run time.
 clap = { workspace = true, optional = true, features = ["string"] }
-# Base64 encoding for `convert` supplied file/stdin bytes (spec #4755).
-data-encoding = { workspace = true, optional = true }
+# Base64 encoding/decoding for `document.convert` and CLI `convert` (spec #4755, #5152).
+data-encoding.workspace = true
 # Goodfetch home in the OS's data folder when `GOODFETCH_HOME` is unset.
 dirs.workspace = true
 # The Rust SDK's connection to its linked engine (ADRs 0078 and 0081).
@@ -40,6 +40,9 @@ goodfetch-confinement.workspace = true
 # ADRs 0032, 0033 and 0094; issue 212).
 goodfetch-conformance = { workspace = true, optional = true }
 goodfetch-engine.workspace = true
+# Offline `document.convert` validation, conversion, and projection (spec #5152;
+# already linked transitively via `goodfetch-page`, adding zero executable size).
+goodfetch-extractor.workspace = true
 goodfetch-mcp = { workspace = true, optional = true }
 goodfetch-notification.workspace = true
 goodfetch-page.workspace = true
@@ -139,9 +142,6 @@ goodfetch-clean-up-rules.workspace = true
 # The Rust runner's case-log writer, which the SDK tests that run a client
 # conformance case append their entries through (ADR 0069).
 goodfetch-conformance.workspace = true
-# The built-in main-content steps, run in process through the Extractor's
-# suite (tests/it/extractor_suite.rs).
-goodfetch-extractor.workspace = true
 goodfetch-test-client.workspace = true
 goodfetch-test-support.workspace = true
 gungraun.workspace = true
@@ -152,8 +152,6 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 # A stored body's ID, the SHA-256 of its bytes, for `page body --follow`,
 # and the stand-in registry's blob digests.
 sha2.workspace = true
-# The relay authority's key hash, in base64, as its Provenance entry gives it.
-data-encoding.workspace = true
 # An identified Session's Ed25519 key, whose public half and RFC 7638
 # thumbprint the key directory publishes (tests/it/identified.rs).
 ed25519-dalek.workspace = true

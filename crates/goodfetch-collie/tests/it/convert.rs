@@ -1311,4 +1311,347 @@ fn cli_and_sdk_convert_with_content_type_extractor_plugin_and_refusals() {
     );
     let disambig_json: Value = serde_json::from_slice(&disambig_out.stdout).unwrap();
     assert_eq!(disambig_json["text"], "From second plugin");
+    assert_eq!(disambig_json["text_status"], "present");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test writes Plugin bundles and checks plugin-instances directory in TestEnv home"
+)]
+#[test]
+fn offline_plugin_convert_sets_text_status_and_refuses_invalid_requests_before_launch() {
+    use goodfetch_test_client::HomeLayout;
+
+    // 1. text_status parity across non-HTML (present / insufficient_text) and HTML/XHTML (omitted).
+    let env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    install_scripted_extractor_plugin(
+        env.home(),
+        "present-ext",
+        &["application/x-present"],
+        true,
+        &json!({
+            "result": {
+                "title": "Present Doc",
+                "text": "Extracted body text",
+                "markdown": "# Present Doc\n\nExtracted body text",
+                "metadata": {}
+            }
+        }),
+    );
+    install_scripted_extractor_plugin(
+        env.home(),
+        "blank-ext",
+        &["application/x-blank"],
+        true,
+        &json!({
+            "result": {
+                "title": null,
+                "text": "   \n\t  ",
+                "markdown": "   ",
+                "metadata": {}
+            }
+        }),
+    );
+    install_scripted_extractor_plugin(
+        env.home(),
+        "html-ext",
+        &["text/html", "application/xhtml+xml"],
+        true,
+        &json!({
+            "result": {
+                "title": "HTML Doc",
+                "text": "HTML body text",
+                "markdown": "# HTML Doc\n\nHTML body text",
+                "metadata": {}
+            }
+        }),
+    );
+
+    let sample_path = dir.path().join("payload.bin");
+    std::fs::write(&sample_path, b"PAYLOAD-5161").expect("write payload");
+
+    let present_cli = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            sample_path.to_str().unwrap(),
+            "--attached",
+            "--content-type",
+            "application/x-present",
+            "--extractor",
+            "present-ext",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        present_cli.status.success(),
+        "CLI present-ext failed: stderr={}",
+        String::from_utf8_lossy(&present_cli.stderr)
+    );
+    let present_json: Value = serde_json::from_slice(&present_cli.stdout).unwrap();
+    assert_eq!(present_json["text_status"], "present");
+
+    let blank_cli = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            sample_path.to_str().unwrap(),
+            "--attached",
+            "--content-type",
+            "application/x-blank",
+            "--extractor",
+            "blank-ext",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        blank_cli.status.success(),
+        "CLI blank-ext failed: stderr={}",
+        String::from_utf8_lossy(&blank_cli.stderr)
+    );
+    let blank_json: Value = serde_json::from_slice(&blank_cli.stdout).unwrap();
+    assert_eq!(blank_json["text_status"], "insufficient_text");
+
+    let html_cli = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            sample_path.to_str().unwrap(),
+            "--attached",
+            "--content-type",
+            "text/html",
+            "--extractor",
+            "html-ext",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        html_cli.status.success(),
+        "CLI html-ext failed: stderr={}",
+        String::from_utf8_lossy(&html_cli.stderr)
+    );
+    let html_json: Value = serde_json::from_slice(&html_cli.stdout).unwrap();
+    assert!(
+        html_json.get("text_status").is_none() || html_json["text_status"].is_null(),
+        "HTML Extractor Plugin must omit text_status, got {html_json}"
+    );
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let mut sdk_env = env.env_os();
+        sdk_env.insert(
+            std::ffi::OsString::from("GOODFETCH_COLLIE_ENGINE_PATH"),
+            std::ffi::OsString::from(COLLIE),
+        );
+        let collie = Collie::connect(ConnectOptions::default().environment(sdk_env).no_project())
+            .await
+            .expect("connect Collie");
+
+        let present = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"PAYLOAD-5161"),
+                content_type: Some("application/x-present".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("present-ext".to_owned()),
+            })
+            .await
+            .expect("present-ext succeeds");
+        assert_eq!(present.text_status, Some(DocumentTextStatus::Present));
+
+        let blank = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"PAYLOAD-5161"),
+                content_type: Some("application/x-blank".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("blank-ext".to_owned()),
+            })
+            .await
+            .expect("blank-ext succeeds");
+        assert_eq!(
+            blank.text_status,
+            Some(DocumentTextStatus::InsufficientText)
+        );
+
+        for html_ct in ["text/html", "application/xhtml+xml"] {
+            let html = collie
+                .convert(&ConvertParams {
+                    bytes: BASE64.encode(b"<html><body>hi</body></html>"),
+                    content_type: Some(html_ct.to_owned()),
+                    filename: None,
+                    encoding: None,
+                    base_url: None,
+                    formats: None,
+                    fields: BTreeMap::new(),
+                    max_bytes: None,
+                    extractor: Some("html-ext".to_owned()),
+                })
+                .await
+                .expect("html-ext succeeds");
+            assert_eq!(
+                html.text_status, None,
+                "HTML/XHTML Extractor Plugin ({html_ct}) must return text_status: None"
+            );
+        }
+
+        let _ = collie.close().await;
+    });
+
+    // 2. Invalid base_url, ocr: true, and incompatible formats refuse BEFORE launching
+    //    the Plugin process (verified with an allowed manifest whose entrypoint does not
+    //    exist and asserting zero plugin-instances directories are created).
+    let prelaunch_env = TestEnv::new();
+    let policy = HomeLayout::of(prelaunch_env.home()).operator_policy();
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy,
+        "version = \"0.1\"\n\n[settings.plugins.never-launch-ext]\nallow = true\n",
+    )
+    .unwrap();
+    let bundle = prelaunch_env
+        .home()
+        .join("plugins")
+        .join("never-launch-ext")
+        .join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "never-launch-ext",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["application/x-never-launch"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "missing-binary",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+
+    rt.block_on(async {
+        let mut sdk_env = prelaunch_env.env_os();
+        sdk_env.insert(
+            std::ffi::OsString::from("GOODFETCH_COLLIE_ENGINE_PATH"),
+            std::ffi::OsString::from(COLLIE),
+        );
+        let collie = Collie::connect(ConnectOptions::default().environment(sdk_env).no_project())
+            .await
+            .expect("connect Collie for pre-launch checks");
+
+        let base_params = ConvertParams {
+            bytes: BASE64.encode(b"NEVER-LAUNCH"),
+            content_type: Some("application/x-never-launch".to_owned()),
+            filename: None,
+            encoding: None,
+            base_url: None,
+            formats: None,
+            fields: BTreeMap::new(),
+            max_bytes: None,
+            extractor: Some("never-launch-ext".to_owned()),
+        };
+
+        let invalid_url = collie
+            .convert(&ConvertParams {
+                base_url: Some("not-a-valid-url".to_owned()),
+                ..base_params.clone()
+            })
+            .await
+            .expect_err("invalid base_url must fail before Plugin launch");
+        assert_eq!(invalid_url.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            invalid_url
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::InvalidBaseUrl)
+        );
+
+        let ocr_err = collie
+            .convert(&ConvertParams {
+                formats: Some(ConvertFormats {
+                    ocr: Some(true),
+                    ..ConvertFormats::default()
+                }),
+                ..base_params.clone()
+            })
+            .await
+            .expect_err("ocr: true must fail before Plugin launch");
+        assert_eq!(ocr_err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            ocr_err
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::OcrAssetsUnavailable)
+        );
+
+        for incompatible in [
+            ConvertParams {
+                formats: Some(ConvertFormats {
+                    links: Some(true),
+                    ..ConvertFormats::default()
+                }),
+                ..base_params.clone()
+            },
+            ConvertParams {
+                formats: Some(ConvertFormats {
+                    per_page_markdown: Some(true),
+                    ..ConvertFormats::default()
+                }),
+                ..base_params.clone()
+            },
+            ConvertParams {
+                formats: Some(ConvertFormats {
+                    layout: Some(true),
+                    ..ConvertFormats::default()
+                }),
+                ..base_params.clone()
+            },
+            ConvertParams {
+                fields: BTreeMap::from([("title".to_owned(), "h1".to_owned())]),
+                ..base_params.clone()
+            },
+        ] {
+            let err = collie
+                .convert(&incompatible)
+                .await
+                .expect_err("incompatible format must fail before Plugin launch");
+            assert_eq!(err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+            assert_eq!(
+                err.details::<ConvertFormatUnsupportedDetails>()
+                    .map(|d| d.reason),
+                Some(ConvertUnsupportedReason::IncompatibleFormats)
+            );
+        }
+
+        let instances_dir = prelaunch_env.home().join("plugin-instances");
+        assert!(
+            !instances_dir.exists()
+                || std::fs::read_dir(&instances_dir)
+                    .map_or(true, |mut entries| entries.next().is_none()),
+            "pre-launch refusals must not prepare any plugin-instances folder"
+        );
+
+        // Confirm a valid request selects the same Plugin and reaches process launch failure.
+        let launch_err = collie
+            .convert(&base_params)
+            .await
+            .expect_err("missing entrypoint must fail once Plugin startup is reached");
+        assert_eq!(launch_err.code(), ErrorCode::PLUGIN_QUARANTINED);
+
+        let _ = collie.close().await;
+    });
 }

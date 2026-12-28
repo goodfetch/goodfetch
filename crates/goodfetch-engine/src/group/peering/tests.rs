@@ -21,6 +21,32 @@ use serde_json::{Value, json};
 use super::join_request;
 use crate::product::{Channel, Identity};
 
+impl super::Peering {
+    /// Test helper constructing a non-promoted [`super::Peering`] with an empty
+    /// expected re-reporting set.
+    pub(super) fn new(
+        identity: Identity,
+        store: crate::user_store::UserStore,
+        kept: &crate::group::identity::KeptIdentity,
+        lead_epoch: goodfetch_protocol::group::LeadEpoch,
+        members: Vec<String>,
+        clock: crate::clock::Clock,
+        services: super::PeerServices,
+    ) -> Result<Self, crate::group::PeerTlsError> {
+        Self::new_with_mode(
+            identity,
+            store,
+            kept,
+            lead_epoch,
+            members,
+            false,
+            std::collections::BTreeSet::new(),
+            clock,
+            services,
+        )
+    }
+}
+
 fn identity(product: Product) -> Identity {
     Identity {
         product,

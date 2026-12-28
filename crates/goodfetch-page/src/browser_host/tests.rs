@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::page_value::PageOpening;
 use crate::sessions::lifecycle::SessionState;
 
 use super::calls::{Outbound, TransportGeneration};
@@ -792,11 +793,11 @@ fn a_remote_session_keeps_its_local_position_when_the_host_repeats_it() {
         let mut opened = json!({"session_id": "elsewhere.session-19"});
         let mut repeated = opened.clone();
         let first = remote
-            .register_and_translate_opened(&mut opened, &link)
+            .register_and_translate_opened(&mut opened, &link, PageOpening::Program)
             .await;
 
         let again = remote
-            .register_and_translate_opened(&mut repeated, &link)
+            .register_and_translate_opened(&mut repeated, &link, PageOpening::Program)
             .await;
 
         assert_eq!(first.0, Some(1));

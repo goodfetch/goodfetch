@@ -1143,6 +1143,7 @@ impl Engine {
                 governor,
                 sigterm_is_removal: crate::group::classify_sigterm_drain(&dependencies.environment)
                     == crate::group::DrainMode::Removal,
+                environment: dependencies.environment.clone(),
                 peer_extensions: Arc::clone(&self.peer_extensions),
                 group_membership_hooks: Arc::clone(&self.group_membership_hooks),
                 local_run_coordinators: Arc::clone(&self.local_run_coordinators),

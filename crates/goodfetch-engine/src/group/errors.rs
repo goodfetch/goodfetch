@@ -2,7 +2,8 @@
 //! (ADR 0055).
 
 use goodfetch_protocol::group::{
-    GROUP_MEMBER_UNKNOWN, LEAD_CANNOT_LEAVE, LEAD_UNCONFIRMED, LeadEpoch, NOT_LEAD_DAEMON,
+    FORMER_LEAD_RUNNING, GROUP_MEMBER_UNKNOWN, GROUP_RE_REPORTING, LEAD_CANNOT_LEAVE,
+    LEAD_UNCONFIRMED, LeadEpoch, MEMBERSHIP_CHANGE_BLOCKED, NOT_LEAD_DAEMON,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
@@ -63,6 +64,42 @@ pub(super) fn lead_unconfirmed(
         &LEAD_UNCONFIRMED,
         format!(
             "The Lead Daemon has not yet confirmed lead epoch {} ({confirmed_by} of {total_members} last-known Group members reached): wait for a majority, or run `group lead --confirm` once no other Lead Daemon runs.",
+            lead_epoch.get()
+        ),
+        &(),
+    )
+}
+
+/// The refusal of a promotion when the former Lead Daemon is not confirmed
+/// stopped or still answers as Lead Daemon.
+pub(super) fn former_lead_running(message: impl Into<String>) -> CallError {
+    CallError::new(&FORMER_LEAD_RUNNING, message.into(), &())
+}
+
+/// The refusal of a Slice grant while a promoted Lead Daemon is still waiting
+/// for Group members to re-report their retained state.
+pub(super) fn group_re_reporting(pending: &[String]) -> CallError {
+    CallError::new(
+        &GROUP_RE_REPORTING,
+        format!(
+            "The promoted Lead Daemon is still waiting for Group members to re-report before granting Slices (pending: {}).",
+            pending.join(", ")
+        ),
+        &(),
+    )
+}
+
+/// The refusal of a membership change on a promoted Lead Daemon before a
+/// strict majority of the previous membership has durably recorded its epoch.
+pub(super) fn membership_change_blocked(
+    lead_epoch: LeadEpoch,
+    recorded_by: usize,
+    previous_total: usize,
+) -> CallError {
+    CallError::new(
+        &MEMBERSHIP_CHANGE_BLOCKED,
+        format!(
+            "The promoted Lead Daemon cannot change group membership at lead epoch {} until a strict majority of the previous membership has recorded it ({recorded_by} of {previous_total} recorded).",
             lead_epoch.get()
         ),
         &(),

@@ -1,25 +1,33 @@
 //! The Lease check inherited by an attempt's handler pages (ADR 0093).
 //! Permit waits renew the Lease while admission waits only report progress.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Enclosing;
-use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
+use goodfetch_engine::lease::{AttachReservation, LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::progress::InFlightWait;
+use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::lend::{
+    ATTACH_ENDED, AttachEndReason, AttachEndedDetails, SESSION_RESERVED, SessionReservedDetails,
+};
 use tokio::sync::oneshot;
 
 use super::super::watch::Watch;
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
 use crate::progress::{PausedRequests, SharedInFlight};
+use crate::run_state::Asking;
 use crate::work_items::Leased;
 
 /// The lease check of the handler pages of the attempt of `leased`,
 /// holding `lease` and watched by `watch` ([`HandlerLease`]), in the
-/// crawl's live Run `run`; `in_flight` names its waits and `paused` tracks
-/// active Human pauses.
+/// crawl's live Run `run`; `in_flight` names its waits, `paused` tracks
+/// active Human pauses, and `asking` coordinates Session pool reservations
+/// for raw CDP attaches (ADR 0003).
 pub(in crate::delivery) fn handler_lease(
     run: &Arc<CrawlRun>,
     leased: &Leased,
@@ -27,6 +35,7 @@ pub(in crate::delivery) fn handler_lease(
     watch: &Watch,
     in_flight: &SharedInFlight,
     paused: &PausedRequests,
+    asking: &Asking,
 ) -> Arc<dyn LeaseCheck> {
     Arc::new(HandlerLease {
         lease: lease.clone(),
@@ -35,6 +44,7 @@ pub(in crate::delivery) fn handler_lease(
         request_id: leased.crawl_request.id.clone(),
         in_flight: Arc::clone(in_flight),
         paused: paused.clone(),
+        asking: asking.clone(),
     })
 }
 
@@ -54,6 +64,7 @@ struct HandlerLease {
     request_id: String,
     in_flight: SharedInFlight,
     paused: PausedRequests,
+    asking: Asking,
 }
 
 impl std::fmt::Debug for HandlerLease {
@@ -131,6 +142,20 @@ impl HandlerLease {
     }
 }
 
+fn attach_ended_error(reason: AttachEndReason, work_item_id: &str) -> CallError {
+    CallError::new(
+        &ATTACH_ENDED,
+        format!(
+            "the raw CDP attach ended because work item `{work_item_id}`'s lease ended ({})",
+            reason.as_str()
+        ),
+        &AttachEndedDetails {
+            reason,
+            work_item_id: Some(work_item_id.to_owned()),
+        },
+    )
+}
+
 impl LeaseCheck for HandlerLease {
     fn check(&self) -> Result<(), LeaseEnded> {
         self.lease.check()
@@ -203,6 +228,74 @@ impl LeaseCheck for HandlerLease {
 
     fn effect_attempt(&self) -> Option<EffectAttempt> {
         self.lease.effect_attempt()
+    }
+
+    fn attach_ended(&self, ended: LeaseEnded) -> Option<CallError> {
+        Some(attach_ended_error(
+            ended.as_attach_reason(),
+            &self.request_id,
+        ))
+    }
+
+    fn reserve_session_for_attach(
+        &self,
+        session_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<AttachReservation>, CallError>> + Send + '_>>
+    {
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            if let Err(ended) = self.lease.check() {
+                return Err(attach_ended_error(
+                    ended.as_attach_reason(),
+                    &self.request_id,
+                ));
+            }
+            let lease_arc: Arc<dyn LeaseCheck> = Arc::new(self.clone());
+            let commit = tokio::select! {
+                biased;
+                ended = self.lease.wait_ended() => {
+                    return Err(attach_ended_error(
+                        ended.as_attach_reason(),
+                        &self.request_id,
+                    ));
+                }
+                reserved = self.asking.reserve_for_lend_commit(None, lease_arc) => reserved,
+            };
+            let Some(commit) = commit else {
+                if let Err(ended) = self.lease.check() {
+                    return Err(attach_ended_error(
+                        ended.as_attach_reason(),
+                        &self.request_id,
+                    ));
+                }
+                return Err(CallError::new(
+                    &SESSION_RESERVED,
+                    format!(
+                        "Session `{session_id}` is already reserved by another raw CDP attach (`page.lend()`)."
+                    ),
+                    &SessionReservedDetails {
+                        session_id: SessionId(session_id),
+                    },
+                ));
+            };
+            if let Err(ended) = self.lease.check() {
+                drop(commit);
+                return Err(attach_ended_error(
+                    ended.as_attach_reason(),
+                    &self.request_id,
+                ));
+            }
+            let signal = self
+                .lease
+                .subscribe_attach(self.run.identity().owner())
+                .map_err(|ended| attach_ended_error(ended.as_attach_reason(), &self.request_id))?;
+            Ok(Some(AttachReservation::with_commit(
+                self.request_id.clone(),
+                signal,
+                Some(commit),
+                (),
+            )))
+        })
     }
 }
 

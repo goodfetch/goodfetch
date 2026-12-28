@@ -11,6 +11,15 @@
 //! A Group backup carries the authority's key wrapped by the Secret
 //! provider's key-encryption key (ADR 0055); this file is never one.
 
+mod backup;
+
+pub(crate) use backup::{
+    PromotionRestore, SwitchLeadOutcome, advance_member_watermark, demote_to_member,
+    load_retained_state, next_ledger_sequence, record_retained_charges_at,
+    record_retained_slice_at, record_retained_writeback, restore_from_promotion,
+    snapshot_for_backup, switch_lead, trim_retained_to_watermark,
+};
+
 use std::time::SystemTime;
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -56,6 +65,12 @@ const TABLES: &[&str] = &[
     "certificates",
     "replicated_stores",
     "pending_erasures",
+    "ledger_sequences",
+    "retained_slices",
+    "retained_charges",
+    "retained_writebacks",
+    "backup_watermarks",
+    "member_watermarks",
 ];
 
 /// The statements that make them.
@@ -69,7 +84,8 @@ const STATEMENTS: &[&str] = &[
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS lead_epoch (
         only INTEGER PRIMARY KEY CHECK (only = 1),
-        highest INTEGER NOT NULL
+        highest INTEGER NOT NULL,
+        bound INTEGER NOT NULL DEFAULT 0
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS join_tokens (
         digest TEXT PRIMARY KEY,
@@ -108,6 +124,37 @@ const STATEMENTS: &[&str] = &[
         member TEXT NOT NULL,
         target TEXT NOT NULL,
         PRIMARY KEY (member, target)
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS ledger_sequences (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_slices (
+        sequence INTEGER PRIMARY KEY,
+        payload TEXT NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_charges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sequence INTEGER NOT NULL,
+        slice_id INTEGER NOT NULL,
+        charged INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_writebacks (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        payload TEXT NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS backup_watermarks (
+        only INTEGER PRIMARY KEY CHECK (only = 1),
+        backup_id TEXT NOT NULL,
+        audit_sequence INTEGER NOT NULL,
+        ledger_sequence INTEGER NOT NULL,
+        writeback_sequence INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS member_watermarks (
+        member TEXT PRIMARY KEY,
+        audit_sequence INTEGER NOT NULL,
+        ledger_sequence INTEGER NOT NULL,
+        writeback_sequence INTEGER NOT NULL
     ) STRICT",
 ];
 
@@ -386,6 +433,30 @@ pub(crate) async fn admit(
         .await
 }
 
+/// Admits a Kubernetes `StatefulSet` pod verified via `TokenReview` without
+/// touching or storing any join token (ADR 0055, issue 247).
+pub(crate) async fn admit_kubernetes(
+    store: &UserStore,
+    joining: Joining,
+    now: SystemTime,
+) -> Result<Admission, UserStoreError> {
+    store
+        .write(move |connection| {
+            if kept_authority(connection)?.is_none() {
+                return Ok(Admission::NotLead);
+            }
+            connection
+                .prepare_cached(
+                    "INSERT INTO members (name, peer_address, joined_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (name) DO UPDATE SET peer_address = excluded.peer_address",
+                )?
+                .execute(params![joining.name, joining.peer_address, StoredTime(now)])?;
+            record_certificate(connection, &joining.name, &joining.certificate, now)?;
+            Ok(Admission::Admitted)
+        })
+        .await
+}
+
 /// Whether a lead epoch is recorded, which forming or joining a group does.
 fn in_a_group(connection: &Connection) -> rusqlite::Result<bool> {
     connection
@@ -418,7 +489,7 @@ fn enter(
             StoredTime(identity.renew_at),
         ])?;
     connection
-        .prepare_cached("INSERT INTO lead_epoch (only, highest) VALUES (1, ?1)")?
+        .prepare_cached("INSERT INTO lead_epoch (only, highest, bound) VALUES (1, ?1, ?1)")?
         .execute([stored(lead_epoch.get())?])?;
     Ok(())
 }

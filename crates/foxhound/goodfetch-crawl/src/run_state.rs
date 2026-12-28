@@ -1294,11 +1294,18 @@ impl RunState {
         let Some(caller) = request.upgrade() else {
             return;
         };
-        let session = &caller.session;
-        if self.browser_holds.get(&caller.attempt) != Some(session) || caller.lease.check().is_err()
+        if caller.lease.check().is_err() {
+            return;
+        }
+        let Some(held) = self.browser_holds.get(&caller.attempt).cloned() else {
+            return;
+        };
+        if let Some(expected) = caller.session.as_ref()
+            && expected != &held
         {
             return;
         }
+        let session = &held;
         match phase {
             LendPhase::Reserve(ready) => {
                 if self.pool.reserve_for_lend(session) {
@@ -1310,12 +1317,17 @@ impl RunState {
                         },
                     );
                     self.resolve_lends();
+                } else if self.pool.already_lent_by_sole_holder(session) {
+                    let _ = ready.send(());
                 }
             }
             LendPhase::Bound(answer) => {
                 if !self.pending_lends.get(session).is_some_and(|pending| {
                     pending.ready.is_none() && pending.request.ptr_eq(&request)
                 }) {
+                    if self.pool.already_lent_by_sole_holder(session) {
+                        let _ = answer.send(Ok(()));
+                    }
                     return;
                 }
                 let session = session.clone();

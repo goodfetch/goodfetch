@@ -1380,7 +1380,9 @@ fn write_redirect_reply_logs_structured_warnings_on_write_and_flush_errors() {
     use tracing::field::{Field, Visit};
     use tracing::{Event, Level, Metadata, Subscriber, span};
 
-    use super::{RedirectReply, write_redirect_reply};
+    use goodfetch_protocol::group::RedirectReply;
+
+    use super::redirect::write_redirect_reply;
 
     #[derive(Clone, Default)]
     struct WarningCapture {

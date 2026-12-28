@@ -431,6 +431,18 @@ impl SessionPool {
         self.reservations.contains(session) && self.serving.get(session) == Some(&1)
     }
 
+    /// Whether `session` is already permanently withdrawn by a prior lend,
+    /// not currently reserved for a pending lend, and exclusively held by one
+    /// active attempt so that same holder may lend it again sequentially.
+    pub fn already_lent_by_sole_holder(&self, session: &SessionId) -> bool {
+        let (pool, position) = key(session);
+        !self.reservations.contains(session)
+            && self.serving.get(session) == Some(&1)
+            && self
+                .lend_row(session, &pool, position)
+                .is_some_and(|row| row.sends_from == SendsFrom::Browser && row.was_lent)
+    }
+
     /// The one row the writer must commit before the loan is granted. Leave
     /// both the reservation and unrelated staged pool changes intact.
     pub fn lend_changes(&self, session: &SessionId) -> Option<Changes> {

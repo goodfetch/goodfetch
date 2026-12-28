@@ -18,6 +18,11 @@ impl ErrorCode {
     pub const ARTIFACT_UNAVAILABLE_OFFLINE: Self =
         ErrorCode::from_static("artifact_unavailable_offline");
 
+    /// `attach_ended`, in the `refused` group, not retryable.
+    ///
+    /// The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).
+    pub const ATTACH_ENDED: Self = ErrorCode::from_static("attach_ended");
+
     /// `authority_key_mismatch`, in the `refused` group, not retryable.
     ///
     /// The Daemon at the Lead Daemon's address presented no certificate authority whose public key has the SHA-256 that `group join` pins, so the Daemon sent it nothing: the address leads elsewhere, or the key was copied wrong. Take the key `group token` answers on the Lead Daemon.
@@ -374,6 +379,11 @@ impl ErrorCode {
     pub const FORMAT_VERSION_UNSUPPORTED: Self =
         ErrorCode::from_static("format_version_unsupported");
 
+    /// `former_lead_running`, in the `refused` group, not retryable.
+    ///
+    /// Promotion was refused because the former Lead Daemon is not confirmed stopped or is still answering as Lead Daemon: stop the former Lead Daemon (or run `group demote` on it while reachable), then retry `group promote --from-backup` with `--former-lead-stopped`.
+    pub const FORMER_LEAD_RUNNING: Self = ErrorCode::from_static("former_lead_running");
+
     /// `group_exists`, in the `refused` group, not retryable.
     ///
     /// This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.
@@ -403,6 +413,11 @@ impl ErrorCode {
     ///
     /// A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon.
     pub const GROUP_POLITENESS_UNSHARED: Self = ErrorCode::from_static("group_politeness_unshared");
+
+    /// `group_re_reporting`, in the `unavailable` group, retryable.
+    ///
+    /// The promoted Lead Daemon grants no Usage ledger Slice until Group members have re-reported their kept slices, charges, Audit events and write-backs: retry once re-reporting finishes.
+    pub const GROUP_RE_REPORTING: Self = ErrorCode::from_static("group_re_reporting");
 
     /// `header_forbidden`, in the `program` group, not retryable.
     ///
@@ -498,6 +513,11 @@ impl ErrorCode {
     ///
     /// The document the navigation reached is a login page, even one answered with a 200: the Session's login is lost, judged by its Page check's `login_page`, or by the built-in detector when it declares none. The page stays on the login page, the Session open with its cookies. The details name the URL, the status and what judged it.
     pub const LOGGED_OUT: Self = ErrorCode::from_static("logged_out");
+
+    /// `membership_change_blocked`, in the `unavailable` group, retryable.
+    ///
+    /// A promoted Lead Daemon changes the group's membership only once a strict majority of the previous membership has durably recorded its lead epoch: wait until a majority of the previous Group members has reconnected.
+    pub const MEMBERSHIP_CHANGE_BLOCKED: Self = ErrorCode::from_static("membership_change_blocked");
 
     /// `model_handler_failed`, in the `program` group, not retryable.
     ///
@@ -1117,6 +1137,7 @@ impl ErrorCode {
         Self::ADDRESS_FAMILY_UNAVAILABLE,
         Self::ARTIFACT_DOWNLOAD_FAILED,
         Self::ARTIFACT_UNAVAILABLE_OFFLINE,
+        Self::ATTACH_ENDED,
         Self::AUTHORITY_KEY_MISMATCH,
         Self::BLOCKED,
         Self::BODY_NOT_FOUND,
@@ -1186,12 +1207,14 @@ impl ErrorCode {
         Self::EXTRACTOR_UNAVAILABLE,
         Self::FILE_WRITE_FAILED,
         Self::FORMAT_VERSION_UNSUPPORTED,
+        Self::FORMER_LEAD_RUNNING,
         Self::GROUP_EXISTS,
         Self::GROUP_LEAD_UNREACHABLE,
         Self::GROUP_MEMBER_EXISTS,
         Self::GROUP_MEMBER_UNKNOWN,
         Self::GROUP_MEMBER_UNREACHABLE,
         Self::GROUP_POLITENESS_UNSHARED,
+        Self::GROUP_RE_REPORTING,
         Self::HEADER_FORBIDDEN,
         Self::HEADER_VALUE_INVALID,
         Self::HOOK_DUPLICATE,
@@ -1211,6 +1234,7 @@ impl ErrorCode {
         Self::LIVE_VIEW_VIEWER_LIMIT,
         Self::LOCAL_ADDRESS_UNAVAILABLE,
         Self::LOGGED_OUT,
+        Self::MEMBERSHIP_CHANGE_BLOCKED,
         Self::MODEL_HANDLER_FAILED,
         Self::MODEL_UNAVAILABLE,
         Self::NAME_LOOKUP_FAILED,

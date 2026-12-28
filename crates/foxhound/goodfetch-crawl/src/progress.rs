@@ -1055,6 +1055,7 @@ mod tests {
             warning: None,
             stop_reason: None,
             last,
+            raw_cdp_attaches: Vec::new(),
             kind_parts: serde_json::Map::new(),
         }
     }

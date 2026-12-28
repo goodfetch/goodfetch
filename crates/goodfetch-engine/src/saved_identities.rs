@@ -23,9 +23,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use data_encoding::BASE64;
 use goodfetch_protocol::catalog::{ProtocolVersion, schema_of};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::{Format, Rule, Storage};
+use goodfetch_protocol::group::BackupSavedIdentity;
 use goodfetch_protocol::page::identity::{DomainCookieExpiry, SavedIdentityInfo};
 use goodfetch_protocol::session_export::SavedProxyBinding;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
@@ -913,6 +915,173 @@ impl SavedIdentityStore {
             .await
     }
 
+    /// Snapshots every stored Saved identity row (still sealed with its
+    /// wrapped data key) for a Group backup (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, format, or serialization failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future only discards the read query.
+    pub async fn snapshot_for_backup(&self) -> Result<Vec<BackupSavedIdentity>, StoreError> {
+        let rows = self
+            .store
+            .read(Some(Vec::new()), |file, connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
+                    let mut stmt = connection.prepare_cached(&format!(
+                        "SELECT {COLUMNS} FROM saved_identities ORDER BY name"
+                    ))?;
+                    let mapped = stmt.query_map([], read_raw_row)?;
+                    let mut out = Vec::new();
+                    for item in mapped {
+                        out.push(item?);
+                    }
+                    Ok(out)
+                })
+            })
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let encoded = encode_raw_row(&raw)?;
+            out.push(BackupSavedIdentity {
+                name: raw.name,
+                sealed_record_base64: encoded,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Exports one sealed Saved identity row as base64-encoded JSON for
+    /// Group member write-back retention until a covering Group backup is
+    /// announced (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, format, or serialization failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future only discards the read query.
+    pub async fn export_sealed_row(&self, name: String) -> Result<Option<String>, StoreError> {
+        let raw = self
+            .store
+            .read(Some(None), move |file, connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
+                    connection
+                        .prepare_cached(&format!(
+                            "SELECT {COLUMNS} FROM saved_identities WHERE name = ?1"
+                        ))?
+                        .query_row([name.as_str()], read_raw_row)
+                        .optional()
+                })
+            })
+            .await?;
+        raw.as_ref().map(encode_raw_row).transpose()
+    }
+
+    /// Restores sealed Saved identity rows from a Group backup or re-reported
+    /// Group member write-backs without decrypting their secret payloads
+    /// (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, lock, format, or decoding failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe: dropping the future may still commit the write.
+    pub async fn restore_from_backup(
+        &self,
+        records: &[BackupSavedIdentity],
+    ) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut decoded = Vec::with_capacity(records.len());
+        for record in records {
+            let bytes = BASE64
+                .decode(record.sealed_record_base64.as_bytes())
+                .map_err(|error| StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!("invalid base64 in backup saved identity: {error}"),
+                })?;
+            let raw: RawSavedIdentityRow =
+                serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!("invalid JSON in backup saved identity: {error}"),
+                })?;
+            if raw.name != record.name {
+                return Err(StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!(
+                        "backup saved identity name `{}` does not match sealed row name `{}`",
+                        record.name, raw.name
+                    ),
+                });
+            }
+            let wrapped_key =
+                BASE64
+                    .decode(raw.wrapped_key_base64.as_bytes())
+                    .map_err(|error| StoreError::Corrupt {
+                        name: record.name.clone(),
+                        message: format!("invalid wrapped_key base64: {error}"),
+                    })?;
+            let sealed_payload = BASE64
+                .decode(raw.sealed_payload_base64.as_bytes())
+                .map_err(|error| StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!("invalid sealed_payload base64: {error}"),
+                })?;
+            let sealed_binding = BASE64
+                .decode(raw.sealed_binding_base64.as_bytes())
+                .map_err(|error| StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!("invalid sealed_binding base64: {error}"),
+                })?;
+            decoded.push((raw, wrapped_key, sealed_payload, sealed_binding));
+        }
+        self.store
+            .write(None, move |file, connection| {
+                let _lock = file.lock_exclusive()?;
+                file.in_transaction(connection, Transaction::Write, |connection| {
+                    let mut stmt = connection.prepare_cached(UPSERT_SQL)?;
+                    for (raw, wrapped_key, sealed_payload, sealed_binding) in &decoded {
+                        stmt.execute(params![
+                            raw.name.as_str(),
+                            raw.access_mode.as_str(),
+                            raw.browser_family.as_str(),
+                            raw.user_agent.as_deref(),
+                            raw.locale.as_deref(),
+                            raw.timezone_id.as_deref(),
+                            raw.proxy_bound,
+                            raw.machine_binding.as_deref(),
+                            raw.was_lent,
+                            raw.source_kind.as_deref(),
+                            raw.domains.as_str(),
+                            raw.domain_expiries.as_str(),
+                            raw.cookie_count,
+                            raw.origin_count,
+                            raw.created_at.as_str(),
+                            raw.updated_at.as_str(),
+                            raw.last_used_at.as_str(),
+                            wrapped_key.as_slice(),
+                            raw.key_reference.as_str(),
+                            sealed_payload.as_slice(),
+                            sealed_binding.as_slice(),
+                        ])?;
+                    }
+                    Ok(())
+                })?;
+                file.restrict_permissions();
+                Ok(())
+            })
+            .await?;
+        self.notify_changed();
+        Ok(())
+    }
+
     /// Records that `identity_cookie_expiry` was sent for Saved identity `name`
     /// at `earliest_expiry`, preventing duplicate Notifications across runs and
     /// Daemon restarts until the identity is re-saved with a different earliest
@@ -976,6 +1145,68 @@ impl SavedIdentityStore {
             })
             .await
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RawSavedIdentityRow {
+    name: String,
+    access_mode: String,
+    browser_family: String,
+    user_agent: Option<String>,
+    locale: Option<String>,
+    timezone_id: Option<String>,
+    proxy_bound: i64,
+    machine_binding: Option<String>,
+    was_lent: i64,
+    source_kind: Option<String>,
+    domains: String,
+    domain_expiries: String,
+    cookie_count: i64,
+    origin_count: i64,
+    created_at: String,
+    updated_at: String,
+    last_used_at: String,
+    wrapped_key_base64: String,
+    key_reference: String,
+    sealed_payload_base64: String,
+    sealed_binding_base64: String,
+}
+
+fn read_raw_row(row: &Row<'_>) -> rusqlite::Result<RawSavedIdentityRow> {
+    let wrapped_key: Vec<u8> = row.get(17)?;
+    let sealed_payload: Vec<u8> = row.get(19)?;
+    let sealed_binding: Vec<u8> = row.get(20)?;
+    Ok(RawSavedIdentityRow {
+        name: row.get(0)?,
+        access_mode: row.get(1)?,
+        browser_family: row.get(2)?,
+        user_agent: row.get(3)?,
+        locale: row.get(4)?,
+        timezone_id: row.get(5)?,
+        proxy_bound: row.get(6)?,
+        machine_binding: row.get(7)?,
+        was_lent: row.get(8)?,
+        source_kind: row.get(9)?,
+        domains: row.get(10)?,
+        domain_expiries: row.get(11)?,
+        cookie_count: row.get(12)?,
+        origin_count: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+        last_used_at: row.get(16)?,
+        wrapped_key_base64: BASE64.encode(&wrapped_key),
+        key_reference: row.get(18)?,
+        sealed_payload_base64: BASE64.encode(&sealed_payload),
+        sealed_binding_base64: BASE64.encode(&sealed_binding),
+    })
+}
+
+fn encode_raw_row(raw: &RawSavedIdentityRow) -> Result<String, StoreError> {
+    let bytes = serde_json::to_vec(raw).map_err(|error| StoreError::Corrupt {
+        name: raw.name.clone(),
+        message: format!("failed to serialize backup saved identity: {error}"),
+    })?;
+    Ok(BASE64.encode(&bytes))
 }
 
 fn earliest_domain_expiry(expiries: &[DomainCookieExpiry]) -> Option<&DomainCookieExpiry> {

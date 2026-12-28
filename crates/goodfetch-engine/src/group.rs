@@ -28,10 +28,12 @@
 //! listener, which [`resume`] opens again when the Daemon restarts.
 
 mod authority;
+mod backup;
 pub mod drain;
 mod errors;
 mod identity;
 mod join_tokens;
+pub mod kubernetes;
 mod leadership;
 mod operations;
 mod peer_tls;
@@ -50,8 +52,15 @@ pub use authority::{
     GroupMemberCertificate, GroupMemberKey, GroupMemberName, GroupMemberNameInvalid,
     GroupMemberPublicKey, GroupMemberPublicKeyInvalid, RevocationList,
 };
+pub use backup::{
+    parse_and_validate_backup, serialize_backup, unwrap_ca_key, wrap_ca_key, write_backup_file,
+};
 pub use drain::{DrainMode, classify_drain, classify_sigterm_drain, pod_ordinal};
 pub use join_tokens::{JOIN_TOKEN_LIFETIME, JoinToken, JoinTokenRefused};
+pub use kubernetes::{
+    KubernetesClient, KubernetesConfig, KubernetesError, PodState, StatefulSetState,
+    VerifiedPodJoin,
+};
 pub use leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 pub use operations::contribution;
 pub use peer_tls::{
@@ -62,6 +71,37 @@ pub use peering::{
     AdoptedSummary, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, adopt_runs, adopt_runs_with_hooks,
     reindex_to_lead,
 };
+
+/// Retains an encrypted Saved identity write-back on a non-lead Group member
+/// until the Lead Daemon announces a covering Group backup (ADR 0055).
+///
+/// # Cancel safety
+///
+/// Not cancel-safe: dropping the future may still commit the retained record.
+pub async fn retain_saved_identity_writeback(
+    engine: &crate::engine_context::EngineContext,
+    name: String,
+) {
+    let Some(peering) = peering::running(engine) else {
+        return;
+    };
+    if peering.is_lead_member().await.unwrap_or(true) {
+        return;
+    }
+    let Ok(Some(sealed_record_base64)) = engine
+        .saved_identities()
+        .export_sealed_row(name.clone())
+        .await
+    else {
+        return;
+    };
+    if let Err(error) = peering
+        .retain_saved_identity_writeback(name, sealed_record_base64)
+        .await
+    {
+        tracing::warn!(%error, "could not retain saved-identity write-back on Group member");
+    }
+}
 
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::connection::{
@@ -322,7 +362,7 @@ impl PeerLink {
 }
 
 /// `lead_epoch_stale` for `details`.
-fn stale(details: &LeadEpochStaleDetails) -> CallError {
+pub(in crate::group) fn stale(details: &LeadEpochStaleDetails) -> CallError {
     CallError::new(
         &LEAD_EPOCH_STALE,
         format!(

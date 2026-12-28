@@ -209,7 +209,7 @@ pub(crate) enum Question {
 }
 
 pub(crate) struct LendRequest {
-    pub(crate) session: SessionId,
+    pub(crate) session: Option<SessionId>,
     pub(crate) attempt: AttemptKey<String>,
     pub(crate) lease: Arc<dyn LeaseCheck>,
 }
@@ -719,6 +719,36 @@ impl Asking {
             .map_err(|_| StateError::Closed)?;
         answered.await.map_err(|_| StateError::Closed)?
     }
+    /// Reserves a browser Session in the crawl's Session pool for a raw CDP
+    /// attach (`page.lend()`, ADR 0003), waiting until no other work item
+    /// holds it and returning a durable [`LendPhase::Bound`] commit future.
+    ///
+    /// When `session` is `None`, resolves the attempt's current browser hold
+    /// (covering both initial browser draws and HTTP-to-browser escalations).
+    pub(crate) async fn reserve_for_lend_commit(
+        &self,
+        session: Option<SessionId>,
+        lease: Arc<dyn LeaseCheck>,
+    ) -> Option<goodfetch_engine::lease::LendCommitFuture> {
+        let attempt = lease.effect_attempt()?;
+        let request = Arc::new(LendRequest {
+            session,
+            attempt: AttemptKey::new(attempt.crawl_request_id, attempt.lease_epoch),
+            lease,
+        });
+        let (ready, waiting) = oneshot::channel();
+        self.lend(&request, LendPhase::Reserve(ready)).await.ok()?;
+        waiting.await.ok()?;
+        let asking = self.clone();
+        let commit: goodfetch_engine::lease::LendCommitFuture = Box::pin(async move {
+            let (answer, committed) = oneshot::channel();
+            asking.lend(&request, LendPhase::Bound(answer)).await?;
+            let result = committed.await.map_err(|_| RunStateError::Closed)?;
+            drop(request);
+            result
+        });
+        Some(commit)
+    }
 }
 
 impl HopChecks for Asking {
@@ -727,26 +757,7 @@ impl HopChecks for Asking {
         session: SessionId,
         lease: Arc<dyn LeaseCheck>,
     ) -> Gating<'_, Option<Gating<'static, Result<(), RunStateError>>>> {
-        Box::pin(async move {
-            let attempt = lease.effect_attempt()?;
-            let request = Arc::new(LendRequest {
-                session,
-                attempt: AttemptKey::new(attempt.crawl_request_id, attempt.lease_epoch),
-                lease,
-            });
-            let (ready, waiting) = oneshot::channel();
-            self.lend(&request, LendPhase::Reserve(ready)).await.ok()?;
-            waiting.await.ok()?;
-            let asking = self.clone();
-            let commit: Gating<'static, Result<(), RunStateError>> = Box::pin(async move {
-                let (answer, committed) = oneshot::channel();
-                asking.lend(&request, LendPhase::Bound(answer)).await?;
-                let result = committed.await.map_err(|_| RunStateError::Closed)?;
-                drop(request);
-                result
-            });
-            Some(commit)
-        })
+        Box::pin(self.reserve_for_lend_commit(Some(session), lease))
     }
 
     fn check(&self, hop: ChainHop) -> HopAnswer<'_> {

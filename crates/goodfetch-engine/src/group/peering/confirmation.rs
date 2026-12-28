@@ -42,12 +42,97 @@ pub(super) async fn confirm_majority(peering: Arc<Peering>, owner: TaskOwner) {
     peering.run_confirm_majority(owner).await;
 }
 
+/// Continuously confirms a Kubernetes `StatefulSet` Lead Daemon's lead epoch
+/// against its `StatefulSet`'s `spec.template`, self-fencing whenever it cannot
+/// re-read the `StatefulSet` within `lease_period` or when a re-read no longer
+/// names this pod as lead (ADR 0055, issue 247).
+///
+/// # Cancel safety
+///
+/// Dropping the future stops future lease polls; the last confirmed deadline
+/// stays enforced synchronously on `require_confirmed_lead`.
+pub(super) async fn confirm_kubernetes(peering: Arc<Peering>, owner: TaskOwner) {
+    peering.run_confirm_kubernetes(owner).await;
+}
+
 impl Peering {
     async fn wait_retry_or_cancel(&self, owner: &TaskOwner) -> bool {
         tokio::select! {
             () = owner.token().cancelled() => false,
             () = self.clock.sleep(self.waits().peer_control_retry) => true,
         }
+    }
+
+    async fn run_confirm_kubernetes(self: Arc<Self>, owner: TaskOwner) {
+        loop {
+            let poll_interval = self.confirm_kubernetes_once().await;
+            tokio::select! {
+                () = owner.token().cancelled() => return,
+                () = self.clock.sleep(poll_interval) => {}
+            }
+        }
+    }
+
+    /// Runs one Kubernetes `StatefulSet` confirmation / lease-renewal poll and
+    /// returns the recommended delay before the next poll (ADR 0055).
+    pub(super) async fn confirm_kubernetes_once(&self) -> Duration {
+        let Some(k8s) = self.kubernetes_client().await else {
+            return Duration::from_secs(5);
+        };
+        let lease_period = k8s.config().lease_period;
+        let poll_interval =
+            (lease_period / 3).clamp(Duration::from_millis(50), Duration::from_secs(5));
+        match k8s.read_statefulset().await {
+            Ok(state) => {
+                let named_as_lead =
+                    state.lead_pod.as_deref() == Some(k8s.config().pod_name.as_str());
+                if named_as_lead {
+                    let deadline = self.clock.now() + lease_period;
+                    *self.k8s_lease_deadline.lock() = Some(deadline);
+                    let _ = self.leadership.lock().confirm_from_kubernetes();
+                } else {
+                    *self.k8s_lease_deadline.lock() = None;
+                    let _ = self.leadership.lock().self_fence(
+                        "Kubernetes StatefulSet spec.template no longer names this pod as lead",
+                    );
+                }
+            }
+            Err(error) => {
+                let expired = {
+                    let deadline = *self.k8s_lease_deadline.lock();
+                    match deadline {
+                        Some(until) => self.clock.now() >= until,
+                        None => true,
+                    }
+                };
+                if expired {
+                    *self.k8s_lease_deadline.lock() = None;
+                    let _ = self.leadership.lock().self_fence(&format!(
+                        "could not re-read Kubernetes StatefulSet within lease period: {error}"
+                    ));
+                } else {
+                    tracing::warn!(
+                        %error,
+                        "Kubernetes StatefulSet lease renewal failed; will self-fence if unreachable past lease period"
+                    );
+                }
+            }
+        }
+        poll_interval
+    }
+
+    fn needs_peer_confirmation(&self) -> bool {
+        self.is_unconfirmed() || self.needs_previous_majority()
+    }
+
+    fn pending_confirmation_epoch(&self) -> Option<LeadEpoch> {
+        let leadership = self.leadership.lock();
+        leadership.unconfirmed_epoch().or_else(|| {
+            leadership
+                .needs_previous_majority()
+                .then(|| leadership.status().ok().map(|status| status.lead_epoch))
+                .flatten()
+        })
     }
 
     async fn probe_member(
@@ -59,7 +144,7 @@ impl Peering {
         if let Some(delay) = delay {
             self.clock.sleep(delay).await;
         }
-        let sent_epoch = self.unconfirmed_epoch()?;
+        let sent_epoch = self.pending_confirmation_epoch()?;
         let params = PeerHelloParams {
             protocol_version: PEER_PROTOCOL_VERSION,
             product: self.identity.product,
@@ -91,9 +176,20 @@ impl Peering {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
                 match self.record_peer_exchange(&member.name, answered.lead_epoch) {
-                    ExchangeOutcome::Confirmed | ExchangeOutcome::Fenced(_) => false,
+                    ExchangeOutcome::Confirmed => false,
+                    ExchangeOutcome::Fenced(higher) => {
+                        self.transition_fenced_lead_to_member(
+                            &member.name,
+                            &member.peer_address,
+                            higher,
+                        )
+                        .await;
+                        false
+                    }
                     ExchangeOutcome::Pending => answered.lead_epoch != sent_epoch,
-                    ExchangeOutcome::Unchanged => self.is_unconfirmed(),
+                    ExchangeOutcome::Unchanged => {
+                        answered.lead_epoch != sent_epoch && self.needs_peer_confirmation()
+                    }
                 }
             }
             Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
@@ -109,8 +205,15 @@ impl Peering {
                 if higher > sent_epoch {
                     let _ = self.admit_epoch(higher).await;
                     let _ = self.record_peer_exchange(&member.name, higher);
+                    self.transition_fenced_lead_to_member(
+                        &member.name,
+                        &member.peer_address,
+                        higher,
+                    )
+                    .await;
+                    return false;
                 }
-                self.is_unconfirmed()
+                self.needs_peer_confirmation()
             }
             Err(error) => {
                 tracing::debug!(
@@ -143,7 +246,7 @@ impl Peering {
     }
 
     async fn run_confirm_majority(&self, owner: TaskOwner) {
-        while self.is_unconfirmed() {
+        while self.needs_peer_confirmation() {
             let unconfirmed: BTreeSet<String> = self.unconfirmed_peers().into_iter().collect();
             if unconfirmed.is_empty() {
                 return;
@@ -191,7 +294,7 @@ impl Peering {
                         let should_retry = self
                             .handle_probe_reply(&reply.member, reply.sent_epoch, reply.result)
                             .await;
-                        if !self.is_unconfirmed() {
+                        if !self.needs_peer_confirmation() {
                             return;
                         }
                         if should_retry {
@@ -206,7 +309,7 @@ impl Peering {
                         }
                     }
                     Some(None) => {
-                        if !self.is_unconfirmed() {
+                        if !self.needs_peer_confirmation() {
                             return;
                         }
                     }
@@ -214,7 +317,7 @@ impl Peering {
                 }
             }
 
-            if !self.is_unconfirmed() || !self.wait_retry_or_cancel(&owner).await {
+            if !self.needs_peer_confirmation() || !self.wait_retry_or_cancel(&owner).await {
                 return;
             }
         }

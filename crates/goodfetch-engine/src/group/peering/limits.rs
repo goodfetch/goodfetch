@@ -1,20 +1,20 @@
-//! Group-wide Usage ledger slices, local *group redirect* server, heartbeat
-//! renewal, Lead Daemon reachability metric/event and 10-minute token check
-//! cache (ADRs 0041 and 0055, issue 258).
+//! Group-wide Usage ledger slices, heartbeat renewal, Lead Daemon reachability
+//! metric/event and 10-minute token check cache (ADRs 0041 and 0055, issue 258).
+
+mod redirect;
+
+pub(super) use redirect::{serve_local_redirect, start_local_redirect};
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use data_encoding::HEXLOWER;
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    GROUP_LEAD_REACHABILITY_CHANGED, GROUP_LEDGER, GROUP_REDIRECT_FORMAT_VERSION,
-    GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged, GroupRedirectRow, LEAD_UNREACHABLE,
+    BackupMemberWatermark, BackupSlice, BackupSliceState, GROUP_LEAD_REACHABILITY_CHANGED,
+    GROUP_LEDGER, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged, LEAD_UNREACHABLE,
     PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams, PeerLedgerReply, PeerLedgerResult,
-    PeerTokenCheckParams, PeerTokenCheckResult, RedirectAction, RedirectConfig, RedirectReply,
-    RedirectRequest, WireSlice, WireStoredLimit,
+    PeerTokenCheckParams, PeerTokenCheckResult, RedirectConfig, WireSlice, WireStoredLimit,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::politeness::POLITENESS_SHARING;
@@ -23,16 +23,11 @@ use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::usage::{THRESHOLDS_DEFAULT, USAGE_THRESHOLDS};
 use jiff::Timestamp;
 use rustls::pki_types::CertificateDer;
-use secrecy::{ExposeSecret as _, SecretString};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Semaphore;
 
 use super::{Asked, Peering, presented_name};
 use crate::accounts::{AccountsStore, NamedTokenLookup};
 use crate::call_error::CallError;
 use crate::control_state::STORE_USAGE_LIMITS;
-use crate::durable;
-use crate::endpoint::same_token;
 use crate::group::errors::{internal, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::ledger::{
@@ -41,7 +36,6 @@ use crate::ledger::{
 };
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
-use crate::tasks::TaskOwner;
 
 /// Maximum time a cached named-token check stays valid while the Lead Daemon
 /// is unreachable (ADR 0055): 10 minutes.
@@ -407,9 +401,30 @@ impl Peering {
         params: PeerLedgerParams,
     ) -> Result<PeerLedgerResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = self.require_confirmed_lead()?;
-        let _ = presented_name(presented, &params.member)?;
+        let _ = if matches!(params.action, PeerLedgerAction::TakeSlice { .. }) {
+            self.require_slices_allowed()?
+        } else {
+            self.require_confirmed_lead()?
+        };
+        let member = presented_name(presented, &params.member)?;
+        let member_sequence = params.member_sequence;
         let reply = self.execute_local_ledger_action(params.action).await?;
+        let advance_ledger = matches!(
+            reply,
+            PeerLedgerReply::Slice { slice: Some(_) } | PeerLedgerReply::GivenBack
+        );
+        if advance_ledger && let Some(ledger_sequence) = member_sequence {
+            let _ = store::advance_member_watermark(
+                &self.store,
+                member.as_str().to_owned(),
+                BackupMemberWatermark {
+                    audit_sequence: 0,
+                    ledger_sequence,
+                    writeback_sequence: 0,
+                },
+            )
+            .await;
+        }
         Ok(PeerLedgerResult {
             protocol_version: settled,
             lead_epoch,
@@ -482,13 +497,18 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| lead_unreachable_error("this Daemon left its group"))?;
         if kept.is_lead() {
-            let _ = self.require_confirmed_lead()?;
+            let _ = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
+                self.require_slices_allowed()?
+            } else {
+                self.require_confirmed_lead()?
+            };
             return self.execute_local_ledger_action(action).await;
         }
         self.ask_lead_ledger(action).await
     }
 
-    /// Forwards `action` to the Lead Daemon over mutual TLS.
+    /// Forwards `action` to the Lead Daemon over mutual TLS (or runs locally on
+    /// the Lead Daemon after checking leadership / re-reporting gates).
     pub(super) async fn ask_lead_ledger(
         &self,
         action: PeerLedgerAction,
@@ -498,8 +518,37 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| lead_unreachable_error("this Daemon left its group"))?;
         if kept.is_lead() {
+            match &action {
+                PeerLedgerAction::TakeSlice { .. } => {
+                    let _ = self.require_slices_allowed()?;
+                }
+                PeerLedgerAction::AddLimit { .. }
+                | PeerLedgerAction::Raise { .. }
+                | PeerLedgerAction::GiveRunLimits { .. } => {
+                    let _ = self.require_confirmed_lead()?;
+                }
+                _ => {}
+            }
             return self.execute_local_ledger_action(action).await;
         }
+        let needs_sequence = matches!(
+            action,
+            PeerLedgerAction::TakeSlice { .. } | PeerLedgerAction::GiveBack { .. }
+        );
+        let _mutation_guard = if needs_sequence {
+            Some(self.ledger_mutation_lock.lock().await)
+        } else {
+            None
+        };
+        let member_sequence = if needs_sequence {
+            Some(
+                store::next_ledger_sequence(&self.store)
+                    .await
+                    .map_err(|error| store_failed(&error))?,
+            )
+        } else {
+            None
+        };
         let lead_epoch = self.highest_epoch().await;
         let params = PeerLedgerParams {
             protocol_version: PEER_PROTOCOL_VERSION,
@@ -507,6 +556,7 @@ impl Peering {
             product_version: self.identity.product_version.clone(),
             lead_epoch,
             member: self.name.clone(),
+            member_sequence,
             action: action.clone(),
         };
         match self
@@ -518,6 +568,8 @@ impl Peering {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
                 self.report_lead_reachable(true, None).await;
+                self.retain_ledger_outcome(member_sequence, &action, &answered.reply)
+                    .await;
                 Ok(answered.reply)
             }
             Err(error) => {
@@ -532,6 +584,59 @@ impl Peering {
                 }
                 Err(lead_unreachable_error(error.to_string()))
             }
+        }
+    }
+
+    /// Durably retains Slices and charges taken/returned by this non-lead
+    /// Group member until a covering Group backup is announced (ADR 0055).
+    async fn retain_ledger_outcome(
+        &self,
+        member_sequence: Option<u64>,
+        action: &PeerLedgerAction,
+        reply: &PeerLedgerReply,
+    ) {
+        let Some(sequence) = member_sequence else {
+            return;
+        };
+        match (action, reply) {
+            (
+                PeerLedgerAction::TakeSlice {
+                    stored, holder, at, ..
+                },
+                PeerLedgerReply::Slice { slice: Some(wire) },
+            ) => {
+                let stored_limit = from_wire_limit(stored.clone());
+                let period_start = at
+                    .parse::<Timestamp>()
+                    .ok()
+                    .and_then(|now| {
+                        stored_limit
+                            .known_period()
+                            .and_then(|period| crate::ledger::bounds(&period, now).ok())
+                            .map(|b| b.start.to_string())
+                    })
+                    .unwrap_or_default();
+                let retained = BackupSlice {
+                    slice_id: wire.id,
+                    limit_id: stored.id,
+                    period_start,
+                    run_id: holder.run_id.clone(),
+                    run_epoch: holder.epoch,
+                    run_folder: holder.folder.clone(),
+                    size: wire.size,
+                    charged: None,
+                    state: BackupSliceState::Held,
+                    taken_at: at.clone(),
+                };
+                let _ = store::record_retained_slice_at(&self.store, sequence, &retained).await;
+            }
+            (PeerLedgerAction::GiveBack { used }, PeerLedgerReply::GivenBack)
+                if !used.is_empty() =>
+            {
+                let _ =
+                    store::record_retained_charges_at(&self.store, sequence, used.clone()).await;
+            }
+            _ => {}
         }
     }
 
@@ -718,270 +823,6 @@ impl PeerLedgerClient for GroupMemberLedger {
         self.handle
             .block_on(async move { peering.ask_lead_ledger(action).await })
             .map_err(|error| Refusal::LeadUnreachable(error.to_string()))
-    }
-}
-
-/// Active local redirect endpoint resources started for a Group member.
-#[expect(
-    clippy::disallowed_types,
-    reason = "holds the loopback TcpListener for the machine-local group redirect server (ADR 0060)"
-)]
-pub(super) struct LocalRedirect {
-    listener: tokio::net::TcpListener,
-    token: SecretString,
-    row: GroupRedirectRow,
-}
-
-/// Binds the Group member's local redirect endpoint on `127.0.0.1:0`, writes
-/// its `0600` bearer token file, and writes the initial *group redirect* row
-/// into `usage-ledger.sqlite`.
-pub(super) async fn start_local_redirect(peering: &Peering) -> Option<LocalRedirect> {
-    peering.start_local_redirect_server().await
-}
-
-impl Peering {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "binds 127.0.0.1:0 for the machine-local group redirect server (ADR 0060)"
-    )]
-    async fn start_local_redirect_server(&self) -> Option<LocalRedirect> {
-        let Some(ledger) = self.services.ledger.clone() else {
-            tracing::warn!("group redirect server skipped: usage ledger unavailable");
-            return None;
-        };
-        let Some(home) = self.services.home.clone() else {
-            tracing::warn!("group redirect server skipped: home directory unavailable");
-            return None;
-        };
-        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(%error, "failed to bind group redirect listener");
-                return None;
-            }
-        };
-        let endpoint = match listener.local_addr() {
-            Ok(address) => address.to_string(),
-            Err(error) => {
-                tracing::warn!(%error, "failed to read group redirect listener address");
-                return None;
-            }
-        };
-        let mut raw = [0_u8; 32];
-        if let Err(error) = getrandom::fill(&mut raw) {
-            tracing::warn!(%error, "failed to generate group redirect bearer token");
-            return None;
-        }
-        let token = SecretString::from(HEXLOWER.encode(&raw));
-        let token_path: PathBuf = home
-            .per_major(&self.identity.product_version)
-            .join(REDIRECT_TOKEN_FILE);
-        let write_path = token_path.clone();
-        let write_token = token.clone();
-        let write_result = self
-            .run_blocking(move || {
-                if let Some(parent) = write_path.parent() {
-                    durable::create_folder(parent)?;
-                }
-                write_token_file(&write_path, write_token.expose_secret())
-            })
-            .await;
-        if let Err(error) = write_result {
-            tracing::warn!(%error, path = %token_path.display(), "failed to write group redirect token file");
-            return None;
-        }
-        let now = self.clock.timestamp();
-        let heartbeat_ttl_ms =
-            u64::try_from(self.waits().peer_redirect_heartbeat_ttl.as_millis()).unwrap_or(u64::MAX);
-        let row = GroupRedirectRow {
-            format_version: GROUP_REDIRECT_FORMAT_VERSION,
-            product: self.identity.product,
-            product_major: self.identity.product_version.line().to_string(),
-            member_name: self.name.clone(),
-            endpoint,
-            token_file: token_path.to_string_lossy().into_owned(),
-            heartbeat_at: now.to_string(),
-            heartbeat_ttl_ms,
-        };
-        let write_row = row.clone();
-        let written = self
-            .run_blocking(move || ledger.write_group_redirect(&write_row, now))
-            .await;
-        if let Err(error) = written {
-            tracing::warn!(%error, "failed to write initial group redirect row");
-            return None;
-        }
-        Some(LocalRedirect {
-            listener,
-            token,
-            row,
-        })
-    }
-}
-
-fn write_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
-    durable::replace(path, token.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-/// Serves the Group member's local redirect endpoint for Attached engines on
-/// its machine and renews the *group redirect* row heartbeat until `owner` stops.
-pub(super) async fn serve_local_redirect(
-    peering: Arc<Peering>,
-    redirect: LocalRedirect,
-    owner: TaskOwner,
-) {
-    let LocalRedirect {
-        listener,
-        token,
-        row,
-    } = redirect;
-    let heartbeat_peering = Arc::clone(&peering);
-    let heartbeat_owner = owner.part("group redirect heartbeat");
-    owner.spawn(renew_redirect_heartbeat(
-        heartbeat_peering,
-        row,
-        heartbeat_owner,
-    ));
-
-    let token = Arc::new(token);
-    let open = Arc::new(Semaphore::new(MAX_REDIRECT_CONNECTIONS));
-    loop {
-        let accepted = tokio::select! {
-            () = owner.token().cancelled() => return,
-            accepted = listener.accept() => accepted,
-        };
-        let Ok((stream, _)) = accepted else {
-            continue;
-        };
-        let Ok(permit) = Arc::clone(&open).try_acquire_owned() else {
-            tracing::debug!("a local group redirect connection past the limit is closed");
-            drop(stream);
-            continue;
-        };
-        let peering = Arc::clone(&peering);
-        let token = Arc::clone(&token);
-        owner.spawn(async move {
-            let _permit = permit;
-            peering.handle_redirect_connection(token, stream).await;
-        });
-    }
-}
-
-async fn renew_redirect_heartbeat(peering: Arc<Peering>, row: GroupRedirectRow, owner: TaskOwner) {
-    peering.run_redirect_heartbeat(row, owner).await;
-}
-
-impl Peering {
-    async fn run_redirect_heartbeat(self: Arc<Self>, mut row: GroupRedirectRow, owner: TaskOwner) {
-        let min_interval = self.waits().peer_redirect_heartbeat_min;
-        let interval = Duration::from_millis(row.heartbeat_ttl_ms / 3).max(min_interval);
-        loop {
-            tokio::select! {
-                () = owner.token().cancelled() => return,
-                () = self.clock.sleep(interval) => {}
-            }
-            let Some(ledger) = self.services.ledger.clone() else {
-                return;
-            };
-            let now = self.clock.timestamp();
-            row.heartbeat_at = now.to_string();
-            let next = row.clone();
-            if let Err(error) = self
-                .run_blocking(move || ledger.write_group_redirect(&next, now))
-                .await
-            {
-                tracing::warn!(
-                    member = %self.name,
-                    %error,
-                    "failed to renew group redirect heartbeat row"
-                );
-            }
-        }
-    }
-}
-
-impl Peering {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "serves an accepted loopback TcpStream on the machine-local group redirect server (ADR 0060)"
-    )]
-    async fn handle_redirect_connection(
-        self: Arc<Self>,
-        expected_token: Arc<SecretString>,
-        stream: tokio::net::TcpStream,
-    ) {
-        let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half.take(MAX_REDIRECT_REQUEST_BYTES + 1));
-        let mut line = String::new();
-        let read_timeout = self.waits().peer_redirect_timeout;
-        let read = tokio::select! {
-            res = reader.read_line(&mut line) => match res {
-                Ok(n) => n,
-                Err(_) => return,
-            },
-            () = self.clock.sleep(read_timeout) => return,
-        };
-        if read == 0 || line.len() as u64 > MAX_REDIRECT_REQUEST_BYTES {
-            return;
-        }
-        let reply = match serde_json::from_str::<RedirectRequest>(&line) {
-            Ok(request) => {
-                if same_token(request.token.expose(), expected_token.expose_secret()) {
-                    match request.action {
-                        RedirectAction::Ledger { action } => {
-                            match self.execute_redirect_ledger_action(*action).await {
-                                Ok(reply) => RedirectReply::Ledger { reply },
-                                Err(error) => RedirectReply::Refused {
-                                    code: error.code().to_owned(),
-                                    message: error.to_string(),
-                                },
-                            }
-                        }
-                        RedirectAction::Config => RedirectReply::Config {
-                            config: self.local_redirect_config().await,
-                        },
-                    }
-                } else {
-                    RedirectReply::Refused {
-                        code: "unauthorized".to_owned(),
-                        message: "group redirect token mismatch".to_owned(),
-                    }
-                }
-            }
-            Err(error) => RedirectReply::Refused {
-                code: "invalid_request".to_owned(),
-                message: error.to_string(),
-            },
-        };
-        write_redirect_reply(&self.name, &mut write_half, &reply).await;
-    }
-}
-
-async fn write_redirect_reply(
-    member: &str,
-    write_half: &mut (impl tokio::io::AsyncWrite + Unpin),
-    reply: &RedirectReply,
-) {
-    let mut out = match serde_json::to_vec(reply) {
-        Ok(out) => out,
-        Err(error) => {
-            tracing::warn!(member, %error, "failed to serialize group redirect reply");
-            return;
-        }
-    };
-    out.push(b'\n');
-    if let Err(error) = write_half.write_all(&out).await {
-        tracing::warn!(member, %error, "failed to write group redirect reply");
-        return;
-    }
-    if let Err(error) = write_half.flush().await {
-        tracing::warn!(member, %error, "failed to flush group redirect reply");
     }
 }
 

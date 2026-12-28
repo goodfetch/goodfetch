@@ -6,13 +6,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_engine::EngineContext;
-use goodfetch_engine::audit::AuditLog;
+use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::blocking_off::BLOCKING_OFF_LEARNED_NOTIFICATION;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::Events;
 use goodfetch_engine::governor::{HostGovernor, Permit, RunShare};
 use goodfetch_engine::known_certificates::{CERT_PINS_NOTIFICATION, KnownCertificates};
+use goodfetch_engine::lease::{
+    ATTACH_LEASE_NOTIFICATION, AttachCutNotice, AttachLeaseNotice, AttachLeaseSignal,
+    AttachReservation,
+};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
@@ -21,11 +25,13 @@ use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::transport::Connection;
 use goodfetch_engine::{CallContext, CallError, wire};
+use goodfetch_protocol::audit::{Actor, LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult, ProductVersion, Surface};
 use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE, EventsSubscribeParams};
 use goodfetch_protocol::governor::{RUN_SHARE, SystemInfo, WorkKind};
 use goodfetch_protocol::jsonrpc::RequestId;
+use goodfetch_protocol::page::lend::AttachCutReason;
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin, RUN_START, RunId};
 use goodfetch_protocol::settings::TIMEOUT_HUMAN_PAUSE;
@@ -49,6 +55,16 @@ use super::{
     unreachable_error,
 };
 
+/// One active raw CDP lending endpoint opened on a remote Browser host (ADR 0003).
+pub(super) struct OpenRemoteLend {
+    pub(super) cdp_endpoint_id: String,
+    pub(super) page_id: String,
+    pub(super) session_id: String,
+    pub(super) work_item_id: Option<String>,
+    pub(super) stop_forwarder: CancellationToken,
+    pub(super) _reservation: Option<AttachReservation>,
+}
+
 /// One active JSON-RPC link from the engine to a Browser host process.
 pub(crate) struct BrowserHostLink {
     /// Engine-unique link identifier scoping remote-to-local ID translation.
@@ -56,6 +72,7 @@ pub(crate) struct BrowserHostLink {
     pub(super) run_id: RunId,
     pub(super) run_identity: RunIdentity,
     pub(super) run_state: RunState,
+    pub(super) open_lends: StdMutex<BTreeMap<String, OpenRemoteLend>>,
     pub(super) calls: CallsMap,
     pub(super) next_id: AtomicU64,
     /// In-flight reverse handler requests (`route.handle` / `dialog.handle` / `session.login`)
@@ -294,6 +311,7 @@ impl BrowserHostLink {
             run_id: run.identity.id().clone(),
             run_identity: run.identity.clone(),
             run_state: run.state.clone(),
+            open_lends: StdMutex::new(BTreeMap::new()),
             calls: Arc::new(StdMutex::new(LinkCalls::default())),
             next_id: AtomicU64::new(1),
             reverse_cancels: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -378,6 +396,222 @@ impl BrowserHostLink {
             .transport
             .as_ref()
             .map(|t| t.outgoing.clone())
+    }
+
+    /// Sends one `$/attach_lease` notification over this Browser host link
+    /// (grant, renewal, or lease termination, ADR 0003).
+    pub(super) async fn send_attach_lease(&self, notice: &AttachLeaseNotice) {
+        if let Some(outgoing) = self.current_outgoing() {
+            let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
+            let _ = outgoing.send(Outbound::Bytes(bytes)).await;
+        }
+    }
+
+    /// Records a remote raw CDP attach cut in Run state and the Audit log (ADR 0003).
+    pub(super) async fn record_remote_attach_cut(
+        &self,
+        cdp_endpoint_id: &str,
+        page_id: &str,
+        session_id: &str,
+        work_item_id: Option<&str>,
+        reason: AttachCutReason,
+    ) {
+        let attach_id = cdp_endpoint_id.to_owned();
+        let cut_at = self.clock.wall();
+        if let Err(error) = self
+            .run_state
+            .write(move |conn| {
+                goodfetch_engine::run_state::raw_cdp_attaches::record_cut(
+                    conn, &attach_id, reason, cut_at,
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                %error,
+                cdp_endpoint_id,
+                page_id,
+                reason = reason.as_str(),
+                "failed to record remote raw CDP attach cut in Run state"
+            );
+        }
+        let mut details = json!({
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "page_id": page_id,
+            "session_id": session_id,
+            "reason": reason.as_str(),
+        });
+        if let Some(wid) = work_item_id
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("work_item_id".to_owned(), json!(wid));
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: Some(self.run_id.clone()),
+        };
+        let _ = self
+            .audit
+            .record(&origin, &LENT_PAGE_ENDED, details, self.clock.timestamp())
+            .await;
+    }
+
+    /// Handles a Browser host's `$/attach_cut` report: stops forwarding renewals,
+    /// releases the Session reservation, and records the cut in Run state and
+    /// the Audit log once.
+    pub(super) async fn handle_attach_cut(&self, notice: AttachCutNotice) {
+        let removed = self.open_lends.lock().remove(&notice.cdp_endpoint_id);
+        let Some(open) = removed else {
+            return;
+        };
+        open.stop_forwarder.cancel();
+        let work_item_id = open
+            .work_item_id
+            .as_deref()
+            .or(notice.work_item_id.as_deref());
+        self.record_remote_attach_cut(
+            &notice.cdp_endpoint_id,
+            &open.page_id,
+            &open.session_id,
+            work_item_id,
+            notice.reason,
+        )
+        .await;
+    }
+
+    /// Registers a newly opened remote raw CDP attach, records it in Run state
+    /// and the Audit log, and spawns a renewal/cut forwarder when lease-bound.
+    pub(super) async fn register_remote_lend(
+        self: &Arc<Self>,
+        local_cdp_endpoint_id: String,
+        remote_cdp_endpoint_id: String,
+        page_id: String,
+        reservation: Option<AttachReservation>,
+    ) {
+        let session_id = self
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(String::new, |s| s.0.clone());
+        let work_item_id = reservation
+            .as_ref()
+            .map(|r| r.work_item_id.clone())
+            .filter(|id| !id.is_empty());
+        let opened_at = self.clock.wall();
+        let aid = local_cdp_endpoint_id.clone();
+        let pid = page_id.clone();
+        let sid = session_id.clone();
+        let wid = work_item_id.clone();
+        if let Err(error) = self
+            .run_state
+            .write(move |conn| {
+                goodfetch_engine::run_state::raw_cdp_attaches::record_open(
+                    conn,
+                    &aid,
+                    &pid,
+                    &sid,
+                    wid.as_deref(),
+                    opened_at,
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                %error,
+                cdp_endpoint_id = %local_cdp_endpoint_id,
+                page_id = %page_id,
+                "failed to record remote raw CDP attach open in Run state"
+            );
+        }
+
+        let mut details = json!({
+            "cdp_endpoint_id": local_cdp_endpoint_id,
+            "page_id": page_id,
+            "session_id": session_id,
+        });
+        if let Some(ref wid) = work_item_id
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("work_item_id".to_owned(), json!(wid));
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: Some(self.run_id.clone()),
+        };
+        let _ = self
+            .audit
+            .record(
+                &origin,
+                &LENT_PAGE_ATTACHED,
+                details,
+                self.clock.timestamp(),
+            )
+            .await;
+
+        let stop_forwarder = self.shutdown.child_token();
+        if let Some(ref res) = reservation {
+            self.spawn_attach_lease_forwarder(res, remote_cdp_endpoint_id, stop_forwarder.clone());
+        }
+
+        self.open_lends.lock().insert(
+            local_cdp_endpoint_id.clone(),
+            OpenRemoteLend {
+                cdp_endpoint_id: local_cdp_endpoint_id,
+                page_id,
+                session_id,
+                work_item_id,
+                stop_forwarder,
+                _reservation: reservation,
+            },
+        );
+    }
+
+    /// Forwards lease renewals and termination from `reservation` over this
+    /// Browser host link via `$/attach_lease` until `stop` cancels or the lease ends.
+    fn spawn_attach_lease_forwarder(
+        self: &Arc<Self>,
+        reservation: &AttachReservation,
+        remote_cdp_endpoint_id: String,
+        stop: CancellationToken,
+    ) {
+        let mut rx = reservation.signal.clone();
+        let link = Arc::clone(self);
+        self.owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let signal = *rx.borrow_and_update();
+                        match signal {
+                            AttachLeaseSignal::Active { remaining } => {
+                                let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                                link.send_attach_lease(&AttachLeaseNotice::Renew {
+                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                    remaining_ms,
+                                })
+                                .await;
+                            }
+                            AttachLeaseSignal::Ended(end_reason) => {
+                                link.send_attach_lease(&AttachLeaseNotice::Cut {
+                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                    end_reason,
+                                })
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Sends the caller's existing `known_certificates` pins to the Browser
@@ -465,6 +699,27 @@ impl BrowserHostLink {
             previous.transport_shutdown.cancel();
         }
         self.mirrored_pauses.lock().clear();
+        // Record every open remote raw CDP attach on this link as `unconfirmed`
+        // in the Audit log and Run state (ADR 0003).
+        let dropped: Vec<OpenRemoteLend> = {
+            let mut lends = self.open_lends.lock();
+            std::mem::take(&mut *lends).into_values().collect()
+        };
+        for open in dropped {
+            open.stop_forwarder.cancel();
+            self.record_remote_attach_cut(
+                &open.cdp_endpoint_id,
+                &open.page_id,
+                &open.session_id,
+                open.work_item_id.as_deref(),
+                AttachCutReason::Unconfirmed,
+            )
+            .await;
+        }
+        remote.drop_lends_for_link(self);
+        if self.tracker.kind() != HostKind::Personal {
+            remote.drop_page_leases_for_link(self);
+        }
         if let Ok(effect) = self.tracker.on_link_lost().await {
             self.apply_offline_effect(generation, effect, remote).await;
         }

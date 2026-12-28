@@ -34,20 +34,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::governor::Permit;
+use goodfetch_engine::lease::AttachReservation;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::runs::RunParts;
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{Answered, CallContext, CallError, Guard};
-use goodfetch_protocol::catalog::{Operation, SettingScope};
+use goodfetch_protocol::catalog::{Operation, Product, SettingScope};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::browser_host::{BROWSER_HOST, BrowserHostSetting};
 use goodfetch_protocol::page::cdp_session::PAGE_NEW_CDP_SESSION;
-use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::lend::{AttachCutReason, CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE};
-use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, RUN_NEW_PAGE};
+use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageAttempt, RUN_NEW_PAGE};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
@@ -57,8 +58,10 @@ use goodfetch_sync::AtomicUsize;
 use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Closed, closed};
+use crate::page_value::PageOpening;
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
@@ -102,7 +105,7 @@ pub(super) const MAX_HANDLED_EPHEMERAL_IDS: usize = 4096;
 impl RemoteSessions {
     #[expect(
         clippy::too_many_arguments,
-        reason = "completes a forwarded Browser host call with its routing key, permit, and response context"
+        reason = "completes a forwarded Browser host call with its routing key, permit, attach reservation, and response context"
     )]
     async fn finish_forwarded(
         self: Arc<Self>,
@@ -113,6 +116,9 @@ impl RemoteSessions {
         is_streaming: bool,
         run_before_unload: bool,
         page_permit: Option<Permit>,
+        page_attempt: Option<PageAttempt>,
+        lent_page_id: Option<String>,
+        attach_reservation: Option<AttachReservation>,
         context: CallContext,
     ) -> Result<Answered, CallError> {
         let mut result = if is_streaming {
@@ -122,7 +128,7 @@ impl RemoteSessions {
                 .await?
         };
 
-        self.record_forwarded_result(
+        let (newly_opened_page, lent_ids) = self.record_forwarded_result(
             operation,
             &key,
             &link,
@@ -130,11 +136,57 @@ impl RemoteSessions {
             page_permit,
             &mut result,
         );
+        if let Some(page_id) = newly_opened_page {
+            self.bind_lease_if_handler_page(
+                &link,
+                &page_id,
+                PageOpening::from_attempt(page_attempt.as_ref()),
+            );
+        }
 
         if operation.name == PAGE_LEND.name {
+            if let Some(ref res) = attach_reservation
+                && let Some(commit) = res.take_commit()
+                && let Err(error) = commit.await
+            {
+                if let Some((_, ref remote_eid)) = lent_ids {
+                    let close_params = json!({ "cdp_endpoint_id": remote_eid });
+                    let _ = link
+                        .call(
+                            CDP_ENDPOINT_CLOSE.name,
+                            close_params,
+                            CancellationToken::new(),
+                        )
+                        .await;
+                }
+                return Err(CallError::new(
+                    &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
+                    format!("Could not commit lent Session reservation: {error}"),
+                    &json!({}),
+                ));
+            }
             link.tracker.set_lifecycle(SessionState::Lent).await;
+            if let Some((local_eid, remote_eid)) = lent_ids {
+                let pid = lent_page_id.unwrap_or_default();
+                link.register_remote_lend(local_eid, remote_eid, pid, attach_reservation)
+                    .await;
+            }
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
             link.tracker.set_lifecycle(SessionState::Open).await;
+            if let RouteKey::Lend(ref eid) = key {
+                let removed = link.open_lends.lock().remove(&eid.0);
+                if let Some(open) = removed {
+                    open.stop_forwarder.cancel();
+                    link.record_remote_attach_cut(
+                        &open.cdp_endpoint_id,
+                        &open.page_id,
+                        &open.session_id,
+                        open.work_item_id.as_deref(),
+                        AttachCutReason::Closed,
+                    )
+                    .await;
+                }
+            }
         }
 
         if operation.name == SESSION_CLOSE.name
@@ -158,6 +210,9 @@ impl RemoteSessions {
                         true
                     }
                 });
+                state
+                    .page_leases
+                    .retain(|pid, _| state.pages.contains_key(pid));
                 state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
                 state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
                 state
@@ -298,6 +353,9 @@ pub(super) fn forwardable_settings(settings: Option<&RunSettings>) -> Map<String
     let resolved = settings.resolved();
     let mut nested = Map::new();
     for module in goodfetch_protocol::entries::MODULES {
+        if Product::of_module(module.defined_in) != Product::Collie {
+            continue;
+        }
         for setting in module.settings {
             if setting.name == BROWSER_HOST.name {
                 continue;
@@ -469,6 +527,9 @@ pub(crate) async fn maybe_open_remote(
 
     let params_value = serde_json::to_value(params)
         .map_err(|error| CallError::protocol(ProtocolFailure::InternalError, error.to_string()))?;
+    let page_attempt: Option<PageAttempt> = params_value
+        .get("attempt")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     if let Some(saved_identity) = params_value.get("saved_identity").and_then(Value::as_str) {
         *link.allowed_saved_identity.lock() = Some(saved_identity.to_owned());
     }
@@ -491,7 +552,11 @@ pub(crate) async fn maybe_open_remote(
         }
     };
     let (new_position, local_page) = remote
-        .register_and_translate_opened(&mut result, &link)
+        .register_and_translate_opened(
+            &mut result,
+            &link,
+            PageOpening::from_attempt(page_attempt.as_ref()),
+        )
         .await;
     if let Some(local_pid) = local_page {
         link.store_page_permit(local_pid, permit);

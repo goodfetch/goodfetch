@@ -3562,6 +3562,9 @@ impl Sessions {
             .persist_saved_identity_record(&open, &name, &carried, now, max_unused_age, context)
             .await?;
         drop_unapproved_saved_identity_cache(&open, &name).await;
+        goodfetch_engine::group::retain_saved_identity_writeback(context.engine(), name.clone())
+            .await;
+
         crate::saved_identity::audit(
             context,
             Some(open.run.identity.id().clone()),
@@ -5312,9 +5315,10 @@ impl Sessions {
         if let Some(lease) = value.lease()
             && let Err(ended) = lease.check()
         {
-            return Err(page
-                .life
-                .withheld(lease.withheld(ended, goodfetch_protocol::page::lend::PAGE_LEND.name)));
+            let error = lease.attach_ended(ended).unwrap_or_else(|| {
+                lease.withheld(ended, goodfetch_protocol::page::lend::PAGE_LEND.name)
+            });
+            return Err(page.life.withheld(error));
         }
         if !std::ptr::eq(value, page.driver.value().as_ref())
             || !self
@@ -5337,6 +5341,7 @@ impl Sessions {
         id: &PageId,
         page: &OpenPage,
         value: &PageValue,
+        pre_reserved: Option<crate::page_value::LendCommit>,
     ) -> Result<StartingLend, CallError> {
         let session = &page.session;
         let open = self
@@ -5353,7 +5358,9 @@ impl Sessions {
         }
         let pooled = open.life.pooled();
         // A later attach by this holder is already permanently withdrawn.
-        let reservation = if pooled && open.was_lent.get().is_none() {
+        let reservation = if let Some(commit) = pre_reserved {
+            Some(commit)
+        } else if pooled && open.was_lent.get().is_none() {
             let reserved = match (value.gate(), &open.pool_id) {
                 (Some(gate), Some(pool_id)) => gate.reserve_for_lend(pool_id.clone()).await,
                 _ => None,

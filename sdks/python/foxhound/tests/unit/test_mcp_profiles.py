@@ -345,7 +345,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 135,
+                "count": 138,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -373,10 +373,13 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "dataset_search",
                     "document_convert",
                     "engine_info",
+                    "group_backup",
+                    "group_demote",
                     "group_init",
                     "group_join",
                     "group_lead",
                     "group_leave",
+                    "group_promote",
                     "group_revoke",
                     "group_token",
                     "identity_delete",
@@ -483,7 +486,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 246856,
+                "wire_bytes": 250584,
             },
         }
     )

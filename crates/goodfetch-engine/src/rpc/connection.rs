@@ -930,6 +930,10 @@ fn attach_browser_host_mirrors(
         .attach_mirror(outgoing.clone());
     connection
         .engine
+        .attach_leases()
+        .attach_mirror(outgoing.clone());
+    connection
+        .engine
         .response_cache()
         .attach_remote(Arc::new(ClientCacheTransport(connection.client.clone())));
 }
@@ -944,6 +948,7 @@ fn detach_browser_host_mirrors(
     connection.engine.known_certificates().detach_mirror();
     connection.engine.run_index().detach_mirror();
     connection.engine.blocking_off().detach_mirror();
+    connection.engine.attach_leases().detach_mirror();
     connection.engine.response_cache().detach_remote();
 }
 
@@ -1413,6 +1418,15 @@ impl<'owner> Session<'owner> {
                     && self.access.trace_mirror().is_some()
                 {
                     self.seed_blocking_off(&notification);
+                } else if notification.method() == crate::lease::ATTACH_LEASE_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    if let Some(params) = notification.params() {
+                        self.connection
+                            .engine
+                            .attach_leases()
+                            .receive_notice(params);
+                    }
                 } else {
                     self.notification(notification);
                 }

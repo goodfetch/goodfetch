@@ -13,6 +13,7 @@ use goodfetch_engine::framing::{Frame, Framer, Incoming, MAX_MESSAGE_BYTES, deco
 use goodfetch_engine::known_certificates::{
     CERT_CHANGED_NOTIFICATION, CERT_PINNED_NOTIFICATION, KeyHash, KnownCertificates, Pinned,
 };
+use goodfetch_engine::lease::{ATTACH_CUT_NOTIFICATION, AttachCutNotice};
 use goodfetch_engine::response_cache::remote::{
     RemoteCacheScope, handle_remote_request, is_cache_method,
 };
@@ -340,6 +341,21 @@ impl LinkReader {
             && let Ok(entry) = serde_json::from_str::<Value>(raw)
         {
             self.record_mirrored_change(&entry).await;
+        } else if method == ATTACH_CUT_NOTIFICATION
+            && let Some(raw) = notification.params()
+        {
+            self.handle_attach_cut_notification(raw).await;
+        }
+    }
+
+    async fn handle_attach_cut_notification(&self, raw: &str) {
+        if let Ok(mut notice) = serde_json::from_str::<AttachCutNotice>(raw)
+            && let Some(link) = self.link.upgrade()
+        {
+            notice.cdp_endpoint_id = self
+                .remote
+                .translate_remote_lend(self.link_id, &notice.cdp_endpoint_id);
+            link.handle_attach_cut(notice).await;
         }
     }
 

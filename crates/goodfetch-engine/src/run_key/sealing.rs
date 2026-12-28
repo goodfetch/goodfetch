@@ -44,6 +44,12 @@ pub(crate) const SAVED_IDENTITY: Wrapping = Wrapping {
     info: b"goodfetch saved_identity key-encryption key",
 };
 
+/// Only a Group backup CA private key uses this wrapping domain (ADR 0055).
+pub(crate) const GROUP_BACKUP: Wrapping = Wrapping {
+    domain: b"goodfetch group_backup ca_key wrap",
+    info: b"goodfetch group_backup key-encryption key",
+};
+
 fn payload_place(name: &str) -> Vec<u8> {
     associated(b"goodfetch saved_identity field", &[name, "payload"])
 }
@@ -145,11 +151,7 @@ impl Wrapping {
         owner: &str,
         kek: &SecretString,
     ) -> Result<Vec<u8>, KeyError> {
-        seal(
-            &self.wrapping_key(kek),
-            &associated(self.domain, &[owner]),
-            key,
-        )
+        self.wrap_bytes(owner, key, kek)
     }
 
     pub(crate) fn unwrap(
@@ -158,17 +160,52 @@ impl Wrapping {
         wrapped: &[u8],
         kek: &SecretString,
     ) -> Result<Zeroizing<[u8; KEY_LENGTH]>, KeyError> {
-        let opened = open(
-            &self.wrapping_key(kek),
-            &associated(self.domain, &[owner]),
-            wrapped,
-        )?;
+        let opened = self.unwrap_bytes(owner, wrapped, kek)?;
         let mut key = Zeroizing::new([0; KEY_LENGTH]);
         if opened.len() != KEY_LENGTH {
             return Err(KeyError::DoesNotOpen);
         }
         key.copy_from_slice(&opened);
         Ok(key)
+    }
+
+    /// Wraps arbitrary secret `plaintext` bytes bound to `owner` under this
+    /// format's wrapping domain and HKDF info.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::NoRandomness`] if the OS generator cannot supply a nonce.
+    pub(crate) fn wrap_bytes(
+        &self,
+        owner: &str,
+        plaintext: &[u8],
+        kek: &SecretString,
+    ) -> Result<Vec<u8>, KeyError> {
+        seal(
+            &self.wrapping_key(kek),
+            &associated(self.domain, &[owner]),
+            plaintext,
+        )
+    }
+
+    /// Unwraps secret bytes wrapped by [`Self::wrap_bytes`] under the same
+    /// format, `owner`, and `kek`.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::DoesNotOpen`] when `kek` is wrong, `owner` differs, or
+    /// the ciphertext was modified.
+    pub(crate) fn unwrap_bytes(
+        &self,
+        owner: &str,
+        wrapped: &[u8],
+        kek: &SecretString,
+    ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        open(
+            &self.wrapping_key(kek),
+            &associated(self.domain, &[owner]),
+            wrapped,
+        )
     }
 
     /// The key that wraps a data key: HKDF-SHA256 of the key-encryption key's
@@ -198,7 +235,6 @@ fn associated(domain: &[u8], fields: &[&str]) -> Vec<u8> {
     }
     data
 }
-
 /// `plaintext` sealed under `key` with `associated` as its associated data,
 /// a fresh random nonce before it.
 #[expect(

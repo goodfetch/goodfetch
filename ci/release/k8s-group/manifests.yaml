@@ -1,0 +1,199 @@
+# Test manifests for Daemon groups on Kubernetes (`kind`, ADR 0055, issue 247).
+# The Helm chart itself is area 13's; these manifests exercise:
+# - ServiceAccount with `system:auth-delegator` (for `TokenReview`) and read
+#   access to its own `pods` and `statefulsets`;
+# - Projected ServiceAccount token volume with audience `goodfetch-group`
+#   (no join token stored);
+# - 3-pod StatefulSet (`goodfetch-0`, `goodfetch-1`, `goodfetch-2`) with
+#   headless Service and `GOODFETCH_GROUP_LEAD` / `goodfetch.io/lead` template
+#   marker plus a short lease period for Release-suite verification.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: goodfetch-group
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: goodfetch-group-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: goodfetch-group
+    namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: goodfetch-group-reader
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: goodfetch-group-reader
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: goodfetch-group-reader
+subjects:
+  - kind: ServiceAccount
+    name: goodfetch-group
+    namespace: default
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: goodfetch-group-headless
+  namespace: default
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: goodfetch-group
+  ports:
+    - name: peer
+      port: 9443
+      targetPort: 9443
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: goodfetch-group
+  namespace: default
+spec:
+  serviceName: goodfetch-group-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: goodfetch-group
+  template:
+    metadata:
+      labels:
+        app: goodfetch-group
+      annotations:
+        goodfetch.io/lead: "goodfetch-group-0"
+    spec:
+      serviceAccountName: goodfetch-group
+      securityContext:
+        fsGroup: 10001
+      terminationGracePeriodSeconds: 15
+      initContainers:
+        - name: prepare-volumes
+          image: __GOODFETCH_IMAGE__
+          imagePullPolicy: Never
+          securityContext:
+            runAsUser: 0
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
+              chown 10001:10001 /home/goodfetch/.goodfetch /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
+          volumeMounts:
+            - name: goodfetch-home
+              mountPath: /home/goodfetch/.goodfetch
+            - name: backup-share
+              mountPath: /var/lib/goodfetch-backups
+      containers:
+        - name: daemon
+          image: __GOODFETCH_IMAGE__
+          imagePullPolicy: Never
+          command: ["goodfetch-collie", "daemon", "run"]
+          ports:
+            - name: peer
+              containerPort: 9443
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: GOODFETCH_GROUP_LEAD
+              value: "goodfetch-group-0"
+            - name: GROUP_BACKUP_KEK
+              value: "kind-release-test-synthetic-kek-not-a-secret"
+          volumeMounts:
+            - name: goodfetch-home
+              mountPath: /home/goodfetch/.goodfetch
+            - name: join-token
+              mountPath: /var/run/secrets/goodfetch-group
+              readOnly: true
+            - name: config
+              mountPath: /home/goodfetch/.goodfetch/0.1/configuration.toml
+              subPath: configuration.toml
+              readOnly: true
+            - name: config
+              mountPath: /home/goodfetch/.goodfetch/0.1/operator-policy.toml
+              subPath: operator-policy.toml
+              readOnly: true
+            - name: backup-share
+              mountPath: /var/lib/goodfetch-backups
+      volumes:
+        - name: join-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: goodfetch-group
+                  expirationSeconds: 3600
+                  path: token
+        - name: config
+          configMap:
+            name: goodfetch-group-config
+        - name: backup-share
+          hostPath:
+            path: /tmp/goodfetch-group-backups
+            type: DirectoryOrCreate
+  volumeClaimTemplates:
+    - metadata:
+        name: goodfetch-home
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: goodfetch-group-config
+  namespace: default
+data:
+  operator-policy.toml: |
+    version = "0.1"
+
+    [settings.politeness]
+    sharing = "per_daemon"
+
+    [settings.run_state]
+    key_reference = "env:GROUP_BACKUP_KEK"
+  configuration.toml: |
+    version = "0.1"
+
+    [settings.run_state]
+    key_reference = "env:GROUP_BACKUP_KEK"
+
+    [settings.group.backup]
+    destination = "/var/lib/goodfetch-backups"
+
+    [settings.group.kubernetes]
+    namespace = "default"
+    statefulset = "goodfetch-group"
+    join_token_path = "/var/run/secrets/goodfetch-group/token"
+    lease_period = 5000

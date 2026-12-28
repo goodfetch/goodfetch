@@ -765,7 +765,7 @@ pub(crate) async fn handle_ask(
             if let Some(caller) = request.upgrade()
                 && caller.attempt.work_item == request_id
                 && caller.attempt.lease_epoch == SYNTHETIC_LEASE_EPOCH
-                && &caller.session == session_id
+                && caller.session.as_ref().is_none_or(|s| s == session_id)
                 && caller.lease.check().is_ok()
                 && opened
                     .staging

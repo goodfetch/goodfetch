@@ -80,6 +80,7 @@ mod batch_end;
 mod filesystem;
 pub mod install;
 mod open_batch;
+pub mod raw_cdp_attaches;
 mod readers;
 pub mod run_row;
 mod wal_checkpointer;
@@ -211,6 +212,8 @@ const SCHEMA: &[&str] = &[
         accepted_at TEXT NOT NULL,
         PRIMARY KEY (run_epoch, plugin)
     ) STRICT",
+    // Open and cut raw CDP attaches bound to work-item leases (ADR 0003).
+    raw_cdp_attaches::TABLE,
 ];
 
 /// The statement that sets the "unclean" mark of a run file at `off` (ADR

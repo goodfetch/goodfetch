@@ -1002,55 +1002,19 @@ impl SavedIdentityStore {
         if records.is_empty() {
             return Ok(());
         }
-        let mut decoded = Vec::with_capacity(records.len());
-        for record in records {
-            let bytes = BASE64
-                .decode(record.sealed_record_base64.as_bytes())
-                .map_err(|error| StoreError::Corrupt {
-                    name: record.name.clone(),
-                    message: format!("invalid base64 in backup saved identity: {error}"),
-                })?;
-            let raw: RawSavedIdentityRow =
-                serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
-                    name: record.name.clone(),
-                    message: format!("invalid JSON in backup saved identity: {error}"),
-                })?;
-            if raw.name != record.name {
-                return Err(StoreError::Corrupt {
-                    name: record.name.clone(),
-                    message: format!(
-                        "backup saved identity name `{}` does not match sealed row name `{}`",
-                        record.name, raw.name
-                    ),
-                });
-            }
-            let wrapped_key =
-                BASE64
-                    .decode(raw.wrapped_key_base64.as_bytes())
-                    .map_err(|error| StoreError::Corrupt {
-                        name: record.name.clone(),
-                        message: format!("invalid wrapped_key base64: {error}"),
-                    })?;
-            let sealed_payload = BASE64
-                .decode(raw.sealed_payload_base64.as_bytes())
-                .map_err(|error| StoreError::Corrupt {
-                    name: record.name.clone(),
-                    message: format!("invalid sealed_payload base64: {error}"),
-                })?;
-            let sealed_binding = BASE64
-                .decode(raw.sealed_binding_base64.as_bytes())
-                .map_err(|error| StoreError::Corrupt {
-                    name: record.name.clone(),
-                    message: format!("invalid sealed_binding base64: {error}"),
-                })?;
-            decoded.push((raw, wrapped_key, sealed_payload, sealed_binding));
-        }
+        let decoded = decode_backup_rows(records)?;
         self.store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 file.in_transaction(connection, Transaction::Write, |connection| {
                     let mut stmt = connection.prepare_cached(UPSERT_SQL)?;
-                    for (raw, wrapped_key, sealed_payload, sealed_binding) in &decoded {
+                    for DecodedBackupRow {
+                        raw,
+                        wrapped_key,
+                        sealed_payload,
+                        sealed_binding,
+                    } in &decoded
+                    {
                         stmt.execute(params![
                             raw.name.as_str(),
                             raw.access_mode.as_str(),
@@ -1531,6 +1495,73 @@ struct PreparedSave {
     origin_count_i64: i64,
     now: SystemTime,
     max_unused_age: Option<Duration>,
+}
+
+struct DecodedBackupRow {
+    raw: RawSavedIdentityRow,
+    wrapped_key: Vec<u8>,
+    sealed_payload: Vec<u8>,
+    sealed_binding: Vec<u8>,
+}
+
+fn decode_backup_rows(
+    records: &[BackupSavedIdentity],
+) -> Result<Vec<DecodedBackupRow>, StoreError> {
+    let mut decoded = Vec::with_capacity(records.len());
+    for record in records {
+        let bytes = BASE64
+            .decode(record.sealed_record_base64.as_bytes())
+            .map_err(|error| StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!("invalid base64 in backup saved identity: {error}"),
+            })?;
+        let raw: RawSavedIdentityRow =
+            serde_json::from_slice(&bytes).map_err(|error| StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!("invalid JSON in backup saved identity: {error}"),
+            })?;
+        if raw.name != record.name {
+            return Err(StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!(
+                    "backup saved identity name `{}` does not match sealed row name `{}`",
+                    record.name, raw.name
+                ),
+            });
+        }
+        let wrapped_key = BASE64
+            .decode(raw.wrapped_key_base64.as_bytes())
+            .map_err(|error| StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!("invalid wrapped_key base64: {error}"),
+            })?;
+        let sealed_payload = BASE64
+            .decode(raw.sealed_payload_base64.as_bytes())
+            .map_err(|error| StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!("invalid sealed_payload base64: {error}"),
+            })?;
+        let sealed_binding = BASE64
+            .decode(raw.sealed_binding_base64.as_bytes())
+            .map_err(|error| StoreError::Corrupt {
+                name: record.name.clone(),
+                message: format!("invalid sealed_binding base64: {error}"),
+            })?;
+        decoded.push(DecodedBackupRow {
+            raw,
+            wrapped_key,
+            sealed_payload,
+            sealed_binding,
+        });
+    }
+    Ok(decoded)
+}
+
+/// Validates sealed Saved identity records from a Group backup before any
+/// Lead Daemon store is mutated during promotion (ADR 0055).
+pub(crate) fn validate_backup_records(records: &[BackupSavedIdentity]) -> Result<(), StoreError> {
+    let _ = decode_backup_rows(records)?;
+    Ok(())
 }
 
 const UPSERT_SQL: &str = "INSERT INTO saved_identities (

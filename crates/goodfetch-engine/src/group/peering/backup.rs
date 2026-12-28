@@ -686,6 +686,7 @@ impl Peering {
         params: PeerMemberReReportParams,
     ) -> Result<PeerMemberReReportResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
+        let _ = self.lead_status()?;
         let member = presented_name(presented, &params.member)?;
         // Recording a member's re-report at our lead_epoch also proves it has
         // durably recorded our lead epoch!
@@ -874,10 +875,13 @@ impl Peering {
         )
         .await
         {
-            Ok(Some((_, epoch, _))) => {
+            Ok(Some((_, epoch, was_lead))) => {
                 let mut epochs = self.epochs.lock().await;
                 if epoch > epochs.highest() {
                     let _ = epochs.admit(epoch);
+                }
+                if !was_lead {
+                    return;
                 }
             }
             Ok(None) => return,

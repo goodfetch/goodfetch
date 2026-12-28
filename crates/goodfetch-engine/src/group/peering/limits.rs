@@ -12,9 +12,10 @@ use std::time::{Duration, SystemTime};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
     BackupMemberWatermark, BackupSlice, BackupSliceState, GROUP_LEAD_REACHABILITY_CHANGED,
-    GROUP_LEDGER, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged, LEAD_UNREACHABLE,
-    PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams, PeerLedgerReply, PeerLedgerResult,
-    PeerTokenCheckParams, PeerTokenCheckResult, RedirectConfig, WireSlice, WireStoredLimit,
+    GROUP_LEAD_UNREACHABLE, GROUP_LEDGER, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged,
+    LEAD_UNREACHABLE, PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams, PeerLedgerReply,
+    PeerLedgerResult, PeerTokenCheckParams, PeerTokenCheckResult, RedirectConfig, WireSlice,
+    WireStoredLimit,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::politeness::POLITENESS_SHARING;
@@ -573,16 +574,22 @@ impl Peering {
                 Ok(answered.reply)
             }
             Err(error) => {
-                self.report_lead_reachable(false, Some(error.to_string()))
-                    .await;
-                if matches!(action, PeerLedgerAction::Limits)
-                    && let Some(cached) = self.cached_usage_limits().await
-                {
-                    return Ok(PeerLedgerReply::Limits {
-                        limits: cached.iter().map(to_wire_limit).collect(),
-                    });
+                let is_unreachable = error.code() == GROUP_LEAD_UNREACHABLE.name
+                    || error.code() == LEAD_UNREACHABLE.name;
+                if is_unreachable {
+                    self.report_lead_reachable(false, Some(error.to_string()))
+                        .await;
+                    if matches!(action, PeerLedgerAction::Limits)
+                        && let Some(cached) = self.cached_usage_limits().await
+                    {
+                        return Ok(PeerLedgerReply::Limits {
+                            limits: cached.iter().map(to_wire_limit).collect(),
+                        });
+                    }
+                    Err(lead_unreachable_error(error.to_string()))
+                } else {
+                    Err(error)
                 }
-                Err(lead_unreachable_error(error.to_string()))
             }
         }
     }

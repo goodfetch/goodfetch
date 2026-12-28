@@ -20,7 +20,7 @@ use crate::audit::Origin;
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::engine_context::EngineContext;
-use crate::group::authority::{GroupMemberName, KeptAuthority};
+use crate::group::authority::{GroupAuthority, GroupMemberName, KeptAuthority};
 use crate::group::backup::{
     read_backup_location, resolve_shared_kek, scan_volume_journaled_usage, unwrap_ca_key,
 };
@@ -28,6 +28,7 @@ use crate::group::errors::{former_lead_running, internal, store_failed};
 use crate::group::identity::KeptIdentity;
 use crate::group::kubernetes::{KubernetesClient, KubernetesConfig};
 use crate::group::leadership::OPERATOR_CONFIRM_WARNING;
+use crate::group::peer_tls::key_hash_of;
 use crate::group::store;
 use crate::product::Identity;
 use crate::settings::Resolved;
@@ -88,7 +89,8 @@ pub(in crate::group) async fn promote_from_backup(
         blocking,
     )
     .await?;
-    let (authority, revocations_der) = decode_backup_authority(engine, resolved, &backup).await?;
+    let (authority, revocations_der) =
+        decode_backup_authority(engine, resolved, &backup, &kept).await?;
 
     let new_epoch = LeadEpoch::new(current_epoch.max(backup.lead_epoch).get() + 1);
     restore_lead_stores(engine, &backup, &kept.name, new_epoch, clock).await?;
@@ -321,7 +323,24 @@ async fn decode_backup_authority(
     engine: &EngineContext,
     resolved: &Resolved,
     backup: &GroupBackupDocument,
+    kept: &KeptIdentity,
 ) -> Result<(KeptAuthority, Vec<u8>), CallError> {
+    let ca_cert_der = BASE64
+        .decode(backup.authority.certificate.as_bytes())
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("Group backup CA certificate is invalid base64: {error}"),
+            )
+        })?;
+    if ca_cert_der.as_slice() != kept.authority.as_ref() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "Group backup CA certificate does not match this Daemon group's certificate authority.",
+        ));
+    }
+    let expected_hash = key_hash_of(&kept.authority)
+        .ok_or_else(|| internal(&"kept group certificate authority is not a valid certificate"))?;
     let (_, kek) =
         resolve_shared_kek(engine, resolved, Some(&backup.authority.key_reference)).await?;
     let wrapped_ca = BASE64
@@ -338,14 +357,6 @@ async fn decode_backup_authority(
             "Could not unwrap the Group backup's CA key with the shared Secret provider's key-encryption key.",
         )
     })?;
-    let ca_cert_der = BASE64
-        .decode(backup.authority.certificate.as_bytes())
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("Group backup CA certificate is invalid base64: {error}"),
-            )
-        })?;
     let revocations_der = BASE64
         .decode(backup.revocations.as_bytes())
         .map_err(|error| {
@@ -360,7 +371,19 @@ async fn decode_backup_authority(
         certificate: CertificateDer::from(ca_cert_der),
         lists_issued: backup.authority.lists_issued,
     };
-    Ok((authority, revocations_der))
+    let restored = GroupAuthority::restore(authority).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("Group backup CA private key is invalid: {error}"),
+        )
+    })?;
+    if restored.key_hash() != expected_hash {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "Group backup CA private key does not match this Daemon group's certificate authority.",
+        ));
+    }
+    Ok((restored.kept(), revocations_der))
 }
 
 async fn restore_lead_stores(
@@ -370,6 +393,11 @@ async fn restore_lead_stores(
     new_epoch: LeadEpoch,
     clock: Clock,
 ) -> Result<(), CallError> {
+    crate::saved_identities::validate_backup_records(&backup.saved_identities)
+        .map_err(|error| CallError::protocol(ProtocolFailure::InvalidParams, error.to_string()))?;
+    crate::audit::validate_backup_entries(&backup.audit_entries, backup.audit_head.as_ref())
+        .map_err(|error| CallError::protocol(ProtocolFailure::InvalidParams, error))?;
+
     let ledger = engine.ledger().clone();
     let usage_snapshot = backup.usage_ledger.clone();
     engine

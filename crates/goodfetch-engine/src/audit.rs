@@ -1122,43 +1122,7 @@ impl Store {
         member_progress: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), AuditError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
-        let mut verified = Vec::with_capacity(entries.len());
-        let mut walk = Walk::new();
-        for item in entries {
-            let canonical =
-                serde_json_canonicalizer::to_string(&item.entry).map_err(|error| failed(&error))?;
-            walk.step(stored(item.entry.sequence), &canonical, &item.hash);
-            verified.push((item.entry.sequence, canonical, item.hash.as_str()));
-        }
-        let (_, _, first_broken) = walk.end();
-        if let Some(broken_at) = first_broken {
-            return Err(failed(&format!(
-                "backup Audit hash chain is broken at sequence {broken_at}"
-            )));
-        }
-        match (entries.last(), expected_head) {
-            (None, None) => {}
-            (None, Some(declared)) => {
-                return Err(failed(&format!(
-                    "backup declared Audit head at sequence {} with no Audit entries",
-                    declared.sequence
-                )));
-            }
-            (Some(last), None) => {
-                return Err(failed(&format!(
-                    "backup contains Audit entries through sequence {} but omitted audit_head",
-                    last.entry.sequence
-                )));
-            }
-            (Some(last), Some(declared)) => {
-                if declared.sequence != last.entry.sequence || declared.hash != last.hash {
-                    return Err(failed(&format!(
-                        "backup audit_head ({}:{}) does not match last verified entry ({}:{})",
-                        declared.sequence, declared.hash, last.entry.sequence, last.hash
-                    )));
-                }
-            }
-        }
+        let verified = verify_backup_entries(entries, expected_head).map_err(|msg| failed(&msg))?;
         let connection = self.connection(&mut held.connection, &mut held.opened)?;
         let last_head = self.immediate(connection, |transaction| {
             let execute = |statement: &str, parameters: &[&dyn rusqlite::ToSql]| {
@@ -1956,6 +1920,61 @@ fn anchor_named_by(pruned: &Value) -> Option<Value> {
 /// A sequence as SQLite stores it.
 fn stored(sequence: u64) -> i64 {
     i64::try_from(sequence).unwrap_or(i64::MAX)
+}
+
+/// Verifies a Group backup's Audit entries hash chain and `expected_head`,
+/// returning `(sequence, canonical_json, hash)` tuples ready for insertion.
+fn verify_backup_entries<'a>(
+    entries: &'a [ExportedAuditEntry],
+    expected_head: Option<&goodfetch_protocol::group::BackupAuditHead>,
+) -> Result<Vec<(u64, String, &'a str)>, String> {
+    let mut verified = Vec::with_capacity(entries.len());
+    let mut walk = Walk::new();
+    for item in entries {
+        let canonical =
+            serde_json_canonicalizer::to_string(&item.entry).map_err(|error| error.to_string())?;
+        walk.step(stored(item.entry.sequence), &canonical, &item.hash);
+        verified.push((item.entry.sequence, canonical, item.hash.as_str()));
+    }
+    let (_, _, first_broken) = walk.end();
+    if let Some(broken_at) = first_broken {
+        return Err(format!(
+            "backup Audit hash chain is broken at sequence {broken_at}"
+        ));
+    }
+    match (entries.last(), expected_head) {
+        (None, None) => {}
+        (None, Some(declared)) => {
+            return Err(format!(
+                "backup declared Audit head at sequence {} with no Audit entries",
+                declared.sequence
+            ));
+        }
+        (Some(last), None) => {
+            return Err(format!(
+                "backup contains Audit entries through sequence {} but omitted audit_head",
+                last.entry.sequence
+            ));
+        }
+        (Some(last), Some(declared)) => {
+            if declared.sequence != last.entry.sequence || declared.hash != last.hash {
+                return Err(format!(
+                    "backup audit_head ({}:{}) does not match last verified entry ({}:{})",
+                    declared.sequence, declared.hash, last.entry.sequence, last.hash
+                ));
+            }
+        }
+    }
+    Ok(verified)
+}
+
+/// Validates a Group backup's Audit hash chain and `expected_head` before any
+/// Lead Daemon store is mutated during promotion (ADR 0055).
+pub(crate) fn validate_backup_entries(
+    entries: &[ExportedAuditEntry],
+    expected_head: Option<&goodfetch_protocol::group::BackupAuditHead>,
+) -> Result<(), String> {
+    verify_backup_entries(entries, expected_head).map(|_| ())
 }
 
 /// A hash's 32 bytes from its lowercase hex; none for any other text.

@@ -339,6 +339,11 @@ impl<D> RowStoreSink<D> {
         &self.dialect
     }
 
+    /// Mutably borrows the underlying SQL dialect alongside the target table name.
+    pub(crate) fn target_and_dialect_mut(&mut self) -> (&str, &mut D) {
+        (&self.target, &mut self.dialect)
+    }
+
     /// Target table name.
     pub(crate) fn target(&self) -> &str {
         &self.target

@@ -1,22 +1,23 @@
-//! PostgreSQL and Supabase in-binary Sinks (ADRs 0008, 0026, 0103 and 0127;
-//! issue 1162): delivers committed Records to PostgreSQL or Supabase (direct
-//! PostgreSQL connection) in every write mode (`append`, `upsert`,
-//! `insert_only`, `replace`, `history`) with transactional epoch fencing
-//! (`GuaranteeClass::Fenced`), batched `UNNEST` writes (`<= 3` SQL round trips
-//! per batch), intra-batch Upsert conflict-key deduplication, schema evolution
-//! via [`TableSchema`], and `SqlState` failure translation.
+//! PostgreSQL and Supabase in-binary Sinks
+//! (`PostgresSink = RowStoreSink<PostgresDialect>`, ADRs 0008, 0026, 0103,
+//! 0127 and 0129; issue 1162): delivers committed Records to PostgreSQL or
+//! Supabase (direct PostgreSQL connection) in every write mode (`append`,
+//! `upsert`, `insert_only`, `replace`, `history`) with transactional epoch
+//! fencing (`GuaranteeClass::Fenced`), batched `UNNEST` writes (`<= 3` SQL
+//! round trips per batch), per-Run `replace` staging isolation, scoped
+//! `history` takeover reopening, schema evolution via [`TableSchema`], and
+//! `SqlState` failure translation.
 //!
-//! Size: one concern, the PostgreSQL/Supabase transactional sink boundary
-//! (connection/TLS setup, epoch fence, coalesced schema evolution, batched
-//! `UNNEST` SQL planner and executor, prepared-statement cache, and error
-//! translation) kept together so the steady-state planner and live executor
-//! share one SQL shape and round-trip invariant.
+//! Size: one concern, the PostgreSQL/Supabase transactional SQL dialect
+//! beneath [`RowStoreSink`] (connection/TLS setup, epoch fence, scoped history
+//! takeover reopening, coalesced schema evolution, batched `UNNEST` SQL
+//! planner and executor, prepared-statement cache, and error translation).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
-use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -25,8 +26,12 @@ use tokio_postgres::{Client, Statement, Transaction};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    SwappedRecords, Written, tls_client_config,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written,
+    tls_client_config,
+};
+use crate::row_store::{
+    PlannedBatch, PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink,
+    conflict_key_columns, plan_admitted_rows,
 };
 use crate::schema::{
     self, ColumnType, ColumnValue, PreparedBatch, PreparedRow, SchemaChange, TableSchema,
@@ -78,35 +83,29 @@ impl PgParam {
     }
 }
 
-/// Built-in PostgreSQL / Supabase Sink implementing [`Primitives`].
-pub struct PostgresSink {
+/// PostgreSQL / Supabase SQL dialect beneath [`RowStoreSink`].
+pub struct PostgresDialect {
     dsn: SecretString,
-    target: String,
-    mode: WriteMode,
-    swaps: SwappedRecords,
-    contract: SchemaContract,
-    flatten: bool,
     client: Option<Client>,
     tables_ensured: bool,
     statements: HashMap<String, Statement>,
     owned_tasks: Option<TaskOwner>,
     starter: TaskStarter,
-    schema: Option<TableSchema>,
-    schema_applied_for: BTreeSet<String>,
     last_batch_round_trips: u64,
 }
 
-impl fmt::Debug for PostgresSink {
+impl fmt::Debug for PostgresDialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PostgresSink")
+        f.debug_struct("PostgresDialect")
             .field("dsn", &"<redacted>")
-            .field("target", &self.target)
-            .field("mode", &self.mode)
-            .field("contract", &self.contract)
-            .field("flatten", &self.flatten)
+            .field("tables_ensured", &self.tables_ensured)
             .finish_non_exhaustive()
     }
 }
+
+/// Built-in PostgreSQL / Supabase Sink (type alias over
+/// [`RowStoreSink<PostgresDialect>`]).
+pub type PostgresSink = RowStoreSink<PostgresDialect>;
 
 impl PostgresSink {
     /// Creates a new PostgreSQL (or Supabase direct) Sink targeting `table`,
@@ -134,29 +133,30 @@ impl PostgresSink {
                 "target table name must not be empty".to_owned(),
             ));
         }
-        Ok(Self {
-            dsn,
-            target: table,
+        Ok(Self::from_dialect(
+            PostgresDialect {
+                dsn,
+                client: None,
+                tables_ensured: false,
+                statements: HashMap::new(),
+                owned_tasks: None,
+                starter,
+                last_batch_round_trips: 0,
+            },
+            table,
             mode,
-            swaps: SwappedRecords::default(),
-            contract,
-            flatten,
-            client: None,
-            tables_ensured: false,
-            statements: HashMap::new(),
-            owned_tasks: None,
-            starter,
-            schema: None,
-            schema_applied_for: BTreeSet::new(),
-            last_batch_round_trips: 0,
-        })
+            SinkSchema {
+                contract: Some(contract),
+                flatten: Some(flatten),
+            },
+        ))
     }
 
     /// Number of SQL round trips executed inside the transaction of the most
     /// recent `write` call (for `F6.postgres_round_trips_per_batch`).
     #[must_use]
     pub const fn last_batch_round_trips(&self) -> u64 {
-        self.last_batch_round_trips
+        self.dialect().last_batch_round_trips
     }
 
     /// Creates a new PostgreSQL (or Supabase direct) Sink targeting `table`
@@ -182,7 +182,7 @@ impl PostgresSink {
             flatten,
             starter,
         )?;
-        sink.owned_tasks = Some(owner);
+        sink.target_and_dialect_mut().1.owned_tasks = Some(owner);
         Ok(sink)
     }
 
@@ -198,20 +198,12 @@ impl PostgresSink {
     ///
     /// Dropping the future cancels the in-flight query without modifying state.
     pub async fn current_epoch(&mut self, run_id: &str) -> Result<Option<u64>, PostgresError> {
-        self.ensure_tables().await?;
-        let client = self
-            .client
-            .as_ref()
-            .expect("invariant: connected in ensure_tables");
-        let row = client
-            .query_opt(
-                "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = $1 AND run_id = $2",
-                &[&self.target, &run_id],
-            )
-            .await?;
-        Ok(row.and_then(|r| u64::try_from(r.get::<_, i64>(0)).ok()))
+        let (target, dialect) = self.target_and_dialect_mut();
+        dialect.current_epoch_async(target, run_id).await
     }
+}
 
+impl PostgresDialect {
     async fn ensure_connected(&mut self) -> Result<(), PostgresError> {
         if self.client.is_some() {
             return Ok(());
@@ -231,13 +223,13 @@ impl PostgresSink {
         Ok(())
     }
 
-    async fn ensure_tables(&mut self) -> Result<(), PostgresError> {
+    async fn ensure_tables(&mut self, config: &RowStoreConfig<'_>) -> Result<(), PostgresError> {
         self.ensure_connected().await?;
         if self.tables_ensured {
             return Ok(());
         }
-        let target_q = quote_ident(&self.target);
-        let mode = self.mode;
+        let target_q = quote_ident(config.target);
+        let mode = config.mode;
         let client = self
             .client
             .as_ref()
@@ -271,20 +263,36 @@ impl PostgresSink {
             )
             .await?;
 
-        create_data_table(client, &self.target, &target_q, mode).await?;
         if mode == WriteMode::Replace {
-            let staging = schema::staging_table(&self.target);
-            create_data_table(client, &staging, &quote_ident(&staging), WriteMode::Upsert).await?;
+            create_data_table(client, config.target, &target_q, mode, false).await?;
+            let staging = schema::staging_table(config.target);
+            create_data_table(
+                client,
+                &staging,
+                &quote_ident(&staging),
+                WriteMode::Replace,
+                true,
+            )
+            .await?;
+        } else {
+            create_data_table(
+                client,
+                config.target,
+                &target_q,
+                mode,
+                mode != WriteMode::Append,
+            )
+            .await?;
         }
         self.tables_ensured = true;
         Ok(())
     }
 
-    async fn load_schema(&mut self) -> Result<(), PostgresError> {
-        if self.schema.is_some() {
-            return Ok(());
-        }
-        let table = schema::write_table(&self.target, self.mode);
+    async fn load_schema_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+    ) -> Result<TableSchema, PostgresError> {
+        let table = schema::write_table(config.target, config.mode);
         let client = self
             .client
             .as_ref()
@@ -309,41 +317,96 @@ impl PostgresSink {
                 Some((name, ColumnType::from_postgres_type(&data_type)))
             })
             .collect();
-        self.schema = Some(TableSchema::from_existing(&existing));
-        Ok(())
+        Ok(TableSchema::from_existing(&existing))
     }
 
-    async fn probe_async(&mut self, run: &RunCopy) -> Result<Probe, PostgresError> {
-        self.ensure_tables().await?;
-        self.load_schema().await?;
-        let target = self.target.clone();
-        let write_table = schema::write_table(&self.target, self.mode);
-        let mode = self.mode;
+    async fn current_epoch_async(
+        &mut self,
+        target: &str,
+        run_id: &str,
+    ) -> Result<Option<u64>, PostgresError> {
+        self.ensure_connected().await?;
+        let client = self
+            .client
+            .as_ref()
+            .expect("invariant: connected immediately above");
+        let exists: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = current_schema() AND table_name = '_goodfetch_deliveries'
+                )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !exists {
+            return Ok(None);
+        }
+        let row = client
+            .query_opt(
+                "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = $1 AND run_id = $2",
+                &[&target, &run_id],
+            )
+            .await?;
+        Ok(row.and_then(|r| u64::try_from(r.get::<_, i64>(0)).ok()))
+    }
+
+    async fn probe_and_fence_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, PostgresError> {
+        if run.run_id.is_empty() {
+            // Ad-hoc `sink.probe` / `sink.list` outside any Run stays strictly
+            // read-only without running table DDL or mutating `_goodfetch_deliveries`.
+            self.ensure_connected().await?;
+            let client = self
+                .client
+                .as_ref()
+                .expect("invariant: connected immediately above");
+            let _: i32 = client.query_one("SELECT 1", &[]).await?.get(0);
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: None,
+            });
+        }
+
+        let write_table = schema::write_table(config.target, config.mode);
         let client = self
             .client
             .as_mut()
-            .expect("invariant: connected in ensure_tables");
+            .expect("invariant: connected in ensure_ready");
         let tx = client.transaction().await?;
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
         let mut probe_rt = 0_u64;
-        let _ = check_and_bump_fence(
+        if let Some(newer) = check_and_bump_fence(
             &tx,
             &mut self.statements,
-            &target,
+            config.target,
             &write_table,
-            mode,
+            config.mode,
             &run.run_id,
             epoch_i64,
             &mut probe_rt,
         )
-        .await?;
+        .await?
+        {
+            tx.rollback().await?;
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: Some(newer),
+            });
+        }
         let delivered_rows = tx
             .query(
                 "SELECT dataset, MAX(record_number)
                  FROM _goodfetch_delivery_log
                  WHERE target = $1 AND run_id = $2 AND run_epoch = $3
                  GROUP BY dataset",
-                &[&target, &run.run_id, &epoch_i64],
+                &[&config.target, &run.run_id, &epoch_i64],
             )
             .await?;
         tx.commit().await?;
@@ -363,40 +426,21 @@ impl PostgresSink {
         })
     }
 
-    async fn write_async(&mut self, batch: &Batch) -> Result<Written, PostgresError> {
-        self.ensure_tables().await?;
-        self.load_schema().await?;
-
-        let mut working_schema = self
-            .schema
-            .as_ref()
-            .expect("invariant: schema loaded")
-            .clone();
-        let mut working_applied = self.schema_applied_for.clone();
-        let PreparedBatch {
-            rows: prepared_records,
-            changes: pending_changes,
-            ..
-        } = working_schema
-            .prepare_batch(
-                &mut working_applied,
-                batch,
-                self.mode != WriteMode::Append,
-                self.contract,
-                self.flatten,
-            )
-            .map_err(PostgresError::RejectedRecord)?;
-
-        let write_table = schema::write_table(&self.target, self.mode);
-        let target_table = self.target.clone();
-        let mode = self.mode;
-        if !pending_changes.is_empty() {
+    async fn apply_batch_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, PostgresError> {
+        let write_table = schema::write_table(config.target, config.mode);
+        if !prepared.changes.is_empty() {
             self.statements.clear();
         }
         let client = self
             .client
             .as_mut()
-            .expect("invariant: connected in ensure_tables");
+            .expect("invariant: connected in ensure_ready");
         let tx = client.transaction().await?;
         let mut round_trips = 0_u64;
 
@@ -404,9 +448,9 @@ impl PostgresSink {
         if let Some(superseded) = check_and_bump_fence(
             &tx,
             &mut self.statements,
-            &target_table,
+            config.target,
             &write_table,
-            mode,
+            config.mode,
             &batch.run.run_id,
             epoch_i64,
             &mut round_trips,
@@ -420,37 +464,38 @@ impl PostgresSink {
             });
         }
 
-        if !pending_changes.is_empty() {
-            round_trips += apply_schema_changes(&tx, &write_table, &pending_changes).await?;
-            if mode == WriteMode::Replace {
-                round_trips += apply_schema_changes(&tx, &target_table, &pending_changes).await?;
+        if !prepared.changes.is_empty() {
+            round_trips += apply_schema_changes(&tx, &write_table, &prepared.changes).await?;
+            if config.mode == WriteMode::Replace {
+                round_trips += apply_schema_changes(&tx, config.target, &prepared.changes).await?;
             }
         }
 
-        if !prepared_records.is_empty() {
+        if !prepared.rows.is_empty() {
             let admitted = admit_delivery_log_batch(
                 &tx,
                 &mut self.statements,
-                &target_table,
+                config.target,
                 &batch.run.run_id,
                 epoch_i64,
                 &batch.dataset,
-                &prepared_records,
+                &prepared.rows,
             )
             .await?;
             round_trips += 1;
 
             if !admitted.is_empty() {
+                let planned =
+                    plan_admitted_rows(config.mode, &prepared.rows, |id| admitted.contains(id));
                 let inserted_round_trip = insert_rows_batched(
                     &tx,
                     &mut self.statements,
                     &write_table,
-                    mode,
+                    config.mode,
                     &batch.run,
                     &batch.dataset,
-                    &working_schema,
-                    &prepared_records,
-                    &admitted,
+                    schema,
+                    planned,
                 )
                 .await?;
                 if inserted_round_trip {
@@ -461,24 +506,21 @@ impl PostgresSink {
 
         tx.commit().await?;
         self.last_batch_round_trips = round_trips;
-        self.schema = Some(working_schema);
-        self.schema_applied_for = working_applied;
         Ok(Written::Delivered)
     }
 
-    async fn finish_async(&mut self, run: &RunCopy) -> Result<Written, PostgresError> {
-        if self.mode != WriteMode::Replace {
-            return Ok(Written::Delivered);
-        }
-        self.ensure_tables().await?;
-        let target = self.target.clone();
-        let staging = schema::staging_table(&self.target);
-        let target_q = quote_ident(&target);
+    async fn finish_replace_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, PostgresError> {
+        let staging = schema::staging_table(config.target);
+        let target_q = quote_ident(config.target);
         let staging_q = quote_ident(&staging);
         let client = self
             .client
             .as_mut()
-            .expect("invariant: connected in ensure_tables");
+            .expect("invariant: connected in ensure_ready");
         let tx = client.transaction().await?;
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
 
@@ -486,7 +528,7 @@ impl PostgresSink {
         if let Some(superseded) = check_and_bump_fence(
             &tx,
             &mut self.statements,
-            &target,
+            config.target,
             &staging,
             WriteMode::Replace,
             &run.run_id,
@@ -496,58 +538,42 @@ impl PostgresSink {
         .await?
         {
             tx.rollback().await?;
-            return Ok(Written::Superseded {
+            return Ok(ReplaceOutcome::Superseded {
                 run_epoch: superseded,
             });
         }
         let swapped = tx
             .query_opt(
                 "SELECT run_epoch FROM _goodfetch_swaps WHERE target = $1 AND run_id = $2 FOR UPDATE",
-                &[&target, &run.run_id],
+                &[&config.target, &run.run_id],
             )
             .await?;
         if let Some(row) = swapped {
             let prev: i64 = row.get(0);
-            if prev >= epoch_i64 {
+            if prev > epoch_i64 {
+                tx.rollback().await?;
+                return Ok(ReplaceOutcome::Superseded {
+                    run_epoch: u64::try_from(prev).unwrap_or(u64::MAX),
+                });
+            }
+            if prev == epoch_i64 {
                 tx.commit().await?;
-                return Ok(Written::Delivered);
+                return Ok(ReplaceOutcome::Swapped { rows: 0 });
             }
         }
 
-        let staging_cols = tx
-            .query(
-                "SELECT column_name, data_type
-                 FROM information_schema.columns
-                 WHERE table_schema = current_schema() AND table_name = $1
-                 ORDER BY ordinal_position",
-                &[&staging],
-            )
-            .await?;
-        let mut col_names = Vec::with_capacity(staging_cols.len());
-        for row in &staging_cols {
-            let name: String = row.get(0);
-            let data_type: String = row.get(1);
-            if !name.starts_with("_goodfetch_") {
-                let col_q = quote_ident(&name);
-                let sql_ty = ColumnType::from_postgres_type(&data_type).postgres_type();
-                tx.execute(
-                    &format!("ALTER TABLE {target_q} ADD COLUMN IF NOT EXISTS {col_q} {sql_ty}"),
-                    &[],
-                )
-                .await?;
-            }
-            col_names.push(quote_ident(&name));
-        }
-        let col_list = col_names.join(", ");
+        let col_list =
+            sync_postgres_target_columns(&tx, &staging, config.target, &target_q).await?;
 
         tx.execute(&format!("DELETE FROM {target_q}"), &[]).await?;
-        let inserted = tx.execute(
-            &format!(
-                "INSERT INTO {target_q} ({col_list}) SELECT {col_list} FROM {staging_q} WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch = $2"
-            ),
-            &[&run.run_id, &epoch_i64],
-        )
-        .await?;
+        let inserted = tx
+            .execute(
+                &format!(
+                    "INSERT INTO {target_q} ({col_list}) SELECT {col_list} FROM {staging_q} WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch = $2"
+                ),
+                &[&run.run_id, &epoch_i64],
+            )
+            .await?;
         tx.execute(
             &format!("DELETE FROM {staging_q} WHERE _goodfetch_run_id = $1"),
             &[&run.run_id],
@@ -556,32 +582,78 @@ impl PostgresSink {
         tx.execute(
             "INSERT INTO _goodfetch_swaps (target, run_id, run_epoch) VALUES ($1, $2, $3)
              ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = EXCLUDED.run_epoch",
-            &[&target, &run.run_id, &epoch_i64],
+            &[&config.target, &run.run_id, &epoch_i64],
         )
         .await?;
         tx.commit().await?;
-        self.swaps.committed(inserted);
-        Ok(Written::Delivered)
+        Ok(ReplaceOutcome::Swapped { rows: inserted })
     }
 }
 
-impl Primitives for PostgresSink {
+impl RowStoreDialect for PostgresDialect {
     type Error = PostgresError;
 
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
+    fn on_mode_changed(&mut self) {
+        self.tables_ensured = false;
+        self.statements.clear();
     }
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        crate::contract::block_on_current(PostgresError::NoRuntime, self.probe_async(run))
+    fn ensure_ready(&mut self, config: &RowStoreConfig<'_>) -> Result<(), Self::Error> {
+        crate::contract::block_on_current(PostgresError::NoRuntime, self.ensure_tables(config))
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(PostgresError::NoRuntime, self.write_async(batch))
+    fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, Self::Error> {
+        crate::contract::block_on_current(PostgresError::NoRuntime, self.load_schema_async(config))
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(PostgresError::NoRuntime, self.finish_async(run))
+    fn probe_and_fence(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, Self::Error> {
+        crate::contract::block_on_current(
+            PostgresError::NoRuntime,
+            self.probe_and_fence_async(config, run),
+        )
+    }
+
+    fn apply_batch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, Self::Error> {
+        crate::contract::block_on_current(
+            PostgresError::NoRuntime,
+            self.apply_batch_async(config, batch, schema, prepared),
+        )
+    }
+
+    fn finish_replace(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, Self::Error> {
+        crate::contract::block_on_current(
+            PostgresError::NoRuntime,
+            self.finish_replace_async(config, run),
+        )
+    }
+
+    fn current_epoch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run_id: &str,
+    ) -> Result<Option<u64>, Self::Error> {
+        crate::contract::block_on_current(
+            PostgresError::NoRuntime,
+            self.current_epoch_async(config.target, run_id),
+        )
+    }
+
+    fn rejected_record(reason: String) -> Self::Error {
+        PostgresError::RejectedRecord(reason)
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {
@@ -589,11 +661,77 @@ impl Primitives for PostgresSink {
     }
 }
 
+async fn sync_postgres_target_columns(
+    tx: &Transaction<'_>,
+    staging: &str,
+    target: &str,
+    target_q: &str,
+) -> Result<String, PostgresError> {
+    let staging_cols = tx
+        .query(
+            "SELECT column_name, data_type
+             FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1
+             ORDER BY ordinal_position",
+            &[&staging],
+        )
+        .await?;
+    let target_cols: HashMap<String, ColumnType> = tx
+        .query(
+            "SELECT column_name, data_type
+             FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1",
+            &[&target],
+        )
+        .await?
+        .into_iter()
+        .map(|r| {
+            let name: String = r.get(0);
+            let dt: String = r.get(1);
+            (name, ColumnType::from_postgres_type(&dt))
+        })
+        .collect();
+
+    let mut col_names = Vec::with_capacity(staging_cols.len());
+    for row in &staging_cols {
+        let name: String = row.get(0);
+        let data_type: String = row.get(1);
+        if !name.starts_with("_goodfetch_") {
+            let col_q = quote_ident(&name);
+            let stage_ty = ColumnType::from_postgres_type(&data_type);
+            match target_cols.get(&name).copied() {
+                None => {
+                    let sql_ty = stage_ty.postgres_type();
+                    tx.execute(
+                        &format!(
+                            "ALTER TABLE {target_q} ADD COLUMN IF NOT EXISTS {col_q} {sql_ty}"
+                        ),
+                        &[],
+                    )
+                    .await?;
+                }
+                Some(existing_ty) if existing_ty != stage_ty => {
+                    let sql_ty = stage_ty.postgres_type();
+                    tx.execute(
+                        &format!("ALTER TABLE {target_q} ALTER COLUMN {col_q} TYPE {sql_ty}"),
+                        &[],
+                    )
+                    .await?;
+                }
+                Some(_) => {}
+            }
+        }
+        col_names.push(quote_ident(&name));
+    }
+    Ok(col_names.join(", "))
+}
+
 async fn create_data_table(
     client: &Client,
     table_name: &str,
     table_q: &str,
     mode: WriteMode,
+    keyed: bool,
 ) -> Result<(), PostgresError> {
     let mut ddl = format!(
         "CREATE TABLE IF NOT EXISTS {table_q} (
@@ -610,15 +748,21 @@ async fn create_data_table(
             _goodfetch_valid_to TEXT
         );"
     );
-    if matches!(mode, WriteMode::Upsert | WriteMode::InsertOnly) {
+    if keyed
+        && matches!(
+            mode,
+            WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::Replace
+        )
+    {
         let idx = quote_ident(&format!("idx_{table_name}_gf_key"));
+        let identity = conflict_key_columns(mode).join(", ");
         let _ = write!(
             ddl,
             "CREATE UNIQUE INDEX IF NOT EXISTS {idx}
-             ON {table_q} (_goodfetch_dataset, _goodfetch_key)
+             ON {table_q} ({identity})
              WHERE _goodfetch_key IS NOT NULL;"
         );
-    } else if mode == WriteMode::History {
+    } else if keyed && mode == WriteMode::History {
         let idx = quote_ident(&format!("idx_{table_name}_gf_history_open"));
         let _ = write!(
             ddl,
@@ -685,32 +829,93 @@ async fn check_and_bump_fence(
         )
         .await?;
         let write_q = quote_ident(write_table);
-        tx.execute(
-            &format!(
-                "DELETE FROM {write_q} WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch < $2"
-            ),
-            &[&run_id, &epoch_i64],
-        )
-        .await?;
+        let affected_keys: BTreeSet<(String, String)> = if mode == WriteMode::History {
+            let deleted = tx
+                .query(
+                    &format!(
+                        "DELETE FROM {write_q}
+                         WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch < $2
+                         RETURNING _goodfetch_dataset, _goodfetch_key"
+                    ),
+                    &[&run_id, &epoch_i64],
+                )
+                .await?;
+            deleted
+                .into_iter()
+                .filter_map(|r| {
+                    let key: Option<String> = r.get(1);
+                    key.map(|k| (r.get::<_, String>(0), k))
+                })
+                .collect()
+        } else {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {write_q} WHERE _goodfetch_run_id = $1 AND _goodfetch_run_epoch < $2"
+                ),
+                &[&run_id, &epoch_i64],
+            )
+            .await?;
+            BTreeSet::new()
+        };
         tx.execute(
             "DELETE FROM _goodfetch_delivery_log WHERE target = $1 AND run_id = $2 AND run_epoch < $3",
             &[&target, &run_id, &epoch_i64],
         )
         .await?;
         *round_trips += 3;
-        if mode == WriteMode::History {
-            tx.execute(
-                &format!(
-                    "UPDATE {write_q} SET _goodfetch_valid_to = NULL
-                     WHERE _goodfetch_run_id = $1 AND _goodfetch_valid_to IS NOT NULL"
-                ),
-                &[&run_id],
-            )
-            .await?;
+        if mode == WriteMode::History && !affected_keys.is_empty() {
+            reopen_postgres_history_keys(tx, &write_q, &affected_keys).await?;
             *round_trips += 1;
         }
     }
     Ok(None)
+}
+
+/// For each `(dataset, key)` whose stale-epoch rows were deleted on takeover,
+/// reopens its single latest remaining version in portable order only when no
+/// open version (`_goodfetch_valid_to IS NULL`) remains.
+async fn reopen_postgres_history_keys(
+    tx: &Transaction<'_>,
+    write_q: &str,
+    affected_keys: &BTreeSet<(String, String)>,
+) -> Result<(), PostgresError> {
+    let datasets: Vec<&str> = affected_keys.iter().map(|(ds, _)| ds.as_str()).collect();
+    let keys: Vec<&str> = affected_keys.iter().map(|(_, k)| k.as_str()).collect();
+    let sql = format!(
+        "WITH affected(dataset, key_val) AS (
+            SELECT * FROM UNNEST($1::TEXT[], $2::TEXT[])
+         ),
+         needs_reopen AS (
+            SELECT a.dataset, a.key_val
+            FROM affected a
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM {write_q} o
+                WHERE o._goodfetch_dataset = a.dataset
+                  AND o._goodfetch_key = a.key_val
+                  AND o._goodfetch_valid_to IS NULL
+            )
+         ),
+         winners AS (
+            SELECT DISTINCT ON (t._goodfetch_dataset, t._goodfetch_key)
+                t._goodfetch_delivery_id
+            FROM {write_q} t
+            INNER JOIN needs_reopen n
+                ON t._goodfetch_dataset = n.dataset
+               AND t._goodfetch_key = n.key_val
+            ORDER BY t._goodfetch_dataset,
+                     t._goodfetch_key,
+                     t._goodfetch_valid_to DESC NULLS LAST,
+                     t._goodfetch_valid_from DESC NULLS LAST,
+                     t._goodfetch_record_number DESC,
+                     t._goodfetch_delivery_id DESC
+         )
+         UPDATE {write_q}
+         SET _goodfetch_valid_to = NULL
+         WHERE _goodfetch_delivery_id IN (SELECT _goodfetch_delivery_id FROM winners)"
+    );
+    tx.execute(&sql, &[&datasets, &keys]).await?;
+    Ok(())
 }
 
 async fn apply_schema_changes(
@@ -800,101 +1005,9 @@ async fn admit_delivery_log_batch(
     Ok(admitted)
 }
 
-struct PendingPgRow<'a> {
-    record: &'a Delivered,
-    row: &'a PreparedRow,
-    key_text: Option<String>,
-    valid_to: Option<&'a str>,
-}
-
-fn prepare_pg_rows<'a>(
-    mode: WriteMode,
-    prepared_records: &'a [(&'a Delivered, Option<PreparedRow>)],
-    admitted: &HashSet<String>,
-) -> (Vec<PendingPgRow<'a>>, Vec<String>, Vec<String>) {
-    let mut rows: Vec<PendingPgRow<'a>> = Vec::with_capacity(admitted.len());
-    let mut consumed_ids = HashSet::with_capacity(admitted.len());
-    for (record, row_opt) in prepared_records {
-        let id = record.delivery_id.as_str();
-        if !admitted.contains(id) || !consumed_ids.insert(id) {
-            continue;
-        }
-        if let Some(row) = row_opt {
-            rows.push(PendingPgRow {
-                record,
-                row,
-                key_text: record
-                    .key
-                    .as_ref()
-                    .map(|k| serde_json::to_string(k).unwrap_or_default()),
-                valid_to: None,
-            });
-        }
-    }
-    match mode {
-        WriteMode::Append => (rows, Vec::new(), Vec::new()),
-        WriteMode::Upsert | WriteMode::Replace => {
-            // Deduplicate intra-batch duplicate conflict keys (last-write-wins)
-            // so `ON CONFLICT DO UPDATE` never triggers PostgreSQL ERROR 21000.
-            let mut last_by_key: HashMap<String, usize> = HashMap::new();
-            for (idx, pending) in rows.iter().enumerate() {
-                if let Some(ref key) = pending.key_text {
-                    last_by_key.insert(key.clone(), idx);
-                }
-            }
-            let deduped = rows
-                .into_iter()
-                .enumerate()
-                .filter(|(idx, pending)| {
-                    pending
-                        .key_text
-                        .as_deref()
-                        .is_none_or(|key| last_by_key.get(key).copied() == Some(*idx))
-                })
-                .map(|(_, pending)| pending)
-                .collect();
-            (deduped, Vec::new(), Vec::new())
-        }
-        WriteMode::InsertOnly => {
-            let mut seen_keys = HashSet::new();
-            let deduped = rows
-                .into_iter()
-                .filter(|pending| {
-                    pending
-                        .key_text
-                        .as_deref()
-                        .is_none_or(|key| seen_keys.insert(key.to_owned()))
-                })
-                .collect();
-            (deduped, Vec::new(), Vec::new())
-        }
-        WriteMode::History => {
-            let mut first_seen: BTreeMap<String, &str> = BTreeMap::new();
-            let mut prev_idx_by_key: HashMap<String, usize> = HashMap::new();
-            for idx in 0..rows.len() {
-                let Some(key) = rows[idx].key_text.clone() else {
-                    continue;
-                };
-                let committed_at = rows[idx].record.committed_at.as_str();
-                first_seen.entry(key.clone()).or_insert(committed_at);
-                if let Some(prev_idx) = prev_idx_by_key.insert(key, idx) {
-                    rows[prev_idx].valid_to = Some(committed_at);
-                }
-            }
-            let mut close_keys = Vec::with_capacity(first_seen.len());
-            let mut close_ts = Vec::with_capacity(first_seen.len());
-            for (key, ts) in first_seen {
-                close_keys.push(key);
-                close_ts.push(ts.to_owned());
-            }
-            (rows, close_keys, close_ts)
-        }
-    }
-}
-
 fn push_user_column_array(
     params: &mut Vec<PgParam>,
-    rows: &[PendingPgRow<'_>],
+    rows: &[PlannedRow<'_>],
     col: &str,
     col_ty: ColumnType,
 ) {
@@ -970,7 +1083,7 @@ fn push_user_column_array(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "batched UNNEST insert carries transaction, statement cache, target table, mode, run identity, dataset, schema, prepared records and admitted delivery IDs"
+    reason = "batched UNNEST insert carries transaction, statement cache, target table, mode, run identity, dataset, schema and planned rows"
 )]
 async fn insert_rows_batched(
     tx: &Transaction<'_>,
@@ -980,17 +1093,15 @@ async fn insert_rows_batched(
     run: &RunCopy,
     dataset: &str,
     schema: &TableSchema,
-    prepared_records: &[(&Delivered, Option<PreparedRow>)],
-    admitted: &HashSet<String>,
+    planned: PlannedBatch<'_>,
 ) -> Result<bool, PostgresError> {
-    let (rows, close_keys, close_ts) = prepare_pg_rows(mode, prepared_records, admitted);
+    let rows = planned.rows;
     if rows.is_empty() {
         return Ok(false);
     }
 
     let user_cols = schema.columns();
-
-    let has_history_close = mode == WriteMode::History && !close_keys.is_empty();
+    let has_history_close = mode == WriteMode::History && !planned.history_closes.is_empty();
     let table_q = quote_ident(table);
     let sql = build_unnest_insert_sql(&table_q, mode, &user_cols, has_history_close);
 
@@ -1033,10 +1144,14 @@ async fn insert_rows_batched(
         push_user_column_array(&mut params, &rows, col, *col_ty);
     }
     if has_history_close {
-        params.push(PgParam::TextArray(
-            close_keys.into_iter().map(Some).collect(),
-        ));
-        params.push(PgParam::TextArray(close_ts.into_iter().map(Some).collect()));
+        let mut close_keys = Vec::with_capacity(planned.history_closes.len());
+        let mut close_ts = Vec::with_capacity(planned.history_closes.len());
+        for (key, ts) in planned.history_closes {
+            close_keys.push(Some(key));
+            close_ts.push(Some(ts.to_owned()));
+        }
+        params.push(PgParam::TextArray(close_keys));
+        params.push(PgParam::TextArray(close_ts));
     }
 
     let stmt = prepare_cached(tx, statements, &sql).await?;
@@ -1145,6 +1260,7 @@ fn append_on_conflict_clause(sql: &mut String, mode: WriteMode, user_cols: &[(&s
             );
         }
         WriteMode::Upsert | WriteMode::Replace => {
+            let identity = conflict_key_columns(mode).join(", ");
             let mut updates = vec![
                 "_goodfetch_delivery_id = EXCLUDED._goodfetch_delivery_id".to_owned(),
                 "_goodfetch_record_number = EXCLUDED._goodfetch_record_number".to_owned(),
@@ -1159,7 +1275,7 @@ fn append_on_conflict_clause(sql: &mut String, mode: WriteMode, user_cols: &[(&s
             }
             let _ = write!(
                 sql,
-                " ON CONFLICT (_goodfetch_dataset, _goodfetch_key) WHERE _goodfetch_key IS NOT NULL DO UPDATE SET {}",
+                " ON CONFLICT ({identity}) WHERE _goodfetch_key IS NOT NULL DO UPDATE SET {}",
                 updates.join(", ")
             );
         }
@@ -1277,5 +1393,28 @@ mod tests {
         assert_eq!(sql_sparse, sql_full);
         assert!(sql_sparse.contains("\"note\" = EXCLUDED.\"note\""));
         assert!(sql_sparse.contains("\"tag\" = EXCLUDED.\"tag\""));
+    }
+
+    #[test]
+    fn unnest_replace_staging_keys_conflict_by_run_id_dataset_and_key() {
+        let mut schema = TableSchema::default();
+        let _ = schema.prepare_record(
+            &serde_json::json!({ "sku": "K1", "price": 10 }),
+            SchemaContract::Evolve,
+            false,
+        );
+        let cols = schema.columns();
+        let sql = build_unnest_insert_sql(
+            "\"items__goodfetch_staging\"",
+            WriteMode::Replace,
+            &cols,
+            false,
+        );
+        assert!(
+            sql.contains(
+                "ON CONFLICT (_goodfetch_run_id, _goodfetch_dataset, _goodfetch_key) WHERE _goodfetch_key IS NOT NULL DO UPDATE SET"
+            ),
+            "Replace staging conflict target must include _goodfetch_run_id: {sql}"
+        );
     }
 }

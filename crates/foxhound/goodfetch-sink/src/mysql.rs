@@ -1,25 +1,26 @@
-//! MySQL and MariaDB in-binary Sink (ADRs 0008, 0026, 0103 and 0127; issue
-//! 1163): delivers committed Records into MySQL or MariaDB over `mysql_async`
-//! in every write mode (`append`, `upsert`, `insert_only`, `replace`,
-//! `history`) with transactional `SELECT ... FOR UPDATE` epoch fencing
-//! (`GuaranteeClass::Fenced`), schema evolution via [`TableSchema`], and
-//! ADR 0127 error translation.
+//! MySQL and MariaDB in-binary Sink
+//! (`MySqlSink = RowStoreSink<MySqlDialect>`, ADRs 0008, 0026, 0103, 0127 and
+//! 0129; issue 1163): delivers committed Records into MySQL or MariaDB over
+//! `mysql_async` in every write mode (`append`, `upsert`, `insert_only`,
+//! `replace`, `history`) with transactional `SELECT ... FOR UPDATE` epoch
+//! fencing (`GuaranteeClass::Fenced`), readiness-cached table DDL,
+//! fence-before-DDL checks on both `write` and `finish`, per-Run `replace`
+//! staging isolation, scoped `history` takeover reopening, schema evolution
+//! via [`TableSchema`], and ADR 0127 error translation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
-use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{Opts, Pool, TxOpts, Value as MySqlValue};
 use secrecy::{ExposeSecret as _, SecretString};
 
-use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    SwappedRecords, Written,
+use crate::contract::{Batch, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written};
+use crate::row_store::{
+    PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, plan_admitted_rows,
 };
-use crate::schema::{
-    self, ColumnType, ColumnValue, PreparedBatch, PreparedRow, SchemaChange, TableSchema,
-};
+use crate::schema::{self, ColumnType, ColumnValue, PreparedBatch, SchemaChange, TableSchema};
 
 /// Default MySQL/MariaDB target table when `target` is omitted.
 pub const DEFAULT_MYSQL_TARGET: &str = "records";
@@ -64,30 +65,25 @@ fn from_mysql_type(ty: &str) -> ColumnType {
     }
 }
 
-/// Built-in MySQL / MariaDB Sink implementing [`Primitives`].
-pub struct MySqlSink {
+/// MySQL / MariaDB SQL dialect beneath [`RowStoreSink`].
+pub struct MySqlDialect {
     dsn: SecretString,
-    target: String,
-    mode: WriteMode,
-    swaps: SwappedRecords,
-    contract: SchemaContract,
-    flatten: bool,
     pool: Option<Pool>,
-    schema: Option<TableSchema>,
-    schema_applied_for: BTreeSet<String>,
+    tables_ensured: bool,
 }
 
-impl fmt::Debug for MySqlSink {
+impl fmt::Debug for MySqlDialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MySqlSink")
+        f.debug_struct("MySqlDialect")
             .field("dsn", &"<redacted>")
-            .field("target", &self.target)
-            .field("mode", &self.mode)
-            .field("contract", &self.contract)
-            .field("flatten", &self.flatten)
+            .field("tables_ensured", &self.tables_ensured)
             .finish_non_exhaustive()
     }
 }
+
+/// Built-in MySQL / MariaDB Sink (type alias over
+/// [`RowStoreSink<MySqlDialect>`]).
+pub type MySqlSink = RowStoreSink<MySqlDialect>;
 
 impl MySqlSink {
     /// Creates a MySQL/MariaDB Sink from a `mysql://...` DSN targeting `table`.
@@ -134,17 +130,19 @@ impl MySqlSink {
         }
         let _ = Opts::from_url(dsn.expose_secret())
             .map_err(|_| MySqlError::Config("invalid MySQL destination DSN".into()))?;
-        Ok(Self {
-            dsn,
-            target: table,
+        Ok(Self::from_dialect(
+            MySqlDialect {
+                dsn,
+                pool: None,
+                tables_ensured: false,
+            },
+            table,
             mode,
-            swaps: SwappedRecords::default(),
-            contract,
-            flatten,
-            pool: None,
-            schema: None,
-            schema_applied_for: BTreeSet::new(),
-        })
+            SinkSchema {
+                contract: Some(contract),
+                flatten: Some(flatten),
+            },
+        ))
     }
 
     /// Returns the highest recorded `run_epoch` for `(self.target, run_id)` if
@@ -158,18 +156,12 @@ impl MySqlSink {
     ///
     /// Dropping the future cancels the in-flight query without modifying state.
     pub async fn current_epoch(&mut self, run_id: &str) -> Result<Option<u64>, MySqlError> {
-        self.ensure_tables().await?;
-        let pool = self.pool()?;
-        let mut conn = pool.get_conn().await?;
-        let row: Option<i64> = conn
-            .exec_first(
-                "SELECT `run_epoch` FROM `_goodfetch_deliveries` WHERE `target` = ? AND `run_id` = ?",
-                (&self.target, run_id),
-            )
-            .await?;
-        Ok(row.and_then(|v| u64::try_from(v).ok()))
+        let (target, dialect) = self.target_and_dialect_mut();
+        dialect.current_epoch_async(target, run_id).await
     }
+}
 
+impl MySqlDialect {
     fn pool(&mut self) -> Result<Pool, MySqlError> {
         if let Some(pool) = &self.pool {
             return Ok(pool.clone());
@@ -178,10 +170,14 @@ impl MySqlSink {
             .map_err(|_| MySqlError::Config("invalid MySQL destination DSN".into()))?;
         let pool = Pool::new(opts);
         self.pool = Some(pool.clone());
+        self.tables_ensured = false;
         Ok(pool)
     }
 
-    async fn ensure_tables(&mut self) -> Result<(), MySqlError> {
+    async fn ensure_tables(&mut self, config: &RowStoreConfig<'_>) -> Result<(), MySqlError> {
+        if self.tables_ensured {
+            return Ok(());
+        }
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
         conn.query_drop(
@@ -215,23 +211,33 @@ impl MySqlSink {
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
         )
         .await?;
-        create_mysql_table(&mut conn, &self.target, self.mode).await?;
-        if self.mode == WriteMode::Replace {
+        if config.mode == WriteMode::Replace {
+            create_mysql_table(&mut conn, config.target, config.mode, false).await?;
             create_mysql_table(
                 &mut conn,
-                &schema::staging_table(&self.target),
-                WriteMode::Upsert,
+                &schema::staging_table(config.target),
+                WriteMode::Replace,
+                true,
+            )
+            .await?;
+        } else {
+            create_mysql_table(
+                &mut conn,
+                config.target,
+                config.mode,
+                config.mode != WriteMode::Append,
             )
             .await?;
         }
+        self.tables_ensured = true;
         Ok(())
     }
 
-    async fn load_schema(&mut self) -> Result<(), MySqlError> {
-        if self.schema.is_some() {
-            return Ok(());
-        }
-        let table = schema::write_table(&self.target, self.mode);
+    async fn load_schema_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+    ) -> Result<TableSchema, MySqlError> {
+        let table = schema::write_table(config.target, config.mode);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
         let rows: Vec<(String, String)> = conn
@@ -248,36 +254,81 @@ impl MySqlSink {
             .filter(|(name, _)| !name.starts_with("_goodfetch_"))
             .map(|(name, ty)| (name, from_mysql_type(&ty)))
             .collect();
-        self.schema = Some(TableSchema::from_existing(&existing));
-        Ok(())
+        Ok(TableSchema::from_existing(&existing))
     }
 
-    async fn probe_async(&mut self, run: &RunCopy) -> Result<Probe, MySqlError> {
-        self.ensure_tables().await?;
-        self.load_schema().await?;
-        let target = self.target.clone();
-        let write_table = schema::write_table(&self.target, self.mode);
-        let mode = self.mode;
+    async fn current_epoch_async(
+        &mut self,
+        target: &str,
+        run_id: &str,
+    ) -> Result<Option<u64>, MySqlError> {
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
+        let exists: Option<i64> = conn
+            .exec_first(
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_goodfetch_deliveries'
+                 LIMIT 1",
+                (),
+            )
+            .await?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let row: Option<i64> = conn
+            .exec_first(
+                "SELECT `run_epoch` FROM `_goodfetch_deliveries` WHERE `target` = ? AND `run_id` = ?",
+                (target, run_id),
+            )
+            .await?;
+        Ok(row.and_then(|v| u64::try_from(v).ok()))
+    }
+
+    async fn probe_and_fence_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, MySqlError> {
+        let pool = self.pool()?;
+        let mut conn = pool.get_conn().await?;
+        if run.run_id.is_empty() {
+            // Ad-hoc `sink.probe` / `sink.list` outside any Run stays strictly
+            // read-only without running table DDL or mutating `_goodfetch_deliveries`.
+            let _: Option<i64> = conn.query_first("SELECT 1").await?;
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: None,
+            });
+        }
+
+        let write_table = schema::write_table(config.target, config.mode);
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
-        let _ = check_and_bump_mysql_fence(
+        if let Some(newer) = check_and_bump_mysql_fence(
             &mut tx,
-            &target,
+            config.target,
             &write_table,
-            mode,
+            config.mode,
             &run.run_id,
             epoch_i64,
         )
-        .await?;
+        .await?
+        {
+            tx.rollback().await?;
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: Some(newer),
+            });
+        }
         let delivered_rows: Vec<(String, i64)> = tx
             .exec(
                 "SELECT `dataset`, MAX(`record_number`)
                  FROM `_goodfetch_delivery_log`
                  WHERE `target` = ? AND `run_id` = ? AND `run_epoch` = ?
                  GROUP BY `dataset`",
-                (&target, &run.run_id, epoch_i64),
+                (config.target, &run.run_id, epoch_i64),
             )
             .await?;
         tx.commit().await?;
@@ -295,65 +346,39 @@ impl MySqlSink {
         })
     }
 
-    async fn write_async(&mut self, batch: &Batch) -> Result<Written, MySqlError> {
-        self.ensure_tables().await?;
-        self.load_schema().await?;
-
-        let mut working_schema = self
-            .schema
-            .as_ref()
-            .expect("invariant: schema loaded")
-            .clone();
-        let mut working_applied = self.schema_applied_for.clone();
-        let PreparedBatch {
-            rows: prepared,
-            changes: pending_changes,
-            ..
-        } = working_schema
-            .prepare_batch(
-                &mut working_applied,
-                batch,
-                self.mode != WriteMode::Append,
-                self.contract,
-                self.flatten,
-            )
-            .map_err(MySqlError::RejectedRecord)?;
-
-        let write_table = schema::write_table(&self.target, self.mode);
-        let target_table = self.target.clone();
-        let mode = self.mode;
+    async fn apply_batch_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, MySqlError> {
+        let write_table = schema::write_table(config.target, config.mode);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
         let epoch_i64 = i64::try_from(batch.run.run_epoch).unwrap_or(i64::MAX);
 
-        // Pre-check fence before any implicit-commit DDL so a superseded zombie
-        // never alters the live table.
-        let current: Option<i64> = conn
-            .exec_first(
-                "SELECT `run_epoch` FROM `_goodfetch_deliveries` WHERE `target` = ? AND `run_id` = ?",
-                (&target_table, &batch.run.run_id),
-            )
-            .await?;
-        if let Some(cur) = current
-            && cur > epoch_i64
-        {
-            return Ok(Written::Superseded {
-                run_epoch: u64::try_from(cur).unwrap_or(u64::MAX),
-            });
-        }
-
-        // DDL in MySQL implicitly commits, so apply schema evolution before starting the batch transaction.
-        apply_mysql_changes(&mut conn, &write_table, &pending_changes).await?;
-        if mode == WriteMode::Replace {
-            apply_mysql_changes(&mut conn, &target_table, &pending_changes).await?;
+        if !prepared.changes.is_empty() {
+            // Pre-check fence before any implicit-commit `ALTER TABLE` so a
+            // superseded zombie never alters the live target or staging table.
+            if let Some(newer) =
+                check_mysql_fence_readonly(&mut conn, config.target, &batch.run.run_id, epoch_i64)
+                    .await?
+            {
+                return Ok(Written::Superseded { run_epoch: newer });
+            }
+            apply_mysql_changes(&mut conn, &write_table, &prepared.changes).await?;
+            if config.mode == WriteMode::Replace {
+                apply_mysql_changes(&mut conn, config.target, &prepared.changes).await?;
+            }
         }
 
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
         if let Some(newer) = check_and_bump_mysql_fence(
             &mut tx,
-            &target_table,
+            config.target,
             &write_table,
-            mode,
+            config.mode,
             &batch.run.run_id,
             epoch_i64,
         )
@@ -363,13 +388,14 @@ impl MySqlSink {
             return Ok(Written::Superseded { run_epoch: newer });
         }
 
-        for (record, row_opt) in prepared {
+        let mut admitted: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
+        for (record, _) in &prepared.rows {
             let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
             tx.exec_drop(
                 "INSERT IGNORE INTO `_goodfetch_delivery_log` (`target`, `delivery_id`, `run_id`, `run_epoch`, `dataset`, `record_number`)
                  VALUES (?, ?, ?, ?, ?, ?)",
                 (
-                    &target_table,
+                    config.target,
                     record.delivery_id.as_str(),
                     &batch.run.run_id,
                     epoch_i64,
@@ -378,69 +404,71 @@ impl MySqlSink {
                 ),
             )
             .await?;
-            if tx.affected_rows() == 0 {
-                continue;
-            }
-            if let Some(row) = row_opt {
-                insert_mysql_row(
-                    &mut tx,
-                    &write_table,
-                    mode,
-                    &batch.run,
-                    &batch.dataset,
-                    record,
-                    &row,
-                )
-                .await?;
+            if tx.affected_rows() > 0 {
+                admitted.insert(record.delivery_id.as_str());
             }
         }
+
+        let planned = plan_admitted_rows(config.mode, &prepared.rows, |id| admitted.contains(id));
+
+        if config.mode == WriteMode::History && !planned.history_closes.is_empty() {
+            let table_q = quote_ident(&write_table);
+            let close_sql = format!(
+                "UPDATE {table_q} SET `_goodfetch_valid_to` = ?
+                 WHERE `_goodfetch_dataset` = ?
+                   AND `_goodfetch_key` = ?
+                   AND `_goodfetch_valid_to` IS NULL"
+            );
+            for (key_text, first_committed_at) in &planned.history_closes {
+                tx.exec_drop(&close_sql, (*first_committed_at, &batch.dataset, key_text))
+                    .await?;
+            }
+        }
+
+        let user_cols = schema.columns();
+        for planned_row in &planned.rows {
+            insert_mysql_row(
+                &mut tx,
+                &write_table,
+                config.mode,
+                &batch.run,
+                &batch.dataset,
+                planned_row,
+                &user_cols,
+            )
+            .await?;
+        }
         tx.commit().await?;
-        self.schema = Some(working_schema);
-        self.schema_applied_for = working_applied;
         Ok(Written::Delivered)
     }
 
-    async fn finish_async(&mut self, run: &RunCopy) -> Result<Written, MySqlError> {
-        if self.mode != WriteMode::Replace {
-            return Ok(Written::Delivered);
-        }
-        self.ensure_tables().await?;
-        let target = self.target.clone();
-        let staging = schema::staging_table(&self.target);
-        let target_q = quote_ident(&target);
+    async fn finish_replace_async(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, MySqlError> {
+        let staging = schema::staging_table(config.target);
+        let target_q = quote_ident(config.target);
         let staging_q = quote_ident(&staging);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
 
-        let staging_cols: Vec<(String, String)> = conn
-            .exec(
-                "SELECT COLUMN_NAME, DATA_TYPE
-                 FROM INFORMATION_SCHEMA.COLUMNS
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-                 ORDER BY ORDINAL_POSITION",
-                (&staging,),
-            )
-            .await?;
-        let mut col_names = Vec::with_capacity(staging_cols.len());
-        for (name, ty) in &staging_cols {
-            if !name.starts_with("_goodfetch_") {
-                add_mysql_column_if_missing(
-                    &mut conn,
-                    &target_q,
-                    name,
-                    mysql_type(from_mysql_type(ty)),
-                )
-                .await?;
-            }
-            col_names.push(quote_ident(name));
+        // Pre-check fence BEFORE any implicit-commit `ALTER TABLE` so a
+        // superseded copy can never alter the live target table schema.
+        if let Some(newer) =
+            check_mysql_fence_readonly(&mut conn, config.target, &run.run_id, epoch_i64).await?
+        {
+            return Ok(ReplaceOutcome::Superseded { run_epoch: newer });
         }
-        let col_list = col_names.join(", ");
+
+        let col_list =
+            sync_mysql_target_columns(&mut conn, &staging, config.target, &target_q).await?;
 
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
         if let Some(newer) = check_and_bump_mysql_fence(
             &mut tx,
-            &target,
+            config.target,
             &staging,
             WriteMode::Replace,
             &run.run_id,
@@ -449,17 +477,25 @@ impl MySqlSink {
         .await?
         {
             tx.rollback().await?;
-            return Ok(Written::Superseded { run_epoch: newer });
+            return Ok(ReplaceOutcome::Superseded { run_epoch: newer });
         }
         let prev: Option<i64> = tx
             .exec_first(
                 "SELECT `run_epoch` FROM `_goodfetch_swaps` WHERE `target` = ? AND `run_id` = ? FOR UPDATE",
-                (&target, &run.run_id),
+                (config.target, &run.run_id),
             )
             .await?;
-        if prev.is_some_and(|p| p >= epoch_i64) {
-            tx.commit().await?;
-            return Ok(Written::Delivered);
+        if let Some(p) = prev {
+            if p > epoch_i64 {
+                tx.rollback().await?;
+                return Ok(ReplaceOutcome::Superseded {
+                    run_epoch: u64::try_from(p).unwrap_or(u64::MAX),
+                });
+            }
+            if p == epoch_i64 {
+                tx.commit().await?;
+                return Ok(ReplaceOutcome::Swapped { rows: 0 });
+            }
         }
         tx.query_drop(format!("DELETE FROM {target_q}")).await?;
         tx.exec_drop(
@@ -478,32 +514,77 @@ impl MySqlSink {
         tx.exec_drop(
             "INSERT INTO `_goodfetch_swaps` (`target`, `run_id`, `run_epoch`) VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE `run_epoch` = VALUES(`run_epoch`)",
-            (&target, &run.run_id, epoch_i64),
+            (config.target, &run.run_id, epoch_i64),
         )
         .await?;
         tx.commit().await?;
-        self.swaps.committed(inserted);
-        Ok(Written::Delivered)
+        Ok(ReplaceOutcome::Swapped { rows: inserted })
     }
 }
 
-impl Primitives for MySqlSink {
+impl RowStoreDialect for MySqlDialect {
     type Error = MySqlError;
 
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
+    fn on_mode_changed(&mut self) {
+        self.tables_ensured = false;
     }
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        crate::contract::block_on_current(MySqlError::NoRuntime, self.probe_async(run))
+    fn ensure_ready(&mut self, config: &RowStoreConfig<'_>) -> Result<(), Self::Error> {
+        crate::contract::block_on_current(MySqlError::NoRuntime, self.ensure_tables(config))
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(MySqlError::NoRuntime, self.write_async(batch))
+    fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, Self::Error> {
+        crate::contract::block_on_current(MySqlError::NoRuntime, self.load_schema_async(config))
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(MySqlError::NoRuntime, self.finish_async(run))
+    fn probe_and_fence(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, Self::Error> {
+        crate::contract::block_on_current(
+            MySqlError::NoRuntime,
+            self.probe_and_fence_async(config, run),
+        )
+    }
+
+    fn apply_batch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, Self::Error> {
+        crate::contract::block_on_current(
+            MySqlError::NoRuntime,
+            self.apply_batch_async(config, batch, schema, prepared),
+        )
+    }
+
+    fn finish_replace(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, Self::Error> {
+        crate::contract::block_on_current(
+            MySqlError::NoRuntime,
+            self.finish_replace_async(config, run),
+        )
+    }
+
+    fn current_epoch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run_id: &str,
+    ) -> Result<Option<u64>, Self::Error> {
+        crate::contract::block_on_current(
+            MySqlError::NoRuntime,
+            self.current_epoch_async(config.target, run_id),
+        )
+    }
+
+    fn rejected_record(reason: String) -> Self::Error {
+        MySqlError::RejectedRecord(reason)
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {
@@ -511,17 +592,98 @@ impl Primitives for MySqlSink {
     }
 }
 
+async fn sync_mysql_target_columns(
+    conn: &mut mysql_async::Conn,
+    staging: &str,
+    target: &str,
+    target_q: &str,
+) -> Result<String, MySqlError> {
+    let staging_cols: Vec<(String, String)> = conn
+        .exec(
+            "SELECT COLUMN_NAME, DATA_TYPE
+             FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+             ORDER BY ORDINAL_POSITION",
+            (staging,),
+        )
+        .await?;
+    let target_cols: HashMap<String, ColumnType> = conn
+        .exec::<(String, String), _, _>(
+            "SELECT COLUMN_NAME, DATA_TYPE
+             FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+            (target,),
+        )
+        .await?
+        .into_iter()
+        .map(|(name, ty)| (name, from_mysql_type(&ty)))
+        .collect();
+
+    let mut col_names = Vec::with_capacity(staging_cols.len());
+    for (name, ty) in &staging_cols {
+        if !name.starts_with("_goodfetch_") {
+            let stage_ty = from_mysql_type(ty);
+            match target_cols.get(name).copied() {
+                None => {
+                    add_mysql_column_if_missing(conn, target_q, name, mysql_type(stage_ty)).await?;
+                }
+                Some(existing_ty) if existing_ty != stage_ty => {
+                    let col_q = quote_ident(name);
+                    let sql_ty = mysql_type(stage_ty);
+                    conn.query_drop(format!(
+                        "ALTER TABLE {target_q} MODIFY COLUMN {col_q} {sql_ty}"
+                    ))
+                    .await?;
+                }
+                Some(_) => {}
+            }
+        }
+        col_names.push(quote_ident(name));
+    }
+    Ok(col_names.join(", "))
+}
+
+async fn check_mysql_fence_readonly(
+    conn: &mut mysql_async::Conn,
+    target: &str,
+    run_id: &str,
+    epoch_i64: i64,
+) -> Result<Option<u64>, MySqlError> {
+    let current: Option<i64> = conn
+        .exec_first(
+            "SELECT `run_epoch` FROM `_goodfetch_deliveries` WHERE `target` = ? AND `run_id` = ?",
+            (target, run_id),
+        )
+        .await?;
+    Ok(current.and_then(|cur| (cur > epoch_i64).then(|| u64::try_from(cur).unwrap_or(u64::MAX))))
+}
+
+fn mysql_table_index_clause(mode: WriteMode, keyed: bool) -> &'static str {
+    if !keyed {
+        return "";
+    }
+    match mode {
+        WriteMode::Upsert | WriteMode::InsertOnly => {
+            ", UNIQUE KEY `uq_gf_key` (`_goodfetch_dataset`(128), `_goodfetch_key`(255))"
+        }
+        WriteMode::Replace => {
+            ", UNIQUE KEY `uq_gf_key` (`_goodfetch_run_id`(191), `_goodfetch_dataset`(191), `_goodfetch_key`(255))"
+        }
+        WriteMode::History => {
+            ", INDEX `idx_gf_history` (`_goodfetch_dataset`(128), `_goodfetch_key`(255), `_goodfetch_valid_to`)"
+        }
+        WriteMode::Append => "",
+    }
+}
+
 async fn create_mysql_table(
     conn: &mut mysql_async::Conn,
     table: &str,
     mode: WriteMode,
+    keyed: bool,
 ) -> Result<(), MySqlError> {
     let table_q = quote_ident(table);
-    let unique_clause = if matches!(mode, WriteMode::Upsert | WriteMode::InsertOnly) {
-        ", UNIQUE KEY `uq_gf_key` (`_goodfetch_dataset`(128), `_goodfetch_key`(255))"
-    } else {
-        ""
-    };
+    let index_clause = mysql_table_index_clause(mode, keyed);
     conn.query_drop(format!(
         "CREATE TABLE IF NOT EXISTS {table_q} (
             `_goodfetch_delivery_id` VARCHAR(512) PRIMARY KEY,
@@ -534,7 +696,7 @@ async fn create_mysql_table(
             `_goodfetch_key` VARCHAR(512),
             `_goodfetch_deleted` TINYINT(1) NOT NULL DEFAULT 0,
             `_goodfetch_valid_from` VARCHAR(64),
-            `_goodfetch_valid_to` VARCHAR(64){unique_clause}
+            `_goodfetch_valid_to` VARCHAR(64){index_clause}
         ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
     ))
     .await?;
@@ -573,6 +735,21 @@ async fn check_and_bump_mysql_fence(
                 )
                 .await?;
                 let write_q = quote_ident(write_table);
+                let affected_keys: Vec<(String, String)> = if mode == WriteMode::History {
+                    tx.exec(
+                        format!(
+                            "SELECT DISTINCT `_goodfetch_dataset`, `_goodfetch_key`
+                             FROM {write_q}
+                             WHERE `_goodfetch_run_id` = ?
+                               AND `_goodfetch_run_epoch` < ?
+                               AND `_goodfetch_key` IS NOT NULL"
+                        ),
+                        (run_id, epoch_i64),
+                    )
+                    .await?
+                } else {
+                    Vec::new()
+                };
                 tx.exec_drop(
                     format!(
                         "DELETE FROM {write_q} WHERE `_goodfetch_run_id` = ? AND `_goodfetch_run_epoch` < ?"
@@ -585,20 +762,56 @@ async fn check_and_bump_mysql_fence(
                     (target, run_id, epoch_i64),
                 )
                 .await?;
-                if mode == WriteMode::History {
-                    tx.exec_drop(
-                        format!(
-                            "UPDATE {write_q} SET `_goodfetch_valid_to` = NULL
-                             WHERE `_goodfetch_run_id` = ? AND `_goodfetch_valid_to` IS NOT NULL"
-                        ),
-                        (run_id,),
-                    )
-                    .await?;
+                if mode == WriteMode::History && !affected_keys.is_empty() {
+                    reopen_mysql_history_keys(tx, &write_q, &affected_keys).await?;
                 }
             }
             Ok(None)
         }
     }
+}
+
+/// For each `(dataset, key)` whose stale-epoch rows were deleted on takeover,
+/// reopens its single latest remaining version in portable order only when no
+/// open version (`_goodfetch_valid_to IS NULL`) remains.
+async fn reopen_mysql_history_keys(
+    tx: &mut mysql_async::Transaction<'_>,
+    write_q: &str,
+    affected_keys: &[(String, String)],
+) -> Result<(), MySqlError> {
+    let open_sql = format!(
+        "SELECT 1 FROM {write_q}
+         WHERE `_goodfetch_dataset` = ?
+           AND `_goodfetch_key` = ?
+           AND `_goodfetch_valid_to` IS NULL
+         LIMIT 1"
+    );
+    let latest_sql = format!(
+        "SELECT `_goodfetch_delivery_id` FROM {write_q}
+         WHERE `_goodfetch_dataset` = ?
+           AND `_goodfetch_key` = ?
+         ORDER BY `_goodfetch_valid_to` DESC,
+                  `_goodfetch_valid_from` DESC,
+                  `_goodfetch_record_number` DESC,
+                  `_goodfetch_delivery_id` DESC
+         LIMIT 1"
+    );
+    let reopen_sql = format!(
+        "UPDATE {write_q}
+         SET `_goodfetch_valid_to` = NULL
+         WHERE `_goodfetch_delivery_id` = ?"
+    );
+    for (dataset, key) in affected_keys {
+        let open_exists: Option<i64> = tx.exec_first(&open_sql, (dataset, key)).await?;
+        if open_exists.is_some() {
+            continue;
+        }
+        let winner: Option<String> = tx.exec_first(&latest_sql, (dataset, key)).await?;
+        if let Some(delivery_id) = winner {
+            tx.exec_drop(&reopen_sql, (delivery_id,)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn add_mysql_column_if_missing(
@@ -644,33 +857,41 @@ async fn apply_mysql_changes(
     Ok(())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "widened DOUBLE column receives integer value as f64"
+)]
+fn to_mysql_value(val: Option<&ColumnValue>, target_ty: ColumnType) -> MySqlValue {
+    match (val, target_ty) {
+        (None | Some(ColumnValue::Null), _) => MySqlValue::NULL,
+        (Some(ColumnValue::Bool(b)), ColumnType::Text | ColumnType::Json) => {
+            MySqlValue::from(b.to_string())
+        }
+        (Some(ColumnValue::Bool(b)), _) => MySqlValue::from(i8::from(*b)),
+        (Some(ColumnValue::Integer(i)), ColumnType::Float) => MySqlValue::from(*i as f64),
+        (Some(ColumnValue::Integer(i)), ColumnType::Text | ColumnType::Json) => {
+            MySqlValue::from(i.to_string())
+        }
+        (Some(ColumnValue::Integer(i)), _) => MySqlValue::from(*i),
+        (Some(ColumnValue::Float(f)), ColumnType::Text | ColumnType::Json) => {
+            MySqlValue::from(f.to_string())
+        }
+        (Some(ColumnValue::Float(f)), _) => MySqlValue::from(*f),
+        (Some(ColumnValue::Text(s) | ColumnValue::Json(s)), _) => MySqlValue::from(s.as_str()),
+    }
+}
+
 async fn insert_mysql_row(
     tx: &mut mysql_async::Transaction<'_>,
     table: &str,
     mode: WriteMode,
     run: &RunCopy,
     dataset: &str,
-    record: &Delivered,
-    row: &PreparedRow,
+    planned: &PlannedRow<'_>,
+    user_cols: &[(&str, ColumnType)],
 ) -> Result<(), MySqlError> {
     let table_q = quote_ident(table);
-    let key_text = record
-        .key
-        .as_ref()
-        .map(|k| serde_json::to_string(k).unwrap_or_default());
-
-    if mode == WriteMode::History
-        && let Some(ref k) = key_text
-    {
-        tx.exec_drop(
-            format!(
-                "UPDATE {table_q} SET `_goodfetch_valid_to` = ?
-                 WHERE `_goodfetch_dataset` = ? AND `_goodfetch_key` = ? AND `_goodfetch_valid_to` IS NULL"
-            ),
-            (&record.committed_at, dataset, k),
-        )
-        .await?;
-    }
+    let record = planned.record;
 
     let mut cols: Vec<String> = vec![
         "_goodfetch_delivery_id".into(),
@@ -682,6 +903,7 @@ async fn insert_mysql_row(
         "_goodfetch_meta".into(),
         "_goodfetch_key".into(),
         "_goodfetch_valid_from".into(),
+        "_goodfetch_valid_to".into(),
     ];
     let mut vals: Vec<MySqlValue> = vec![
         MySqlValue::from(record.delivery_id.as_str()),
@@ -690,10 +912,13 @@ async fn insert_mysql_row(
         MySqlValue::from(run.run_id.as_str()),
         MySqlValue::from(i64::try_from(run.run_epoch).unwrap_or(i64::MAX)),
         MySqlValue::from(record.committed_at.as_str()),
-        row.meta
+        planned
+            .row
+            .meta
             .as_ref()
             .map_or(MySqlValue::NULL, |m| MySqlValue::from(m.to_string())),
-        key_text
+        planned
+            .key_text
             .as_deref()
             .map_or(MySqlValue::NULL, MySqlValue::from),
         if mode == WriteMode::History {
@@ -701,27 +926,20 @@ async fn insert_mysql_row(
         } else {
             MySqlValue::NULL
         },
+        planned.valid_to.map_or(MySqlValue::NULL, MySqlValue::from),
     ];
-    let mut user_cols = Vec::new();
-    for (col, val) in &row.columns {
-        cols.push(col.clone());
-        user_cols.push(col.clone());
-        vals.push(match val {
-            ColumnValue::Null => MySqlValue::NULL,
-            ColumnValue::Bool(b) => MySqlValue::from(i8::from(*b)),
-            ColumnValue::Integer(i) => MySqlValue::from(*i),
-            ColumnValue::Float(f) => MySqlValue::from(*f),
-            ColumnValue::Text(s) | ColumnValue::Json(s) => MySqlValue::from(s.as_str()),
-        });
+    for &(col, col_ty) in user_cols {
+        cols.push(col.to_owned());
+        vals.push(to_mysql_value(planned.row.columns.get(col), col_ty));
     }
     let col_list: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
     let placeholders = vec!["?"; vals.len()].join(", ");
     let mut sql = match mode {
-        WriteMode::InsertOnly => format!(
+        WriteMode::InsertOnly | WriteMode::Append | WriteMode::History => format!(
             "INSERT IGNORE INTO {table_q} ({}) VALUES ({placeholders})",
             col_list.join(", ")
         ),
-        _ => format!(
+        WriteMode::Upsert | WriteMode::Replace => format!(
             "INSERT INTO {table_q} ({}) VALUES ({placeholders})",
             col_list.join(", ")
         ),
@@ -735,7 +953,7 @@ async fn insert_mysql_row(
             "`_goodfetch_committed_at` = VALUES(`_goodfetch_committed_at`)".to_owned(),
             "`_goodfetch_meta` = VALUES(`_goodfetch_meta`)".to_owned(),
         ];
-        for u in &user_cols {
+        for &(u, _) in user_cols {
             let q = quote_ident(u);
             updates.push(format!("{q} = VALUES({q})"));
         }
@@ -785,6 +1003,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::contract::Primitives as _;
 
     fn server_err(code: u16) -> MySqlError {
         MySqlError::Db(mysql_async::Error::Server(mysql_async::ServerError {
@@ -841,5 +1060,20 @@ mod tests {
         let rendered = format!("{sink:?}");
         assert!(!rendered.contains("super-secret-mysql-pass"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mysql_replace_staging_unique_key_includes_run_id_dataset_and_key() {
+        let clause = mysql_table_index_clause(WriteMode::Replace, true);
+        assert!(
+            clause.contains("`_goodfetch_run_id`")
+                && clause.contains("`_goodfetch_dataset`")
+                && clause.contains("`_goodfetch_key`"),
+            "Replace staging unique key must isolate by run_id + dataset + key: {clause}"
+        );
+        assert!(
+            mysql_table_index_clause(WriteMode::Replace, false).is_empty(),
+            "Replace target table must not carry staging unique key"
+        );
     }
 }

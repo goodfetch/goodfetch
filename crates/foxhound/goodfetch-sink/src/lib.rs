@@ -58,10 +58,12 @@ pub use files::{
 };
 pub use ftp::{FtpDestination, FtpSinkError, map_ftp_error};
 pub use guarantee::{meets, require};
-pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
+pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlDialect, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
 pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
-pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
+pub use postgres::{
+    DEFAULT_POSTGRES_TARGET, PostgresDialect, PostgresError, PostgresSink, map_postgres_error,
+};
 pub use report::{SinkReportPart, SinkStateRow};
 pub use row_store::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};

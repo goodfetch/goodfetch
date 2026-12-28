@@ -905,7 +905,9 @@
             "type": "string"
           },
           "query": {
-            "description": "Text query."
+            "additionalProperties": true,
+            "description": "Text query.",
+            "type": "object"
           },
           "scope": {
             "anyOf": [
@@ -2532,7 +2534,9 @@
             "type": "string"
           },
           "query": {
-            "description": "Text query."
+            "additionalProperties": true,
+            "description": "Text query.",
+            "type": "object"
           },
           "scope": {
             "anyOf": [
@@ -4438,7 +4442,9 @@
             "type": "string"
           },
           "query": {
-            "description": "Text query."
+            "additionalProperties": true,
+            "description": "Text query.",
+            "type": "object"
           },
           "scope": {
             "anyOf": [
@@ -8132,7 +8138,9 @@
             "type": "string"
           },
           "query": {
-            "description": "Text query."
+            "additionalProperties": true,
+            "description": "Text query.",
+            "type": "object"
           },
           "scope": {
             "anyOf": [

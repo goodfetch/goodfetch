@@ -17,7 +17,7 @@
 //! dynamic topology classification, all five write modes, and BSON record /
 //! watermark helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,6 +90,14 @@ enum DeliveryStepError {
     Sink(MongoSinkError),
 }
 
+enum FenceState {
+    Active {
+        watermarks: BTreeMap<String, u64>,
+        took_over: bool,
+    },
+    Superseded(u64),
+}
+
 /// Stateful MongoDB Sink backend serving `sink.probe`, `sink.deliver`, and
 /// `sink.finish`. Safe to share behind `Arc` so concurrent requests and
 /// `$/cancel` never head-of-line block each other.
@@ -117,27 +125,90 @@ impl MongoBackend {
         }
     }
 
-    /// Probes the MongoDB server, dynamically determining its [`GuaranteeClass`]
-    /// and reading per-Dataset watermarks for `(target, run_id, run_epoch)`.
+    /// Probes the MongoDB server, dynamically determining its [`GuaranteeClass`].
+    ///
+    /// When `params.run_id` is empty (ad-hoc `sink.probe` / `sink.list`), stays
+    /// strictly read-only (`ping: 1`) without running index DDL or mutating
+    /// `_goodfetch_deliveries`. When `params.run_id` is non-empty, atomically
+    /// checks and bumps the Run-epoch fence (including stale cleanup and scoped
+    /// `history` takeover reopening) and returns per-Dataset watermarks or
+    /// `superseded_run_epoch: Some(newer)`.
     pub(crate) async fn probe(
         &self,
         params: &SinkPluginProbeParams,
     ) -> Result<SinkPluginProbeResult, MongoSinkError> {
         let conn = self.ensure_connected().await?;
+        if params.run_id.is_empty() {
+            conn.database
+                .run_command(doc! { "ping": 1 })
+                .await
+                .map_err(|err| self.map_err(&err))?;
+            return Ok(SinkPluginProbeResult {
+                guarantee_class: conn.guarantee_class,
+                delivered: BTreeMap::new(),
+                superseded_run_epoch: None,
+            });
+        }
+
         self.ensure_indexes(&conn, params.write_mode).await?;
 
-        let delivered = if params.run_id.is_empty() {
-            BTreeMap::new()
+        if conn.guarantee_class == GuaranteeClass::Fenced {
+            self.run_fenced_transaction(
+                &conn,
+                "probe",
+                |outcome: &SinkPluginProbeResult| outcome.superseded_run_epoch.is_none(),
+                async |session| match self
+                    .ensure_fence_and_cleanup(
+                        &conn,
+                        &params.run_id,
+                        params.run_epoch,
+                        params.write_mode,
+                        Some(session),
+                    )
+                    .await?
+                {
+                    FenceState::Superseded(newer) => Ok(SinkPluginProbeResult {
+                        guarantee_class: conn.guarantee_class,
+                        delivered: BTreeMap::new(),
+                        superseded_run_epoch: Some(newer),
+                    }),
+                    FenceState::Active { watermarks, .. } => Ok(SinkPluginProbeResult {
+                        guarantee_class: conn.guarantee_class,
+                        delivered: watermarks,
+                        superseded_run_epoch: None,
+                    }),
+                },
+            )
+            .await
         } else {
-            self.read_watermarks(&conn, &params.run_id, params.run_epoch)
-                .await?
-        };
-
-        Ok(SinkPluginProbeResult {
-            guarantee_class: conn.guarantee_class,
-            delivered,
-            superseded_run_epoch: None,
-        })
+            let state = self
+                .ensure_fence_and_cleanup(
+                    &conn,
+                    &params.run_id,
+                    params.run_epoch,
+                    params.write_mode,
+                    None,
+                )
+                .await
+                .map_err(|err| match err {
+                    DeliveryStepError::RetryTransaction(reason) => {
+                        MongoSinkError::new(SinkFailureKind::Transient, reason)
+                    }
+                    DeliveryStepError::Sink(sink_err) => sink_err,
+                })?;
+            match state {
+                FenceState::Superseded(newer) => Ok(SinkPluginProbeResult {
+                    guarantee_class: conn.guarantee_class,
+                    delivered: BTreeMap::new(),
+                    superseded_run_epoch: Some(newer),
+                }),
+                FenceState::Active { watermarks, .. } => Ok(SinkPluginProbeResult {
+                    guarantee_class: conn.guarantee_class,
+                    delivered: watermarks,
+                    superseded_run_epoch: None,
+                }),
+            }
+        }
     }
 
     /// Delivers a commit-ordered batch of Records in `params.write_mode`,
@@ -690,27 +761,6 @@ impl MongoBackend {
         Ok(())
     }
 
-    async fn read_watermarks(
-        &self,
-        conn: &Connected,
-        run_id: &str,
-        run_epoch: u64,
-    ) -> Result<BTreeMap<String, u64>, MongoSinkError> {
-        let deliveries: Collection<Document> = conn.database.collection(DELIVERIES_COLLECTION);
-        let Some(doc) = deliveries
-            .find_one(doc! { "target": &self.config.target, "run_id": run_id })
-            .await
-            .map_err(|err| self.map_err(&err))?
-        else {
-            return Ok(BTreeMap::new());
-        };
-        let stored_epoch = read_u64_field(&doc, "run_epoch").unwrap_or(0);
-        if stored_epoch != run_epoch {
-            return Ok(BTreeMap::new());
-        }
-        Ok(read_watermarks_from_doc(&doc))
-    }
-
     /// Replica-set / sharded-cluster delivery: executes fence verification,
     /// epoch takeover, batch writes, and atomic watermark update in one
     /// multi-document ACID transaction (`GuaranteeClass::Fenced`), retrying
@@ -754,26 +804,31 @@ impl MongoBackend {
             })
     }
 
+    /// Shared Run-scoped fence check, epoch takeover, stale-epoch purge, and
+    /// scoped `WriteMode::History` version reopening used identically by both
+    /// `probe` (when `run_id` is non-empty) and `deliver`, across replica-set
+    /// `Fenced` transactions (`session.is_some()`) and standalone
+    /// `RecordFenced` crash-safe recovery (`session.is_none()`).
     #[expect(
         clippy::too_many_lines,
-        reason = "fenced and record-fenced paths share one ordered fence -> takeover -> cleanup -> write -> watermark sequence"
+        reason = "fence claim, epoch takeover, crash-safe pending-reopen persistence, stale purge, and marker clearing share one ordered state machine"
     )]
-    async fn execute_delivery_steps(
+    async fn ensure_fence_and_cleanup(
         &self,
         conn: &Connected,
-        params: &SinkPluginDeliverParams,
-        prepared: &[PreparedRecord],
+        run_id: &str,
+        run_epoch: u64,
+        mode: WriteMode,
         mut session: Option<&mut ClientSession>,
-    ) -> Result<SinkPluginDeliverResult, DeliveryStepError> {
+    ) -> Result<FenceState, DeliveryStepError> {
         let in_tx = session.is_some();
         let deliveries: Collection<Document> = conn.database.collection(DELIVERIES_COLLECTION);
-        let write_col_name = self.write_collection_name(params.write_mode);
+        let write_col_name = self.write_collection_name(mode);
         let write_col: Collection<Document> = conn.database.collection(&write_col_name);
-        let run_epoch_i64 = i64_epoch(params.run_epoch).map_err(DeliveryStepError::Sink)?;
-        let mode_str = write_mode_name(params.write_mode);
-        let fence_key = doc! { "target": &self.config.target, "run_id": &params.run_id };
+        let run_epoch_i64 = i64_epoch(run_epoch).map_err(DeliveryStepError::Sink)?;
+        let mode_str = write_mode_name(mode);
+        let fence_key = doc! { "target": &self.config.target, "run_id": run_id };
 
-        // 1. Check and claim the epoch fence in `_goodfetch_deliveries`.
         let existing_fence = find_one_opt(&deliveries, fence_key.clone(), session.as_deref_mut())
             .await
             .map_err(|err| self.map_step_err(&err, in_tx))?;
@@ -781,13 +836,15 @@ impl MongoBackend {
         let mut watermarks = BTreeMap::new();
         let mut took_over = false;
         let mut cleanup_pending_before: u64 = 0;
+        let mut pending_reopen: Vec<(String, String)> = Vec::new();
 
         if let Some(ref fence_doc) = existing_fence {
             let stored_epoch = read_u64_field(fence_doc, "run_epoch").unwrap_or(0);
-            if stored_epoch > params.run_epoch {
-                return Ok(superseded_deliver(stored_epoch));
+            if stored_epoch > run_epoch {
+                return Ok(FenceState::Superseded(stored_epoch));
             }
-            if stored_epoch < params.run_epoch {
+            pending_reopen = read_history_reopen_pending(fence_doc);
+            if stored_epoch < run_epoch {
                 took_over = true;
             } else {
                 watermarks = read_watermarks_from_doc(fence_doc);
@@ -797,7 +854,7 @@ impl MongoBackend {
         } else {
             let initial = doc! {
                 "target": &self.config.target,
-                "run_id": &params.run_id,
+                "run_id": run_id,
                 "run_epoch": run_epoch_i64,
                 "write_mode": mode_str,
                 "watermarks": Document::new(),
@@ -817,10 +874,11 @@ impl MongoBackend {
                         ));
                     };
                     let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
-                    if stored > params.run_epoch {
-                        return Ok(superseded_deliver(stored));
+                    if stored > run_epoch {
+                        return Ok(FenceState::Superseded(stored));
                     }
-                    if stored < params.run_epoch {
+                    pending_reopen = read_history_reopen_pending(&current);
+                    if stored < run_epoch {
                         took_over = true;
                     } else {
                         watermarks = read_watermarks_from_doc(&current);
@@ -836,12 +894,13 @@ impl MongoBackend {
         if took_over {
             let filter = doc! {
                 "target": &self.config.target,
-                "run_id": &params.run_id,
+                "run_id": run_id,
                 "run_epoch": { "$lt": run_epoch_i64 },
             };
             // Record `cleanup_pending_before_epoch` atomically with epoch
             // advancement so a crash before `delete_many` still purges stale
-            // prior-epoch docs on retry.
+            // prior-epoch docs on retry (and preserves any prior
+            // `history_reopen_pending` entries if an earlier takeover crashed).
             let update = doc! {
                 "$set": {
                     "run_epoch": run_epoch_i64,
@@ -866,77 +925,344 @@ impl MongoBackend {
                     ));
                 };
                 let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
-                if stored > params.run_epoch {
-                    return Ok(superseded_deliver(stored));
+                if stored > run_epoch {
+                    return Ok(FenceState::Superseded(stored));
                 }
-                if stored < params.run_epoch {
+                if stored < run_epoch {
                     return Err(self.fence_retry_or_transient(
                         in_tx,
                         "stale fence snapshot during takeover update",
                     ));
                 }
                 // Another writer of the same epoch won takeover: reload its
-                // watermarks and any still-pending cleanup marker.
+                // watermarks and any still-pending cleanup/reopen markers.
                 took_over = false;
                 watermarks = read_watermarks_from_doc(&current);
                 cleanup_pending_before =
                     read_u64_field(&current, "cleanup_pending_before_epoch").unwrap_or(0);
+                pending_reopen = read_history_reopen_pending(&current);
             } else {
-                cleanup_pending_before = params.run_epoch;
+                cleanup_pending_before = run_epoch;
             }
         }
 
-        // Complete any pending stale-epoch cleanup before writing new records.
-        if cleanup_pending_before > 0 {
-            let threshold = cleanup_pending_before.min(params.run_epoch);
+        // Complete any pending stale-epoch cleanup and scoped `history`
+        // version reopening before writing new records or returning probe watermarks.
+        if cleanup_pending_before > 0 || (mode == WriteMode::History && !pending_reopen.is_empty())
+        {
+            let mut affected_keys: BTreeSet<(String, String)> =
+                pending_reopen.into_iter().collect();
+            let threshold = cleanup_pending_before.min(run_epoch);
             if threshold > 0 {
                 let threshold_i64 = i64_epoch(threshold).map_err(DeliveryStepError::Sink)?;
                 let stale_filter = doc! {
-                    "_goodfetch_run_id": &params.run_id,
+                    "_goodfetch_run_id": run_id,
                     "_goodfetch_run_epoch": { "$lt": threshold_i64 },
                 };
+                if mode == WriteMode::History {
+                    let newly_affected = self
+                        .collect_stale_history_keys(
+                            &write_col,
+                            run_id,
+                            threshold_i64,
+                            session.as_deref_mut(),
+                        )
+                        .await?;
+                    if !in_tx && !newly_affected.is_empty() {
+                        // On standalone `RecordFenced`, persist affected
+                        // `(dataset, key)` pairs BEFORE `delete_many` so a
+                        // crash between deletion and reopening recovers cleanly.
+                        let pending_docs = encode_history_reopen_pending(&newly_affected);
+                        let persist_res = update_one_opt(
+                            &deliveries,
+                            doc! {
+                                "target": &self.config.target,
+                                "run_id": run_id,
+                                "run_epoch": run_epoch_i64,
+                            },
+                            doc! {
+                                "$addToSet": {
+                                    "history_reopen_pending": { "$each": pending_docs }
+                                }
+                            },
+                            None,
+                        )
+                        .await
+                        .map_err(|err| self.map_step_err(&err, false))?;
+                        if persist_res.matched_count == 0 {
+                            return self
+                                .handle_fence_mismatch_during_cleanup(
+                                    &deliveries,
+                                    &fence_key,
+                                    run_epoch,
+                                    None,
+                                    "persisting history_reopen_pending",
+                                )
+                                .await;
+                        }
+                    }
+                    affected_keys.extend(newly_affected);
+                }
+
                 delete_many_opt(&write_col, stale_filter, session.as_deref_mut())
                     .await
                     .map_err(|err| self.map_step_err(&err, in_tx))?;
+            }
 
-                let clear_res = update_one_opt(
-                    &deliveries,
-                    doc! {
-                        "target": &self.config.target,
-                        "run_id": &params.run_id,
-                        "run_epoch": run_epoch_i64,
-                        "cleanup_pending_before_epoch": { "$lte": threshold_i64 },
-                    },
-                    doc! { "$unset": { "cleanup_pending_before_epoch": "" } },
-                    session.as_deref_mut(),
-                )
+            if mode == WriteMode::History && !affected_keys.is_empty() {
+                self.reopen_history_keys(&write_col, &affected_keys, session.as_deref_mut())
+                    .await?;
+            }
+
+            let mut clear_filter = doc! {
+                "target": &self.config.target,
+                "run_id": run_id,
+                "run_epoch": run_epoch_i64,
+            };
+            if threshold > 0 {
+                let threshold_i64 = i64_epoch(threshold).map_err(DeliveryStepError::Sink)?;
+                clear_filter.insert(
+                    "cleanup_pending_before_epoch",
+                    doc! { "$lte": threshold_i64 },
+                );
+            }
+            let clear_res = update_one_opt(
+                &deliveries,
+                clear_filter,
+                doc! {
+                    "$unset": {
+                        "cleanup_pending_before_epoch": "",
+                        "history_reopen_pending": "",
+                    }
+                },
+                session.as_deref_mut(),
+            )
+            .await
+            .map_err(|err| self.map_step_err(&err, in_tx))?;
+
+            if clear_res.matched_count == 0 {
+                return self
+                    .handle_fence_mismatch_during_cleanup(
+                        &deliveries,
+                        &fence_key,
+                        run_epoch,
+                        session,
+                        "clearing takeover cleanup markers",
+                    )
+                    .await;
+            }
+        }
+
+        Ok(FenceState::Active {
+            watermarks,
+            took_over,
+        })
+    }
+
+    async fn handle_fence_mismatch_during_cleanup(
+        &self,
+        deliveries: &Collection<Document>,
+        fence_key: &Document,
+        run_epoch: u64,
+        session: Option<&mut ClientSession>,
+        phase: &str,
+    ) -> Result<FenceState, DeliveryStepError> {
+        let in_tx = session.is_some();
+        let current = find_one_opt(deliveries, fence_key.clone(), session)
+            .await
+            .map_err(|err| self.map_step_err(&err, in_tx))?;
+        let Some(current) = current else {
+            return Err(
+                self.fence_retry_or_transient(in_tx, &format!("fence missing while {phase}"))
+            );
+        };
+        let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
+        if stored > run_epoch {
+            return Ok(FenceState::Superseded(stored));
+        }
+        if stored < run_epoch {
+            return Err(
+                self.fence_retry_or_transient(in_tx, &format!("fence regressed while {phase}"))
+            );
+        }
+        Ok(FenceState::Active {
+            watermarks: read_watermarks_from_doc(&current),
+            took_over: false,
+        })
+    }
+
+    /// Captures all distinct non-null `(_goodfetch_dataset, _goodfetch_key)`
+    /// pairs belonging to stale `(run_id, run_epoch < threshold_i64)` history
+    /// documents using a projected `find` cursor (compatible with both
+    /// multi-document ACID transactions and standalone `mongod`).
+    async fn collect_stale_history_keys(
+        &self,
+        write_col: &Collection<Document>,
+        run_id: &str,
+        threshold_i64: i64,
+        session: Option<&mut ClientSession>,
+    ) -> Result<BTreeSet<(String, String)>, DeliveryStepError> {
+        let filter = doc! {
+            "_goodfetch_run_id": run_id,
+            "_goodfetch_run_epoch": { "$lt": threshold_i64 },
+            "_goodfetch_key": { "$type": "string" },
+        };
+        let projection = doc! {
+            "_goodfetch_dataset": 1,
+            "_goodfetch_key": 1,
+            "_id": 0,
+        };
+        let mut keys = BTreeSet::new();
+        if let Some(sess) = session {
+            let mut cursor = write_col
+                .find(filter)
+                .projection(projection)
+                .session(&mut *sess)
                 .await
-                .map_err(|err| self.map_step_err(&err, in_tx))?;
-
-                if clear_res.matched_count == 0 {
-                    let current =
-                        find_one_opt(&deliveries, fence_key.clone(), session.as_deref_mut())
-                            .await
-                            .map_err(|err| self.map_step_err(&err, in_tx))?;
-                    let Some(current) = current else {
-                        return Err(self.fence_retry_or_transient(
-                            in_tx,
-                            "fence missing while clearing takeover cleanup marker",
-                        ));
-                    };
-                    let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
-                    if stored > params.run_epoch {
-                        return Ok(superseded_deliver(stored));
-                    }
-                    if stored < params.run_epoch {
-                        return Err(self.fence_retry_or_transient(
-                            in_tx,
-                            "fence regressed while clearing takeover cleanup marker",
-                        ));
-                    }
+                .map_err(|err| self.map_step_err(&err, true))?;
+            while let Some(item) = cursor
+                .next(&mut *sess)
+                .await
+                .transpose()
+                .map_err(|err| self.map_step_err(&err, true))?
+            {
+                if let (Ok(ds), Ok(key)) = (
+                    item.get_str("_goodfetch_dataset"),
+                    item.get_str("_goodfetch_key"),
+                ) {
+                    keys.insert((ds.to_owned(), key.to_owned()));
+                }
+            }
+        } else {
+            let mut cursor = write_col
+                .find(filter)
+                .projection(projection)
+                .await
+                .map_err(|err| self.map_step_err(&err, false))?;
+            while let Some(item) = cursor
+                .try_next()
+                .await
+                .map_err(|err| self.map_step_err(&err, false))?
+            {
+                if let (Ok(ds), Ok(key)) = (
+                    item.get_str("_goodfetch_dataset"),
+                    item.get_str("_goodfetch_key"),
+                ) {
+                    keys.insert((ds.to_owned(), key.to_owned()));
                 }
             }
         }
+        Ok(keys)
+    }
+
+    /// Reopens the single latest remaining closed history version for each
+    /// affected `(dataset, key)` that currently has no open version (neither
+    /// `_goodfetch_open: true` nor `_goodfetch_valid_to: null`, preserving
+    /// concurrent Runs' live versions and open tombstones alike).
+    async fn reopen_history_keys(
+        &self,
+        write_col: &Collection<Document>,
+        affected_keys: &BTreeSet<(String, String)>,
+        mut session: Option<&mut ClientSession>,
+    ) -> Result<(), DeliveryStepError> {
+        let in_tx = session.is_some();
+        let sort_doc = history_reopen_sort_doc();
+        for (dataset, key) in affected_keys {
+            let open_filter = history_reopen_open_filter(dataset, key);
+            if find_one_opt(write_col, open_filter.clone(), session.as_deref_mut())
+                .await
+                .map_err(|err| self.map_step_err(&err, in_tx))?
+                .is_some()
+            {
+                continue;
+            }
+            let key_filter = doc! {
+                "_goodfetch_dataset": dataset,
+                "_goodfetch_key": key,
+            };
+            let winner = find_one_sorted_id_opt(
+                write_col,
+                key_filter,
+                sort_doc.clone(),
+                session.as_deref_mut(),
+            )
+            .await
+            .map_err(|err| self.map_step_err(&err, in_tx))?;
+            let Some(winner_doc) = winner else {
+                continue;
+            };
+            let Some(winner_id) = winner_doc.get("_id") else {
+                continue;
+            };
+            let reopen_res = update_one_opt(
+                write_col,
+                doc! { "_id": winner_id.clone() },
+                doc! {
+                    "$set": {
+                        "_goodfetch_valid_to": Bson::Null,
+                        "_goodfetch_open": true,
+                    }
+                },
+                session.as_deref_mut(),
+            )
+            .await;
+            if let Err(err) = reopen_res {
+                if is_duplicate_key(&err) {
+                    if in_tx {
+                        return Err(DeliveryStepError::RetryTransaction(
+                            "concurrent open history document appeared during reopen".to_owned(),
+                        ));
+                    }
+                    // On standalone `RecordFenced`, a concurrent Run inserted
+                    // an open document between `find_one` and `update_one`:
+                    // tolerate E11000 cleanly if an open document now exists.
+                    if find_one_opt(write_col, open_filter, None)
+                        .await
+                        .map_err(|e| self.map_step_err(&e, false))?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                return Err(self.map_step_err(&err, in_tx));
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_delivery_steps(
+        &self,
+        conn: &Connected,
+        params: &SinkPluginDeliverParams,
+        prepared: &[PreparedRecord],
+        mut session: Option<&mut ClientSession>,
+    ) -> Result<SinkPluginDeliverResult, DeliveryStepError> {
+        let in_tx = session.is_some();
+        let deliveries: Collection<Document> = conn.database.collection(DELIVERIES_COLLECTION);
+        let write_col_name = self.write_collection_name(params.write_mode);
+        let write_col: Collection<Document> = conn.database.collection(&write_col_name);
+        let run_epoch_i64 = i64_epoch(params.run_epoch).map_err(DeliveryStepError::Sink)?;
+        let mode_str = write_mode_name(params.write_mode);
+        let fence_key = doc! { "target": &self.config.target, "run_id": &params.run_id };
+
+        // 1. Check/bump fence, clean stale prior-epoch documents, and reopen
+        //    affected `history` keys on takeover.
+        let (watermarks, took_over) = match self
+            .ensure_fence_and_cleanup(
+                conn,
+                &params.run_id,
+                params.run_epoch,
+                params.write_mode,
+                session.as_deref_mut(),
+            )
+            .await?
+        {
+            FenceState::Superseded(newer) => return Ok(superseded_deliver(newer)),
+            FenceState::Active {
+                watermarks,
+                took_over,
+            } => (watermarks, took_over),
+        };
 
         // 2. Write each Record under the requested write mode.
         let initial_watermark = watermarks.get(&params.dataset).copied().unwrap_or(0);
@@ -1541,6 +1867,46 @@ fn history_close_filter(dataset: &str, key: &str, run_id: &str, run_epoch_i64: i
     }
 }
 
+fn history_reopen_open_filter(dataset: &str, key: &str) -> Document {
+    doc! {
+        "_goodfetch_dataset": dataset,
+        "_goodfetch_key": key,
+        "$or": [
+            { "_goodfetch_open": true },
+            { "_goodfetch_valid_to": Bson::Null },
+        ],
+    }
+}
+
+fn history_reopen_sort_doc() -> Document {
+    doc! {
+        "_goodfetch_valid_to": -1,
+        "_goodfetch_valid_from": -1,
+        "_goodfetch_record_number": -1,
+        "_goodfetch_delivery_id": -1,
+    }
+}
+
+fn encode_history_reopen_pending(keys: &BTreeSet<(String, String)>) -> Vec<Document> {
+    keys.iter()
+        .map(|(dataset, key)| doc! { "dataset": dataset, "key": key })
+        .collect()
+}
+
+fn read_history_reopen_pending(doc: &Document) -> Vec<(String, String)> {
+    let Ok(arr) = doc.get_array("history_reopen_pending") else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let entry = item.as_document()?;
+            let dataset = entry.get_str("dataset").ok()?;
+            let key = entry.get_str("key").ok()?;
+            Some((dataset.to_owned(), key.to_owned()))
+        })
+        .collect()
+}
+
 async fn commit_with_retry(session: &mut ClientSession) -> mongodb::error::Result<()> {
     for attempt in 0..MAX_TX_RETRIES {
         match session.commit_transaction().await {
@@ -1561,6 +1927,32 @@ async fn find_one_opt(
     match session {
         Some(sess) => collection.find_one(filter).session(sess).await,
         None => collection.find_one(filter).await,
+    }
+}
+
+async fn find_one_sorted_id_opt(
+    collection: &Collection<Document>,
+    filter: Document,
+    sort: Document,
+    session: Option<&mut ClientSession>,
+) -> mongodb::error::Result<Option<Document>> {
+    let projection = doc! { "_id": 1 };
+    match session {
+        Some(sess) => {
+            collection
+                .find_one(filter)
+                .sort(sort)
+                .projection(projection)
+                .session(sess)
+                .await
+        }
+        None => {
+            collection
+                .find_one(filter)
+                .sort(sort)
+                .projection(projection)
+                .await
+        }
     }
 }
 
@@ -1932,7 +2324,7 @@ fn read_watermarks_from_doc(doc: &Document) -> BTreeMap<String, u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use goodfetch_protocol::foxhound::sink::{
         GuaranteeClass, SinkPluginDeliverParams, SinkPluginRecord, WriteMode,
@@ -1941,10 +2333,11 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        classify_topology, decode_watermark_key, delivery_id_index_model, encode_watermark_key,
-        history_close_filter, is_superseded_by_doc, json_to_bson, mode_index_models,
-        prepare_record, read_watermarks_from_doc, replace_guarded_key_filter,
-        upsert_guarded_filter,
+        classify_topology, decode_watermark_key, delivery_id_index_model,
+        encode_history_reopen_pending, encode_watermark_key, history_close_filter,
+        history_reopen_open_filter, history_reopen_sort_doc, is_superseded_by_doc, json_to_bson,
+        mode_index_models, prepare_record, read_history_reopen_pending, read_watermarks_from_doc,
+        replace_guarded_key_filter, upsert_guarded_filter,
     };
 
     #[test]
@@ -2112,6 +2505,43 @@ mod tests {
                     { "_goodfetch_run_epoch": { "$lte": 1_i64 } },
                     { "_goodfetch_run_epoch": { "$exists": false } },
                 ],
+            }
+        );
+    }
+
+    #[test]
+    fn history_reopen_helpers_encode_pending_keys_and_open_order() {
+        let keys = BTreeSet::from([
+            ("products".to_owned(), "[\"k1\"]".to_owned()),
+            ("reviews".to_owned(), "[\"r1\"]".to_owned()),
+        ]);
+        let encoded = encode_history_reopen_pending(&keys);
+        let holder = doc! { "history_reopen_pending": encoded };
+        assert_eq!(
+            read_history_reopen_pending(&holder),
+            vec![
+                ("products".to_owned(), "[\"k1\"]".to_owned()),
+                ("reviews".to_owned(), "[\"r1\"]".to_owned()),
+            ]
+        );
+        assert_eq!(
+            history_reopen_open_filter("products", "[\"k1\"]"),
+            doc! {
+                "_goodfetch_dataset": "products",
+                "_goodfetch_key": "[\"k1\"]",
+                "$or": [
+                    { "_goodfetch_open": true },
+                    { "_goodfetch_valid_to": Bson::Null },
+                ],
+            }
+        );
+        assert_eq!(
+            history_reopen_sort_doc(),
+            doc! {
+                "_goodfetch_valid_to": -1,
+                "_goodfetch_valid_from": -1,
+                "_goodfetch_record_number": -1,
+                "_goodfetch_delivery_id": -1,
             }
         );
     }

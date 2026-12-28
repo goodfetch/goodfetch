@@ -2454,6 +2454,654 @@ fn mongodb_sink_process_conformance_against_mongodb_container() {
     });
 }
 
+#[cfg(target_os = "linux")]
+struct MongoReplicaSetContainer {
+    _guard: ContainerGuard,
+    uri: String,
+}
+
+#[cfg(target_os = "linux")]
+impl MongoReplicaSetContainer {
+    const IMAGE_FILE: &'static str = include_str!("mongodb-image.toml");
+
+    async fn start() -> Self {
+        use crate::containers::allocate_ephemeral_port;
+
+        let (guard, port) = ContainerGuard::spawn_with_bind_retry(Self::IMAGE_FILE, || {
+            let port = allocate_ephemeral_port();
+            let port_str = port.to_string();
+            let publish = format!("127.0.0.1:{port_str}:{port_str}");
+            (
+                port,
+                vec!["-p".to_owned(), publish],
+                vec![
+                    "mongod".to_owned(),
+                    "--replSet".to_owned(),
+                    "rs0".to_owned(),
+                    "--bind_ip_all".to_owned(),
+                    "--port".to_owned(),
+                    port_str,
+                ],
+            )
+        });
+        let host_port = format!("127.0.0.1:{port}");
+        let direct_uri = format!("mongodb://{host_port}/goodfetch?directConnection=true");
+
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut initiated = false;
+        while Instant::now() < deadline {
+            if TcpStream::connect(&host_port).is_ok()
+                && let Ok(client) = mongodb::Client::with_uri_str(&direct_uri).await
+            {
+                let admin = client.database("admin");
+                if !initiated {
+                    let init_res = admin
+                        .run_command(mongodb::bson::doc! {
+                            "replSetInitiate": {
+                                "_id": "rs0",
+                                "members": [{ "_id": 0, "host": &host_port }],
+                            }
+                        })
+                        .await;
+                    if init_res.is_ok() {
+                        initiated = true;
+                    }
+                }
+                if let Ok(hello) = admin.run_command(mongodb::bson::doc! { "hello": 1 }).await
+                    && hello.get_bool("isWritablePrimary").unwrap_or(false)
+                    && hello.get_str("setName").ok() == Some("rs0")
+                {
+                    let uri = format!("mongodb://{host_port}/goodfetch?replicaSet=rs0");
+                    return Self { _guard: guard, uri };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        panic!("mongo replica set rs0 did not become primary at {host_port} within 45s");
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MongoParityBackend {
+    harness: MongoSinkHarness,
+    db: mongodb::Database,
+    rt: tokio::runtime::Handle,
+    expected_class: GuaranteeClass,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::write_modes::row_store_parity::RowStoreParityBackend for MongoParityBackend {
+    type Sink = goodfetch_sink::SinkProcessSink;
+
+    fn expected_class(&self) -> GuaranteeClass {
+        self.expected_class
+    }
+
+    fn open_sink(&self, target: &str, mode: WriteMode, key: Option<Vec<String>>) -> Self::Sink {
+        self.rt
+            .block_on(self.harness.start("warehouse", target, mode, key))
+    }
+
+    fn seed_closed_only_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        sku: &str,
+        v: i64,
+        valid_from: &str,
+        valid_to: &str,
+    ) {
+        use mongodb::bson::{Document, doc};
+
+        let key_json = format!(r#"["{sku}"]"#);
+        self.rt.block_on(async {
+            self.db
+                .collection::<Document>(target)
+                .insert_one(doc! {
+                    "_goodfetch_delivery_id": delivery_id,
+                    "_goodfetch_dataset": "products",
+                    "_goodfetch_record_number": 1_i64,
+                    "_goodfetch_run_id": run_id,
+                    "_goodfetch_run_epoch": 1_i64,
+                    "_goodfetch_committed_at": valid_from,
+                    "_goodfetch_key": key_json,
+                    "_goodfetch_deleted": false,
+                    "_goodfetch_valid_from": valid_from,
+                    "_goodfetch_valid_to": valid_to,
+                    "sku": sku,
+                    "v": v,
+                })
+                .await
+                .unwrap();
+        });
+    }
+
+    fn seed_open_tombstone_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        run_epoch: u64,
+        record_number: u64,
+        sku: &str,
+        v: i64,
+        at: &str,
+    ) {
+        use mongodb::bson::{Bson, Document, doc};
+
+        let key_json = format!(r#"["{sku}"]"#);
+        self.rt.block_on(async {
+            let col = self.db.collection::<Document>(target);
+            col.update_many(
+                doc! {
+                    "_goodfetch_dataset": "products",
+                    "_goodfetch_key": &key_json,
+                    "$or": [
+                        { "_goodfetch_open": true },
+                        { "_goodfetch_valid_to": Bson::Null },
+                    ],
+                },
+                doc! {
+                    "$set": { "_goodfetch_valid_to": at },
+                    "$unset": { "_goodfetch_open": "" },
+                },
+            )
+            .await
+            .unwrap();
+            col.insert_one(doc! {
+                "_goodfetch_delivery_id": delivery_id,
+                "_goodfetch_dataset": "products",
+                "_goodfetch_record_number": i64::try_from(record_number).unwrap(),
+                "_goodfetch_run_id": run_id,
+                "_goodfetch_run_epoch": i64::try_from(run_epoch).unwrap(),
+                "_goodfetch_committed_at": at,
+                "_goodfetch_key": &key_json,
+                "_goodfetch_deleted": true,
+                "_goodfetch_valid_from": at,
+                "_goodfetch_valid_to": Bson::Null,
+                "_goodfetch_open": true,
+                "sku": sku,
+                "v": v,
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    fn read_history_rows(
+        &self,
+        target: &str,
+    ) -> Vec<crate::write_modes::row_store_parity::HistoryRow> {
+        use futures_util::TryStreamExt as _;
+        use mongodb::bson::{Bson, Document, doc};
+
+        self.rt.block_on(async {
+            let docs: Vec<Document> = self
+                .db
+                .collection::<Document>(target)
+                .find(doc! {})
+                .sort(doc! { "sku": 1, "v": 1 })
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            docs.into_iter()
+                .map(|d| {
+                    let valid_to = match d.get("_goodfetch_valid_to") {
+                        Some(Bson::String(s)) => Some(s.clone()),
+                        Some(Bson::Null) | None => None,
+                        other => panic!("unexpected _goodfetch_valid_to: {other:?}"),
+                    };
+                    crate::write_modes::row_store_parity::HistoryRow {
+                        sku: d.get_str("sku").unwrap().to_owned(),
+                        v: d.get_i64("v").unwrap(),
+                        deleted: d.get_bool("_goodfetch_deleted").unwrap_or(false),
+                        valid_to,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn read_replace_rows(&self, target: &str) -> Vec<(String, String)> {
+        use futures_util::TryStreamExt as _;
+        use mongodb::bson::{Document, doc};
+
+        self.rt.block_on(async {
+            let docs: Vec<Document> = self
+                .db
+                .collection::<Document>(target)
+                .find(doc! {})
+                .sort(doc! { "sku": 1 })
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            docs.into_iter()
+                .map(|d| {
+                    (
+                        d.get_str("sku").unwrap().to_owned(),
+                        d.get_str("owner").unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn count_empty_run_deliveries(&self, target: &str) -> u64 {
+        use mongodb::bson::{Document, doc};
+
+        self.rt.block_on(async {
+            self.db
+                .collection::<Document>("_goodfetch_deliveries")
+                .count_documents(doc! { "target": target, "run_id": "" })
+                .await
+                .unwrap()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_cached_mongodb_sink() -> (tempfile::TempDir, goodfetch_sink::CachedSinkProcess) {
+    use goodfetch_sink::{
+        ENGINE_VERSION, Sha256Digest, SinkProcessCache, first_party_sink_process,
+    };
+
+    let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+    let binary_path = crate::containers::mongodb_sink_binary();
+    let digest = Sha256Digest::of_file(&binary_path).unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SinkProcessCache::new(cache_dir.path());
+    let cached = cache
+        .install_from_path(spec, ENGINE_VERSION, Some(&digest), &binary_path)
+        .unwrap();
+    (cache_dir, cached)
+}
+
+/// MongoDB standalone (`GuaranteeClass::RecordFenced`) row-store parity and
+/// mid-takeover crash recovery between `delete_many` and reopening
+/// (ADRs 0026 and 0129; issues #5165 and #5166).
+#[cfg(target_os = "linux")]
+#[test]
+fn mongodb_standalone_row_store_parity_and_history_crash_recovery() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_sink::ProbeOutcome;
+    use mongodb::bson::{Document, doc};
+
+    use crate::run_files::commit_at;
+    use crate::write_modes::row_store_parity::{
+        HistoryRow, RowStoreParityBackend as _, T1, T2, T3, T4, copy as run_copy,
+        run_full_row_store_parity,
+    };
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mongo = MongoContainer::start("parity-mongo-sa-pass").await;
+        let client = mongodb::Client::with_uri_str(&mongo.uri).await.unwrap();
+        let db = client.database("goodfetch");
+        let (_cache_dir, cached) = build_cached_mongodb_sink();
+        let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let harness = MongoSinkHarness {
+            owner: std::sync::Arc::clone(&owner),
+            cached,
+            uri: mongo.uri.clone(),
+            masks: Masks::new(),
+        };
+
+        // 1. Ad-hoc empty-Run probe on an untouched DB must NOT create `_goodfetch_deliveries`
+        //    and must still enforce authentication on bad credentials.
+        let adhoc_fresh = harness
+            .start("warehouse", "fresh_adhoc", WriteMode::History, None)
+            .await;
+        owner
+            .blocking(move || {
+                let mut drv = Driver::new(
+                    "warehouse",
+                    adhoc_fresh,
+                    run_copy("", 0),
+                    vec!["products".to_owned()],
+                );
+                assert_eq!(
+                    drv.probe().unwrap(),
+                    ProbeOutcome::Ready(GuaranteeClass::RecordFenced)
+                );
+            })
+            .await;
+        let existing_cols: Vec<String> = db.list_collection_names().await.unwrap();
+        assert!(
+            !existing_cols.iter().any(|c| c == "_goodfetch_deliveries"),
+            "ad-hoc empty-Run probe must not create _goodfetch_deliveries: {existing_cols:?}"
+        );
+
+        let bad_uri = url_with_credentials(
+            &format!("mongodb://{}/goodfetch?authSource=admin", mongo.host_port),
+            "goodfetch",
+            "wrong-adhoc-pass",
+        );
+        let adhoc_bad = harness
+            .start_with_uri(
+                &bad_uri,
+                "warehouse",
+                "fresh_adhoc",
+                WriteMode::Append,
+                None,
+            )
+            .await;
+        let bad_kind = owner
+            .blocking(move || {
+                let mut drv = Driver::new(
+                    "warehouse",
+                    adhoc_bad,
+                    run_copy("", 0),
+                    vec!["products".to_owned()],
+                );
+                drv.probe().unwrap_err().kind()
+            })
+            .await;
+        assert_eq!(
+            bad_kind,
+            FailureKind::Auth,
+            "ad-hoc empty-Run probe must still verify authentication"
+        );
+
+        // 2. Full shared cross-engine parity suite on standalone RecordFenced.
+        let handle = tokio::runtime::Handle::current();
+        let backend = MongoParityBackend {
+            harness: harness.clone(),
+            db: db.clone(),
+            rt: handle.clone(),
+            expected_class: GuaranteeClass::RecordFenced,
+        };
+        owner
+            .blocking(move || {
+                run_full_row_store_parity(&backend, "mongo_sa");
+
+                // 3. Standalone Record-fenced crash recovery between `delete_many`
+                //    and history reopening (including open tombstone & concurrent Run).
+                let target = "mongo_sa_crash_reopen";
+                let key = Some(vec!["sku".to_owned()]);
+                let r0 = run_file(&[]);
+                commit_at(&r0, "products", 1, &[json!({ "sku": "k1", "v": 1 })], T1);
+                commit_at(&r0, "products", 2, &[json!({ "sku": "k1", "v": 2 })], T2);
+                commit_at(
+                    &r0,
+                    "products",
+                    3,
+                    &[json!({ "sku": "k_tomb", "v": 10 })],
+                    T1,
+                );
+                commit_at(
+                    &r0,
+                    "products",
+                    4,
+                    &[json!({ "sku": "k_concurrent", "v": 30 })],
+                    T1,
+                );
+                commit_at(
+                    &r0,
+                    "products",
+                    5,
+                    &[json!({ "sku": "k_untouched", "v": 40 })],
+                    T1,
+                );
+                {
+                    let mut d0 = Driver::new(
+                        "warehouse",
+                        backend.open_sink(target, WriteMode::History, key.clone()),
+                        run_copy("run-0", 1),
+                        vec!["products".to_owned()],
+                    )
+                    .keyed(key.clone());
+                    assert_eq!(d0.deliver(&r0).unwrap(), Status::Complete);
+                }
+
+                let r1_e1 = run_file(&[]);
+                commit_at(&r1_e1, "products", 1, &[json!({ "sku": "k1", "v": 3 })], T3);
+                commit_at(
+                    &r1_e1,
+                    "products",
+                    2,
+                    &[json!({ "sku": "k_concurrent", "v": 31 })],
+                    T3,
+                );
+                {
+                    let mut d1 = Driver::new(
+                        "warehouse",
+                        backend.open_sink(target, WriteMode::History, key.clone()),
+                        run_copy("run-1", 1),
+                        vec!["products".to_owned()],
+                    )
+                    .keyed(key.clone());
+                    assert_eq!(d1.deliver(&r1_e1).unwrap(), Status::Complete);
+                }
+                backend.seed_open_tombstone_history_row(
+                    target,
+                    "run-1/warehouse/products/3",
+                    "run-1",
+                    1,
+                    3,
+                    "k_tomb",
+                    10,
+                    T3,
+                );
+
+                let r2 = run_file(&[]);
+                commit_at(
+                    &r2,
+                    "products",
+                    1,
+                    &[json!({ "sku": "k_concurrent", "v": 32 })],
+                    T4,
+                );
+                {
+                    let mut d2 = Driver::new(
+                        "warehouse",
+                        backend.open_sink(target, WriteMode::History, key.clone()),
+                        run_copy("run-2", 1),
+                        vec!["products".to_owned()],
+                    )
+                    .keyed(key.clone());
+                    assert_eq!(d2.deliver(&r2).unwrap(), Status::Complete);
+                }
+
+                // Simulate crash right after `$addToSet` into `history_reopen_pending`
+                // and `delete_many` of epoch-1 docs, BEFORE any reopening ran!
+                backend.rt.block_on(async {
+                    backend
+                        .db
+                        .collection::<Document>("_goodfetch_deliveries")
+                        .update_one(
+                            doc! { "target": target, "run_id": "run-1" },
+                            doc! {
+                                "$set": {
+                                    "run_epoch": 2_i64,
+                                    "watermarks": Document::new(),
+                                    "cleanup_pending_before_epoch": 2_i64,
+                                    "history_reopen_pending": [
+                                        { "dataset": "products", "key": "[\"k1\"]" },
+                                        { "dataset": "products", "key": "[\"k_tomb\"]" },
+                                        { "dataset": "products", "key": "[\"k_concurrent\"]" },
+                                    ],
+                                }
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    backend
+                        .db
+                        .collection::<Document>(target)
+                        .delete_many(doc! {
+                            "_goodfetch_run_id": "run-1",
+                            "_goodfetch_run_epoch": { "$lt": 2_i64 },
+                        })
+                        .await
+                        .unwrap();
+                });
+
+                // Confirm mid-crash state: `k1` and `k_tomb` currently have NO open doc!
+                let crashed_rows = backend.read_history_rows(target);
+                assert!(
+                    crashed_rows
+                        .iter()
+                        .filter(|r| r.sku == "k1")
+                        .all(|r| r.valid_to.is_some()),
+                    "precondition: k1 must have no open doc right after simulated crash"
+                );
+
+                // Epoch 2 resumes via 0-Record probe -> must reopen `k1` v2 and `k_tomb` v10,
+                // leave `k_concurrent` v32 intact, and clear BOTH pending markers!
+                let mut d1_e2 = Driver::new(
+                    "warehouse",
+                    backend.open_sink(target, WriteMode::History, key.clone()),
+                    run_copy("run-1", 2),
+                    vec!["products".to_owned()],
+                )
+                .keyed(key);
+                assert_eq!(
+                    d1_e2.probe().unwrap(),
+                    ProbeOutcome::Ready(GuaranteeClass::RecordFenced)
+                );
+
+                assert_eq!(
+                    backend.read_history_rows(target),
+                    vec![
+                        HistoryRow {
+                            sku: "k1".into(),
+                            v: 1,
+                            deleted: false,
+                            valid_to: Some(T2.into()),
+                        },
+                        HistoryRow {
+                            sku: "k1".into(),
+                            v: 2,
+                            deleted: false,
+                            valid_to: None,
+                        },
+                        HistoryRow {
+                            sku: "k_concurrent".into(),
+                            v: 30,
+                            deleted: false,
+                            valid_to: Some(T3.into()),
+                        },
+                        HistoryRow {
+                            sku: "k_concurrent".into(),
+                            v: 32,
+                            deleted: false,
+                            valid_to: None,
+                        },
+                        HistoryRow {
+                            sku: "k_tomb".into(),
+                            v: 10,
+                            deleted: false,
+                            valid_to: None,
+                        },
+                        HistoryRow {
+                            sku: "k_untouched".into(),
+                            v: 40,
+                            deleted: false,
+                            valid_to: None,
+                        },
+                    ]
+                );
+
+                // Both crash-recovery markers must be cleared after reopening finishes.
+                let fence_doc = backend.rt.block_on(async {
+                    backend
+                        .db
+                        .collection::<Document>("_goodfetch_deliveries")
+                        .find_one(doc! { "target": target, "run_id": "run-1" })
+                        .await
+                        .unwrap()
+                        .expect("fence doc")
+                });
+                assert!(!fence_doc.contains_key("cleanup_pending_before_epoch"));
+                assert!(!fence_doc.contains_key("history_reopen_pending"));
+                // Verify reopened `k1` v2 also restored `_goodfetch_open: true`!
+                let reopened_k1 = backend.rt.block_on(async {
+                    backend
+                        .db
+                        .collection::<Document>(target)
+                        .find_one(doc! { "sku": "k1", "v": 2_i64 })
+                        .await
+                        .unwrap()
+                        .expect("reopened k1 v2")
+                });
+                assert_eq!(reopened_k1.get_bool("_goodfetch_open").ok(), Some(true));
+            })
+            .await;
+
+        owner.stop().await;
+    });
+}
+
+/// MongoDB replica-set (`--replSet rs0`, `GuaranteeClass::Fenced`) row-store
+/// parity against pinned MongoDB 8 container: verifies multi-document ACID
+/// transactional scoped `history` takeover reopening (prior Run, untouched
+/// keys, concurrent rewrites, open tombstones), concurrent multi-Run `replace`
+/// staging isolation + superseded `finish`, strictly read-only ad-hoc `probe`,
+/// and 0-Record Run-scoped `probe` fencing with `superseded_run_epoch`
+/// propagation through `SinkProcessSink` and `Driver::probe`
+/// (ADRs 0026 and 0129; issues #5165 and #5166).
+#[cfg(target_os = "linux")]
+#[test]
+fn mongodb_replica_set_fenced_row_store_parity_against_container() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use mongodb::bson::{Document, doc};
+
+    use crate::write_modes::row_store_parity::run_full_row_store_parity;
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mongo_rs = MongoReplicaSetContainer::start().await;
+        let client = mongodb::Client::with_uri_str(&mongo_rs.uri).await.unwrap();
+        let db = client.database("goodfetch");
+        let (_cache_dir, cached) = build_cached_mongodb_sink();
+        let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let harness = MongoSinkHarness {
+            owner: std::sync::Arc::clone(&owner),
+            cached,
+            uri: mongo_rs.uri.clone(),
+            masks: Masks::new(),
+        };
+
+        let handle = tokio::runtime::Handle::current();
+        let backend = MongoParityBackend {
+            harness,
+            db: db.clone(),
+            rt: handle,
+            expected_class: GuaranteeClass::Fenced,
+        };
+        owner
+            .blocking(move || {
+                run_full_row_store_parity(&backend, "mongo_rs");
+            })
+            .await;
+
+        // Confirm replica-set ACID takeover left zero pending cleanup/reopen markers.
+        let fence_doc = db
+            .collection::<Document>("_goodfetch_deliveries")
+            .find_one(doc! { "target": "mongo_rs_history", "run_id": "run-1" })
+            .await
+            .unwrap()
+            .expect("replica-set history fence doc");
+        assert!(!fence_doc.contains_key("cleanup_pending_before_epoch"));
+        assert!(!fence_doc.contains_key("history_reopen_pending"));
+
+        owner.stop().await;
+    });
+}
+
 /// Live check against a real MongoDB Atlas free-tier cluster (disabled until
 /// owner approves; ADRs 0064 and 0076; issue 1176).
 #[test]

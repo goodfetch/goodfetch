@@ -81,7 +81,7 @@
 mod holdings;
 mod reads;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
@@ -316,6 +316,11 @@ pub(super) struct Member<'a> {
     /// (`handle.id.value == true`, e.g. `Locator`), mapped to that handle's
     /// namespace so SDKs take the handle class rather than the wire type.
     pub(super) handle_params: BTreeMap<String, &'static str>,
+    /// Optional parameters whose schema references `PauseUntil` (directly or
+    /// alongside `null`) when composed locators are present, so SDKs accept a
+    /// `Locator`, `UrlMatcher`, URL glob, regex, or wire `PauseUntil`
+    /// (ADRs 0092 and 0099).
+    pub(super) pause_until_params: BTreeSet<String>,
 }
 
 /// The handle a handle holds (ADRs 0078, 0092): every answer that builds
@@ -538,6 +543,20 @@ fn names(schema: &Value, key: &str) -> Vec<String> {
 
 fn referenced(property: &Value) -> Option<&str> {
     property["$ref"].as_str()?.strip_prefix("#/$defs/")
+}
+
+fn nullable_referenced(property: &Value) -> Option<&str> {
+    if let Some(name) = referenced(property) {
+        return Some(name);
+    }
+    let variants = property["anyOf"].as_array()?;
+    let mut non_null = variants.iter().filter(|variant| variant["type"] != "null");
+    let only = non_null.next()?;
+    non_null
+        .next()
+        .is_none()
+        .then_some(only)
+        .and_then(referenced)
 }
 
 /// The parameter of `operation`'s params, `schema`, that names a handle of
@@ -948,8 +967,33 @@ fn resolve_handle_params(layer: &Layer, handles: &mut [Handle<'_>]) {
     }
 }
 
-/// The form `operation` takes as the member `name`, or `None` for a kind
-/// that has no form yet.
+/// Marks optional parameters whose schema references `PauseUntil` (directly or
+/// alongside `null`) when the catalog carries composed locators, so SDKs
+/// accept a `Locator`, `UrlMatcher`, URL glob, regex, or wire `PauseUntil`
+/// (ADRs 0092 and 0099).
+fn resolve_pause_until_params(layer: &Layer, handles: &mut [Handle<'_>]) {
+    if !has_composed_locators(layer, handles) || !layer.definitions.contains_key("PauseUntil") {
+        return;
+    }
+    for handle in handles {
+        let members = handle.members.iter_mut().chain(
+            handle
+                .sub_objects
+                .iter_mut()
+                .flat_map(|sub| &mut sub.members),
+        );
+        for member in members {
+            let Some(schema) = layer.definitions.get(&member.operation.params.0) else {
+                continue;
+            };
+            for param in &member.parameters.optional {
+                if nullable_referenced(&schema["properties"][param]) == Some("PauseUntil") {
+                    member.pause_until_params.insert(param.clone());
+                }
+            }
+        }
+    }
+}
 fn form(operation: &Operation, name: &str, schema: &Value) -> Result<Option<Form>> {
     Ok(match operation.kind {
         Kind::RoundTrip => Some(
@@ -1153,6 +1197,7 @@ pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
     }
     holdings::holdings(layer, &mut handles)?;
     resolve_handle_params(layer, &mut handles);
+    resolve_pause_until_params(layer, &mut handles);
     Ok(handles)
 }
 
@@ -1273,6 +1318,7 @@ fn build_member<'a>(
         holding: None,
         secret_params,
         handle_params: BTreeMap::new(),
+        pause_until_params: BTreeSet::new(),
     }))
 }
 

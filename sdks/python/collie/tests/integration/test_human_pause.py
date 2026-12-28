@@ -2,9 +2,10 @@
 
 On an Attached engine and a Daemon playing the Scripted engine's script
 (ADR 0069), three ways: async on asyncio, async on Trio and through the sync
-`Collie`. `page.pause` takes `reason`, `until` (URL matcher or visible
-selector) and `timeout` (`None` for no limit; zero refused locally with
-`SettingInvalidError` naming `timeout.human_pause`), stops enclosing clocks so
+`Collie`. `page.pause` takes `reason`, `until` (URL glob, regex, `UrlMatcher`,
+or visible `Locator`, including semantic and chained locators) and `timeout`
+(`None` for no limit; zero refused locally with `SettingInvalidError` naming
+`timeout.human_pause`), stops enclosing clocks so a pause longer than
 a pause longer than `timeout.action` leaves following reads and clicks
 succeeding, returns `HumanPauseResult`, surfaces `HumanPauseDeclinedError`
 (`person` and `note`), `DeadlineExceededError` naming `timeout.human_pause` in
@@ -237,24 +238,26 @@ async def _play_human_pause_sync(
         assert "`timeout=None`" in fix
 
     with client_case.check(
-        "pause resolved by a person reports resolved_by, person and waited >"
-        " timeout.action while following evaluate and click succeed"
+        "pause resolved by a person reports resolved_by, person and timedelta"
+        " waited > timeout.action while following evaluate and click succeed"
     ):
         assert seen["by_person"] == {
             "resolved_by": "person",
             "person": "alice",
-            "waited": 5000,
+            "waited_ms": 5000,
+            "waited_is_timedelta": True,
             "title": "Dashboard",
         }
 
     with client_case.check(
-        "pause resolved by a visible-selector condition with timeout=None"
-        " reports condition, waited ms and no person"
+        "pause resolved by a visible semantic/chained locator condition with"
+        " timeout=None reports condition, timedelta waited and no person"
     ):
         assert seen["by_condition"] == {
             "resolved_by": "condition",
             "person": None,
-            "waited": 1200,
+            "waited_ms": 1200,
+            "waited_is_timedelta": True,
         }
 
     with client_case.check(
@@ -346,30 +349,23 @@ async def _play_human_pause(
     # Zero timeout is refused locally before anything is sent.
     zero_timeout = await failure(page.pause(timeout=timedelta(0)))
 
-    # (a) Pause resolved by a person, lasting longer than `timeout.action`,
-    # followed by a read and a click that succeed because enclosing clocks stopped.
-    until_url = PauseUntil.model_validate(
-        {
-            "kind": "url",
-            "url": UrlMatcher.model_validate(
-                {"kind": "glob", "pattern": "**/dashboard**"}
-            ),
-        }
-    )
+    # (a) Pause resolved by a person, passing a URL glob string directly,
+    # lasting longer than `timeout.action`, followed by a read and a click
+    # that succeed because enclosing clocks stopped.
     by_person = await page.pause(
         reason="Complete MFA in the browser",
-        until=until_url,
+        until="**/dashboard**",
         timeout=timedelta(seconds=30),
     )
     title = await page.evaluate("() => document.title")
     await locator_on(way, page, "#continue").click()
 
-    # (b) Pause resolved by its visible-selector `until` condition with no
-    # timeout (`None`).
-    until_visible = PauseUntil.model_validate(
-        {"kind": "visible", "selector": "#dashboard-ready"}
+    # (b) Pause resolved by a semantic/chained visible locator passed directly
+    # with no timeout (`None`).
+    by_condition = await page.pause(
+        until=page.get_by_role("button", name="Continue").first,
+        timeout=None,
     )
-    by_condition = await page.pause(until=until_visible, timeout=None)
 
     # (c) Person declines the pause.
     declined = await failure(page.pause(reason="Approve payment transfer"))
@@ -415,23 +411,25 @@ async def _play_human_pause(
         assert "`timeout=None`" in zero_timeout.fix
 
     with client_case.check(
-        "pause resolved by a person reports resolved_by, person and waited >"
-        " timeout.action while following evaluate and click succeed"
+        "pause resolved by a person reports resolved_by, person and timedelta"
+        " waited > timeout.action while following evaluate and click succeed"
     ):
         assert isinstance(by_person, HumanPauseResult)
         assert by_person.resolved_by == PauseResolvedBy.person
         assert by_person.person == "alice"
-        assert by_person.waited == 5000
-        assert by_person.waited > 1000
+        assert isinstance(by_person.waited, timedelta)
+        assert by_person.waited == timedelta(seconds=5)
+        assert by_person.waited > timedelta(seconds=1)
         assert title == "Dashboard"
 
     with client_case.check(
-        "pause resolved by a visible-selector condition with timeout=None"
-        " reports condition, waited ms and no person"
+        "pause resolved by a visible semantic/chained locator condition with"
+        " timeout=None reports condition, timedelta waited and no person"
     ):
         assert isinstance(by_condition, HumanPauseResult)
         assert by_condition.resolved_by == PauseResolvedBy.condition
-        assert by_condition.waited == 1200
+        assert isinstance(by_condition.waited, timedelta)
+        assert by_condition.waited == timedelta(milliseconds=1200)
         assert by_condition.person is None
 
     with client_case.check(

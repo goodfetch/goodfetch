@@ -15358,11 +15358,9 @@
           "description": "Whether the `until` condition or a person's answer ended the pause."
         },
         "waited": {
+          "$ref": "#/$defs/Milliseconds",
           "arrived_in": "0.1",
-          "description": "How long the pause waited, in milliseconds.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "description": "How long the pause waited, in milliseconds on the wire (`Duration` in\nRust, `timedelta` in Python, `number` in TypeScript; ADRs 0080 and 0092)."
         }
       },
       "required": [
@@ -23763,25 +23761,27 @@
       "description": "The condition that ends a Human pause by itself (ADR 0092): a locator\nbecoming visible on the page, or the page's URL matching a `UrlMatcher`.",
       "oneOf": [
         {
-          "description": "A locator on the page becomes visible.",
+          "additionalProperties": false,
+          "description": "A locator on the page becomes visible (supports plain CSS/XPath,\nsemantic `getBy*`, and composed locator chains; ADRs 0085 and 0092).",
           "properties": {
             "kind": {
               "const": "visible",
               "type": "string"
             },
-            "selector": {
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
               "arrived_in": "0.1",
-              "description": "The locator's selector.",
-              "type": "string"
+              "description": "The page-independent locator query evaluated on the paused page."
             }
           },
           "required": [
             "kind",
-            "selector"
+            "locator"
           ],
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "The page's URL matches `url`.",
           "properties": {
             "kind": {

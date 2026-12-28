@@ -2,7 +2,7 @@
 
 import { typedBy, type TypedBy } from "../field-values.ts";
 import { defined, timeoutOf, type HandleHost, type Listener, type OpenedEvents, type Opens, type Subscription } from "../handle.ts";
-import { LocatorMethods, PageLocators } from "../locator.ts";
+import { LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput } from "../locator.ts";
 import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
 import { Response } from "../response.ts";
@@ -842,9 +842,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async pause(options: { readonly reason?: types.PagePauseParams["reason"] | undefined; readonly timeout?: types.PagePauseParams["timeout"] | undefined; readonly until?: types.PagePauseParams["until"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.HumanPauseResult> {
+  async pause(options: { readonly reason?: types.PagePauseParams["reason"] | undefined; readonly timeout?: types.PagePauseParams["timeout"] | undefined; readonly until?: PauseUntilInput | null | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.HumanPauseResult> {
     warnExperimental("page.pause");
-    return this.#host.call("page.pause", defined({ pageId: this.#host.id, reason: options.reason, timeout: timeoutOf(options.timeout, "timeout.human_pause"), until: options.until }), { signal: options.signal, deadline: { key: "timeout.human_pause", value: options.timeout } });
+    return this.#host.call("page.pause", defined({ pageId: this.#host.id, reason: options.reason, timeout: timeoutOf(options.timeout, "timeout.human_pause"), until: pauseUntilOnWire(options.until) }), { signal: options.signal, deadline: { key: "timeout.human_pause", value: options.timeout } });
   }
 
   /**

@@ -836,6 +836,7 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
             settings_type,
             &member.secret_params,
             &member.handle_params,
+            &member.pause_until_params,
             overload,
         )
     };
@@ -1003,7 +1004,18 @@ fn handles_imports(
     } else {
         String::new()
     };
-    let locators = if composed_locators {
+    let has_pause_until = handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(|member| !member.pause_until_params.is_empty())
+    });
+    let locators = if composed_locators && has_pause_until {
+        format!(
+            "import {{ LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput }} from \"{LOCATOR_MODULE}\";\n"
+        )
+    } else if composed_locators {
         format!("import {{ LocatorMethods, PageLocators }} from \"{LOCATOR_MODULE}\";\n")
     } else {
         String::new()
@@ -1230,6 +1242,7 @@ fn builder_members(handle: &Handle<'_>) -> String {
     let mut text = String::new();
     let empty_secrets = std::collections::BTreeMap::new();
     let empty_handles = std::collections::BTreeMap::new();
+    let empty_pause_until = std::collections::BTreeSet::new();
     for builder in &handle.builders {
         let built = pascal(&builder.builds);
         let (declared, value) = signature(
@@ -1242,6 +1255,7 @@ fn builder_members(handle: &Handle<'_>) -> String {
             None,
             &empty_secrets,
             &empty_handles,
+            &empty_pause_until,
             Overload::Every,
         );
         text.push('\n');

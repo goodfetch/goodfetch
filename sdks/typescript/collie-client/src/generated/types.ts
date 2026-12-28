@@ -1847,6 +1847,15 @@ export type PauseOrigin =
  */
 export type PauseResolvedBy = "condition" | "person";
 /**
+ * A duration, in milliseconds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Milliseconds".
+ */
+export type Milliseconds = number;
+/**
  * A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
  * the order of the proxy tiers, cheapest first.
  *
@@ -2187,15 +2196,6 @@ export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_p
  */
 export type MediaKind = "video" | "audio";
 /**
- * A duration, in milliseconds.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Milliseconds".
- */
-export type Milliseconds = number;
-/**
  * Why a Model provider could not answer (ADR 0101), open (ADR 0079).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -2383,9 +2383,9 @@ export type PauseUntil =
   | {
       kind: "visible";
       /**
-       * The locator's selector.
+       * The page-independent locator query evaluated on the paused page.
        */
-      selector: string;
+      locator: LocatorQuery;
     }
   | {
       kind: "url";
@@ -9071,9 +9071,10 @@ export interface HumanPauseResult {
    */
   resolvedBy: PauseResolvedBy;
   /**
-   * How long the pause waited, in milliseconds.
+   * How long the pause waited, in milliseconds on the wire (`Duration` in
+   * Rust, `timedelta` in Python, `number` in TypeScript; ADRs 0080 and 0092).
    */
-  waited: number;
+  waited: Milliseconds;
 }
 /**
  * What `identity.delete` takes: the Saved identity's name.

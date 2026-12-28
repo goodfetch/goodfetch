@@ -409,13 +409,15 @@ surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
 
 # Human pause and its endings (ADRs 0080, 0092 and 0113; issue 1313):
-# `page.pause` takes optional `reason`, `until` (URL glob/regex or visible
-# locator selector) and `timeout` (`null` for no limit; zero refused locally
-# in TypeScript and Python, and forwarded to the engine in Rust per ADR 0080,
-# with `setting_invalid` naming `timeout.human_pause`), stops enclosing clocks
-# so a pause longer than `timeout.action` leaves following reads and clicks
+# `page.pause` takes optional `reason`, `until` (URL glob, `UrlMatcher`,
+# regex, or visible `Locator`, including semantic and chained locators) and
+# `timeout` (`null` for no limit; zero refused locally in TypeScript and
+# Python, and forwarded to the engine in Rust per ADR 0080, with
+# `setting_invalid` naming `timeout.human_pause`), stops enclosing clocks so
+# a pause longer than `timeout.action` leaves following reads and clicks
 # succeeding, returns `HumanPauseResult` (`resolved_by`: `person` with
-# `person`, or `condition` without `person`, and `waited` ms), surfaces
+# `person`, or `condition` without `person`, and `waited` in each language's
+# duration type: `number` ms, `timedelta`, `Duration`), surfaces
 # `human_pause_declined` (`person` and `note`), `deadline_exceeded` naming
 # `timeout.human_pause` in `limit`, sends `$/cancel` for the call's id when
 # the program cancels an in-flight `page.pause()` without raising

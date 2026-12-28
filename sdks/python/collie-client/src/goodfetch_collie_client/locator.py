@@ -10,8 +10,9 @@ without I/O; `all()` calls `count()` once without waiting and returns
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from goodfetch_collie_client._locator_core import (
     TextMatch,
@@ -24,10 +25,12 @@ from goodfetch_collie_client._locator_core import (
     nested_by_step,
     nth_step,
     or_step,
+    query_of,
     role_by,
     selector_step,
     test_id_by,
     text_by,
+    wire_locator,
 )
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 
@@ -36,7 +39,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.closed_values import AriaRoleName
     from goodfetch_collie_client.generated.handles import AsyncLocator, Locator
 
-__all__ = ["TextMatch"]
+__all__ = ["TextMatch", "pause_until_on_wire"]
 
 
 class AsyncPageLocators(AsyncHandle, ABC):
@@ -457,3 +460,47 @@ class LocatorMethods(Handle, ABC):
         """Returns one `nth(i)` locator per current match from `count()` (ADR 0085)."""
         total = self._count_matches()
         return [self.nth(index) for index in range(total)]
+
+
+def pause_until_on_wire(
+    until: (
+        AsyncLocator
+        | Locator
+        | models.UrlMatcher
+        | models.PauseUntil
+        | str
+        | re.Pattern[str]
+        | None
+    ),
+) -> models.PauseUntil | None:
+    """Converts a `page.pause(until=...)` input into a wire `PauseUntil` (ADR 0092)."""
+    if until is None:
+        return None
+    from goodfetch_collie_client.generated import models
+    from goodfetch_collie_client.url_pattern import translate_regex_pattern
+
+    if isinstance(until, str):
+        return models.PauseUntil.model_validate(
+            {"kind": "url", "url": {"kind": "glob", "pattern": until}}
+        )
+    if isinstance(until, re.Pattern):
+        return models.PauseUntil.model_validate(
+            {
+                "kind": "url",
+                "url": {"kind": "regex", "pattern": translate_regex_pattern(until)},
+            }
+        )
+    if isinstance(until, (AsyncLocatorMethods, LocatorMethods)):
+        return models.PauseUntil.model_validate(
+            {"kind": "visible", "locator": query_of(wire_locator(until))}
+        )
+    if isinstance(until, models.UrlMatcher):
+        return models.PauseUntil.model_validate({"kind": "url", "url": until})
+    candidate = cast("object", until)
+    if isinstance(candidate, models.PauseUntil):
+        return candidate
+    msg = (
+        "until must be a Locator, UrlMatcher, URL glob str, re.Pattern[str], "
+        f"PauseUntil, or None, got {type(candidate).__name__}"
+    )
+    raise TypeError(msg)

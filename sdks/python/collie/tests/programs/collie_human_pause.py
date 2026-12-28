@@ -68,11 +68,9 @@ def main(out: Path, home: Path, engine_arg: str) -> None:
         HumanPauseDeclinedDetails,
         HumanPauseDeclinedError,
         HumanPauseResult,
-        PauseUntil,
         RefusedError,
         SettingInvalidError,
         UnavailableError,
-        UrlMatcher,
         WaitedFor,
     )
 
@@ -102,26 +100,18 @@ def main(out: Path, home: Path, engine_arg: str) -> None:
 
     zero_timeout = _capture_error(lambda: page.pause(timeout=timedelta(0)))
 
-    until_url = PauseUntil.model_validate(
-        {
-            "kind": "url",
-            "url": UrlMatcher.model_validate(
-                {"kind": "glob", "pattern": "**/dashboard**"}
-            ),
-        }
-    )
     by_person = page.pause(
         reason="Complete MFA in the browser",
-        until=until_url,
+        until="**/dashboard**",
         timeout=timedelta(seconds=30),
     )
     title = page.evaluate("() => document.title")
     page.locator("#continue").click()
 
-    until_visible = PauseUntil.model_validate(
-        {"kind": "visible", "selector": "#dashboard-ready"}
+    by_condition = page.pause(
+        until=page.get_by_role("button", name="Continue").first,
+        timeout=None,
     )
-    by_condition = page.pause(until=until_visible, timeout=None)
 
     declined = _capture_error(lambda: page.pause(reason="Approve payment transfer"))
     timed_out = _capture_error(lambda: page.pause(reason="Wait for operator review"))
@@ -150,7 +140,9 @@ def main(out: Path, home: Path, engine_arg: str) -> None:
     assert isinstance(zero_timeout, SettingInvalidError)
     assert zero_timeout.limit is not None
     assert isinstance(by_person, HumanPauseResult)
+    assert isinstance(by_person.waited, timedelta)
     assert isinstance(by_condition, HumanPauseResult)
+    assert isinstance(by_condition.waited, timedelta)
     assert isinstance(declined, HumanPauseDeclinedError)
     assert isinstance(declined, RefusedError)
     assert isinstance(declined.typed_details, HumanPauseDeclinedDetails)
@@ -189,13 +181,15 @@ def main(out: Path, home: Path, engine_arg: str) -> None:
                 "by_person": {
                     "resolved_by": str(by_person.resolved_by),
                     "person": by_person.person,
-                    "waited": by_person.waited,
+                    "waited_ms": int(by_person.waited / timedelta(milliseconds=1)),
+                    "waited_is_timedelta": type(by_person.waited) is timedelta,
                     "title": title,
                 },
                 "by_condition": {
                     "resolved_by": str(by_condition.resolved_by),
                     "person": by_condition.person,
-                    "waited": by_condition.waited,
+                    "waited_ms": int(by_condition.waited / timedelta(milliseconds=1)),
+                    "waited_is_timedelta": type(by_condition.waited) is timedelta,
                 },
                 "declined": {
                     "code": declined.code,

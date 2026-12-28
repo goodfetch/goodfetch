@@ -238,6 +238,7 @@ export type CollieWireType =
   | "PassageSelection"
   | "Passages"
   | "PathNotWritableDetails"
+  | "PauseUntil"
   | "PaymentMark"
   | "Period"
   | "PermissionDiff"
@@ -617,7 +618,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageOpened": f("page_id", "session_id"),
     "PageParams": f("page_id"),
     "PagePauseAnswerParams": f("page_id"),
-    "PagePauseParams": f("page_id"),
+    "PagePauseParams": f("page_id", ["until", t("PauseUntil")]),
     "PagePopup": f("page_id", ["popup", t("PageOpened")]),
     "PageRead": f(["value_transforms", i(t("TransformProvenance"))]),
     "PageReadParams": f(["fields", v(t("PageField"))], "page_id"),
@@ -633,6 +634,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PassageSelection": f("max_tokens", "numbered_links", "token_count"),
     "Passages": f(["budget", t("BudgetReport")], ["chunks", i(t("PassageChunk"))], ["extraction", t("ExtractionIdentity")], ["passages", i(t("Passage"))], "source_sha256", "unavailable_ranges"),
     "PathNotWritableDetails": f("os_code"),
+    "PauseUntil": f(["locator", t("LocatorQuery")]),
     "PaymentMark": f("payee_domain"),
     "Period": f("time_zone"),
     "PermissionDiff": f(["added", i(t("StatedPermission"))], ["removed", i(t("StatedPermission"))], "requires_approval", ["widened", i(t("WidenedPermission"))]),

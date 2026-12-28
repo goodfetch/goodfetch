@@ -1,12 +1,13 @@
-// Human pause and its endings (ADRs 0080, 0092 and 0113; issue 1313), on an
-// Attached engine and a Daemon playing the Scripted engine's script (ADR 0069):
-// `page.pause` takes `reason`, `until` (URL matcher or visible selector) and
-// `timeout` (`null` for no limit; zero refused locally with
-// `SettingInvalidError` naming `timeout.human_pause`), stops enclosing clocks
-// so a pause longer than `timeout.action` leaves following reads and clicks
-// succeeding, returns `HumanPauseResult`, surfaces `HumanPauseDeclinedError`
-// (`person` and `note`), `DeadlineExceededError` naming `timeout.human_pause`
-// in `limit`, sends `$/cancel` when aborted via `AbortSignal` without raising
+// Human pause and its endings (ADRs 0080, 0092, 0099 and 0113; issue 1313), on
+// an Attached engine and a Daemon playing the Scripted engine's script (ADR 0069):
+// `page.pause` takes `reason`, `until` (URL glob, `RegExp`, `UrlMatcher`, or
+// visible `Locator`, including semantic and chained locators) and `timeout`
+// (`null` for no limit; zero refused locally with `SettingInvalidError` naming
+// `timeout.human_pause`), stops enclosing clocks so a pause longer than
+// `timeout.action` leaves following reads and clicks succeeding, returns
+// `HumanPauseResult`, surfaces `HumanPauseDeclinedError` (`person` and `note`),
+// `DeadlineExceededError` naming `timeout.human_pause` in `limit`, sends
+// `$/cancel` when aborted via `AbortSignal` without raising
 // `CallCancelledError`, and surfaces `CallCancelledError` (`by: "browser"`,
 // `closed: "page"` or `"browser"`) when the browser closes the page or quits
 // — never `HumanPauseDeclinedError`.
@@ -27,6 +28,7 @@ import {
   type HumanPauseResult,
   type PauseResolvedBy,
   type PauseUntil,
+  type PauseUntilInput,
   type UrlMatcher,
   type WaitedFor,
 } from "@goodfetch/collie";
@@ -64,6 +66,7 @@ type ExportedPauseTypes = {
   readonly result: HumanPauseResult;
   readonly resolvedBy: PauseResolvedBy;
   readonly until: PauseUntil;
+  readonly untilInput: PauseUntilInput;
   readonly matcher: UrlMatcher;
   readonly declined: HumanPauseDeclinedDetails;
   readonly cancelled: CallCancelledDetails;
@@ -112,22 +115,21 @@ async function playHumanPause(
   // Zero timeout is refused locally before anything is sent.
   const zeroTimeout = await failure(page.pause({ timeout: 0 }));
 
-  // (a) Pause resolved by a person, lasting longer than `timeout.action`,
-  // followed by a read and a click that succeed because enclosing clocks stopped.
-  const dashboardMatcher: UrlMatcher = { kind: "glob", pattern: "**/dashboard**" };
-  const untilUrl: PauseUntil = { kind: "url", url: dashboardMatcher };
+  // (a) Pause resolved by a person, passing a URL glob string directly,
+  // lasting longer than `timeout.action`, followed by a read and a click
+  // that succeed because enclosing clocks stopped.
   const byPerson: HumanPauseResult = await page.pause({
     reason: "Complete MFA in the browser",
-    until: untilUrl,
+    until: "**/dashboard**",
     timeout: 30_000,
   });
   const title = await page.evaluate("() => document.title");
   await page.locator("#continue").click();
 
-  // (b) Pause resolved by its visible-selector `until` condition with no timeout (`null`).
-  const untilVisible: PauseUntil = { kind: "visible", selector: "#dashboard-ready" };
+  // (b) Pause resolved by a semantic/chained visible `Locator` passed directly
+  // with no timeout (`null`).
   const byCondition: HumanPauseResult = await page.pause({
-    until: untilVisible,
+    until: page.getByRole("button", { name: "Continue" }).first(),
     timeout: null,
   });
 
@@ -173,6 +175,7 @@ async function playHumanPause(
       const resolvedBy: ExportedPauseTypes["resolvedBy"] = byPerson.resolvedBy;
       expect(resolvedBy).toBe("person");
       expect(byPerson.person).toBe("alice");
+      expect(typeof byPerson.waited).toBe("number");
       expect(byPerson.waited).toBe(5000);
       expect(byPerson.waited).toBeGreaterThan(1000);
       expect(title).toBe("Dashboard");
@@ -180,9 +183,10 @@ async function playHumanPause(
   );
 
   await clientCase.check(
-    "pause resolved by a visible-selector condition with timeout: null reports condition, waited ms and no person",
+    "pause resolved by a visible semantic/chained locator condition with timeout: null reports condition, waited ms and no person",
     () => {
       expect(byCondition.resolvedBy).toBe("condition");
+      expect(typeof byCondition.waited).toBe("number");
       expect(byCondition.waited).toBe(1200);
       expect(byCondition.person).toBeUndefined();
     },

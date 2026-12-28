@@ -159,6 +159,9 @@ const SYNC: Mode = Mode {
 /// What the module imports besides its fixed lines.
 #[derive(Default)]
 struct Imports {
+    /// Standard-library modules imported by `import <name>` (e.g. `re` for
+    /// `re.Pattern[str]` in `PauseUntil` inputs).
+    stdlib: BTreeSet<&'static str>,
     /// The names it imports from `collections.abc`.
     collections_abc: BTreeSet<&'static str>,
     /// The names it imports from `typing`, besides `Self`.
@@ -466,6 +469,7 @@ fn signature(
     mode: Mode,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    pause_until_params: &BTreeSet<String>,
     overload: Overload<'_>,
     imports: &mut Imports,
 ) -> Result<Signature> {
@@ -514,15 +518,16 @@ fn signature(
         let (spelled, passed) = match (
             typed.timeout_setting.filter(|_| name == TIMEOUT),
             typed.settings_type.filter(|_| name == SETTINGS),
+            pause_until_params.contains(name),
         ) {
-            (Some(setting), _) => {
+            (Some(setting), _, _) => {
                 imports.handle.insert(TIMEOUT_OF);
                 (
                     "timedelta | None".to_owned(),
                     format!("{TIMEOUT_OF}({name}, {setting:?})"),
                 )
             }
-            (None, Some(settings)) => {
+            (None, Some(settings), _) => {
                 imports.settings.insert(settings);
                 imports.markers.insert(WARN_DEPRECATED_SETTINGS);
                 first = Some(format!(
@@ -530,7 +535,20 @@ fn signature(
                 ));
                 (settings.to_owned(), format!("{SETTINGS_ON_WIRE}({name})"))
             }
-            (None, None) => spell(name, imports)?,
+            (None, None, true) => {
+                imports.stdlib.insert("re");
+                imports.locator_bases.insert("pause_until_on_wire");
+                let locator_class = format!("{}Locator", mode.prefix);
+                let url_matcher = imports.model("UrlMatcher");
+                let pause_until = imports.model("PauseUntil");
+                (
+                    format!(
+                        "{locator_class} | {url_matcher} | {pause_until} | str | re.Pattern[str] | None"
+                    ),
+                    format!("pause_until_on_wire({name})"),
+                )
+            }
+            (None, None, false) => spell(name, imports)?,
         };
         // A deprecated form's overload is chosen by passing it.
         if overload.chosen_by(name) {
@@ -678,6 +696,7 @@ fn member(
             mode,
             &member.secret_params,
             &member.handle_params,
+            &member.pause_until_params,
             overload,
             imports,
         )
@@ -806,6 +825,7 @@ fn builder(
     let built = format!("{}{}", mode.prefix, pascal(&builder.builds));
     let empty_secrets = BTreeMap::new();
     let empty_handles = BTreeMap::new();
+    let empty_pause_until = BTreeSet::new();
     let signature = signature(
         layer,
         &builder.builds,
@@ -816,6 +836,7 @@ fn builder(
         mode,
         &empty_secrets,
         &empty_handles,
+        &empty_pause_until,
         Overload::Every,
         imports,
     )?;
@@ -1157,6 +1178,9 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         layer.product.name()
     ));
     text.push('\n');
+    for module in &imports.stdlib {
+        let _ = writeln!(text, "import {module}");
+    }
     if !imports.collections_abc.is_empty() {
         let names: Vec<&str> = imports.collections_abc.iter().copied().collect();
         let _ = writeln!(text, "from collections.abc import {}", names.join(", "));

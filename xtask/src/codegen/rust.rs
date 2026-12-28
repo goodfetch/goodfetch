@@ -726,24 +726,30 @@ fn literal(
     Ok((positional, expr))
 }
 
+/// Types a builder setter accepts through `impl Into<T>` so callers can pass
+/// ergonomic conversions directly (ADR 0099).
+const INTO_SETTER_TYPES: [&str; 2] = ["String", "::goodfetch_protocol::page::pause::PauseUntil"];
+
 /// The setter of the named parameter `field`: its argument's type and the
 /// value the field takes.
 fn setter(field: &Field, doc: String) -> Setter {
     let ident = field.ident.clone();
     let ty = field.ty.as_str();
-    let (declared, set) = if ty == "String" {
-        ("impl Into<String>".to_owned(), format!("{ident}.into()"))
-    } else if ty == "Option<String>" {
-        (
-            "impl Into<String>".to_owned(),
-            format!("Some({ident}.into())"),
-        )
+    let (declared, set) = if INTO_SETTER_TYPES.contains(&ty) {
+        (format!("impl Into<{ty}>"), format!("{ident}.into()"))
     } else if let Some(inner) = ty
         .strip_prefix("Option<")
         .and_then(|inner| inner.strip_suffix('>'))
     {
-        // `Option<Option<X>>` takes `Option<X>`: `None` sends null.
-        (inner.to_owned(), format!("Some({ident})"))
+        if INTO_SETTER_TYPES.contains(&inner) {
+            (
+                format!("impl Into<{inner}>"),
+                format!("Some({ident}.into())"),
+            )
+        } else {
+            // `Option<Option<X>>` takes `Option<X>`: `None` sends null.
+            (inner.to_owned(), format!("Some({ident})"))
+        }
     } else {
         (ty.to_owned(), ident.clone())
     };

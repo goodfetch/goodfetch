@@ -5,7 +5,6 @@ use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorQueryParams};
 
 use super::{Locator, Page, Query};
-use crate::error::Error;
 use crate::locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 
 impl From<&Locator> for LocatorQuery {
@@ -20,35 +19,19 @@ impl From<Locator> for LocatorQuery {
     }
 }
 
-impl TryFrom<&Locator> for PauseUntil {
-    type Error = Error;
-
-    /// Converts a plain CSS or XPath selector blocking [`Locator`] into a
-    /// [`PauseUntil::Visible`] condition (ADR 0092).
-    ///
-    /// # Errors
-    ///
-    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
-    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
-    /// carries an empty or whitespace-only selector.
-    fn try_from(locator: &Locator) -> Result<Self, Self::Error> {
-        Self::try_from(&locator.inner)
+impl From<&Locator> for PauseUntil {
+    /// Converts any blocking [`Locator`] into a [`PauseUntil::Visible`]
+    /// condition (ADRs 0085, 0092, and 0099).
+    fn from(locator: &Locator) -> Self {
+        Self::from(&locator.inner)
     }
 }
 
-impl TryFrom<Locator> for PauseUntil {
-    type Error = Error;
-
-    /// Converts a plain CSS or XPath selector blocking [`Locator`] into a
-    /// [`PauseUntil::Visible`] condition (ADR 0092).
-    ///
-    /// # Errors
-    ///
-    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
-    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
-    /// carries an empty or whitespace-only selector.
-    fn try_from(locator: Locator) -> Result<Self, Self::Error> {
-        Self::try_from(&locator.inner)
+impl From<Locator> for PauseUntil {
+    /// Converts any blocking [`Locator`] into a [`PauseUntil::Visible`]
+    /// condition (ADRs 0085, 0092, and 0099).
+    fn from(locator: Locator) -> Self {
+        Self::from(&locator.inner)
     }
 }
 

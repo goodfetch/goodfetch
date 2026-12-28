@@ -5,6 +5,7 @@
 // `all()` reads `count()` once without waiting and returns `nth(0..n-1)`.
 import { defined } from "./handle.ts";
 import { Handle } from "./raw-call.ts";
+import { translateRegExp } from "./url-pattern.ts";
 import type { Locator } from "./generated/handles.ts";
 import type * as types from "./generated/types.ts";
 
@@ -149,10 +150,45 @@ export abstract class PageLocators extends Handle {
 }
 
 /**
+ * Condition accepted by `page.pause({ until })` (ADRs 0092 and 0099): a
+ * `Locator` becoming visible, a URL glob string, a `RegExp`, a `UrlMatcher`,
+ * or a wire `PauseUntil`.
+ */
+export type PauseUntilInput = Locator | types.UrlMatcher | string | RegExp | types.PauseUntil;
+
+let idOfLocatorHandle: (locator: LocatorMethods) => types.Locator;
+
+/** Converts a `PauseUntilInput` into its wire `PauseUntil` shape (ADR 0092). */
+export function pauseUntilOnWire(
+  until: PauseUntilInput | null | undefined,
+): types.PauseUntil | null | undefined {
+  if (until === undefined || until === null) {
+    return until;
+  }
+  if (typeof until === "string") {
+    return { kind: "url", url: { kind: "glob", pattern: until } };
+  }
+  if (until instanceof RegExp) {
+    return { kind: "url", url: { kind: "regex", pattern: translateRegExp(until) } };
+  }
+  if (until instanceof LocatorMethods) {
+    return { kind: "visible", locator: queryOf(idOfLocatorHandle(until)) };
+  }
+  if (until.kind === "glob" || until.kind === "regex") {
+    return { kind: "url", url: until };
+  }
+  return until;
+}
+
+/**
  * Hand-written locator chaining constructors and combinators inherited by
  * generated `Locator` (ADR 0085).
  */
 export abstract class LocatorMethods extends Handle {
+  static {
+    idOfLocatorHandle = (locator) => locator.locatorId();
+  }
+
   protected abstract locatorId(): types.Locator;
   protected abstract makeLocator(value: types.Locator): Locator;
   protected abstract countMatches(options?: {

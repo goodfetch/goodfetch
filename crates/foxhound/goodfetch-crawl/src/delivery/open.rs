@@ -3,7 +3,6 @@
 
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallContext;
-use goodfetch_engine::admission::Admission;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::local_addresses::{BlockSizes, LocalAddresses, Rotation, System};
 use goodfetch_engine::run_identity::RunIdentity;
@@ -13,7 +12,6 @@ use goodfetch_fetch_tier::{
     ContentTypes, FetchTiers, HopChecks, HttpFrom, HttpTier, LocalSource, RunHandOver,
 };
 use goodfetch_frontier::Bounds;
-use goodfetch_frontier::queue_position::PendingBound;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
 use goodfetch_protocol::foxhound::continuous::{
@@ -35,14 +33,14 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::run::{EndingError, NothingDone};
-use goodfetch_session_pool::{Ladder, LadderRung, LocalAddressing, SessionPool};
+use goodfetch_session_pool::{Ladder, LadderRung, LocalAddressing};
 
 use super::attempt::run_hand_over;
 use super::fetching::{
     Fetching, SitemapReadConfig, Untouched, forced_wall_test, kept_responses_for_run,
     parse_gone_after,
 };
-use super::{DeliverArgs, Serving, deliver, failed, warn_switched_off};
+use super::{Driver, Serving, failed, warn_switched_off};
 use crate::code_free::{self, CodeFree};
 use crate::crawl_run::CrawlRun;
 use crate::hooks::Hooks;
@@ -51,7 +49,7 @@ use crate::labels;
 use crate::lease::Leases;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{InFlight, PausedRequests};
-use crate::run_state::{Opening, RunState, Stored, Unkeyed, Within};
+use crate::run_state::{RunState, Stored, Unkeyed, Within};
 use crate::serving::{self, Crawls, Opened, OpeningGuard};
 use crate::tier_choice::{self, Sampling, TierChoices};
 use crate::work_items::{self, Changed, Failure};
@@ -90,87 +88,79 @@ async fn open_http_tier(
     }
 }
 
-pub(crate) struct DriveArgs {
+/// Shared runtime handles and per-Run declarations handed from `start` into
+/// crawl delivery for both fresh starts and resumed Runs.
+pub(crate) struct Launch {
     pub(crate) run: std::sync::Arc<CrawlRun>,
     pub(crate) context: CallContext,
-    pub(crate) arrivals: Opened,
-    pub(crate) crawls: Crawls,
     pub(crate) settings: RunSettings,
+    pub(crate) crawls: Crawls,
     pub(crate) tiers: FetchTiers,
-    pub(crate) labels: labels::Declared,
-    pub(crate) choices: TierChoices,
-    pub(crate) code_free: Option<CodeFree>,
     pub(crate) hooks: Vec<CrawlHookDeclaration>,
-    pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
     pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
-/// Drives `run`'s work items to the handler of `client`, and of each
-/// Connection that `arrivals` brings, keying the seeds added since whenever
-/// it says so, until each is done or the Run stops; then closes the crawl
-/// in `crawls`.
+/// Opened crawl state assembled directly on a fresh start or recovered from
+/// the run file during [`resume`] before entering the delivery driver.
+pub(crate) struct OpenedCrawl {
+    pub(crate) arrivals: Opened,
+    pub(crate) labels: labels::Declared,
+    pub(crate) choices: TierChoices,
+    pub(crate) code_free: Option<CodeFree>,
+    pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
+}
+
+/// Drives `launch.run`'s work items to the handler of `launch.context`'s
+/// Connection, and of each Connection that `crawl.arrivals` brings, keying the
+/// seeds added since whenever it says so, until each is done or the Run stops;
+/// then closes the crawl in `launch.crawls`.
 ///
 /// # Cancel safety
 ///
 /// Run it as one of the Run's tasks to its end: dropped, it leaves its
 /// leases to the next writer, which counts them as lost.
-pub(crate) async fn drive(mut args: DriveArgs) {
-    if let Some(router) = args.arrivals.invariants.partition_router()
-        && let Some(stop) = router.wait_for_start(args.run.identity()).await
+pub(crate) async fn drive(launch: Launch, crawl: OpenedCrawl) {
+    let run_id = launch.run.identity().id().clone();
+    if let Some(router) = crawl.arrivals.invariants.partition_router()
+        && let Some(stop) = router.wait_for_start(launch.run.identity()).await
     {
-        args.run.end(Ending::Stopped(stop)).await;
-        args.crawls.close(args.run.identity().id()).await;
+        launch.run.end(Ending::Stopped(stop)).await;
+        launch.crawls.close(&run_id).await;
         return;
     }
-    let resolved = args.settings.resolved();
+    let Some((http, interface, of_run)) = open_runtime_tier(&launch, &crawl).await else {
+        return;
+    };
+    let resolved = launch.settings.resolved();
     // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
     let hooks = std::sync::Arc::new(Hooks::of(
-        args.hooks,
+        launch.hooks,
         resolved,
-        args.labels.hook_timeouts(),
-        args.run.identity().metrics().counted_work(),
+        crawl.labels.hook_timeouts(),
+        launch.run.identity().metrics().counted_work(),
     ));
-    let mut servers = vec![Serving {
-        context: args.context,
+    let servers = vec![Serving {
+        context: launch.context,
         left: None,
         in_flight: 0,
         gone: false,
     }];
-    // Its pages' formats find their Filter lists loaded, or loading, at
-    // its first document (#2688); a code-free crawl that reads no format
-    // never loads them for its pages (#2573). A program's handler may read
-    // any format of any page.
-    if args.code_free.as_ref().is_none_or(CodeFree::reads_formats) {
-        args.run.prepare_served_formats(&args.tiers);
-    }
-    // One HTTP tier for the Run, so its hops share connections (#763); the
-    // navigation gate fetches robots.txt on it too, from the first
-    // Session's local addresses under `egress.local_addresses` (ADR 0044).
-    let interface = local_interface(resolved);
-    let Some(http) = open_http_tier(
-        &args.tiers,
-        &args.run,
-        &servers[0].context,
-        resolved,
-        interface.as_ref(),
-        &args.crawls,
-    )
-    .await
-    else {
-        return;
-    };
-    let untouched = Untouched::of(&args.run, &args.labels, args.code_free.as_ref());
-    let wall_test = forced_wall_test(resolved, &args.tiers, &args.run, &servers[0].context).await;
-    let (run_kept_responses, label_kept_responses) = kept_responses_for_run(resolved, &args.labels);
-    let feed_staging = serving::keeps_records(args.run.identity())
-        .then(|| (args.crawls.clone(), args.feed_row_source));
-    let state_owner = args.run.identity().owner().state_owner();
+    let untouched = Untouched::of(&launch.run, &crawl.labels, crawl.code_free.as_ref());
+    let wall_test =
+        forced_wall_test(resolved, &launch.tiers, &launch.run, &servers[0].context).await;
+    let (run_kept_responses, label_kept_responses) =
+        kept_responses_for_run(resolved, &crawl.labels);
+    let feed_staging = serving::keeps_records(launch.run.identity())
+        .then(|| (launch.crawls.clone(), launch.feed_row_source));
+    let state_owner = launch.run.identity().owner().state_owner();
     let paused = PausedRequests::owned(state_owner.clone());
     let fetching = Fetching {
-        tiers: &args.tiers,
-        http: Some(&http),
+        run: std::sync::Arc::clone(&launch.run),
+        tiers: launch.tiers.clone(),
+        http: Some(http),
+        of_run,
         interface,
-        labels: std::sync::Arc::new(args.labels),
+        labels: std::sync::Arc::new(crawl.labels),
         run_tier: FetchTiers::run_tier(resolved),
         http_from: HttpFrom::of_run(resolved),
         wall_test,
@@ -188,9 +178,9 @@ pub(crate) async fn drive(mut args: DriveArgs) {
         )),
         paused,
         untouched,
-        code_free: args.code_free.map(std::sync::Arc::new),
+        code_free: crawl.code_free.map(std::sync::Arc::new),
         hooks,
-        asking: args.arrivals.asking.clone(),
+        asking: crawl.arrivals.asking.clone(),
         continuous: resolved.get(&CRAWL_CONTINUOUS),
         run_change_check: RevisitChangeCheck::read(resolved.value(&REVISIT_CHANGE_CHECK))
             .unwrap_or_default(),
@@ -203,25 +193,64 @@ pub(crate) async fn drive(mut args: DriveArgs) {
         label_kept_responses,
         feed_staging,
     };
-    let handing = prepare_delivery_run(&args.run, resolved, &args.arrivals, &fetching).await;
-    let choices = args.choices.sampled_as(sampling(resolved));
+    let choices = crawl.choices.sampled_as(sampling(resolved));
     let sweep = SweepRun {
-        tiers: args.tiers.clone(),
-        run_id: args.run.identity().id().clone(),
+        tiers: launch.tiers,
+        run_id: run_id.clone(),
     };
-    Box::pin(deliver(DeliverArgs {
-        run: &args.run,
-        servers: &mut servers,
-        arrivals: &mut args.arrivals,
-        settings: &args.settings,
+    if let Some(mut driver) = Driver::open(
+        launch.run,
+        servers,
+        crawl.arrivals,
+        launch.settings,
         choices,
-        fetching: &fetching,
-        handing: &handing,
-        yield_policy: args.yield_policy,
-    }))
-    .await;
+        fetching,
+        crawl.yield_policy,
+    )
+    .await
+    {
+        Box::pin(driver.run()).await;
+    }
     drop(sweep);
-    args.crawls.close(args.run.identity().id()).await;
+    launch.crawls.close(&run_id).await;
+}
+
+/// Opens the Run's shared HTTP tier and prepares per-Run indexes, warnings,
+/// invariants, and shared hand-over state before entering delivery.
+async fn open_runtime_tier(
+    launch: &Launch,
+    crawl: &OpenedCrawl,
+) -> Option<(HttpTier, Option<String>, std::sync::Arc<RunHandOver>)> {
+    let resolved = launch.settings.resolved();
+    // Its pages' formats find their Filter lists loaded, or loading, at
+    // its first document (#2688); a code-free crawl that reads no format
+    // never loads them for its pages (#2573). A program's handler may read
+    // any format of any page.
+    if crawl.code_free.as_ref().is_none_or(CodeFree::reads_formats) {
+        launch.run.prepare_served_formats(&launch.tiers);
+    }
+    // One HTTP tier for the Run, so its hops share connections (#763); the
+    // navigation gate fetches robots.txt on it too, from the first
+    // Session's local addresses under `egress.local_addresses` (ADR 0044).
+    let interface = local_interface(resolved);
+    let http = open_http_tier(
+        &launch.tiers,
+        &launch.run,
+        &launch.context,
+        resolved,
+        interface.as_ref(),
+        &launch.crawls,
+    )
+    .await?;
+    let of_run = prepare_delivery_run(
+        &launch.run,
+        resolved,
+        &crawl.arrivals,
+        &crawl.labels,
+        Some(&http),
+    )
+    .await;
+    Some((http, interface, of_run))
 }
 
 /// Prepares per-Run indexes, warnings, invariants, and shared hand-over state
@@ -230,10 +259,11 @@ async fn prepare_delivery_run(
     run: &std::sync::Arc<CrawlRun>,
     resolved: &Resolved,
     arrivals: &Opened,
-    fetching: &Fetching<'_>,
+    labels: &labels::Declared,
+    http: Option<&HttpTier>,
 ) -> std::sync::Arc<RunHandOver> {
     warm_search_index(run).await;
-    warn_all_switched_off(run, resolved, &fetching.labels).await;
+    warn_all_switched_off(run, resolved, labels).await;
     arrivals
         .invariants
         .prepare((run.identity(), run.state()), &work_items::SITEMAP_READ)
@@ -241,7 +271,7 @@ async fn prepare_delivery_run(
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
     let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(arrivals.asking.clone());
-    run_hand_over(run, resolved, fetching.http, &arrivals.egress, hops).await
+    run_hand_over(run, resolved, http, &arrivals.egress, hops).await
 }
 
 /// Pre-warms `record_search`'s lazy FTS5 merge statements on `run`'s writer
@@ -321,7 +351,7 @@ fn sampling(resolved: &Resolved) -> Sampling {
 pub(super) fn leases_of(
     run: &CrawlRun,
     arrivals: &Opened,
-    admission: &Admission,
+    state: &RunState,
     yield_policy: Option<crate::yield_check::YieldPolicy>,
 ) -> Leases {
     let handler_timeout = Deadline::of_resolved(
@@ -337,7 +367,7 @@ pub(super) fn leases_of(
     .staging_in(arrivals.staging.clone())
     .checking_against(arrivals.datasets.clone())
     .counting_on(run.identity().metrics().counted_work().clone())
-    .keyed_by(admission.keys())
+    .keyed_by(state.keys().clone())
     .with_yield_policy(yield_policy)
 }
 
@@ -383,17 +413,6 @@ fn built_failed(run: &RunIdentity, error: goodfetch_fetch_tier::BuiltError) -> E
     }
 }
 
-pub(crate) struct ResumeArgs {
-    pub(crate) run: std::sync::Arc<CrawlRun>,
-    pub(crate) context: CallContext,
-    pub(crate) settings: RunSettings,
-    pub(crate) crawls: Crawls,
-    pub(crate) tiers: FetchTiers,
-    pub(crate) opening: OpeningGuard,
-    pub(crate) hooks: Vec<CrawlHookDeclaration>,
-    pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
-}
-
 /// Drives a resumed crawl (ADRs 0002 and 0102), its bounds recorded again
 /// from its settings (an unreadable path budget fails it) and its Labels'
 /// tier choices read again from its run file: each attempt its
@@ -402,74 +421,83 @@ pub(crate) struct ResumeArgs {
 /// failed, then delivery goes on from the committed state, so the work
 /// since that state is redone. Its domain policy is read again from its
 /// settings; one that cannot be read admits no seed or enqueue. Its Hooks
-/// in code are `hooks`, those the start that resumed it declared, never
+/// in code are `launch.hooks`, those the start that resumed it declared, never
 /// kept in its run file (ADR 0104).
 ///
 /// # Cancel safety
 ///
 /// As [`drive`]'s.
-pub(crate) async fn resume(args: ResumeArgs) {
-    let ResumeArgs {
-        run,
-        context,
-        settings,
-        crawls,
-        tiers,
-        opening,
-        hooks,
-        feed_row_source,
-    } = args;
-    let policy = CrawlPolicy::of(settings.resolved());
+pub(crate) async fn resume(launch: Launch, opening: OpeningGuard) {
+    let policy = CrawlPolicy::of(launch.settings.resolved());
     let retry_max = policy.retry_max;
-    let resumed_at = run.identity().point_in_time();
-    let recovered = match recover_resumed_state(&run, &settings, retry_max, resumed_at).await {
+    let resumed_at = launch.run.identity().point_in_time();
+    let recovered = match recover_resumed_state(
+        &launch.run,
+        &launch.settings,
+        retry_max,
+        resumed_at,
+    )
+    .await
+    {
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity().id(), "the resumed crawl's work items could not be recovered");
-            run.end(failed(run.identity(), &error)).await;
+            tracing::error!(%error, run_id = %launch.run.identity().id(), "the resumed crawl's work items could not be recovered");
+            launch.run.end(failed(launch.run.identity(), &error)).await;
             return;
         }
         Ok(recovered) => recovered,
     };
-    let labels = labels::Declared::of(&recovered.declared, recovered.fragments, settings.resolved())
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, run_id = %run.identity().id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
-            labels::Declared::none(settings.resolved())
-        });
+    let labels = labels::Declared::of(
+        &recovered.declared,
+        recovered.fragments,
+        launch.settings.resolved(),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, run_id = %launch.run.identity().id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
+        labels::Declared::none(launch.settings.resolved())
+    });
     let invariants = recovered
         .invariants
-        .with_avoid_trap_links(labels.trap_links_avoidance(settings.resolved()));
+        .with_avoid_trap_links(labels.trap_links_avoidance(launch.settings.resolved()));
     record_resume_warnings(
-        &run,
+        &launch.run,
         recovered.left,
         recovered.recovered_leases,
         recovered.has_scheduled_revisits,
     )
     .await;
-    let replaying = context
+    let replaying = launch
+        .context
         .engine()
         .recordings()
-        .is_replaying(run.identity().id());
-    let egress = resumed_domain_policy(settings.resolved(), run.identity().id(), replaying);
-    let invariants = invariants.with_partition_router(crawls.router(run.identity().id()));
-    let opened = crawls
-        .open(&run, egress, invariants, recovered.datasets)
+        .is_replaying(launch.run.identity().id());
+    let egress = resumed_domain_policy(
+        launch.settings.resolved(),
+        launch.run.identity().id(),
+        replaying,
+    );
+    let invariants =
+        invariants.with_partition_router(launch.crawls.router(launch.run.identity().id()));
+    let arrivals = launch
+        .crawls
+        .open(&launch.run, egress, invariants, recovered.datasets)
         .await;
     opening.finish();
-    let code_free = CodeFree::of(recovered.code_free, &crawls, &tiers, run.identity());
-    Box::pin(drive(DriveArgs {
-        run,
-        context,
-        arrivals: opened,
-        crawls,
-        settings,
-        tiers,
-        labels,
-        choices: recovered.choices,
-        code_free,
-        hooks,
-        yield_policy: recovered.yield_policy,
-        feed_row_source,
-    }))
+    let code_free = CodeFree::of(
+        recovered.code_free,
+        &launch.crawls,
+        &launch.tiers,
+        launch.run.identity(),
+    );
+    Box::pin(drive(
+        launch,
+        OpenedCrawl {
+            arrivals,
+            labels,
+            choices: recovered.choices,
+            code_free,
+            yield_policy: recovered.yield_policy,
+        },
+    ))
     .await;
 }
 
@@ -569,18 +597,9 @@ pub(super) async fn opened(
     choices: TierChoices,
     arrivals: &Opened,
     labels: &labels::Declared,
-) -> Option<(Admission, RunState)> {
-    match open(run, settings, arrivals, labels).await {
-        Ok((admission, (pool, opening), stored)) => Some((
-            admission,
-            RunState::owned(
-                pool,
-                choices,
-                opening,
-                stored,
-                run.identity().owner().state_owner(),
-            ),
-        )),
+) -> Option<RunState> {
+    match open(run, settings, choices, arrivals, labels).await {
+        Ok(state) => Some(state),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity().id(), "the crawl's admission could not open");
             run.end(failed(run.identity(), &error)).await;
@@ -589,20 +608,19 @@ pub(super) async fn opened(
     }
 }
 
-/// Opens the Run's admission, the gate Foxhound's composition passes in,
-/// and what its Run state reads and writes of the run file, each work
-/// item it adds with no attempt keyed as that gate keys it; keys the work
-/// items not keyed yet and fills each domain's queue; and opens its
-/// Session pool from the run file, on an `Entropy` of its own, with what
-/// else its Run state starts from ([`Opening`]).
+/// Opens the Run's admission through `goodfetch-engine`'s ADR 0087 `Gates`
+/// seam, keys any unkeyed pending work items, opens the Session pool and
+/// in-memory caches, transfers `Admission` ownership into [`RunState`], and
+/// seeds the per-domain queues while fencing durably `draining_out` domains.
 async fn open(
     run: &CrawlRun,
     settings: &RunSettings,
+    choices: TierChoices,
     arrivals: &Opened,
     labels: &labels::Declared,
-) -> Result<(Admission, (SessionPool, Opening), Stored), String> {
+) -> Result<RunState, String> {
     let resolved = settings.resolved();
-    let mut admission = run
+    let admission = run
         .admission(resolved)
         .await
         .map_err(|error| error.to_string())?
@@ -625,33 +643,10 @@ async fn open(
         run.identity().metrics(),
     );
     stored
-        .key_unkeyed(&mut admission, Unkeyed::Opening, drop)
+        .key_all_unkeyed(Unkeyed::Opening)
         .await
         .map_err(|error| error.to_string())?;
-    // As the crawl opens it has claimed nothing: the run file holds every
-    // pending work item. Keep durably `draining_out` domains fenced and out of
-    // Admission so a resumed source never concurrently fetches a domain that
-    // was already activated on a receiver (#4475, #4502).
-    let invariants = &arrivals.invariants;
-    let has_draining = invariants.has_draining_out();
-    if has_draining {
-        for domain in invariants.draining_out_domains() {
-            admission.fence_key(&domain);
-        }
-    }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
-    let bound = PendingBound::for_run(continuous, admission.bound());
-    for waiting in stored
-        .waiting(None, bound, false)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        if has_draining && invariants.is_draining_out(&waiting.key) {
-            continue;
-        }
-        // No revisits have entered the queues while opening.
-        let _ = admission.enqueue(waiting);
-    }
     let (pool, opening) = stored
         .open(run.fork_entropy().await, continuous)
         .await
@@ -672,7 +667,23 @@ async fn open(
     let pool = pool
         .with_ladder(ladder)
         .with_exempt_pools(labels.exempt_pools(resolved));
-    Ok((admission, (pool, opening), stored))
+    let mut state = RunState::owned(
+        admission,
+        pool,
+        choices,
+        opening,
+        stored,
+        run.identity().owner().state_owner(),
+    );
+    // As the crawl opens it has claimed nothing: the run file holds every
+    // pending work item. Keep durably `draining_out` domains fenced and out of
+    // Admission so a resumed source never concurrently fetches a domain that
+    // was already activated on a receiver (#4475, #4502).
+    state
+        .open_queues()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(state)
 }
 
 /// The Run's proxy-tier escalation ladder from its configured `proxy.provider`,

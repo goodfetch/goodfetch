@@ -30,7 +30,7 @@ use crate::identity::{self, Declared, Fixed, Hop, Reached, Seen, VisitedStore, s
 use crate::invariants::Invariants;
 use crate::scope::{self, Scope};
 use crate::staged::{Admitting, Staged};
-use crate::unwritten::SharedBudget;
+use crate::unwritten::{BudgetHolder, SharedBudget};
 
 /// A run file on disk in WAL mode, with the writer's connection and a
 /// reader's, as a Run's writer and readers hold it.
@@ -110,7 +110,8 @@ fn holds(filled: bool, seeds: &[&str]) -> u64 {
     let grown = unwritten.bytes();
     // A byte less room has memory give back what it keeps past its
     // entries' needs, which keeps every entry.
-    unwritten.budget().pending_hold((1 << 20) - grown + 1);
+    let mut pending = unwritten.budget().holder(BudgetHolder::PendingWorkItems);
+    pending.set((1 << 20) - grown + 1);
     let needed = unwritten.bytes();
     assert!(needed < grown, "memory kept room past its entries' needs");
     needed
@@ -399,11 +400,12 @@ fn the_pending_work_items_bytes_leave_the_visits_less_of_the_budget() {
     let file = run_file();
     let commits = Arc::new(AtomicU64::new(0));
     let invariants = within(1 << 20, &commits);
-    invariants
+    let mut pending = invariants
         .unwritten()
         .unwrap()
         .budget()
-        .pending_hold(1 << 20);
+        .holder(BudgetHolder::PendingWorkItems);
+    pending.set(1 << 20);
 
     file.writer.execute_batch("BEGIN").unwrap();
     seed(&file.writer, &invariants, "http://shop.test/a", "1");
@@ -1258,6 +1260,49 @@ fn zero_budget_reads_committed_from_file_and_pending_from_memory() {
         visited(&no_file(), &invariants, "http://shop.test/unwritten"),
         Ok(Seen::Visited(_))
     ));
+}
+
+#[test]
+fn unwritten_visits_publishes_held_bytes_to_shared_budget_and_zeroes_on_drop() {
+    let file = run_file();
+    let commits = Arc::new(AtomicU64::new(0));
+    let invariants = within(1 << 20, &commits);
+    let budget = invariants.unwritten().unwrap().budget();
+    assert_eq!(budget.held(BudgetHolder::FrontierVisits), 0);
+
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/a", "1");
+    seed(&file.writer, &invariants, "http://shop.test/b", "2");
+    commit(&file, &commits, 1);
+
+    let after_write = budget.held(BudgetHolder::FrontierVisits);
+    assert!(
+        after_write > 0,
+        "written visits must publish into SharedBudget"
+    );
+
+    // Slow-path fits_or_prune evicts committed Frontier visits down to room
+    // and succeeds once total fits within budget.
+    let mut pending = budget.holder(BudgetHolder::PendingWorkItems);
+    pending.set((1 << 20) - 1);
+    assert!(!pending.fits());
+    assert!(pending.fits_or_prune());
+    assert_eq!(
+        budget.held(BudgetHolder::FrontierVisits),
+        0,
+        "over-budget slow path must prune committed Frontier visits"
+    );
+
+    // Uncommitted visits cannot be evicted, so fits_or_prune returns false.
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/c", "3");
+    assert!(budget.held(BudgetHolder::FrontierVisits) > 0);
+    assert!(!pending.fits_or_prune());
+    drop(pending);
+
+    // Dropping Invariants / UnwrittenVisits zeroes FrontierVisits via RAII guard.
+    drop(invariants);
+    assert_eq!(budget.held(BudgetHolder::FrontierVisits), 0);
 }
 
 mod learned;

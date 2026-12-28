@@ -5247,11 +5247,12 @@ fn minimal_one_page_pdf(text: &str) -> bytes::Bytes {
     bytes::Bytes::from(out.into_bytes())
 }
 
-/// `SelectedPdf::formats_with_options` offloads the cold parse + projection in
-/// one `owner().analysis` handoff (`F1.analysis_handoffs = 1`,
+/// `SelectedBuiltinDoc::formats_with_options` offloads the cold parse +
+/// projection in one `owner().analysis` handoff (`F1.analysis_handoffs = 1`,
 /// `F1.document_parses = 1`), keeps plain warm-cache reads zero-handoff without
-/// cloning `ParsedPdf`, and offloads warm-cache CPU-heavy reads (`passages`,
-/// `resolve`, `numbered_links`) onto `owner().handler_analysis` (`#4865`).
+/// cloning `ParsedDocument`, and offloads warm-cache CPU-heavy reads
+/// (`passages`, `resolve`, `numbered_links`) onto `owner().handler_analysis`
+/// (`#4865`, `#5152`).
 #[test]
 fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_handoff() {
     use goodfetch_counted_work::Row;
@@ -5263,8 +5264,11 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         let live = LiveRun::start().await;
         let pdf_bytes =
             minimal_one_page_pdf("Audit summary [ref](https://example.test/ref) holds.");
-        let selected = super::selected_doc::SelectedPdf::new(
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "application/pdf".to_owned(),
             "https://docs.test/audit.pdf".to_owned(),
+            None,
+            None,
             pdf_bytes,
             Arc::clone(&live.browser),
         );
@@ -5290,7 +5294,7 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
         assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
 
-        // 2. Warm-cache plain read: borrows cached Arc<ParsedPdf> with zero extra handoff.
+        // 2. Warm-cache plain read: borrows cached Arc<ParsedDocument> with zero extra handoff.
         let plain = selected
             .clone()
             .formats_with_options(
@@ -5352,6 +5356,219 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         assert_eq!(work.read(Row::PageDocumentParses), 1);
         assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
         assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 2);
+
+        live.finish().await;
+    });
+}
+
+/// Non-PDF built-in documents on `SelectedBuiltinDoc` refuse `passages`,
+/// `resolve`, and `selection` before parsing (zero `PageDocumentParses` and
+/// zero `PageAnalysisHandoffs`), offload cold parse + projection in one
+/// `owner().analysis` handoff, serve warm plain reads synchronously with zero
+/// extra handoff, and offload warm `numbered_links: true` reads onto
+/// `owner().handler_analysis` (`#5152`, `#5160`).
+#[test]
+fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links_and_refuses_passages_pre_parse()
+ {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, RangeUnit};
+    use goodfetch_protocol::page::{
+        Asked, FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions,
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let md_bytes = bytes::Bytes::from_static(
+            b"# Notes\n\nRead [Guide](https://example.test/guide) and [API](https://example.test/api).\n",
+        );
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "text/markdown".to_owned(),
+            "https://docs.test/notes.md".to_owned(),
+            Some("utf-8".to_owned()),
+            None,
+            md_bytes,
+            Arc::clone(&live.browser),
+        );
+        let work = live.browser.identity.metrics().counted_work().clone();
+
+        // 1. Pre-parse refusals for passages / resolve / selection perform zero parses and zero handoffs.
+        let fake_ref = PassageRef {
+            source_sha256: "0".repeat(64),
+            extraction: "pdf_reader@1|full|full|rules:1|clean:none".to_owned(),
+            start: 0,
+            end: 5,
+            unit: RangeUnit::Utf8Bytes,
+            page: None,
+            excerpt: None,
+        };
+        for (req, resolve, selection) in [
+            (
+                FormatsRequest {
+                    passages: Some(Asked),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            ),
+            (FormatsRequest::default(), Some(fake_ref), None),
+            (
+                FormatsRequest::default(),
+                None,
+                Some(PassageSelection {
+                    query: Some("guide".to_owned()),
+                    rank: None,
+                    max_tokens: Some(32),
+                    token_count: None,
+                    numbered_links: false,
+                }),
+            ),
+        ] {
+            let err = selected
+                .clone()
+                .formats_with_options(req, resolve, selection)
+                .await
+                .expect_err("passages/resolve/selection must be refused on non-PDF");
+            assert_eq!(err.code(), "convert_format_unsupported");
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(|v| v.as_str()),
+                Some("incompatible_formats")
+            );
+        }
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 0);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 2. Cold-cache plain read: single `analysis` handoff parses AND projects unnumbered Markdown.
+        let cold = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("cold plain read succeeds");
+        let cold_md = cold.markdown.as_deref().unwrap_or_default();
+        assert!(cold_md.contains("[Guide](https://example.test/guide)"), "{cold_md}");
+        assert!(!cold_md.contains("[1]: https://example.test/guide"), "{cold_md}");
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 3. Warm-cache plain read stays synchronous with zero extra handoff.
+        let warm_plain = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    text: Some(Asked),
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm plain read succeeds");
+        assert!(warm_plain.text.as_deref().unwrap_or_default().contains("Guide"));
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 4. Warm-cache `numbered_links: true` offloads onto `handler_analysis` without re-parsing.
+        let numbered = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+                        content: MarkdownContent::Full,
+                        numbered_links: true,
+                    })),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm numbered_links succeeds");
+        let numbered_md = numbered.markdown.as_deref().unwrap_or_default();
+        assert!(
+            numbered_md.contains("[1]: https://example.test/guide"),
+            "{numbered_md}"
+        );
+        assert!(
+            numbered_md.contains("[2]: https://example.test/api"),
+            "{numbered_md}"
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 1);
+
+        live.finish().await;
+    });
+}
+
+/// `SelectedPluginDoc` preserves zero `PageDocumentParses` and zero
+/// `PageFileOpens` on the crawl Plugin path: built-in content types with no
+/// configured Plugins skip Plugin resolution completely, and an unmatched
+/// custom content type resolves without parsing or counting page file opens
+/// (`#4860`, `#5160`).
+#[test]
+fn selected_plugin_doc_counts_zero_document_parses_and_zero_file_opens() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let work = live.browser.identity.metrics().counted_work().clone();
+        let body = bytes::Bytes::from_static(b"CUSTOM-BYTES-5160");
+
+        // Built-in document type with no configured Plugins skips SelectedPluginDoc completely.
+        let pdf_types = crate::content_types::ContentTypes::of(&serde_json::json!([
+            "application/pdf",
+            "application/x-custom"
+        ]))
+        .unwrap();
+        assert!(
+            super::plugin_doc::SelectedPluginDoc::maybe_new(
+                "application/pdf",
+                &pdf_types,
+                "https://docs.test/report.pdf",
+                &body,
+                &live.browser,
+            )
+            .is_none(),
+            "built-in content type with no configured Plugins must skip SelectedPluginDoc"
+        );
+
+        // Selected custom type exercises SelectedPluginDoc::try_formats with zero parses & zero F1 file opens.
+        let plugin_doc = super::plugin_doc::SelectedPluginDoc::maybe_new(
+            "application/x-custom",
+            &pdf_types,
+            "https://docs.test/item.custom",
+            &body,
+            &live.browser,
+        )
+        .expect("explicitly selected custom MIME type constructs SelectedPluginDoc");
+        let result = plugin_doc
+            .try_formats(
+                &FormatsRequest {
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("unmatched custom type returns Ok(None)");
+        assert!(result.is_none());
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+        assert_eq!(work.read(Row::PageParses), 0);
+        assert_eq!(work.read(Row::PageFileOpens), 0);
 
         live.finish().await;
     });

@@ -12,12 +12,62 @@ use goodfetch_protocol::page::{
 };
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
-use super::{
-    PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, parse_pdf_document, pdf_extraction_identity,
-    pdf_page_formats, pdf_page_formats_with_options, resolve_pdf_passage,
-};
+use super::passages::{PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, pdf_extraction_identity};
+use super::{PDF_CONTENT_TYPE, parse_pdf_document};
+use crate::convert::{DocumentParseOptions, ParsedDocument, parse_document};
 use crate::convert_error::ConvertError;
 use crate::passages::source_sha256;
+use goodfetch_protocol::page::PageFormats;
+use goodfetch_protocol::page::passages::ResolvedPassage;
+
+fn parse_pdf(bytes: &[u8], work: &CountedWork) -> ParsedDocument {
+    parse_document(
+        bytes,
+        PDF_CONTENT_TYPE,
+        &DocumentParseOptions::default(),
+        work,
+    )
+    .expect("parse PDF via ParsedDocument")
+}
+
+fn pdf_page_formats(
+    parsed: &ParsedDocument,
+    request: &FormatsRequest,
+    url: &str,
+) -> Result<PageFormats, ConvertError> {
+    parsed.page_formats_with_options(None, request, None, None, url)
+}
+
+fn pdf_page_formats_with_options(
+    parsed: &ParsedDocument,
+    raw_bytes: Option<&[u8]>,
+    request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+    url: &str,
+) -> Result<PageFormats, ConvertError> {
+    parsed.page_formats_with_options(raw_bytes, request, resolve, selection, url)
+}
+
+fn resolve_pdf_passage(
+    parsed: &ParsedDocument,
+    raw_bytes: Option<&[u8]>,
+    citation: &PassageRef,
+) -> Result<ResolvedPassage, ConvertError> {
+    parsed
+        .page_formats_with_options(
+            raw_bytes,
+            &FormatsRequest::default(),
+            Some(citation),
+            None,
+            "https://example.test/doc.pdf",
+        )
+        .map(|formats| {
+            formats
+                .resolved
+                .expect("resolve request must populate resolved passage")
+        })
+}
 
 #[derive(Clone)]
 enum PageSpec<'a> {
@@ -158,7 +208,7 @@ fn pdf_passages_resolve_page_2_and_page_7_separately_across_unavailable_page_3()
 fn assert_repeated_pdf_passages(label: &str, page3: PageSpec<'static>, expected_reason: &str) {
     let pdf_bytes = seven_page_repeated_pdf(page3, Some("Audit v1"));
     let work = CountedWork::default();
-    let parsed = parse_pdf_document(&pdf_bytes, &work).expect("parse 7-page PDF");
+    let parsed = parse_pdf(&pdf_bytes, &work);
 
     let res = pdf_page_formats_with_options(
         &parsed,
@@ -322,8 +372,8 @@ fn pdf_passage_resolution_rejects_changed_source_mismatched_extraction_excerpt_a
     assert_ne!(source_sha256(&v1_bytes), source_sha256(&v2_bytes));
 
     let work = CountedWork::default();
-    let parsed_v1 = parse_pdf_document(&v1_bytes, &work).expect("parse v1");
-    let parsed_v2 = parse_pdf_document(&v2_bytes, &work).expect("parse v2");
+    let parsed_v1 = parse_pdf(&v1_bytes, &work);
+    let parsed_v2 = parse_pdf(&v2_bytes, &work);
 
     let p1 = pdf_page_formats_with_options(
         &parsed_v1,
@@ -467,7 +517,7 @@ fn pdf_selection_ranking_budgeting_and_numbered_links_preserve_canonical_citatio
         None,
     );
     let work = CountedWork::default();
-    let parsed = parse_pdf_document(&pdf_bytes, &work).expect("parse PDF");
+    let parsed = parse_pdf(&pdf_bytes, &work);
 
     // Ranking + estimate budget + numbered_links on markdown.
     let ranked = pdf_page_formats_with_options(
@@ -571,7 +621,7 @@ fn pdf_heading_only_cover_page_and_scanned_only_pdf_and_incompatible_formats() {
         None,
     );
     let work = CountedWork::default();
-    let parsed_cover = parse_pdf_document(&cover_pdf, &work).expect("parse cover PDF");
+    let parsed_cover = parse_pdf(&cover_pdf, &work);
     let cover_res = pdf_page_formats_with_options(
         &parsed_cover,
         Some(&cover_pdf),
@@ -608,7 +658,7 @@ fn pdf_heading_only_cover_page_and_scanned_only_pdf_and_incompatible_formats() {
 
     // 2. Scanned-only PDF yields InsufficientText, empty passages, and explicit unavailable ranges.
     let scanned_pdf = build_pdf(&[PageSpec::Scanned, PageSpec::Blank], None, None);
-    let parsed_scanned = parse_pdf_document(&scanned_pdf, &work).expect("parse scanned PDF");
+    let parsed_scanned = parse_pdf(&scanned_pdf, &work);
     let scanned_res = pdf_page_formats_with_options(
         &parsed_scanned,
         Some(&scanned_pdf),
@@ -680,7 +730,7 @@ fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline()
 
     // 1. Scanned-only PDF: resolve with cited unavailable page OR page: None returns UnavailableContent.
     let scanned_pdf = build_pdf(&[PageSpec::Scanned, PageSpec::Blank], None, None);
-    let parsed_scanned = parse_pdf_document(&scanned_pdf, &work).expect("parse scanned PDF");
+    let parsed_scanned = parse_pdf(&scanned_pdf, &work);
     let scanned_sha = source_sha256(&scanned_pdf);
     let pdf_id = pdf_extraction_identity().id;
     for page in [Some(1), None] {
@@ -720,7 +770,7 @@ fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline()
         None,
         None,
     );
-    let parsed_mixed = parse_pdf_document(&mixed_pdf, &work).expect("parse mixed PDF");
+    let parsed_mixed = parse_pdf(&mixed_pdf, &work);
     let mixed_sha = source_sha256(&mixed_pdf);
     for unavail_page in [3_u32, 4_u32] {
         let err = resolve_pdf_passage(
@@ -761,7 +811,7 @@ fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline()
         None,
         None,
     );
-    let parsed_fence = parse_pdf_document(&fence_unavail_pdf, &work).expect("parse fence PDF");
+    let parsed_fence = parse_pdf(&fence_unavail_pdf, &work);
     let fence_res = pdf_page_formats_with_options(
         &parsed_fence,
         Some(&fence_unavail_pdf),
@@ -810,7 +860,7 @@ fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline()
         None,
         None,
     );
-    let parsed_adj = parse_pdf_document(&adjacent_fence_pdf, &work).expect("parse adj fence PDF");
+    let parsed_adj = parse_pdf(&adjacent_fence_pdf, &work);
     let adj_res = pdf_page_formats_with_options(
         &parsed_adj,
         Some(&adjacent_fence_pdf),
@@ -833,7 +883,9 @@ fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline()
 
     // 5. Canonical length matches combined_markdown exactly (no 1-byte trailing newline divergence).
     let adj_md = adj_res.markdown.as_deref().expect("markdown");
-    assert_eq!(parsed_adj.canonical_extraction().markdown, adj_md);
+    let raw_parsed_adj = parse_pdf_document(&adjacent_fence_pdf, &CountedWork::default())
+        .expect("parse raw adj fence PDF");
+    assert_eq!(raw_parsed_adj.canonical_extraction().markdown, adj_md);
     let past_end_err = resolve_pdf_passage(
         &parsed_adj,
         Some(&adjacent_fence_pdf),

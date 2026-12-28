@@ -1905,3 +1905,176 @@ fn http_crawl_stages_csv_and_xml_feeds_into_declared_dataset_keeping_pages_intac
         page_formats_seen[&xml_url]
     );
 }
+
+/// Real HTTP crawl of explicitly selected non-PDF documents (`text/markdown`
+/// and `text/csv`) proves `page.formats` honors `markdown: { numbered_links: true }`
+/// across non-PDF families while leaving default `markdown: true` unnumbered
+/// (`#5152`, `#5160`).
+///
+/// Covers: `setting:crawl.content_types`, `operation:page.formats`
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback HTTP fixture listens on raw TcpListener/AtomicBool outside the engine (ADR 0060)"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "loopback HTTP fixture runs on its own OS thread outside the engine (ADR 0060)"
+)]
+fn http_crawl_selected_non_pdf_documents_honor_numbered_links_on_page_formats() {
+    let env = TestEnv::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_loop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_loop.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, body): (&str, &[u8]) = match path {
+                "/guide.md" => (
+                    "text/markdown; charset=utf-8",
+                    b"# Guide\n\nSee [Alpha](https://example.test/alpha) and [Beta](https://example.test/beta).\n",
+                ),
+                "/links.csv" => (
+                    "text/csv; charset=utf-8",
+                    b"name,doc\nOne,[Spec](https://example.test/spec)\n",
+                ),
+                _ => ("text/plain", b"not found"),
+            };
+            let status = if matches!(path, "/guide.md" | "/links.csv") {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let mut engine = crate::attached(&env);
+    let run_id = "http-non-pdf-numbered-links-5160";
+    let md_url = format!("http://docs-it.test:{}/guide.md", addr.port());
+    let csv_url = format!("http://docs-it.test:{}/links.csv", addr.port());
+    let params = json!({
+        "run_id": run_id,
+        "seeds": [
+            { "url": md_url, "label": "docs" },
+            { "url": csv_url, "label": "docs" }
+        ],
+        "labels": {
+            "docs": {
+                "settings": {
+                    "crawl": {
+                        "content_types": ["text/markdown", "text/csv"]
+                    }
+                }
+            }
+        },
+        "datasets": [{ "name": "pages" }],
+        "settings": {
+            "fetch": { "tier": "http" },
+            "network": { "resolve": { "docs-it.test": ["127.0.0.1"] } },
+            "egress": { "private_ranges": ["docs-it.test"] },
+            "politeness": { "domain": { "delay": 0 } },
+            "site_preferences": { "respect_robots_txt": false }
+        }
+    });
+
+    let mut seen = BTreeMap::new();
+    let finished = crawl_from(
+        &mut engine,
+        &params,
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let url = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let page_id = &handle["page_id"];
+            let plain = inside.call(
+                "page.formats",
+                &json!({ "page_id": page_id, "formats": { "markdown": true } }),
+            );
+            let numbered = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": page_id,
+                    "formats": { "markdown": { "content": "full", "numbered_links": true } }
+                }),
+            );
+            let passages_err = inside.call(
+                "page.formats",
+                &json!({ "page_id": page_id, "formats": { "passages": true } }),
+            );
+            seen.insert(url, (plain, numbered, passages_err));
+            json!({ "result": {} })
+        },
+    );
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    let (md_plain, md_numbered, md_passages_err) = &seen[&md_url];
+    let md_plain_str = md_plain["result"]["markdown"].as_str().unwrap_or_default();
+    let md_numbered_str = md_numbered["result"]["markdown"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        md_plain_str.contains("[Alpha](https://example.test/alpha)"),
+        "plain markdown keeps inline links: {md_plain}"
+    );
+    assert!(
+        !md_plain_str.contains("[1]: https://example.test/alpha"),
+        "plain markdown must not number links: {md_plain}"
+    );
+    assert!(
+        md_numbered_str.contains("[1]: https://example.test/alpha")
+            && md_numbered_str.contains("[2]: https://example.test/beta"),
+        "numbered_links: true must rewrite inline links for text/markdown: {md_numbered}"
+    );
+    assert_eq!(
+        md_passages_err["error"]["data"]["code"], "convert_format_unsupported",
+        "{md_passages_err}"
+    );
+    assert_eq!(
+        md_passages_err["error"]["data"]["reason"], "incompatible_formats",
+        "{md_passages_err}"
+    );
+
+    let (csv_plain, csv_numbered, _) = &seen[&csv_url];
+    let csv_plain_str = csv_plain["result"]["markdown"].as_str().unwrap_or_default();
+    let csv_numbered_str = csv_numbered["result"]["markdown"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !csv_plain_str.contains("[1]: https://example.test/spec"),
+        "plain CSV markdown must not number links: {csv_plain}"
+    );
+    assert!(
+        csv_numbered_str.contains("[1]: https://example.test/spec"),
+        "numbered_links: true must rewrite inline links for text/csv: {csv_numbered}"
+    );
+}

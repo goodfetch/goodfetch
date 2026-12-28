@@ -7,6 +7,7 @@
 mod actor;
 mod admission;
 mod redirect;
+mod sequence;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,7 +40,8 @@ use goodfetch_rpc_client::redirect::{
 use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
 use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard, TrackerCloseGuard};
-use serde_json::{Map, Value, json};
+use sequence::{CallOutcome, SequenceSpec};
+use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -166,19 +168,6 @@ pub struct EngineLink {
     tasks: TaskTracker,
     hello_timeouts: TimeoutMap,
     redirect: Option<Arc<RedirectContext>>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SequenceSpec {
-    pub(super) item_method: &'static str,
-    pub(super) max_items: usize,
-}
-
-#[derive(Debug)]
-pub(crate) struct CallOutcome {
-    pub(super) result: Value,
-    pub(super) items: Vec<Value>,
-    pub(super) truncated: bool,
 }
 
 struct CancelOnDrop {
@@ -485,7 +474,7 @@ impl EngineLink {
         let outcome = self
             .call_inner(method, arguments, trace, progress, None, meta, cancel)
             .await?;
-        Ok(outcome.result)
+        outcome.into_value()
     }
 
     /// Invokes `run.records`, granting credits for `$/record` notifications and
@@ -510,50 +499,45 @@ impl EngineLink {
         meta: CallMeta,
         cancel: CancellationToken,
     ) -> Result<Value, ErrorObject> {
+        self.call_records_with_cap(
+            arguments,
+            trace,
+            progress,
+            meta,
+            cancel,
+            MAX_RECORDS_PER_CALL,
+        )
+        .await
+    }
+
+    /// Internal `run.records` helper with an explicit Record cap (used by
+    /// [`Self::call_records`] with [`MAX_RECORDS_PER_CALL`] and by paused-clock
+    /// sequence tests).
+    pub(crate) async fn call_records_with_cap(
+        &self,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        meta: CallMeta,
+        cancel: CancellationToken,
+        max_records: usize,
+    ) -> Result<Value, ErrorObject> {
         let outcome = self
             .call_inner(
                 "run.records",
                 arguments,
                 trace,
                 progress,
-                Some(SequenceSpec {
-                    item_method: RECORD_NOTIFICATION,
-                    max_items: MAX_RECORDS_PER_CALL,
-                }),
+                Some(SequenceSpec::Records { max_records }),
                 meta,
                 cancel,
             )
             .await?;
-        let mut object = match outcome.result {
-            Value::Object(map) => map,
-            other => {
-                let mut map = Map::new();
-                map.insert("result".to_owned(), other);
-                map
-            }
-        };
-        if !object.contains_key("records") {
-            let records: Vec<Value> = outcome
-                .items
-                .into_iter()
-                .filter_map(|mut item| {
-                    item.as_object_mut()
-                        .and_then(|map| map.remove("record"))
-                        .or(Some(item))
-                })
-                .collect();
-            if !object.contains_key("count") {
-                object.insert("count".to_owned(), json!(records.len()));
-            }
-            object.insert("records".to_owned(), Value::Array(records));
-        }
-        if outcome.truncated {
-            object.insert("truncated".to_owned(), Value::Bool(true));
-        }
-        Ok(Value::Object(object))
+        outcome.into_value()
     }
 
-    /// Streams an Export's bytes via `export.stream`, enforcing `max_bytes`.
+    /// Streams an Export's bytes via `export.stream`, enforcing `max_bytes`
+    /// incrementally as `$/chunk` notifications decode into one byte buffer.
     ///
     /// # Errors
     ///
@@ -571,12 +555,6 @@ impl EngineLink {
         trace: TraceContext,
         cancel: CancellationToken,
     ) -> Result<Vec<u8>, ErrorObject> {
-        let max_chunks = usize::try_from(
-            max_bytes
-                .div_ceil(goodfetch_protocol::page::CHUNK_BYTES as u64)
-                .saturating_add(4),
-        )
-        .unwrap_or(1024);
         let mut arguments = Map::new();
         arguments.insert("export_id".to_owned(), Value::String(export_id.to_owned()));
         let outcome = self
@@ -585,10 +563,7 @@ impl EngineLink {
                 arguments,
                 trace,
                 None,
-                Some(SequenceSpec {
-                    item_method: CHUNK_NOTIFICATION,
-                    max_items: max_chunks,
-                }),
+                Some(SequenceSpec::ExportBytes { max_bytes }),
                 CallMeta {
                     cancellable: true,
                     timeout_setting: None,
@@ -596,33 +571,7 @@ impl EngineLink {
                 cancel,
             )
             .await?;
-        let mut bytes = Vec::new();
-        for item in outcome.items {
-            let Some(data) = item.get("data").and_then(Value::as_str) else {
-                continue;
-            };
-            let decoded = data_encoding::BASE64
-                .decode(data.as_bytes())
-                .map_err(|err| {
-                    connection_closed_error(&format!("invalid base64 in export chunk: {err}"))
-                })?;
-            let next_len =
-                u64::try_from(bytes.len().saturating_add(decoded.len())).unwrap_or(u64::MAX);
-            if next_len > max_bytes {
-                return Err(invalid_params_error(
-                    format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
-                    None,
-                ));
-            }
-            bytes.extend_from_slice(&decoded);
-        }
-        if outcome.truncated {
-            return Err(invalid_params_error(
-                format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
-                None,
-            ));
-        }
-        Ok(bytes)
+        outcome.into_export_bytes()
     }
 
     #[expect(

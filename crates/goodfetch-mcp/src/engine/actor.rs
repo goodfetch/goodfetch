@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::{Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor};
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
+};
 use goodfetch_protocol::events::{EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams};
-use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
@@ -28,18 +30,12 @@ use tokio_util::time::delay_queue;
 use super::admission::{
     ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, connection_closed_error,
 };
+use super::sequence::{CallOutcome, SequenceAction, SequenceCollector};
 use super::{
-    CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
-    HelloOutcome, ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap,
-    build_clean_link, format_human_pause,
+    CHUNK_NOTIFICATION, EVENT_CREDITS, EngineLinkConfig, EngineLinkError, HelloOutcome,
+    ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap, build_clean_link,
+    format_human_pause,
 };
-
-struct SequenceState {
-    item_method: &'static str,
-    max_items: usize,
-    items: Vec<Value>,
-    truncated: bool,
-}
 
 struct QueuedCall {
     call: PendingCall,
@@ -58,10 +54,11 @@ struct ActiveCall {
     reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
-    sequence: Option<SequenceState>,
+    sequence: Option<SequenceCollector>,
     seq: u64,
     cancellable: bool,
     cancel_sent: bool,
+    caller_cancelled: bool,
     permit: Permit,
 }
 
@@ -307,6 +304,13 @@ impl Actor {
             return;
         };
         let active = entry.get_mut();
+        if active
+            .sequence
+            .as_ref()
+            .is_none_or(|sequence| !sequence.locally_cancelled())
+        {
+            active.caller_cancelled = true;
+        }
         if active.cancellable && !active.cancel_sent {
             active.cancel_sent = true;
             writes.send_cancel(id);
@@ -414,27 +418,21 @@ impl Actor {
             return false;
         }
         self.in_flight.sent(id);
-        let sequence_state = if let Some(spec) = call.sequence {
+        let sequence = call.sequence.map(|spec| {
             writes.grant_credit(id, SEQUENCE_CREDITS);
-            Some(SequenceState {
-                item_method: spec.item_method,
-                max_items: spec.max_items,
-                items: Vec::new(),
-                truncated: false,
-            })
-        } else {
-            None
-        };
+            SequenceCollector::new(spec)
+        });
         self.active.insert(
             id,
             ActiveCall {
                 reply: call.reply,
                 run_id: call.run_id,
                 progress: call.progress,
-                sequence: sequence_state,
+                sequence,
                 seq: 0,
                 cancellable: queued.cancellable,
                 cancel_sent: false,
+                caller_cancelled: false,
                 permit: call.permit,
             },
         );
@@ -466,7 +464,7 @@ impl Actor {
             let sequence_items_received = active
                 .sequence
                 .as_ref()
-                .is_some_and(|s| !s.items.is_empty() || s.truncated);
+                .is_some_and(SequenceCollector::received_any);
             let reply = active.reply;
             drop(active.permit);
             drop(active.progress);
@@ -494,18 +492,22 @@ impl Actor {
                     }
                     let released = self.in_flight.answered(id);
                     if let Some(active) = self.active.remove(&id) {
-                        let (items, truncated) = match active.sequence {
-                            Some(state) => (state.items, state.truncated),
-                            None => (Vec::new(), false),
+                        let settled = match active.sequence {
+                            Some(collector) => {
+                                let received_any = collector.received_any();
+                                collector.finish_response(response.result).map_err(|error| {
+                                    CallFailure {
+                                        error,
+                                        sequence_items_received: received_any,
+                                    }
+                                })
+                            }
+                            None => Ok(CallOutcome::Unary(response.result)),
                         };
                         let reply = active.reply;
                         drop(active.permit);
                         drop(active.progress);
-                        let _ = reply.send(Ok(CallOutcome {
-                            result: response.result,
-                            items,
-                            truncated,
-                        }));
+                        let _ = reply.send(settled);
                     }
                     if released || !self.queued.is_empty() {
                         return self.drain_queue(writes);
@@ -522,17 +524,12 @@ impl Actor {
                     }
                     let released = self.in_flight.answered(id);
                     if let Some(active) = self.active.remove(&id) {
-                        let sequence_items_received = active
-                            .sequence
-                            .as_ref()
-                            .is_some_and(|s| !s.items.is_empty() || s.truncated);
+                        let settled =
+                            settle_error(active.sequence, active.caller_cancelled, failure.error);
                         let reply = active.reply;
                         drop(active.permit);
                         drop(active.progress);
-                        let _ = reply.send(Err(CallFailure {
-                            error: failure.error,
-                            sequence_items_received,
-                        }));
+                        let _ = reply.send(settled);
                     }
                     if released || !self.queued.is_empty() {
                         return self.drain_queue(writes);
@@ -557,14 +554,18 @@ impl Actor {
             if let Some(id) = params.get("id").and_then(Value::as_i64)
                 && let Some(active) = self.active.get_mut(&id)
                 && let Some(sequence) = active.sequence.as_mut()
-                && sequence.item_method == notification.method
             {
-                if sequence.items.len() < sequence.max_items {
-                    sequence.items.push(params);
-                    writes.grant_credit(id, 1);
-                } else if !sequence.truncated {
-                    sequence.truncated = true;
-                    writes.send_cancel(id);
+                match sequence.ingest(&notification.method, params) {
+                    SequenceAction::Ignore => {}
+                    SequenceAction::GrantCredit => {
+                        writes.grant_credit(id, 1);
+                    }
+                    SequenceAction::Cancel => {
+                        if !active.cancel_sent {
+                            active.cancel_sent = true;
+                            writes.send_cancel(id);
+                        }
+                    }
                 }
             }
             return;
@@ -685,6 +686,33 @@ impl Actor {
     }
 }
 
+/// Settles an inbound `Message::Error`, applying the sequence collector's
+/// local outcome only when the engine answered `call_cancelled` after
+/// collector-initiated cancellation (and not an earlier caller cancellation).
+fn settle_error(
+    sequence: Option<SequenceCollector>,
+    caller_cancelled: bool,
+    error: ErrorObject,
+) -> Result<CallOutcome, CallFailure> {
+    let Some(collector) = sequence else {
+        return Err(CallFailure::new(error));
+    };
+    let sequence_items_received = collector.received_any();
+    if error.data.code == CALL_CANCELLED.name
+        && !caller_cancelled
+        && let Some(settled) = collector.finish_cancelled()
+    {
+        return settled.map_err(|err| CallFailure {
+            error: err,
+            sequence_items_received,
+        });
+    }
+    Err(CallFailure {
+        error,
+        sequence_items_received,
+    })
+}
+
 fn deliver_progress(active: &mut ActiveCall, position: Option<u64>, message: &str) {
     if let Some(sink) = &active.progress {
         active.seq += 1;
@@ -767,4 +795,204 @@ fn format_run_progress(progress: &RunProgress) -> String {
         );
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+    use goodfetch_protocol::jsonrpc::TraceContext;
+    use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
+    use serde_json::{Map, json};
+
+    use super::*;
+    use crate::engine::admission::{CallMeta, EngineLinkBounds, validate_bounds};
+    use crate::engine::sequence::SequenceSpec;
+
+    type EngLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+    type EngWrite = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+    async fn read_msg(lines: &mut EngLines) -> Message {
+        let line = lines
+            .next_line()
+            .await
+            .expect("read ok")
+            .expect("stream open");
+        serde_json::from_str(&line).expect("valid JSON-RPC")
+    }
+
+    async fn send_msg(writer: &mut EngWrite, value: &Value) {
+        let mut bytes = serde_json::to_vec(value).expect("serializes");
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.expect("write ok");
+        writer.flush().await.expect("flush ok");
+    }
+
+    async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, EngLines, EngWrite) {
+        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+        let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
+        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
+        let mut eng_lines = BufReader::new(eng_r).lines();
+
+        let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
+        let (writes, writer_rx) = write_queue();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(bounds, Unwritten::new(), writes.unwritten(), wake_tx, 3);
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let config = EngineLinkConfig {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
+        };
+        let actor = Actor::new(
+            config,
+            Arc::clone(&admission),
+            wake_rx,
+            tasks.clone(),
+            CancellationToken::new(),
+        );
+        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
+
+        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
+            panic!("expected hello");
+        };
+        send_msg(
+            &mut eng_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello.id,
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "foxhound",
+                    "product_version": "0.1.0",
+                    "engine_instance": "01actortest00000000000",
+                    "max_calls_in_flight": 4
+                }
+            }),
+        )
+        .await;
+        let _ = hello_rx.await.unwrap().expect("hello ok");
+        (admission, eng_lines, eng_w)
+    }
+
+    async fn submit_records_cap_one(
+        admission: &Arc<Admission>,
+        eng_lines: &mut EngLines,
+        eng_w: &mut EngWrite,
+    ) -> (i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>) {
+        let (id, rx) = admission
+            .submit(
+                "run.records",
+                Map::new(),
+                TraceContext::default(),
+                CallMeta {
+                    cancellable: true,
+                    timeout_setting: None,
+                },
+                None,
+                Some(SequenceSpec::Records { max_records: 1 }),
+            )
+            .expect("submit");
+        let Message::Request(req) = read_msg(eng_lines).await else {
+            panic!("expected run.records request");
+        };
+        assert_eq!(req.id, RequestId::Number(id));
+        let _ = read_msg(eng_lines).await; // initial $/credit
+        send_msg(
+            eng_w,
+            &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id, "record": { "number": 1 } } }),
+        )
+        .await;
+        let _ = read_msg(eng_lines).await; // replenish $/credit
+        (id, rx)
+    }
+
+    #[test]
+    fn await_terminal_cancel_distinguishes_caller_cancel_before_and_after_local_truncation() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime builds");
+        rt.block_on(async {
+            let tasks = TaskTracker::new();
+            let (admission, mut eng_lines, mut eng_w) = start_actor(&tasks).await;
+
+            // Case 1: Caller cancels (AwaitTerminal) BEFORE local cap; a subsequent buffered
+            // record crosses the cap without emitting a second $/cancel, and call_cancelled propagates.
+            let (id1, rx1) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
+            admission.cancel(id1, CancelReply::AwaitTerminal);
+            let Message::Notification(cancel1) = read_msg(&mut eng_lines).await else {
+                panic!("expected $/cancel for id1");
+            };
+            assert_eq!(cancel1.method, "$/cancel");
+            assert_eq!(cancel1.params.unwrap()["id"], id1);
+
+            send_msg(
+                &mut eng_w,
+                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id1, "record": { "number": 2 } } }),
+            )
+            .await;
+            send_msg(
+                &mut eng_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id1,
+                    "error": cancelled_call(CancelledBy::Client, "caller won")
+                }),
+            )
+            .await;
+            let err1 = rx1
+                .await
+                .unwrap()
+                .expect_err("caller cancel before cap must propagate call_cancelled");
+            assert_eq!(err1.error.data.code, "call_cancelled");
+            assert!(err1.sequence_items_received);
+
+            // Case 2: Local truncation fires FIRST, then concurrent AwaitTerminal caller cancel
+            // arrives -> no duplicate $/cancel, and call_cancelled settles with truncated records.
+            let (id2, rx2) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
+            send_msg(
+                &mut eng_w,
+                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id2, "record": { "number": 2 } } }),
+            )
+            .await;
+            let Message::Notification(cancel2) = read_msg(&mut eng_lines).await else {
+                panic!("expected local $/cancel for id2");
+            };
+            assert_eq!(cancel2.method, "$/cancel");
+            assert_eq!(cancel2.params.unwrap()["id"], id2);
+
+            admission.cancel(id2, CancelReply::AwaitTerminal);
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            send_msg(
+                &mut eng_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id2,
+                    "error": cancelled_call(CancelledBy::Client, "local truncation abort")
+                }),
+            )
+            .await;
+
+            let outcome2 = rx2
+                .await
+                .unwrap()
+                .expect("local truncation must settle ok even with concurrent AwaitTerminal cancel")
+                .into_value()
+                .expect("records value");
+            assert_eq!(outcome2["count"], 1);
+            assert_eq!(outcome2["last"], 1);
+            assert_eq!(outcome2["truncated"], true);
+
+            admission.close();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
 }

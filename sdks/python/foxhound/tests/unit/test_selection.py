@@ -523,8 +523,8 @@ def test_sync_crawl_selection_cross_thread_cancel_queued_and_in_flight() -> None
         assert peer2.written_methods().count("crawl.start") == 1
 
 
-def test_sync_crawl_selection_authorize_calls_foxhound_and_rejects_async() -> None:
-    """Sync authorize runs off PrivateLoop cleanly and rejects async callbacks."""
+def test_sync_crawl_selection_authorize_calls_foxhound() -> None:
+    """Sync authorize runs off PrivateLoop cleanly without deadlocking Foxhound."""
     peer = _SyncFoxhoundPeer()
     with connect_over(peer) as foxhound:
         sel = CrawlSelection()
@@ -581,44 +581,57 @@ def test_sync_crawl_selection_authorize_calls_foxhound_and_rejects_async() -> No
         assert outcomes[1].reason == UnsentReason.permission_revoked("crawl denied")
         assert peer.written_methods().count("crawl.start") == 1
 
+
+@pytest.mark.parametrize("max_concurrency", [1, 2], ids=["sequential", "concurrent"])
+def test_sync_crawl_selection_rejects_async_and_awaitable_authorize_cleanly(
+    max_concurrency: int,
+) -> None:
+    """Async or awaitable authorize raises invalid_params with zero leaked warnings."""
+    peer = _SyncFoxhoundPeer()
+    with connect_over(peer) as foxhound:
+        sel = CrawlSelection()
+        sel.add(_code_free_spec("https://example.test/a"))
+        sel.add(_code_free_spec("https://example.test/b"))
+        review = sel.review()
+
         async def async_auth(entry: PlannedCrawl) -> DispatchDecision:
             del entry
             return DispatchDecision.allow()
 
-        for concurrency in (1, 2):
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                with pytest.raises(ProgramError) as exc1:
-                    sel.start(
-                        review,
-                        foxhound,
-                        StartCrawlSelectionOptions(
-                            max_concurrency=concurrency,
-                            authorize=async_auth,
-                        ),
-                    )
-                with pytest.raises(ProgramError) as exc2:
-                    sel.start(
-                        review,
-                        foxhound,
-                        StartCrawlSelectionOptions(
-                            max_concurrency=concurrency,
-                            authorize=lambda entry: async_auth(entry),
-                        ),
-                    )
-                gc.collect()
-            assert exc1.value.code == "invalid_params"
-            assert exc2.value.code == "invalid_params"
-            assert [
-                w
-                for w in caught
-                if issubclass(w.category, RuntimeWarning)
-                and "was never awaited" in str(w.message)
-            ] == []
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ProgramError) as exc1:
+                sel.start(
+                    review,
+                    foxhound,
+                    StartCrawlSelectionOptions(
+                        max_concurrency=max_concurrency,
+                        authorize=async_auth,
+                    ),
+                )
+            with pytest.raises(ProgramError) as exc2:
+                sel.start(
+                    review,
+                    foxhound,
+                    StartCrawlSelectionOptions(
+                        max_concurrency=max_concurrency,
+                        authorize=lambda entry: async_auth(entry),
+                    ),
+                )
+            gc.collect()
+        assert exc1.value.code == "invalid_params"
+        assert exc2.value.code == "invalid_params"
+        assert [
+            w
+            for w in caught
+            if issubclass(w.category, RuntimeWarning)
+            and "was never awaited" in str(w.message)
+        ] == []
+        assert peer.written_methods() == ["hello"]
 
 
 def test_sync_crawl_selection_closed_foxhound_translates_loop_stopped() -> None:
-    """Closed sync Foxhound returns uncertain ClosedError('crawl.start') per entry."""
+    """Closed sync Foxhound honors cancellation and translates LoopStopped."""
     peer = _SyncFoxhoundPeer()
     foxhound = connect_over(peer)
     foxhound.close()
@@ -626,6 +639,22 @@ def test_sync_crawl_selection_closed_foxhound_translates_loop_stopped() -> None:
     sel = CrawlSelection()
     sel.add(_code_free_spec("https://example.test/closed"))
     review = sel.review()
+
+    pre_cancel = SelectionCancel()
+    pre_cancel.cancel()
+    pre_cancelled = sel.start(
+        review, foxhound, StartCrawlSelectionOptions(cancel=pre_cancel)
+    )
+    assert [o.kind for o in pre_cancelled] == ["unsent"]
+    assert pre_cancelled[0].reason == UnsentReason.cancelled()
+    assert pre_cancelled[0].error is None
+
+    callable_cancelled = sel.start(
+        review, foxhound, StartCrawlSelectionOptions(cancelled=lambda: True)
+    )
+    assert [o.kind for o in callable_cancelled] == ["unsent"]
+    assert callable_cancelled[0].reason == UnsentReason.cancelled()
+    assert callable_cancelled[0].error is None
 
     outcomes = sel.start(review, foxhound)
     assert [o.kind for o in outcomes] == ["uncertain"]

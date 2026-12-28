@@ -1426,8 +1426,11 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
     let cancel_trigger = cancel.clone();
     let canceller = tasks.spawn_on(
         async move {
-            let _ = tokio::time::timeout(Duration::from_secs(2), cancel_ready_rx).await;
+            let ready = tokio::time::timeout(Duration::from_secs(2), cancel_ready_rx).await;
             cancel_trigger.cancel();
+            ready
+                .expect("both in-flight starts should reach peer within 2s")
+                .expect("peer should signal cancel_ready");
         },
         &handle,
     );
@@ -1440,6 +1443,9 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
             .cancel(cancel),
     )
     .expect("cancelled blocking start_selection");
+    runtime
+        .block_on(canceller)
+        .expect("canceller task should finish without panicking");
     assert_eq!(cancel_outcomes.len(), 4);
     let cancel_uncertain = cancel_outcomes
         .iter()
@@ -1502,7 +1508,10 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
         drop_outcomes[0]
     );
     runtime.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), relinked_rx).await;
+        tokio::time::timeout(Duration::from_secs(2), relinked_rx)
+            .await
+            .expect("reconnect should complete within 2s")
+            .expect("peer should signal relink");
         tokio::task::yield_now().await;
     });
     drain_seen(&mut seen_rx, &mut recorded);
@@ -1520,7 +1529,6 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
     blocking_conn.close().unwrap();
     peer.abort();
     runtime.block_on(async {
-        let _ = canceller.await;
         tasks.close();
         tasks.wait().await;
     });

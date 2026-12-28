@@ -420,10 +420,14 @@ def inspect_runs(
     try:
         return loop.call(_run)
     except LoopStopped:
+        if _is_cancelled(handle, cancelled):
+            return [
+                InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
+            ]
         return _list_failure(
             run_ids,
             closed_error("run.list"),
-            cancelled=_is_cancelled(handle, cancelled),
+            cancelled=False,
         )
 
 
@@ -1365,6 +1369,16 @@ def dispatch_sync_selection(
             raise _first_invalid_sync_authorize(matched).error from None
         raise
     except LoopStopped:
+        if _is_cancelled(handle, cancelled):
+            return [
+                StartRunOutcome(
+                    kind="unsent",
+                    position=entry.position,
+                    run_id=entry.run_id,
+                    reason=UnsentReason.cancelled(),
+                )
+                for entry in planned
+            ]
         return [
             StartRunOutcome(
                 kind="uncertain",

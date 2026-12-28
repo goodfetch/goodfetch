@@ -1620,7 +1620,7 @@ def test_sync_run_selection_authorize_calls_connection_and_cancels_cleanly() -> 
         assert blocked_outcomes[0].reason == UnsentReason.cancelled()
 
 
-@pytest.mark.parametrize("max_concurrency", [1, 2])
+@pytest.mark.parametrize("max_concurrency", [1, 2], ids=["sequential", "concurrent"])
 def test_sync_run_selection_rejects_async_and_awaitable_authorize_cleanly(
     max_concurrency: int,
 ) -> None:
@@ -1718,6 +1718,23 @@ def test_sync_selection_closed_connection_and_stateful_cancelled_parity() -> Non
     cancelled_start = sel.start(review, conn, StartSelectionOptions(cancel=pre_cancel))
     assert [o.kind for o in cancelled_start] == ["unsent"]
     assert cancelled_start[0].reason == UnsentReason.cancelled()
+    assert cancelled_start[0].error is None
+
+    # Plain-callable `cancelled` honors cancellation on LoopStopped with error=None.
+    callable_inspect = inspect_runs(conn, ["r-1"], cancelled=lambda: True)
+    assert [(o.run_id, o.kind, o.error) for o in callable_inspect] == [
+        ("r-1", "cancelled", None)
+    ]
+    callable_stop = stop_runs(conn, ["r-1"], cancelled=lambda: True)
+    assert [(o.run_id, o.kind, o.error) for o in callable_stop] == [
+        ("r-1", "unsent", None)
+    ]
+    callable_start = sel.start(
+        review, conn, StartSelectionOptions(cancelled=lambda: True)
+    )
+    assert [o.kind for o in callable_start] == ["unsent"]
+    assert callable_start[0].reason == UnsentReason.cancelled()
+    assert callable_start[0].error is None
 
     # Uncancelled calls on closed Connection translate LoopStopped consistently.
     closed_inspect = inspect_runs(conn, ["r-1", "r-2"])

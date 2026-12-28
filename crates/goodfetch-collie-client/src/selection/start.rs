@@ -450,7 +450,7 @@ where
     if planned.is_empty() {
         return Vec::new();
     }
-    let concurrency = max_concurrency.max(1);
+    let concurrency = max_concurrency.clamp(1, planned.len().min(Semaphore::MAX_PERMITS));
     if concurrency == 1 {
         let mut outcomes = Vec::with_capacity(planned.len());
         for entry in planned {
@@ -717,9 +717,79 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::Barrier;
 
     use super::super::plan::{RunSelection, SelectedRunKind, SelectedRunSpec, new_planned_run_id};
-    use super::{DispatchDecision, UnsentReason};
+    use super::{DispatchDecision, StartOutcome, UnsentReason, dispatch_planned_starts};
+
+    #[test]
+    fn dispatch_planned_starts_clamps_usize_max_concurrency_without_panicking() {
+        let mut selection = RunSelection::new();
+        selection.add(SelectedRunSpec::run().label("first"));
+        selection.add(SelectedRunSpec::run().label("second"));
+        let review = selection.review();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let outcomes = goodfetch_test_support::real_time_runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                dispatch_planned_starts(
+                    review.planned(),
+                    usize::MAX,
+                    None,
+                    |_| DispatchDecision::allow(),
+                    |entry, dispatched| {
+                        dispatched.mark();
+                        let run_id = entry.run_id.clone();
+                        let barrier = Arc::clone(&barrier);
+                        async move {
+                            barrier.wait().await;
+                            Ok(run_id)
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("usize::MAX concurrency must dispatch both entries concurrently within 2s")
+        });
+
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(
+            &outcomes[0],
+            StartOutcome::Started { position: 0, run_id, run }
+            if run_id == &review.planned()[0].run_id && run == run_id
+        ));
+        assert!(matches!(
+            &outcomes[1],
+            StartOutcome::Started { position: 1, run_id, run }
+            if run_id == &review.planned()[1].run_id && run == run_id
+        ));
+
+        let mut single = RunSelection::new();
+        single.add(SelectedRunSpec::run().label("only"));
+        let single_review = single.review();
+        let single_outcomes =
+            goodfetch_test_support::real_time_runtime().block_on(dispatch_planned_starts(
+                single_review.planned(),
+                usize::MAX,
+                None,
+                |_| DispatchDecision::allow(),
+                |entry, dispatched| {
+                    dispatched.mark();
+                    let run_id = entry.run_id.clone();
+                    async move { Ok(run_id) }
+                },
+            ));
+        assert_eq!(single_outcomes.len(), 1);
+        assert!(matches!(
+            &single_outcomes[0],
+            StartOutcome::Started { position: 0, run_id, run }
+            if run_id == &single_review.planned()[0].run_id && run == run_id
+        ));
+    }
 
     #[test]
     fn planned_run_ids_are_distinct_26_char_lowercase_crockford_ulids() {

@@ -106,6 +106,30 @@ struct Shared {
     stopping: CancellationToken,
 }
 
+impl Shared {
+    fn new(
+        owner: &TaskOwner,
+        plugin: impl Into<String>,
+        fetch: Arc<PluginFetch>,
+        credentials: ProxyCredentials,
+        accountant: Option<StreamAccountant>,
+        open_targets: Option<OpenTargets>,
+    ) -> Arc<Self> {
+        let stopping = owner.token().child_token();
+        let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
+        Arc::new(Self {
+            plugin: plugin.into(),
+            fetch,
+            credentials,
+            accountant,
+            open_streams: Arc::new(AtomicUsize::new(0)),
+            open_targets,
+            connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
+            stopping,
+        })
+    }
+}
+
 /// Shared set of `fetch_target` origins belonging to open calls on a
 /// `proxy_tcp` Plugin instance (ADR 0033).
 ///
@@ -215,18 +239,8 @@ impl PluginProxy {
         let credentials = ProxyCredentials::generate().map_err(io::Error::other)?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_addr = listener.local_addr()?;
-        let stopping = owner.token().child_token();
-        let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
-        let shared = Arc::new(Shared {
-            plugin: plugin.into(),
-            fetch,
-            credentials,
-            accountant,
-            open_streams: Arc::new(AtomicUsize::new(0)),
-            open_targets,
-            connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
-            stopping: stopping.clone(),
-        });
+        let shared = Shared::new(owner, plugin, fetch, credentials, accountant, open_targets);
+        let stopping = shared.stopping.clone();
         let task_shared = Arc::clone(&shared);
         let task_owner = TaskStarter::clone(owner);
         owner.spawn(async move {
@@ -281,18 +295,8 @@ impl PluginProxy {
         let (engine_ctrl, child_ctrl) = StdUnixStream::pair()?;
         engine_ctrl.set_nonblocking(true)?;
         let engine_ctrl = tokio::net::UnixStream::from_std(engine_ctrl)?;
-        let stopping = owner.token().child_token();
-        let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
-        let shared = Arc::new(Shared {
-            plugin: plugin.into(),
-            fetch,
-            credentials,
-            accountant,
-            open_streams: Arc::new(AtomicUsize::new(0)),
-            open_targets,
-            connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
-            stopping: stopping.clone(),
-        });
+        let shared = Shared::new(owner, plugin, fetch, credentials, accountant, open_targets);
+        let stopping = shared.stopping.clone();
         let task_shared = Arc::clone(&shared);
         let task_owner = TaskStarter::clone(owner);
         owner.spawn(async move {

@@ -481,10 +481,6 @@ path = "crates/goodfetch-engine/src/group/store.rs"
 how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), pending erasure target IDs (Run IDs and Saved identity names), member-local ledger sequence counters, and Group backup/member watermarks and retained slices, charges, and sealed Saved identity writebacks"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/group/backup.rs"
-how = "holds no value: writes serialized Group backup JSON holding wrapped CA key, CA certificate/CRL, membership/certificate metadata, replicated store settings by reference, usage ledger counts, audit entries without resolved values, Run index rows, and sealed Saved identity rows"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/run_state/raw_cdp_attaches.rs"
 how = "holds no value: stores only raw CDP attach, page, Session, and work-item IDs, timestamps, and cut reason enum strings"
 

@@ -20,7 +20,7 @@ use goodfetch_extractor::bounded_io::ExpansionBudget;
 use goodfetch_extractor::feeds::{
     FeedKind, FeedNodeSelector, FeedParseOptions, default_feed_limits, parse_feed,
 };
-use goodfetch_fetch_tier::{FetchTiers, map_convert_error};
+use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_DATASET, CRAWL_FEED_DATASET, CRAWL_FEED_NODE_SELECTOR, LabelDeclaration,
 };
@@ -110,8 +110,9 @@ pub fn default_feed_row_source(tiers: FetchTiers) -> FeedRowSource {
         let header_charset = content_type_charset(request.content_type);
         let declared_charset = header_charset.as_deref().or(request.encoding);
         let xml_selector = match request.target.node_selector.as_deref() {
-            Some(raw) => FeedNodeSelector::parse(raw)
-                .map_err(|err| map_convert_error(err, Some(request.parent_url)))?,
+            Some(raw) => FeedNodeSelector::parse(raw).map_err(|err| {
+                CallError::from_wire(err.into_error_object(Some(request.parent_url)))
+            })?,
             None => FeedNodeSelector::default(),
         };
         let options = FeedParseOptions {
@@ -122,7 +123,7 @@ pub fn default_feed_row_source(tiers: FetchTiers) -> FeedRowSource {
         };
         let mut budget = ExpansionBudget::new(default_feed_limits(), body.len());
         let document = parse_feed(&body, &essence, &options, &mut budget, &work)
-            .map_err(|err| map_convert_error(err, Some(request.parent_url)))?;
+            .map_err(|err| CallError::from_wire(err.into_error_object(Some(request.parent_url))))?;
         Ok(document
             .records
             .into_iter()

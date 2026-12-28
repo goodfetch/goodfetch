@@ -25,18 +25,11 @@ use std::collections::BTreeMap;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertInvalidReason, ConvertResult, ConvertUnsupportedReason,
-    DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
-    LayoutBlock,
+    ConvertInvalidReason, DocumentOmission, DocumentOmissionReason, DocumentPage,
+    DocumentPageStatus, DocumentTextStatus, LayoutBlock,
 };
 use goodfetch_protocol::page::Metadata;
 use lopdf::{Dictionary, Document, Error as LopdfError, LoadOptions, Object};
-use serde_json::Map;
-
-pub use self::passages::{
-    PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, pdf_extraction_identity, pdf_page_formats,
-    pdf_page_formats_with_options, resolve_pdf_passage, validate_pdf_page_formats,
-};
 
 use self::decompress::{ByteBudget, decompress_stream_bounded, is_limit_error};
 use self::layout::{
@@ -50,13 +43,13 @@ use self::text_decode::decode_pdf_string_fallback_truncated;
 use crate::convert_error::ConvertError;
 
 /// Maximum number of pages accepted in one PDF document.
-pub const MAX_PDF_PAGES: usize = 2_000;
+pub(crate) const MAX_PDF_PAGES: usize = 2_000;
 
 /// Aggregate decompressed stream budget across one PDF document (64 MiB).
-pub const MAX_PDF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PDF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum extracted UTF-8 text budget across one PDF document (16 MiB).
-pub const MAX_PDF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PDF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-stream decompression ceiling for `XRef` / `ObjStm` streams during initial
 /// PDF loading (2 MiB); aggregate `ObjStm` decompression is also charged
@@ -92,13 +85,13 @@ const MAX_PDF_INFO_STRING_BYTES: usize = 64 * 1024;
 const MAX_PDF_SPANS: usize = 500_000;
 
 /// Canonical MIME type essence for PDF documents.
-pub const PDF_CONTENT_TYPE: &str = "application/pdf";
+pub(crate) const PDF_CONTENT_TYPE: &str = "application/pdf";
 
 /// A PDF parsed once into bounded per-page text, Markdown, layout, omissions,
 /// and `/Info` metadata so repeated `page.formats` or conversion projections
 /// reuse the same single [`Row::PageDocumentParses`] parse.
 #[derive(Clone, Debug)]
-pub struct ParsedPdf {
+pub(crate) struct ParsedPdf {
     pub(crate) text_status: DocumentTextStatus,
     pages: Vec<ParsedPdfPage>,
     pub(crate) omissions: Vec<DocumentOmission>,
@@ -126,7 +119,10 @@ struct ParsedPdfPage {
 /// when the bytes are not a readable PDF (corrupt, truncated, locked encrypted,
 /// or zero pages) or [`ConvertInvalidReason::LimitExceeded`] when page count,
 /// aggregate stream decompression, or extracted text exceeds safety bounds.
-pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf, ConvertError> {
+pub(crate) fn parse_pdf_document(
+    bytes: &[u8],
+    work: &CountedWork,
+) -> Result<ParsedPdf, ConvertError> {
     work.count(Row::PageDocumentParses);
 
     let (doc, load_decompressed_bytes) = load_pdf_bounded(bytes)?;
@@ -267,85 +263,12 @@ fn assemble_parsed_pdf(
     })
 }
 
-/// Validates PDF format compatibility for `document.convert` BEFORE parsing so
-/// incompatible combinations and unavailable OCR fail at the earliest point.
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] when `ocr` is requested, when `html`
-/// or other HTML/DOM-only formats are requested (including combined `markdown`
-/// and `html`), or when HTML `fields` are supplied.
-pub fn validate_pdf_convert_formats(
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    if formats.ocr == Some(true) {
-        return Err(ocr_unavailable_error());
-    }
-    if formats.html.is_some() {
-        return Err(incompatible_pdf_format(
-            "PDF documents have no HTML/DOM representation; request `markdown`, `text`, `per_page_markdown`, `layout`, or `metadata` without `html`.",
-        ));
-    }
-    if !fields.is_empty() {
-        return Err(incompatible_pdf_format(
-            "CSS `fields` apply only to HTML documents; omit `fields` for PDF inputs.",
-        ));
-    }
-    if formats.links == Some(true)
-        || formats.images == Some(true)
-        || formats.tables == Some(true)
-        || formats.contacts == Some(true)
-    {
-        return Err(incompatible_pdf_format(
-            "PDF conversion supports `markdown`, `text`, `per_page_markdown`, `layout`, and `metadata`; omit HTML-only formats (`links`, `images`, `tables`, `contacts`).",
-        ));
-    }
-    Ok(())
-}
-
-/// Projects a [`ParsedPdf`] into a [`ConvertResult`].
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] when requested formats or `fields`
-/// are incompatible with PDF.
-pub fn pdf_convert_result(
-    parsed: &ParsedPdf,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    validate_pdf_convert_formats(formats, fields)?;
-
-    let include_per_page_markdown = formats.per_page_markdown == Some(true);
-    let include_layout = formats.layout == Some(true);
-
-    Ok(ConvertResult {
-        content_type: PDF_CONTENT_TYPE.to_owned(),
-        encoding: None,
-        encoding_source: None,
-        base_url,
-        main_content: None,
-        markdown: (formats.markdown == Some(true)).then(|| parsed.combined_markdown.clone()),
-        text: (formats.text == Some(true)).then(|| parsed.combined_text.clone()),
-        html: None,
-        links: None,
-        images: None,
-        tables: None,
-        metadata: (formats.metadata == Some(true)).then(|| parsed.metadata.clone()),
-        contacts: None,
-        fields: Map::new(),
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown, include_layout)),
-        omissions: parsed.omissions.clone(),
-        raw_bytes_length,
-    })
-}
-
 impl ParsedPdf {
-    fn project_pages(
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub(crate) fn project_pages(
         &self,
         include_per_page_markdown: bool,
         include_layout: bool,
@@ -363,22 +286,6 @@ impl ParsedPdf {
                 omission_reason: page.omission_reason,
             })
             .collect()
-    }
-}
-
-fn ocr_unavailable_error() -> ConvertError {
-    ConvertError::Unsupported {
-        content_type: Some(PDF_CONTENT_TYPE.to_owned()),
-        reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-        fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
-    }
-}
-
-fn incompatible_pdf_format(fix: &str) -> ConvertError {
-    ConvertError::Unsupported {
-        content_type: Some(PDF_CONTENT_TYPE.to_owned()),
-        reason: ConvertUnsupportedReason::IncompatibleFormats,
-        fix: fix.to_owned(),
     }
 }
 

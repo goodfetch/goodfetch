@@ -28,10 +28,9 @@ pub use plan::{
     new_planned_run_id, verify_review_header,
 };
 pub use start::{
-    DispatchDecision, StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions,
-    UnsentReason, classify_start_error,
+    DispatchDecision, PlannedEntry, StartFailureKind, StartOutcome, StartRunOutcome,
+    StartSelectionOptions, UnsentReason, classify_start_error, dispatch_planned_starts,
 };
-pub(crate) use start::{configure_handlerless, configure_start};
 
 use crate::answer::Answer;
 use crate::connection::ClientConnection;

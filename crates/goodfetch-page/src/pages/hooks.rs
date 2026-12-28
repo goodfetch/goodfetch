@@ -276,7 +276,7 @@ impl HookPageCallBack {
 
     fn block_url(&self, params: &Value) -> Result<Value, CallError> {
         let pattern = required_str(params, "url", "page.block_url")?;
-        self.page.owner.interception().block_url(&pattern)?;
+        self.page.owner.block_url(&pattern)?;
         Ok(json!({}))
     }
 
@@ -300,7 +300,7 @@ impl HookPageCallBack {
             .call(PageEvent::Read, async {
                 self.page
                     .owner
-                    .reads(CdpPage::of(&self.page.driver))
+                    .reads()
                     .await?
                     .evaluate(&prepared, "page.evaluate")
                     .await

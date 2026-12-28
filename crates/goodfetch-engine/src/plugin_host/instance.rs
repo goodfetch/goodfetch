@@ -1664,7 +1664,6 @@ impl Running {
                 self.config.manifest.name.clone(),
                 Arc::clone(&self.config.fetch),
                 self.config.fetch.stream_accountant(),
-                None,
                 Some(self.open_targets.clone()),
             )
             .await

@@ -26,7 +26,8 @@ use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
     CallContext, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
-    GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler, RunIndex,
+    GroupMembershipHook as _, GroupPeer, GroupRuntimeHandles, Identity, PeerExtensionHandler,
+    RunIndex,
 };
 use goodfetch_frontier::Url;
 use goodfetch_memory_site::{MemorySite, Page};
@@ -46,9 +47,11 @@ use tokio::sync::watch;
 
 use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
-    ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
+    DrainDomainsHandler, HandoffDomainHandler, ListDomainsHandler, PartitionMembershipHook,
+    RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
-use super::{HostHandles, PreparedPartition, State};
+use super::peer_handlers::ReadRecordsHandler;
+use super::{PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
@@ -1876,8 +1879,13 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let ticket = ticket.expect("ticketed start");
         let previous = {
             let clock = ctx.engine().clock();
-            let forwarders = state.active_forwarders.lock();
-            let handle = Arc::clone(forwarders.get(id).expect("paused forwarder present"));
+            let registry = state.registry.read();
+            let handle = Arc::clone(
+                registry
+                    .active_forwarders
+                    .get(id)
+                    .expect("paused forwarder present"),
+            );
             handle.hold_start(ticket.clone(), clock);
             handle
         };
@@ -1887,7 +1895,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             "OpeningPartition::drop must cancel its ticket's StartAdmission"
         );
         assert!(
-            !state.active_forwarders.lock().contains_key(id),
+            !state.registry.read().active_forwarders.contains_key(id),
             "OpeningPartition::drop must remove its cancellable forwarder from active_forwarders"
         );
         assert!(
@@ -1911,8 +1919,9 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
                 clock,
             );
             state
+                .registry
+                .write()
                 .active_forwarders
-                .lock()
                 .insert(id.clone(), Arc::clone(&previous));
         }
         let resumed = client
@@ -2084,8 +2093,13 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let ticket3 = ticket3.expect("ticketed start");
         let attached = {
             let clock = ctx.engine().clock();
-            let forwarders = state.active_forwarders.lock();
-            let handle = Arc::clone(forwarders.get(id).expect("forwarder present"));
+            let registry = state.registry.read();
+            let handle = Arc::clone(
+                registry
+                    .active_forwarders
+                    .get(id)
+                    .expect("forwarder present"),
+            );
             handle.hold_start(ticket3.clone(), clock);
             handle
         };
@@ -3470,18 +3484,15 @@ fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
     use goodfetch_engine::settings::{Layers, Values, resolve};
     use goodfetch_protocol::settings::SettingsLayer;
 
-    use super::ForwardDurabilityPolicy;
+    use super::{ForwardDurabilityPolicy, report_domain_bytes_from_resolved};
 
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    let crawl = registered_crawl(&state, "budget");
-    let run = &crawl.map.slots[0].run_id;
     let initial = json!({
         "run_state": {"memory": {"budget": 0}},
         "crawl": {"forwarding": {"max_report_domain_bytes": 17}}
     });
     let layers = Layers {
-        run: Values::read(
-            SettingsLayer::Run,
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
             initial.as_object().unwrap(),
             Product::Foxhound,
         )
@@ -3491,15 +3502,41 @@ fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
     let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
     let policy = ForwardDurabilityPolicy::from_resolved(&resolved);
     assert_eq!(policy.report_domain_bytes, 17);
-    state.set_durability_policy(run.clone(), policy);
-    let settings = json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}});
-    let resumed = state.durability_policy_for(&crawl, run, settings.as_object().unwrap());
+    assert_eq!(report_domain_bytes_from_resolved(&resolved), 17);
+    assert_eq!(policy.memory_budget_bytes, 0);
+
+    let resumed_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}})
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..layers
+    };
+    let resumed_resolved = resolve(&resumed_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let resumed = ForwardDurabilityPolicy::from_resolved(&resumed_resolved);
     assert_eq!(resumed.report_domain_bytes, 0);
     assert_eq!(resumed.memory_budget_bytes, 0);
-    let restored = state.durability_policy_for(&crawl, run, &serde_json::Map::new());
-    assert_eq!(restored, resumed);
-    let spill = json!({"run_state": {"memory": {"budget": 4096}}});
-    let changed = state.durability_policy_for(&crawl, run, spill.as_object().unwrap());
+
+    let changed_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({
+                "run_state": {"memory": {"budget": 4096}},
+                "crawl": {"forwarding": {"max_report_domain_bytes": 0}}
+            })
+            .as_object()
+            .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..resumed_layers
+    };
+    let changed_resolved = resolve(&changed_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let changed = ForwardDurabilityPolicy::from_resolved(&changed_resolved);
     assert_eq!(changed.memory_budget_bytes, 4096);
     assert_eq!(changed.report_domain_bytes, 0);
 }
@@ -5531,12 +5568,7 @@ async fn full_registration_supplies_the_report_budget_after_an_early_map_and_res
     restarted.bind_store(store);
     restarted.hydrate().await.unwrap();
     let loaded = restarted.get_known(&early.crawl_id).unwrap();
-    let policy = restarted.durability_policy_for(
-        &loaded,
-        &early.map.slots[0].run_id,
-        &serde_json::Map::new(),
-    );
-    assert_eq!(policy.report_domain_bytes, 17);
+    assert_eq!(super::report_domain_bytes_for_record(&loaded), 17);
     owner.stop().await;
 }
 
@@ -5926,58 +5958,6 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
     .await;
 }
 
-async fn assert_list_domains_attempts(error: &CallError, expected: &[&str]) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let extension_calls = Arc::clone(&calls);
-    let rpc_calls = Arc::clone(&calls);
-    let failure = error.to_error_object();
-    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
-        "lead",
-        move |method, _| {
-            extension_calls.lock().push(method.to_owned());
-            Err(CallError::from_wire(failure.clone()))
-        },
-        move |method, params| {
-            assert_eq!(params["run_id"], "crawl-uninit-p1");
-            rpc_calls.lock().push(method.to_owned());
-            Ok(Value::Null)
-        },
-    ));
-    let run_id = RunId::parse("crawl-uninit-p1").unwrap();
-    let result = super::call_member_extension_with_warm_retry(
-        &peer,
-        super::PeerExtensionTarget {
-            member: "worker",
-            peer_address: "worker:9671",
-            warm_run_id: &run_id,
-        },
-        PEER_LIST_DOMAINS,
-        json!({"crawl_id": "crawl-uninit", "run_id": run_id}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(result.to_error_object(), error.to_error_object());
-    assert_eq!(*calls.lock(), expected);
-}
-
-#[rstest::rstest]
-#[case::wrong_code(
-    ProtocolFailure::InvalidParams,
-    "host handles not initialized when listing domains for Partition `crawl-uninit-p1`"
-)]
-#[case::partial_marker(
-    ProtocolFailure::InternalError,
-    "host handles not initialized_by_worker"
-)]
-#[tokio::test]
-async fn unrelated_domain_failures_do_not_warm_the_worker(
-    #[case] failure: ProtocolFailure,
-    #[case] message: &str,
-) {
-    assert_list_domains_attempts(&CallError::protocol(failure, message), &[PEER_LIST_DOMAINS])
-        .await;
-}
-
 async fn list_domains_failure(state: Arc<State>) -> CallError {
     ListDomainsHandler(state)
         .handle(
@@ -5994,28 +5974,373 @@ async fn list_domains_failure(state: Arc<State>) -> CallError {
 }
 
 #[tokio::test]
-async fn a_run_path_containing_the_warmup_marker_does_not_retry_a_failed_domain_read() {
-    let env = TestEnv::new();
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.set_run_folder(
-        RunId::parse("crawl-uninit-p1").unwrap(),
-        env.home().join("host handles not initialized"),
-    );
-    let error = list_domains_failure(state).await;
-    assert!(error.message().contains("host handles not initialized"));
-    assert_list_domains_attempts(&error, &[PEER_LIST_DOMAINS]).await;
-}
-
-#[tokio::test]
 async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
     let err = list_domains_failure(Arc::new(State::new(CrawlRuntime::default()))).await;
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
     assert!(err.details().is_none());
-    assert!(err.message().starts_with("host handles not initialized"));
-    assert_list_domains_attempts(
-        &err,
-        &[PEER_LIST_DOMAINS, RUN_PROGRESS_READ.name, PEER_LIST_DOMAINS],
-    )
+    assert!(
+        err.message().contains("not bound"),
+        "unexpected error message: {}",
+        err.message()
+    );
+}
+
+#[tokio::test]
+async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_without_warmup() {
+    use goodfetch_crawl::partition::DomainHandoffSnapshot;
+    use goodfetch_protocol::home::RUNS;
+
+    use crate::handoff::TransferredRefetchStop;
+
+    let env = TestEnv::new();
+    let per_major = env.home().join("0.1");
+    let crawl_id = RunId::parse("eager-crawl").unwrap();
+    let source_run_id = RunId::parse("eager-crawl-p0").unwrap();
+    let target_run_id = RunId::parse("eager-crawl-p1").unwrap();
+    let source_dir = per_major.join(RUNS).join(source_run_id.as_str());
+    let target_dir = per_major.join(RUNS).join(target_run_id.as_str());
+    std::fs::create_dir_all(&source_dir).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    // Seed two real ended Partition run files on disk before the Engine boots.
+    let init_ended_run_file = |path: &Path, domain: Option<&str>| {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE run (
+                 id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 needs TEXT NOT NULL,
+                 lifecycle TEXT NOT NULL,
+                 epoch INTEGER NOT NULL
+             );
+             CREATE TABLE work_items (
+                 id TEXT PRIMARY KEY,
+                 url TEXT NOT NULL,
+                 domain_key TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 request_json TEXT NOT NULL
+             );
+             CREATE TABLE visited (
+                 identity TEXT NOT NULL PRIMARY KEY,
+                 crawl_request TEXT NOT NULL,
+                 last_seen_at INTEGER
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE records (
+                 dataset TEXT NOT NULL,
+                 number INTEGER NOT NULL,
+                 data TEXT NOT NULL,
+                 work_item TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL,
+                 provenance TEXT NOT NULL,
+                 PRIMARY KEY (dataset, number)
+             );
+             CREATE TABLE partition_domain_state (
+                 domain_key TEXT NOT NULL,
+                 area TEXT NOT NULL,
+                 state_json TEXT NOT NULL,
+                 PRIMARY KEY (domain_key, area)
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run (id, kind, needs, lifecycle, epoch) VALUES ('r', 'crawl', 'foxhound', 'finished', 1)",
+            [],
+        )
+        .unwrap();
+        if let Some(domain) = domain {
+            conn.execute(
+                "INSERT INTO work_items (id, url, domain_key, status, request_json) VALUES ('w1', ?1, ?2, 'done', '{}')",
+                rusqlite::params![format!("https://{domain}/1"), domain],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO visited (identity, crawl_request, last_seen_at) VALUES ('fp1', ?1, 1)",
+                rusqlite::params![format!("handoff:{domain}")],
+            )
+            .unwrap();
+        }
+    };
+    init_ended_run_file(&source_dir.join(RUN_FILE), Some("eager.test"));
+    init_ended_run_file(&target_dir.join(RUN_FILE), None);
+
+    let rpc_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rpc_calls_peer = Arc::clone(&rpc_calls);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "worker-a",
+        |method, _| {
+            if method == PEER_HANDOFF_DOMAIN {
+                Ok(json!({ "accepted": true }))
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        },
+        move |method, _| {
+            rpc_calls_peer.lock().push(method.to_owned());
+            Ok(Value::Null)
+        },
+    ));
+
+    let runtime = CrawlRuntime::new(
+        MemorySite::new(|_: &Url| Page::html("<html></html>")).tiers(),
+        Sinks::new(),
+    );
+    let state = Arc::new(State::new(runtime.clone()));
+    let (engine, dependencies) = super::tests::build_coordinator_test_engine(
+        &env,
+        &runtime,
+        &state,
+        Arc::clone(&peer),
+        Clock::system(),
+        88,
+    );
+    let (network, dialer) = transport::in_memory();
+
+    let state_check = Arc::clone(&state);
+    let crawl_check = crawl_id.clone();
+    let source_check = source_run_id.clone();
+    let target_check = target_run_id.clone();
+    let driver = async move {
+        // Open the raw in-memory transport pipe (ZERO bytes, ZERO `hello`,
+        // ZERO Client RPCs) so `Engine::run_attached` runs startup wiring.
+        let conn = dialer.connect().await;
+        // Wait for Engine startup wiring (bind_stores + wire_group_handles +
+        // bind_group_runtime_handles) with ZERO Client RPCs.
+        for _ in 0..100 {
+            if state_check.hydrated.initialized() && state_check.handoff_handles().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            state_check.handoff_handles().is_some(),
+            "GroupMembershipHook::bind_runtime must bind handles eagerly on Engine startup"
+        );
+
+        // 1. partition.list_domains succeeds on 1st attempt.
+        let listed_raw = ListDomainsHandler(Arc::clone(&state_check))
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(ListDomainsRequest {
+                    crawl_id: crawl_check.clone(),
+                    run_id: source_check.clone(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("partition.list_domains must succeed on 1st attempt");
+        let listed: ListDomainsResponse = serde_json::from_value(listed_raw).unwrap();
+        assert_eq!(listed.domains, vec!["eager.test".to_owned()]);
+
+        // 2. partition.read_records succeeds on 1st attempt.
+        let records_raw = ReadRecordsHandler(Arc::clone(&state_check))
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(super::ReadRecordsRequest {
+                    run_id: source_check.clone(),
+                    dataset: "pages".to_owned(),
+                    after: 0,
+                    through: None,
+                    wall: None,
+                    limit: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("partition.read_records must succeed on 1st attempt");
+        let records: super::ReadRecordsResponse = serde_json::from_value(records_raw).unwrap();
+        assert_eq!(records.records.len(), 0, "expected empty initial records");
+
+        // 3. partition.drain_domains succeeds on 1st attempt.
+        let drained_raw = DrainDomainsHandler(Arc::clone(&state_check))
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(DrainDomainsRequest {
+                    crawl_id: crawl_check.clone(),
+                    source_run_id: source_check.clone(),
+                    source_partition: 0,
+                    map_epoch: 2,
+                    moves: Vec::new(),
+                    reconcile_withdrawn_target: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("partition.drain_domains must succeed on 1st attempt");
+        let drained: DrainDomainsResponse = serde_json::from_value(drained_raw).unwrap();
+        assert_eq!(drained.handed_off, Vec::<String>::new());
+
+        // 4. partition.handoff_domain (offline adopt with refetch_stops) succeeds on 1st attempt.
+        let handoff_raw = HandoffDomainHandler(Arc::clone(&state_check))
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(HandoffDomainRequest {
+                    crawl_id: crawl_check,
+                    from_member: "worker-b".to_owned(),
+                    from_partition: 0,
+                    to_member: "worker-a".to_owned(),
+                    to_partition: 1,
+                    to_run_id: target_check.clone(),
+                    map_epoch: 2,
+                    sender_run_epoch: 1,
+                    snapshot: DomainHandoffSnapshot {
+                        domain_key: "eager.test".to_owned(),
+                        pending: Vec::new(),
+                        seen_fingerprints: vec!["fp-eager".to_owned()],
+                        domain_state: BTreeMap::new(),
+                        useful_identities: Vec::new(),
+                    },
+                    refetch_stops: vec![TransferredRefetchStop {
+                        domain: "eager.test".to_owned(),
+                        first_stopped_ms: 100,
+                        last_run: target_check,
+                        cause: "wall".to_owned(),
+                        project_file: None,
+                    }],
+                    adopted: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("partition.handoff_domain must succeed on 1st attempt");
+        let handoff: HandoffDomainResponse = serde_json::from_value(handoff_raw).unwrap();
+        assert!(handoff.acked, "expected acked handoff: {handoff:?}");
+
+        // Dropping the transport connection shuts down the Engine with zero Client RPCs ever sent.
+        drop((conn, dialer));
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+    assert!(
+        rpc_calls.lock().is_empty(),
+        "expected zero run.progress warmup calls, got {:?}",
+        *rpc_calls.lock()
+    );
+    assert!(
+        state.peer().is_none() && state.handoff_handles().is_none(),
+        "clear_runtime_handles must clear bound peer and runtime handles on Engine shutdown"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_and_checkpoint() {
+    with_state_admission_client(|mut client, state, map, _ctx| async move {
+        let slot = &map.slots[0];
+        let id = &slot.run_id;
+        pause_after_first_request(&mut client, &map, "init").await;
+
+        // 1. Interrupted Partition Run resumed via `crawl.start` (`start_prepared_partition`
+        // -> `Started::Interrupted`): explicit `PartitionStartOptions::start_resume_attach`
+        // carries ticket, domain_keys, durability, and run_folder without task-local state.
+        client.prepare(slot, &map, "resume-interrupted").await;
+        let mut interrupted_params = admission_params(id, "resume-interrupted");
+        interrupted_params["settings"]["fetch"] = json!({ "tier": "http" });
+        interrupted_params["settings"]["politeness"]["domain"]["delay"] = json!(10_000);
+        interrupted_params["settings"]["crawl"] =
+            json!({ "domain_keys": { "interrupted.test": "int-group" } });
+        interrupted_params["settings"]["run_state"] = json!({ "durability": "fast" });
+        let resumed = client.call("crawl.start", interrupted_params).await;
+        assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+        let release_ok = client.release(id, "resume-interrupted").await;
+        assert!(
+            release_ok.is_ok(),
+            "explicit start_resume_attach must propagate opening StartTicket on interrupted Run resume: {release_ok:?}"
+        );
+        let record = state.get_known(&RunId::parse("binding").unwrap()).unwrap();
+        assert_eq!(
+            state
+                .domain_keys_for(&record, id, &serde_json::Map::new())
+                .key("https://interrupted.test/page"),
+            "int-group"
+        );
+        let durability = state
+            .registry
+            .read()
+            .durability_policies
+            .get(id)
+            .copied()
+            .unwrap();
+        assert!(durability.persist_pending && !durability.sync_writes);
+
+        // 2. Checkpoint-backed Partition start (`start_prepared_partition` ->
+        // `start_from_checkpoint`): explicit `start_resume_attach` propagates ticket,
+        // domain_keys, and durability through checkpoint resume too.
+        let paused = client.call("run.pause", json!({ "run_id": id })).await;
+        assert!(paused.get("result").is_some(), "run.pause failed: {paused}");
+        let checkpoint = client.call("run.checkpoint", json!({ "run_id": id })).await;
+        let checkpoint_path = checkpoint["result"]["location"]
+            .as_str()
+            .unwrap_or_else(|| panic!("run.checkpoint must return location: {checkpoint}"))
+            .to_owned();
+
+        client.prepare(slot, &map, "resume-checkpoint").await;
+        let mut checkpoint_params = admission_params(id, "resume-checkpoint");
+        checkpoint_params["checkpoint"] = json!(checkpoint_path);
+        checkpoint_params["settings"]["fetch"] = json!({ "tier": "http" });
+        checkpoint_params["settings"]["politeness"]["domain"]["delay"] = json!(10_000);
+        checkpoint_params["settings"]["crawl"] =
+            json!({ "domain_keys": { "checkpoint.test": "ckpt-group" } });
+        checkpoint_params["settings"]["run_state"] = json!({ "durability": "off" });
+        let from_ckpt = client.call("crawl.start", checkpoint_params).await;
+        assert_eq!(from_ckpt["result"]["started_as"], "resumed", "{from_ckpt}");
+        let ckpt_release = client.release(id, "resume-checkpoint").await;
+        assert!(
+            ckpt_release.is_ok(),
+            "explicit start_resume_attach must propagate opening StartTicket on checkpoint start: {ckpt_release:?}"
+        );
+        let durability = state
+            .registry
+            .read()
+            .durability_policies
+            .get(id)
+            .copied()
+            .unwrap();
+        assert!(!durability.persist_pending && !durability.sync_writes);
+
+        // 3. Standalone `run.resume` must attach via standalone observer without
+        // inheriting any opening StartTicket (even if a prior forwarder held one).
+        let paused_again = client.call("run.pause", json!({ "run_id": id })).await;
+        assert!(
+            paused_again.get("result").is_some(),
+            "second run.pause failed: {paused_again}"
+        );
+        let orphan_ticket = super::StartTicket {
+            sender: "lead".to_owned(),
+            epoch: LeadEpoch::new(1),
+            token: "orphan-opening".to_owned(),
+        };
+        if let Some(prev) = state.registry.read().active_forwarders.get(id).cloned() {
+            prev.hold_start(orphan_ticket.clone(), state.clock().unwrap());
+        }
+        let standalone = client.call("run.resume", standalone_resume_params(id)).await;
+        assert_eq!(standalone["result"]["started_as"], "resumed", "{standalone}");
+        let active = state
+            .registry
+            .read()
+            .active_forwarders
+            .get(id)
+            .cloned()
+            .expect("standalone resume must attach a forwarder");
+        assert!(
+            !active.release_start(&orphan_ticket, state.monotonic_now()),
+            "standalone run.resume must never inherit an opening StartTicket"
+        );
+        let stale_release = client.release(id, "orphan-opening").await;
+        assert!(
+            stale_release.is_err(),
+            "standalone run.resume must never expose an opening StartTicket to release_member: {stale_release:?}"
+        );
+
+        let _ = client.call("run.abort", json!({ "run_id": id })).await;
+    })
     .await;
 }
 
@@ -7119,18 +7444,12 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
 }
 
 #[tokio::test]
-async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains() {
+async fn rebalance_for_added_member_lists_domains_on_first_attempt_without_warmup_calls() {
     let list_calls = Arc::new(Mutex::new(0_usize));
-    let warm_calls = Arc::new(Mutex::new(0_usize));
-    let saw_uninit = Arc::new(Mutex::new(false));
-    let warmed = Arc::new(Mutex::new(false));
+    let progress_calls = Arc::new(Mutex::new(0_usize));
 
     let list_calls_ext = Arc::clone(&list_calls);
-    let saw_uninit_ext = Arc::clone(&saw_uninit);
-    let warmed_ext = Arc::clone(&warmed);
-    let warm_calls_rpc = Arc::clone(&warm_calls);
-    let saw_uninit_rpc = Arc::clone(&saw_uninit);
-    let warmed_rpc = Arc::clone(&warmed);
+    let progress_calls_rpc = Arc::clone(&progress_calls);
 
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
         "lead",
@@ -7139,12 +7458,6 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
                 return Ok(json!({ "ok": true }));
             }
             *list_calls_ext.lock() += 1;
-            if !*warmed_ext.lock() {
-                *saw_uninit_ext.lock() = true;
-                return Err(HostHandles::uninitialized(format_args!(
-                    " when listing domains for Partition `m5-p0`"
-                )));
-            }
             Ok(serde_json::to_value(ListDomainsResponse {
                 domains: vec!["discovered.test".to_owned()],
             })
@@ -7157,9 +7470,8 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
                     "stop after list_domains",
                 ));
             }
-            if method == RUN_PROGRESS_READ.name && *saw_uninit_rpc.lock() {
-                *warm_calls_rpc.lock() += 1;
-                *warmed_rpc.lock() = true;
+            if method == RUN_PROGRESS_READ.name {
+                *progress_calls_rpc.lock() += 1;
             }
             Ok(running_progress_json("m5-p0"))
         },
@@ -7168,19 +7480,14 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
     let (state, crawl_id) = run_on_member_added_fixture("m5-crawl", "m5-p0", peer).await;
 
     assert_eq!(
-        *warm_calls.lock(),
-        1,
-        "a restarted Worker must receive one warm-up call"
-    );
-    assert_eq!(
         *list_calls.lock(),
-        2,
-        "rebalance_crawl_for_added_member must retry partition.list_domains after warming"
+        1,
+        "rebalance_crawl_for_added_member must query partition.list_domains once without warmup retry"
     );
     let domains = state.known_domains_of(&crawl_id).await;
     assert!(
         domains.contains(&"discovered.test".to_owned()),
-        "retried list_domains must record discovered.test, got: {domains:?}"
+        "list_domains must record discovered.test on first attempt, got: {domains:?}"
     );
 }
 
@@ -7775,7 +8082,12 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         Arc::clone(&owner),
     );
     state.bind_store(store);
-    state.remember_host_handles(Some(&peer), &run_index, Clock::system(), &owner);
+    state.bind_runtime(Some(GroupRuntimeHandles {
+        run_index,
+        clock: Clock::system(),
+        task_starter: TaskStarter::clone(&owner),
+        peer: Some(Arc::downgrade(&peer)),
+    }));
     EndedOwnerResolveFixture {
         env,
         _peer: peer,
@@ -8044,7 +8356,7 @@ pub(super) async fn durable_links_with_refused_delete(
     let mut exited = predecessor.handle().cancel_for_replacement();
     predecessor.spawn(None);
     exited.wait_for(|&done| done).await.unwrap();
-    let path = folder.join(super::forwarder::FORWARD_OUTBOX_FILE);
+    let path = folder.join(super::forwarder::outbox::FORWARD_OUTBOX_FILE);
     owner
         .blocking_threads()
         .run(move || {
@@ -8173,9 +8485,10 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
 /// instead of terminating with `no_live_owner`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_reclassified_run_busy_retries_until_unfenced() {
+    use super::forwarder::outbox::ForwardOutbox;
     use super::forwarder::{
-        DrainOutcome, ForwardDurabilityPolicy, ForwardOutbox, ForwarderDrainContext,
-        ForwarderTarget, drain_outbound_windows,
+        DrainOutcome, ForwardDurabilityPolicy, ForwarderDrainContext, ForwarderTarget,
+        drain_outbound_windows,
     };
     use crate::sync::RwLock;
     use goodfetch_frontier::DomainKeys;
@@ -10643,8 +10956,9 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");
 
             let h_resume = state
+                .registry
+                .read()
                 .active_forwarders
-                .lock()
                 .get(id)
                 .cloned()
                 .expect("run.resume must attach H_resume");
@@ -10711,8 +11025,9 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             drop(dir_b_opening);
             assert!(
                 state
+                    .registry
+                    .read()
                     .active_forwarders
-                    .lock()
                     .get(id)
                     .is_some_and(|current| Arc::ptr_eq(current, &h_resume)),
                 "H_resume must remain active after refused ForwarderFor::Start and drop"
@@ -11301,7 +11616,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             // `attach_forwarder` removes its forwarder from `active_forwarders`,
             // stops the forwarder task (`is_finished()`), releases
             // `active_protected_crawls`, and allows immediate `t + 0ms` retry.
-            state.active_forwarders.lock().clear();
+            state.registry.write().active_forwarders.clear();
             client.prepare(&map.slots[1], &map, "a3-drop").await;
             let (_, ticket, mut opening) = state.take_prepared(pre_id, Some("a3-drop")).unwrap();
             let ticket = ticket.expect("ticketed start");
@@ -11329,7 +11644,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             drop(opening);
 
             assert!(
-                !state.active_forwarders.lock().contains_key(pre_id),
+                !state.registry.read().active_forwarders.contains_key(pre_id),
                 "unsettled OpeningPartition::drop must remove cancellable handle from active_forwarders"
             );
             assert!(
@@ -11975,27 +12290,15 @@ async fn cleanup_failed_partition_start_preserves_resume_domain_keys_and_preexis
                 "cleanup_failed_partition_start must preserve pre-existing run_folders"
             );
             assert!(
-                !state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id.clone(), "init-only.test".to_owned())),
+                !state.has_newer_held_incoming(id, "init-only.test", 0),
                 "cleanup_failed_partition_start must remove held_incoming_fences newly inserted by this start"
             );
             assert!(
-                state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id.clone(), "rebalanced.test".to_owned())),
+                state.has_newer_held_incoming(id, "rebalanced.test", 0),
                 "cleanup_failed_partition_start must preserve pre-existing held_incoming_fences"
             );
             assert!(
-                state
-                    .registry
-                    .read()
-                    .draining_out_epochs
-                    .contains_key(&(id.clone(), "draining.test".to_owned())),
+                state.has_newer_draining_out(id, "draining.test", 0),
                 "cleanup_failed_partition_start must preserve pre-existing draining_out_epochs"
             );
         },
@@ -12410,15 +12713,12 @@ async fn cleanup_failed_partition_start_preserves_same_epoch_concurrent_rebalanc
             state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &inserted);
             drop(opening);
 
-            let reg = state.registry.read();
             assert!(
-                reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "same-epoch-rebalance.test".to_owned())),
+                state.has_newer_held_incoming(id, "same-epoch-rebalance.test", 0),
                 "cleanup_failed_partition_start must preserve concurrent same-epoch PublishMap fence"
             );
             assert!(
-                !reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "untouched-init.test".to_owned())),
+                !state.has_newer_held_incoming(id, "untouched-init.test", 0),
                 "cleanup_failed_partition_start must still remove untouched initial hold"
             );
         },
@@ -12875,23 +13175,21 @@ async fn cleanup_failed_partition_start_cleans_unmodified_fences_when_forwarder_
 
             let reg = state.registry.read();
             assert!(
-                !reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "orphan-on-unmatched.test".to_owned())),
+                !reg.handoffs
+                    .has_newer_held_incoming(id, "orphan-on-unmatched.test", 0),
                 "cleanup_failed_partition_start must remove untouched initial hold even when active_forwarders was replaced"
             );
             assert!(
-                reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "rebalanced-on-unmatched.test".to_owned())),
+                reg.handoffs
+                    .has_newer_held_incoming(id, "rebalanced-on-unmatched.test", 0),
                 "cleanup_failed_partition_start must preserve concurrently updated same-epoch fence"
             );
-            drop(reg);
-
-            let active = state
+            let active = reg
                 .active_forwarders
-                .lock()
                 .get(id)
                 .cloned()
                 .expect("StandaloneResume replacement forwarder must remain attached");
+            drop(reg);
             assert!(Arc::ptr_eq(&active, &h_resume));
             for _ in 0..1_000 {
                 if h_start.is_finished() {
@@ -12954,14 +13252,8 @@ async fn poll_until_held_fence_present<F, T>(
     F: Future<Output = T>,
     T: std::fmt::Debug,
 {
-    let key = (run_id.clone(), domain.to_owned());
     for _ in 0..1_000 {
-        if state
-            .registry
-            .read()
-            .held_incoming_fences
-            .contains_key(&key)
-        {
+        if state.has_newer_held_incoming(run_id, domain, 0) {
             return;
         }
         let finished = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -12973,12 +13265,7 @@ async fn poll_until_held_fence_present<F, T>(
             finished.is_none(),
             "start_prepared_partition completed before inserting held fence `{domain}`: {finished:?}"
         );
-        if state
-            .registry
-            .read()
-            .held_incoming_fences
-            .contains_key(&key)
-        {
+        if state.has_newer_held_incoming(run_id, domain, 0) {
             return;
         }
         tokio::task::yield_now().await;
@@ -13046,19 +13333,14 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
                 .await
                 .expect_err("cancelled opening must fail with RUN_BUSY");
             assert_eq!(err.code(), "run_busy", "{err}");
-            {
-                let reg = state.registry.read();
-                assert!(
-                    !reg.held_incoming_fences
-                        .contains_key(&(id0.clone(), "cancelled-open.test".to_owned())),
-                    "!opening.admitted must remove untouched initial held fence"
-                );
-                assert!(
-                    reg.held_incoming_fences
-                        .contains_key(&(id0.clone(), "rebalanced-open.test".to_owned())),
-                    "!opening.admitted must preserve concurrently updated same-epoch fence"
-                );
-            }
+            assert!(
+                !state.has_newer_held_incoming(id0, "cancelled-open.test", 0),
+                "!opening.admitted must remove untouched initial held fence"
+            );
+            assert!(
+                state.has_newer_held_incoming(id0, "rebalanced-open.test", 0),
+                "!opening.admitted must preserve concurrently updated same-epoch fence"
+            );
 
             // Subcase B: unsettled ticketed `OpeningPartition::drop` (future
             // dropped mid-`start_partition`).
@@ -13093,19 +13375,14 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
                 false,
             );
             drop(fut1);
-            {
-                let reg = state.registry.read();
-                assert!(
-                    !reg.held_incoming_fences
-                        .contains_key(&(id1.clone(), "dropped-open.test".to_owned())),
-                    "OpeningPartition::drop must remove untouched initial held fence on cancellable opening"
-                );
-                assert!(
-                    reg.held_incoming_fences
-                        .contains_key(&(id1.clone(), "rebalanced-drop.test".to_owned())),
-                    "OpeningPartition::drop must preserve concurrently updated same-epoch fence"
-                );
-            }
+            assert!(
+                !state.has_newer_held_incoming(id1, "dropped-open.test", 0),
+                "OpeningPartition::drop must remove untouched initial held fence on cancellable opening"
+            );
+            assert!(
+                state.has_newer_held_incoming(id1, "rebalanced-drop.test", 0),
+                "OpeningPartition::drop must preserve concurrently updated same-epoch fence"
+            );
 
             // Subcase C: unticketed `UnheldLaunched` opening preserves its
             // initial held fence on drop because the Partition launched unheld.
@@ -13130,11 +13407,7 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
             poll_until_held_fence_present(&mut fut2, &state, id1, "unheld-live.test").await;
             drop(fut2);
             assert!(
-                state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id1.clone(), "unheld-live.test".to_owned())),
+                state.has_newer_held_incoming(id1, "unheld-live.test", 0),
                 "dropped UnheldLaunched opening must preserve its initial held fence"
             );
         },

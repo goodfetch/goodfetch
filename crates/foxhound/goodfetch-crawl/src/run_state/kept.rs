@@ -1,21 +1,23 @@
 //! What the crawl keeps of its pending work items (#2169): each change to
-//! one that the run file's readers may not see yet ([`Known`]), and, at a
-//! level that batches attempts, while they fit within the Run's memory
-//! budget (`run_state.memory.budget`) beside the Frontier's visits, every
-//! pending work item whole ([`Whole`]), so a lease reads nothing from the
-//! run file. Once they no longer fit, they spill for good: the crawl reads
-//! the pending work items from the run file again, beside the changes it
-//! keeps, which it went on keeping all along.
+//! one that the run file's readers may not see yet ([`KeptChange`] in the
+//! shared [`CommitOverlay`]), and, at a level that batches attempts, while
+//! they fit within the Run's memory budget (`run_state.memory.budget`) beside
+//! the Frontier's visits and scheduled revisits, every pending work item
+//! whole ([`Whole`]), so a lease reads nothing from the run file. Once they
+//! no longer fit, they spill for good: the crawl reads the pending work items
+//! from the run file again, beside the changes it keeps, which it went on
+//! keeping all along.
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::RandomState;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
-use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
+use goodfetch_frontier::{BudgetGuard, BudgetHolder, LANE_SOURCE, Place, SharedBudget};
 use rusqlite::Connection;
 
-use super::{ResidentBytes, ResidentMap, lease_heap_bytes, parsed_url_bytes, tree_bytes};
+use super::overlay::{CommitOverlay, OverlayEntry};
+use super::{ResidentMap, lease_heap_bytes, parsed_url_bytes, tree_bytes};
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -28,40 +30,26 @@ pub(super) enum Leasing {
     Unknown,
 }
 
-/// What the crawl knows of a work item that the run file's readers may not
-/// see yet: at a level that batches attempts, a write is answered once it
-/// is in the open batch (ADR 0142), and a claim is queued and not waited
-/// for at all (#2168).
-pub(super) enum Known {
-    /// Its claim is queued and its attempt not settled: it is leased.
-    InFlight,
-    /// It ended, or a rule merged it, once `.0` commits were acknowledged.
-    Gone(u64),
-    /// It waits as `.0` says its next lease takes it, which a write
-    /// answered once `.1` commits were acknowledged: a retry, or a work
-    /// item an attempt added.
-    Pending(Box<Leased>, u64),
+/// An uncommitted change to a work item that run-file readers may not see yet:
+/// at a level that batches attempts, a write is answered once it is in the
+/// open batch (ADR 0142). In-flight claims are stored as pinned entries in
+/// [`CommitOverlay`].
+enum KeptChange {
+    /// It ended, or a rule merged it.
+    Gone,
+    /// It waits as its next lease takes it: a retry, or a work item an attempt
+    /// added.
+    Pending(Box<Leased>),
 }
 
-/// Smallest `known` map capacity that triggers shrinking once occupancy falls
-/// below a quarter, so an oversized batch does not pin its table.
-const KNOWN_SHRINK_CAPACITY: usize = 1024;
-
-/// Minimum capacity retained when shrinking `known`, avoiding thrashing on
-/// routine per-batch writes.
-const KNOWN_SHRINK_FLOOR: usize = 256;
-
 /// The work items whose latest change the run file's readers may not see
-/// yet, each as [`Known`] says, and every pending one whole while they fit
-/// within the Run's memory budget. A change answered once `committed`
-/// commits were acknowledged is in a batch that commits after them, so a
-/// read that starts once more have been acknowledged sees it.
+/// yet, tracked in a [`CommitOverlay`], and every pending one whole while
+/// they fit within the Run's memory budget. A change answered once
+/// `committed` commits were acknowledged is in a batch that commits after
+/// them, so a read that starts once more have been acknowledged sees it.
 pub(super) struct Kept {
-    known: ResidentMap<String, Known>,
+    overlay: CommitOverlay<String, KeptChange>,
     whole: Option<Whole>,
-    /// Highest acknowledged commit count observed so far: any non-in-flight
-    /// change answered before it is already visible to readers.
-    seen_commits: u64,
 }
 
 impl Kept {
@@ -69,133 +57,129 @@ impl Kept {
     /// with them all in memory.
     pub(super) fn new(whole: Option<Whole>) -> Self {
         Self {
-            known: ResidentMap::default(),
+            overlay: CommitOverlay::new(),
             whole,
-            seen_commits: 0,
         }
     }
 
     /// Forgets each change a read that starts once `committed` commits
     /// were acknowledged sees: a claim stays until its attempt settles.
     pub(super) fn seen(&mut self, committed: u64) {
-        self.seen_commits = self.seen_commits.max(committed);
-        let seen = self.seen_commits;
-        self.known.retain(|_, known| match known {
-            Known::InFlight => true,
-            Known::Gone(answered) | Known::Pending(_, answered) => *answered >= seen,
-        });
-        self.shrink_known();
+        self.overlay.seen(committed);
     }
 
     /// Forgets every change but the claims: the open batch is in the file.
     pub(super) fn sealed(&mut self) {
-        self.known
-            .retain(|_, known| matches!(known, Known::InFlight));
-        self.shrink_known();
+        self.overlay.sealed();
     }
 
     /// Whether a read may still find `id` pending though it is not.
     pub(super) fn holds(&self, id: &str) -> bool {
-        matches!(self.known.get(id), Some(Known::InFlight | Known::Gone(_)))
+        matches!(
+            self.overlay.get(id),
+            Some(
+                OverlayEntry::Pinned
+                    | OverlayEntry::Uncommitted {
+                        value: KeptChange::Gone,
+                        ..
+                    }
+            )
+        )
     }
 
     /// How many work items a read may still find pending though they are
     /// not.
     pub(super) fn held(&self) -> usize {
-        self.known
+        self.overlay
             .values()
-            .filter(|known| matches!(known, Known::InFlight | Known::Gone(_)))
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    OverlayEntry::Pinned
+                        | OverlayEntry::Uncommitted {
+                            value: KeptChange::Gone,
+                            ..
+                        }
+                )
+            })
             .count()
     }
 
     /// Each work item pending of `key`, or of every key when `None`, that
     /// a read may not find so.
     pub(super) fn pending<'a>(&'a self, key: Option<&'a str>) -> impl Iterator<Item = &'a Waiting> {
-        self.known.values().filter_map(move |known| match known {
-            Known::Pending(leased, _) if key.is_none_or(|key| leased.waiting.key == key) => {
-                Some(&leased.waiting)
-            }
-            _ => None,
-        })
+        self.overlay
+            .uncommitted_values()
+            .filter_map(move |change| match change {
+                KeptChange::Pending(leased) if key.is_none_or(|key| leased.waiting.key == key) => {
+                    Some(&leased.waiting)
+                }
+                _ => None,
+            })
     }
 
     /// Takes the change kept of `id`, as its lease reads it.
     pub(super) fn leasing(&mut self, id: &str) -> Leasing {
-        match self.known.remove(id) {
+        match self.overlay.get(id) {
             None => Leasing::Unknown,
-            Some(Known::Pending(leased, _)) => Leasing::Kept(leased),
-            Some(known) => {
-                self.known.insert(id.to_owned(), known);
-                Leasing::Unleasable
-            }
+            Some(OverlayEntry::Uncommitted {
+                value: KeptChange::Pending(_),
+                ..
+            }) => match self.overlay.remove(id) {
+                Some(OverlayEntry::Uncommitted {
+                    value: KeptChange::Pending(leased),
+                    ..
+                }) => Leasing::Kept(leased),
+                _ => Leasing::Unknown,
+            },
+            Some(_) => Leasing::Unleasable,
         }
     }
 
     /// Keeps `id` gone once `committed` commits were acknowledged, unless
     /// its attempt is in flight, whose settling says how it ended.
     pub(super) fn gone(&mut self, id: String, committed: u64) {
-        self.advance_seen(committed);
+        self.overlay.advance_seen(committed);
         if let Some(whole) = &mut self.whole {
             whole.remove(&id);
         }
-        if !matches!(self.known.get(&id), Some(Known::InFlight)) {
-            if committed >= self.seen_commits {
-                self.known.insert(id, Known::Gone(committed));
-            } else {
-                self.known.remove(&id);
-            }
-        }
+        self.overlay
+            .insert_unless_pinned_or_clear_stale(id, KeptChange::Gone, committed);
     }
 
     /// Keeps the attempt of `leased` settled once `committed` commits were
     /// acknowledged: its work item pending again as its next lease takes
     /// it, retried or released as `again` says, else ended. Pending again,
     /// it spills every pending work item once they no longer fit within
-    /// the budget beside the Frontier's visits, which hold `beside` bytes.
-    pub(super) fn settled(
-        &mut self,
-        leased: Leased,
-        again: Again,
-        committed: u64,
-        beside: impl FnOnce() -> u64,
-    ) {
-        self.advance_seen(committed);
+    /// the budget (pruning the Frontier once on the over-budget slow path).
+    pub(super) fn settled(&mut self, leased: Leased, again: Again, committed: u64) {
+        self.overlay.advance_seen(committed);
         let id = leased.crawl_request.id.clone();
         let next = leased.after(again);
         if let Some(next) = &next {
-            self.keep_whole(|whole| whole.insert(next.clone(), beside()));
+            self.insert_whole(next.clone());
         }
-        if committed >= self.seen_commits {
-            let known = match next {
-                Some(next) => Known::Pending(Box::new(next), committed),
-                None => Known::Gone(committed),
-            };
-            self.known.insert(id, known);
-        } else if matches!(self.known.get(&id), Some(Known::InFlight)) {
-            self.known.remove(&id);
-        }
+        let change = match next {
+            Some(next) => KeptChange::Pending(Box::new(next)),
+            None => KeptChange::Gone,
+        };
+        self.overlay.settle(id, change, committed);
     }
 
     /// Keeps `leased` pending, as its next lease takes it, in a write
     /// answered once `committed` commits were acknowledged; answers how it
     /// waits for its domain's queue. Spills every pending work item once
-    /// they no longer fit within the budget beside the Frontier's visits,
-    /// which hold `beside` bytes.
-    pub(super) fn added(
-        &mut self,
-        leased: Leased,
-        committed: u64,
-        beside: impl FnOnce() -> u64,
-    ) -> Waiting {
-        self.advance_seen(committed);
-        self.keep_whole(|whole| whole.insert(leased.clone(), beside()));
+    /// they no longer fit within the budget (pruning the Frontier once on
+    /// the over-budget slow path).
+    pub(super) fn added(&mut self, leased: Leased, committed: u64) -> Waiting {
+        self.overlay.advance_seen(committed);
+        self.insert_whole(leased.clone());
         let waiting = leased.waiting.clone();
-        if committed >= self.seen_commits {
-            self.known.insert(
-                waiting.id.clone(),
-                Known::Pending(Box::new(leased), committed),
-            );
-        }
+        self.overlay.insert(
+            waiting.id.clone(),
+            KeptChange::Pending(Box::new(leased)),
+            committed,
+        );
         waiting
     }
 
@@ -204,17 +188,18 @@ impl Kept {
         if let Some(whole) = &mut self.whole {
             whole.remove(&id);
         }
-        self.known.insert(id, Known::InFlight);
+        self.overlay.pin(id);
     }
 
     /// Every pending work item, while they fit within the Run's memory
-    /// budget beside the Frontier's visits, which hold `beside` bytes:
-    /// once they do not, they spill for good.
-    pub(super) fn whole(&mut self, beside: impl FnOnce() -> u64) -> Option<&Whole> {
+    /// budget: checks lock-free against [`SharedBudget`] on the fast path,
+    /// prunes the Frontier once on the over-budget slow path, and spills for
+    /// good if still over budget.
+    pub(super) fn whole(&mut self) -> Option<&Whole> {
         if self
             .whole
             .as_ref()
-            .is_some_and(|whole| !whole.resident.fits(beside()))
+            .is_some_and(|whole| !whole.resident.fits_or_prune())
         {
             self.spill();
         }
@@ -230,18 +215,20 @@ impl Kept {
         }
     }
 
-    /// Total bytes currently retained by pending work items (`whole` plus
-    /// uncommitted overlay `known`).
-    pub(super) fn bytes(&self) -> u64 {
-        let whole = self.whole.as_ref().map_or(0, Whole::bytes);
-        let known_table = self.known.allocation_size();
-        let known_entries: usize = self
-            .known
+    /// Bytes currently retained by the uncommitted overlay alone, excluding
+    /// allocations already shared with `whole`.
+    pub(super) fn overlay_bytes(&self) -> u64 {
+        let table = self.overlay.table_bytes();
+        let entries: usize = self
+            .overlay
             .iter()
-            .map(|(id, known)| {
+            .map(|(id, entry)| {
                 id.len()
-                    + match known {
-                        Known::Pending(leased, _) => {
+                    + match entry {
+                        OverlayEntry::Uncommitted {
+                            value: KeptChange::Pending(leased),
+                            ..
+                        } => {
                             // Only the parsed URL is shared with the complete cache.
                             let shared = if self.whole.is_some() {
                                 parsed_url_bytes(leased)
@@ -250,50 +237,45 @@ impl Kept {
                             };
                             size_of::<Leased>() + lease_heap_bytes(leased) - shared
                         }
-                        Known::InFlight | Known::Gone(_) => 0,
+                        OverlayEntry::Pinned
+                        | OverlayEntry::Uncommitted {
+                            value: KeptChange::Gone,
+                            ..
+                        } => 0,
                     }
             })
             .sum();
-        whole.saturating_add(u64::try_from(known_table + known_entries).unwrap_or(u64::MAX))
+        u64::try_from(table + entries).unwrap_or(u64::MAX)
     }
 
     /// Removes all pending work items belonging to `domain_key` from memory
     /// after `domain_key` has been handed off to another Partition (ADR 0054).
     pub(super) fn remove_domain(&mut self, domain_key: &str) {
-        self.known.retain(|_, known| match known {
-            Known::Pending(leased, _) => leased.waiting.key != domain_key,
-            Known::InFlight | Known::Gone(_) => true,
+        self.overlay.retain(|_, entry| match entry {
+            OverlayEntry::Uncommitted {
+                value: KeptChange::Pending(leased),
+                ..
+            } => leased.waiting.key != domain_key,
+            OverlayEntry::Pinned
+            | OverlayEntry::Uncommitted {
+                value: KeptChange::Gone,
+                ..
+            } => true,
         });
-        self.shrink_known();
         if let Some(whole) = &mut self.whole {
             whole.remove_domain(domain_key);
         }
     }
 
-    /// Advances the highest observed commit count when `committed` moves it
-    /// forward, pruning changes earlier commits already made visible to
-    /// readers once per commit.
-    fn advance_seen(&mut self, committed: u64) {
-        if committed > self.seen_commits {
-            self.seen(committed);
-        }
-    }
-
-    /// Reclaims excess hash-table capacity after pruning when occupancy falls
-    /// below a quarter of an oversized `known` map.
-    fn shrink_known(&mut self) {
-        if self.known.capacity() > KNOWN_SHRINK_CAPACITY
-            && self.known.len() < self.known.capacity() / 4
+    /// Inserts `leased` into `whole` when resident and spills if `whole` no
+    /// longer fits within the shared budget (pruning the Frontier once on the
+    /// over-budget slow path).
+    fn insert_whole(&mut self, leased: Leased) {
+        if self
+            .whole
+            .as_mut()
+            .is_some_and(|whole| !whole.insert(leased) || !whole.resident.fits_or_prune())
         {
-            self.known
-                .shrink_to(self.known.len().max(KNOWN_SHRINK_FLOOR));
-        }
-    }
-
-    /// Changes the whole pending work items with `change`, which answers
-    /// whether they still fit; spills them when they do not.
-    fn keep_whole(&mut self, change: impl FnOnce(&mut Whole) -> bool) {
-        if self.whole.as_mut().is_some_and(|whole| !change(whole)) {
             self.spill();
         }
     }
@@ -317,8 +299,8 @@ const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
 
 /// Every pending work item that is not leased, as its next lease takes it,
 /// each in its domain's queue, within the Run's memory budget, which it
-/// shares with the Frontier's visits: it tells the budget the bytes it
-/// holds as they change, and none once it is dropped.
+/// shares with the Frontier's visits and scheduled revisits: it updates its
+/// dedicated [`BudgetGuard`] as its footprint changes, and zeroes it on drop.
 pub(crate) struct Whole {
     rows: ResidentMap<String, Leased>,
     queues: Queues,
@@ -327,27 +309,28 @@ pub(crate) struct Whole {
     /// The bytes held past the maps' tables: the rows' heap data and each
     /// queue's key and tree.
     held: usize,
-    resident: ResidentBytes,
+    resident: BudgetGuard,
 }
 
 impl Whole {
     /// Every pending work item the run file holds as the crawl opens, when
-    /// they fit within `budget` beside the Frontier's visits, which hold
-    /// `beside` bytes; `None` when they do not, or when one has no domain
-    /// key yet.
+    /// they fit within `budget` beside what the Frontier already loaded;
+    /// `None` when they do not, or when one has no domain key yet.
     ///
     /// # Errors
     ///
     /// The run file's.
     pub(crate) fn read(
         connection: &Connection,
-        budget: SharedBudget,
-        beside: u64,
+        budget: &SharedBudget,
         work: &CountedWork,
         continuous: bool,
     ) -> rusqlite::Result<Option<Self>> {
-        let room =
-            budget.bytes().saturating_sub(beside) / u64::try_from(ROW_BYTES).unwrap_or(u64::MAX);
+        if !budget.fits() {
+            return Ok(None);
+        }
+        let room = budget.room_for(BudgetHolder::PendingWorkItems)
+            / u64::try_from(ROW_BYTES).unwrap_or(u64::MAX);
         // One more than fit tells that they do not.
         let most = usize::try_from(room)
             .unwrap_or(usize::MAX)
@@ -361,13 +344,13 @@ impl Whole {
             queues: Queues::default(),
             sources: continuous.then(Queues::default),
             held: 0,
-            resident: ResidentBytes::new(budget),
+            resident: budget.holder(BudgetHolder::PendingWorkItems),
         };
         let complete =
             work_items::load_pending_leases(connection, &ids, work, continuous, |item| {
-                whole.insert(item, beside)
+                whole.insert(item) && whole.resident.fits()
             })?;
-        Ok((complete && whole.resident.fits(beside)).then_some(whole))
+        Ok((complete && whole.resident.fits()).then_some(whole))
     }
 
     fn queues_for(&mut self, waiting: &Waiting) -> &mut Queues {
@@ -380,10 +363,8 @@ impl Whole {
     }
 
     /// Keeps `leased` pending in its domain's queue, in place of any row
-    /// kept of it; answers whether they all still fit within the budget
-    /// beside the Frontier's visits, which hold `beside` bytes, and
-    /// whether it has a domain key.
-    fn insert(&mut self, leased: Leased, beside: u64) -> bool {
+    /// kept of it; answers `false` when it has no domain key yet.
+    fn insert(&mut self, leased: Leased) -> bool {
         let key = &leased.waiting.key;
         if key.is_empty() {
             return false;
@@ -402,7 +383,7 @@ impl Whole {
         }
         self.rows.insert(leased.crawl_request.id.clone(), leased);
         self.resident.set(self.bytes());
-        self.resident.fits(beside)
+        true
     }
 
     /// Lets every pending work item of `domain_key` go from memory after a

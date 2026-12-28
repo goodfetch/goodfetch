@@ -53,13 +53,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use data_encoding::BASE64;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::net_error::NetError;
-use goodfetch_engine::response_cache::{CacheRequest, Caching, ResponseHead, Source};
+use goodfetch_engine::response_cache::{CacheRequest, Caching, ResponseHead};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
-use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::route::AbortReason;
@@ -70,51 +68,26 @@ use goodfetch_protocol::page::{
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
     bodiless, coded, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes,
-    headers_of_list, redirects, short_of_declared, strip_decoded_headers,
+    headers_of_list, redirects, short_of_declared,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
     PausedId, PausedRequest, ResponseBody, durable_body_cap,
 };
 use crate::errors::{Call, gate_refused, network_error};
+use crate::interception::hop_steps::{
+    self, HopAdmissionError, HopSecretFillError, HopSecrets, RecordingLookup,
+};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
 use crate::page_value::{FetchObservation, Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
 use crate::placeholders::Placeholders;
-use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
+use crate::proxy::ProxyPermit;
 
 /// Next step after a 3xx redirect during recording replay.
 enum ReplayStep {
     Redirect(url::Url),
     Stop(Fetched),
-}
-
-fn replay_headers(paused: &PausedRequest, command: &ContinueRequest) -> Vec<(String, String)> {
-    match &command.headers {
-        Some(sent) => sent
-            .iter()
-            .map(|header| (header.name.clone(), header.value.clone()))
-            .collect(),
-        None => paused
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect(),
-    }
-}
-
-fn replay_body(
-    paused: &PausedRequest,
-    command: &ContinueRequest,
-    url: &str,
-) -> Result<Vec<u8>, CallError> {
-    match &command.post_data {
-        Some(encoded) => BASE64
-            .decode(encoded.as_bytes())
-            .map_err(|_| network_error(url, "net::ERR_FAILED")),
-        None if paused.has_body() => Ok(paused.body().unwrap_or_default()),
-        None => Ok(Vec::new()),
-    }
 }
 
 /// The headers the page's copy of the response loses so Blink commits a
@@ -911,24 +884,15 @@ impl BodyReader<'_> {
         let Some(request) = self.network.recording_request.take() else {
             return;
         };
-        let caching_records = self.caching.filter(|c| c.recording());
-        if caching_records.is_none() && self.observer.is_none() {
-            return;
-        }
-        let headers = if truncated {
-            headers
-        } else {
-            strip_decoded_headers(headers)
-        };
-        let head = ResponseHead { status, headers };
-        if let Some(observer) = self.observer {
-            observer.on_page_request(&request, &head, body, truncated);
-        }
-        if let Some(caching) = caching_records {
-            caching
-                .record(request, head, Bytes::copy_from_slice(body), truncated)
-                .await;
-        }
+        let _ = hop_steps::record_observed_hop(
+            self.caching.map(Arc::as_ref),
+            self.observer,
+            request,
+            ResponseHead { status, headers },
+            body,
+            truncated,
+        )
+        .await;
     }
 }
 
@@ -1281,18 +1245,18 @@ impl<'a> Load<'a> {
     /// Only a failure before a response can count as a proxy refusal here.
     /// Once the head arrives, `responded` has already checked the proxy status.
     async fn failed_before_response(&mut self, error: &NetError) -> CallError {
-        if let Some(permit) = self.network.proxy_permit.take()
-            && let Some(proxy) = self.driver.proxy()
-        {
-            let url = self
-                .network
-                .chain
-                .last()
-                .map_or(self.request.url, String::as_str);
-            if proxy.refusal(url, proxy::Answer::Failure { error }, None) {
-                permit.refused().await;
-            }
-        }
+        let url = self
+            .network
+            .chain
+            .last()
+            .map_or(self.request.url, String::as_str);
+        let _ = hop_steps::report_proxy_failure_refusal(
+            self.driver,
+            url,
+            error,
+            self.network.proxy_permit.take(),
+        )
+        .await;
         translate_network_failure(
             self.driver,
             &self.network.chain,
@@ -1341,7 +1305,14 @@ impl<'a> Load<'a> {
         // browser other code may read or an invalid-certificate exception,
         // goes nowhere, whatever the other steps would say of it.
         if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders.admit_driver(self.driver, &url, carries_body)
+            && let Err(refused) = hop_steps::admit_hop_secrets(
+                self.driver,
+                &url,
+                HopSecrets::Placeholders {
+                    placeholders,
+                    carries_body,
+                },
+            )
         {
             self.fail(paused.id(), AbortReason::BlockedByClient).await;
             return Some(Err(refused));
@@ -1388,12 +1359,7 @@ impl<'a> Load<'a> {
             return Some(Err(error));
         }
         self.capture_outgoing_request(&paused, &navigation, &command);
-        self.sent_at = self
-            .driver
-            .value()
-            .gate()
-            .and_then(|_| self.driver.clock())
-            .map(|clock| clock.now());
+        self.sent_at = hop_steps::capture_sent_at(self.driver, self.driver.clock());
         self.continue_admitted_hop(command, navigation.url).await
     }
 
@@ -1422,18 +1388,6 @@ impl<'a> Load<'a> {
         None
     }
 
-    /// Rechecks the page's attempt lease before a hop proceeds; releases any
-    /// held permits and aborts `paused` unsent once the lease has ended (#4914).
-    async fn check_lease(&mut self, paused: &PausedRequest) -> Result<(), CallError> {
-        if let Err(error) = self.driver.check_lease("Fetch.continueRequest") {
-            self.permit = None;
-            self.network.proxy_permit = None;
-            self.fail(paused.id(), AbortReason::Aborted).await;
-            return Err(error);
-        }
-        Ok(())
-    }
-
     /// Admits a live outgoing hop through the page's attempt lease, navigation
     /// gate, mandatory proxy permit, and Secret placeholder filling, rechecking
     /// the lease after every await so an expired attempt never sends (#4914).
@@ -1444,38 +1398,63 @@ impl<'a> Load<'a> {
         carries_body: bool,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
-        self.check_lease(paused).await?;
-        match self.driver.admit(navigation).await {
-            Ok(permit) => self.permit = permit,
-            Err(refusal) => {
+        let mut admitted = match hop_steps::admit_live_hop(
+            self.driver,
+            Some(navigation),
+            &navigation.url,
+            || self.network.proxy_permit = None,
+            || self.driver.check_lease("Fetch.continueRequest"),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(HopAdmissionError::Gate(refusal)) => {
                 self.fail(paused.id(), AbortReason::Aborted).await;
                 return Err(gate_refused(&navigation.url, &refusal));
             }
-        }
-        self.check_lease(paused).await?;
-        self.network.proxy_permit = None;
-        match self.driver.proxy_permit(&navigation.url).await {
-            Ok(permit) => self.network.proxy_permit = permit,
-            Err(error) => {
-                self.permit = None;
+            Err(HopAdmissionError::Proxy(error)) => {
                 self.fail(paused.id(), AbortReason::Failed).await;
                 return Err(error);
             }
-        }
-        self.check_lease(paused).await?;
-        // Step 7: the Secret placeholders' values, at a hop admitted above.
-        if let Some(placeholders) = self.request.placeholders {
-            if let Err(refused) = placeholders
-                .fill(&navigation.url, carries_body, paused.headers(), command)
-                .await
-            {
+            Err(HopAdmissionError::Lease(error)) => {
                 self.permit = None;
                 self.network.proxy_permit = None;
-                self.fail(paused.id(), AbortReason::BlockedByClient).await;
-                return Err(refused);
+                self.fail(paused.id(), AbortReason::Aborted).await;
+                return Err(error);
             }
-            self.check_lease(paused).await?;
+        };
+        // Step 7: the Secret placeholders' values, at a hop admitted above.
+        if let Some(placeholders) = self.request.placeholders
+            && let Err(error) = hop_steps::fill_admitted_hop_secrets(
+                &navigation.url,
+                paused,
+                command,
+                HopSecrets::Placeholders {
+                    placeholders,
+                    carries_body,
+                },
+                || {
+                    admitted.release();
+                    self.permit = None;
+                    self.network.proxy_permit = None;
+                },
+                || self.driver.check_lease("Fetch.continueRequest"),
+            )
+            .await
+        {
+            return match error {
+                HopSecretFillError::Refused(refused) => {
+                    self.fail(paused.id(), AbortReason::BlockedByClient).await;
+                    Err(refused)
+                }
+                HopSecretFillError::Lease(error) => {
+                    self.fail(paused.id(), AbortReason::Aborted).await;
+                    Err(error)
+                }
+            };
         }
+        self.permit = admitted.site;
+        self.network.proxy_permit = admitted.proxy;
         Ok(())
     }
 
@@ -1494,9 +1473,16 @@ impl<'a> Load<'a> {
             .filter(|caching| caching.replays_url(url))
             .cloned()?;
         if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders
-                .fill(url, carries_body, paused.headers(), command)
-                .await
+            && let Err(refused) = hop_steps::fill_hop_secrets(
+                url,
+                paused,
+                command,
+                HopSecrets::Placeholders {
+                    placeholders,
+                    carries_body,
+                },
+            )
+            .await
         {
             self.fail(paused.id(), AbortReason::BlockedByClient).await;
             return Some(Err(refused));
@@ -1522,8 +1508,8 @@ impl<'a> Load<'a> {
             self.fail(paused.id(), AbortReason::Failed).await;
             return Err(network_error(initial_url, "net::ERR_INVALID_URL"));
         };
-        let mut headers = replay_headers(paused, command);
-        let mut body = match replay_body(paused, command, initial_url) {
+        let mut headers = hop_steps::outgoing_headers(paused, command);
+        let mut body = match hop_steps::outgoing_body(paused, command, initial_url) {
             Ok(body) => body,
             Err(error) => {
                 self.fail(paused.id(), AbortReason::Failed).await;
@@ -1533,43 +1519,41 @@ impl<'a> Load<'a> {
         loop {
             let cache_request =
                 CacheRequest::new(&method, &current_url, &headers, Bytes::from(body.clone()));
-            match caching.source(&cache_request, None).await {
-                Source::NotRecorded(miss) => {
+            match hop_steps::lookup_recording(caching, &cache_request, None, current_url.as_str())
+                .await
+            {
+                Ok(RecordingLookup::NotRecorded(error)) => {
                     self.fail(paused.id(), AbortReason::BlockedByClient).await;
-                    return Err(not_recorded_error(&miss));
+                    return Err(error);
                 }
-                Source::RecordedCut(served) => {
+                Ok(RecordingLookup::RecordedCut {
+                    served,
+                    received,
+                    expected,
+                }) => {
                     let response = self.recorded_response(current_url.as_str(), &served.head);
                     self.fail(paused.id(), AbortReason::Aborted).await;
-                    return Ok(cut_with_observation(
+                    return Ok(Fetched {
                         response,
-                        &served.body,
-                        FetchObservation::Unknown,
-                    ));
+                        body: Body::Cut { received, expected },
+                        observation: FetchObservation::Unknown,
+                    });
                 }
-                Source::Recorded {
+                Ok(RecordingLookup::Recorded {
                     served,
                     recorded_at,
-                } => {
+                }) => {
                     let observation =
                         recorded_at.map_or(FetchObservation::Unknown, FetchObservation::At);
                     let response = self.recorded_response(current_url.as_str(), &served.head);
-                    if let Some(trace) = self.sender.trace().filter(|t| t.logs_provenance()) {
-                        let mut origin = serde_json::json!({ "kind": "response_recording" });
-                        if let Some(at) = recorded_at
-                            && let Ok(ts) = goodfetch_protocol::point_in_time::to_rfc3339(at)
-                        {
-                            origin["recorded_at"] = serde_json::json!(ts);
-                        }
-                        crate::trace::provenance(
+                    if let Some(trace) = self.sender.trace() {
+                        hop_steps::record_recording_provenance(
                             trace,
-                            serde_json::json!({
-                                "action": "response_recording",
-                                "method": &method,
-                                "url": current_url.as_str(),
-                                "status": served.head.status,
-                                "origin": origin,
-                            }),
+                            &method,
+                            current_url.as_str(),
+                            served.head.status,
+                            recorded_at,
+                            None,
                         )
                         .await;
                     }
@@ -1600,9 +1584,9 @@ impl<'a> Load<'a> {
                     self.fail(paused.id(), AbortReason::Aborted).await;
                     return fetched;
                 }
-                _ => {
+                Err(error) => {
                     self.fail(paused.id(), AbortReason::Failed).await;
-                    return Err(network_error(current_url.as_str(), "net::ERR_FAILED"));
+                    return Err(error);
                 }
             }
         }
@@ -1660,7 +1644,13 @@ impl<'a> Load<'a> {
         }
         self.network.chain.push(next_url.as_str().to_owned());
         if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders.admit(next_url.as_str(), !body.is_empty())
+            && let Err(refused) = hop_steps::admit_replay_redirect_secrets(
+                next_url.as_str(),
+                HopSecrets::Placeholders {
+                    placeholders,
+                    carries_body: !body.is_empty(),
+                },
+            )
         {
             self.fail(id, AbortReason::BlockedByClient).await;
             return Err(refused);
@@ -1830,20 +1820,21 @@ impl<'a> Load<'a> {
             return None;
         }
         let response = self.response_of(&paused);
-        if let Some(proxy) = self.driver.proxy() {
-            let proxy_status = paused.response_header(PROXY_STATUS);
-            let answer = proxy.response(&response.url, proxy_status);
-            if proxy.refusal(&response.url, answer, Some(response.status))
-                && let Some(permit) = self.network.proxy_permit.take()
-            {
-                permit.refused().await;
-            }
-        }
-        if let (Some(sent), Some(clock)) = (self.sent_at.take(), self.driver.clock()) {
-            self.driver
-                .answered(&response.url, clock.now().duration_since(sent))
-                .await;
-        }
+        let _ = hop_steps::report_proxy_response_refusal(
+            self.driver,
+            &response.url,
+            &paused,
+            response.status,
+            || self.network.proxy_permit.take(),
+        )
+        .await;
+        hop_steps::report_answered(
+            self.driver,
+            self.driver.clock(),
+            &response.url,
+            self.sent_at.take(),
+        )
+        .await;
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
@@ -1939,17 +1930,13 @@ impl<'a> Load<'a> {
         navigation: &Navigation,
         command: &ContinueRequest,
     ) {
-        if (self.sender.caching().is_some_and(|c| c.recording()) || self.request.observer.is_some())
-            && let Ok(parsed_url) = url::Url::parse(&navigation.url)
-        {
-            let headers = replay_headers(paused, command);
-            let body = replay_body(paused, command, &navigation.url).unwrap_or_default();
-            self.network.recording_request = Some(CacheRequest::new(
+        if self.sender.caching().is_some_and(|c| c.recording()) || self.request.observer.is_some() {
+            self.network.recording_request = hop_steps::capture_outgoing_request(
+                paused,
                 &navigation.method,
-                &parsed_url,
-                &headers,
-                Bytes::from(body),
-            ));
+                &navigation.url,
+                command,
+            );
         }
     }
 
@@ -2001,12 +1988,7 @@ impl<'a> Load<'a> {
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
             self.network.header_encoded = None;
-            self.sent_at = self
-                .driver
-                .value()
-                .gate()
-                .and_then(|_| self.driver.clock())
-                .map(|clock| clock.now());
+            self.sent_at = hop_steps::capture_sent_at(self.driver, self.driver.clock());
             self.driver.sent(challenge.url()).await;
         }
         challenged.refused

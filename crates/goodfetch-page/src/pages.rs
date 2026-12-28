@@ -116,7 +116,6 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::launch::Launcher;
 use crate::cdp::{CdpPage, SerializedDocument};
 use crate::code_sources::CodeSources;
-use crate::consent_walls::VerdictWait;
 use crate::dialogs::{self, Dialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::extractor;
@@ -129,6 +128,7 @@ use crate::interception::{
 use crate::page_events::{PageEvents, Requested};
 use crate::page_functions::{self, Injection, Matches};
 use crate::page_navigation::{self, Destination};
+use crate::page_owner::VerdictWait;
 use crate::page_reads;
 use crate::page_value::{
     BeforeNavigate, BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking,
@@ -539,7 +539,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 let pending = registering
                     .sessions
                     .page_owner(&params.page_id)
-                    .map(|owner| owner.init_scripts().begin());
+                    .map(|owner| owner.begin_init_script());
                 let pages = registering.clone();
                 async move { pages.add_init_script(params, pending, &context).await }
             },
@@ -610,16 +610,15 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                         goodfetch_protocol::page::events::PageEventName::Response
                             | goodfetch_protocol::page::events::PageEventName::RequestFinished
                     );
-                    let owner = needs_fetch
-                        .then(|| listening.page_owner(&params.page_id))
-                        .flatten();
-                    let listened = listening
-                        .page_events(&params.page_id)
-                        .map(|events| events.listen(params.event, for_model));
+                    let owner = listening.page_owner(&params.page_id);
+                    let listened = owner
+                        .as_ref()
+                        .ok_or_else(|| sessions::page_closed(&params.page_id))
+                        .map(|owner| owner.listen_event(params.event, for_model));
                     async move {
                         let listened = listened?;
-                        if let Some(owner) = owner {
-                            owner.interception().ensure_fetch().await?;
+                        if needs_fetch && let Some(owner) = owner {
+                            owner.ensure_fetch().await?;
                         }
                         listened.serve(context.stream()).await?;
                         Ok::<PageOnEnded, CallError>(PageOnEnded {})
@@ -633,23 +632,26 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForRequestFinishedParams, context: CallContext| {
                 let for_model = context.surface().acts_for_model();
                 let owner = waiting.page_owner(&params.page_id);
-                let armed = waiting.page_events(&params.page_id).and_then(|events| {
-                    let pattern = params.url.as_ref().map(pattern_of).transpose()?;
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_request_finished(
-                        pattern,
-                        context.form(),
-                        deadline,
-                        for_model,
-                    ))
-                });
+                let armed = owner
+                    .as_ref()
+                    .ok_or_else(|| sessions::page_closed(&params.page_id))
+                    .and_then(|owner| {
+                        let pattern = params.url.as_ref().map(pattern_of).transpose()?;
+                        let deadline = owner.wait_deadline(params.timeout)?;
+                        Ok(owner.wait_for_request_finished(
+                            pattern,
+                            context.form(),
+                            deadline,
+                            for_model,
+                        ))
+                    });
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
                     async move {
                         let armed = armed?;
                         if let Some(owner) = owner {
-                            owner.interception().ensure_fetch().await?;
+                            owner.ensure_fetch().await?;
                         }
                         pages.waited(&params.page_id, armed, &context).await
                     },
@@ -659,10 +661,13 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         .with_handler(Handler::new(
             &RESPONSE_BODY,
             move |params: ResponseBodyParams, context: CallContext| {
-                let read = reading.page_events(&params.page_id).and_then(|events| {
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok((events, deadline))
-                });
+                let read = reading
+                    .page_owner(&params.page_id)
+                    .ok_or_else(|| sessions::page_closed(&params.page_id))
+                    .and_then(|owner| {
+                        let deadline = owner.wait_deadline(params.timeout)?;
+                        Ok((owner, deadline))
+                    });
                 let (form, pages) = (context.form(), reading_pages.clone());
                 let for_model = context.surface().acts_for_model();
                 // A body the engine kept reads from the Run's folder, even on
@@ -671,15 +676,17 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 // what ended it. A Client acting for a model still waits until
                 // any Human pause on the page ends (ADR 0092).
                 async move {
-                    let (events, deadline) = read?;
-                    if !for_model && let Some(kept) = events.kept(&params.request_id) {
+                    let (owner, deadline) = read?;
+                    if !for_model && let Some(kept) = owner.kept_response_body(&params.request_id) {
                         return kept;
                     }
                     let body = Box::pin(async move {
-                        if let Some(kept) = events.kept(&params.request_id) {
+                        if let Some(kept) = owner.kept_response_body(&params.request_id) {
                             return kept;
                         }
-                        events.body(&params.request_id, form, deadline).await
+                        owner
+                            .read_response_body(&params.request_id, form, deadline)
+                            .await
                     });
                     pages.waited(&params.page_id, body, &context).await
                 }
@@ -717,7 +724,6 @@ async fn gesture(
         form,
         hiding: page
             .owner
-            .hiding()
             .hidden(&page.run.trace, (&locator.page_id, &page.session)),
         owner: &page.owner,
         sent: SentMark {
@@ -734,7 +740,7 @@ async fn gesture(
             guard::act(&page.driver, request, &page.clock),
         )
         .await;
-    if let Some(failure) = page.owner.dialogs().take_failure() {
+    if let Some(failure) = page.owner.take_dialog_failure() {
         return Err(failure);
     }
     acted
@@ -907,19 +913,12 @@ fn with_route_handlers(
                 let owner = route_sessions.page_owner(&params.page_id);
                 let armed = owner.as_ref().map_or_else(
                     || Err(sessions::page_closed(&params.page_id)),
-                    |owner| {
-                        Interception::arm(
-                            Scope::Page(owner.interception()),
-                            &params.url,
-                            context.client(),
-                            &context.id(),
-                        )
-                    },
+                    |owner| owner.arm_route(&params.url, context.client(), &context.id()),
                 );
                 async move {
                     let armed = armed?;
                     if let Some(owner) = owner {
-                        owner.interception().ensure_fetch().await?;
+                        owner.ensure_fetch().await?;
                     }
                     armed.ended().await
                 }
@@ -1036,8 +1035,9 @@ fn with_dialog_handlers(
             &PAGE_ON_DIALOG,
             move |params: PageOnDialogParams, context: CallContext| {
                 let armed = arming
-                    .page_dialogs(&params.page_id)
-                    .and_then(|dialogs| dialogs.arm(context.client(), &context.id()));
+                    .page_owner(&params.page_id)
+                    .ok_or_else(|| sessions::page_closed(&params.page_id))
+                    .and_then(|owner| owner.arm_dialog(context.client(), &context.id()));
                 async move { armed?.ended().await }
             },
         ))
@@ -1412,7 +1412,7 @@ struct SettledNav {
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
-    let contribution = contribution
+    contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
             move |params: PageContentParams, context: CallContext| {
@@ -1433,8 +1433,7 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
             },
-        ));
-    crate::convert::with_convert_handler(contribution)
+        ))
 }
 
 /// Answers `call`, a call of the operation named first, from a Client
@@ -1613,11 +1612,11 @@ async fn run_before_navigation_hooks(
             target,
         )
         .await?;
-        page.owner.interception().ensure_fetch_if_wanted().await?;
+        page.owner.ensure_fetch_if_wanted().await?;
     }
     if let Some(before_navigate) = before_navigate {
         before_navigate(page_id.clone()).await?;
-        page.owner.interception().ensure_fetch_if_wanted().await?;
+        page.owner.ensure_fetch_if_wanted().await?;
     }
     Ok(())
 }
@@ -1666,8 +1665,7 @@ impl Opener {
         .await?;
         let response = page
             .owner
-            .events()
-            .document()
+            .current_document()
             .map(|(_, response, _)| response);
         Ok((page_id, Navigated { response }))
     }
@@ -1730,9 +1728,9 @@ impl Opener {
             // body for as long as the navigation goes on, its request charged
             // at its admission already.
             if own.filter_lists_off {
-                page.owner.interception().disable_lists();
+                page.owner.disable_filter_lists();
             }
-            let sent = page.owner.interception().send_own(own, own_placeholders);
+            let sent = page.owner.send_own_document(own, own_placeholders);
             if own.bypass_cache {
                 CdpPage::of(&page.driver).set_cache_disabled(true).await?;
             }
@@ -1809,12 +1807,9 @@ impl BrowserPages for Opener {
         run_id: &'a RunId,
         pooled: &'a PooledSession,
     ) -> Opening<'a, bool> {
-        Box::pin(async move {
-            self.pages
-                .sessions
-                .is_pool_session_open(run_id, pooled)
-                .await
-        })
+        Box::pin(std::future::ready(
+            self.pages.sessions.is_pool_session_open(run_id, pooled),
+        ))
     }
 
     fn open_session<'a>(
@@ -1838,8 +1833,8 @@ impl BrowserPages for Opener {
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         Box::pin(async move {
-            if let Ok(events) = self.pages.events(page_id) {
-                events.flush_observer().await;
+            if let Some(owner) = self.pages.sessions.page_owner(page_id) {
+                owner.flush_observer().await;
             }
             self.pages.sessions.close_page_detached(page_id);
         })
@@ -1851,8 +1846,8 @@ impl BrowserPages for Opener {
         options: crate::page_value::ReleaseOptions,
     ) -> Opening<'a, ()> {
         Box::pin(async move {
-            if let Ok(events) = self.pages.events(page_id) {
-                events.flush_observer().await;
+            if let Some(owner) = self.pages.sessions.page_owner(page_id) {
+                owner.flush_observer().await;
             }
             self.pages.sessions.release_pool_page(page_id, options);
         })
@@ -1925,7 +1920,7 @@ impl BrowserPages for Opener {
             let Ok(page) = self.pages.sessions.page(page_id).await else {
                 return BrowserSampleFacts::default();
             };
-            page.owner.interception().sample_facts()
+            page.owner.sample_facts()
         })
     }
 
@@ -2078,14 +2073,14 @@ impl BrowserPages for Opener {
                         .then_some(page.test_id_attribute.as_ref());
                     page.life
                         .call(PageEvent::Read, async {
-                            let applied = page.owner.hiding().applied().await;
+                            let applied = page.owner.applied_cosmetic_selectors().await;
                             let argument = WithCosmetic {
                                 argument: &fields,
                                 cosmetic: &applied,
                                 test_id_attribute,
                             };
                             page.owner
-                                .reads(CdpPage::of(&page.driver))
+                                .reads()
                                 .await?
                                 .in_page(function, &argument, operation)
                                 .await
@@ -2096,7 +2091,7 @@ impl BrowserPages for Opener {
                     page.life
                         .call(PageEvent::Read, async {
                             page.owner
-                                .reads(CdpPage::of(&page.driver))
+                                .reads()
                                 .await?
                                 .in_page(function, argument, operation)
                                 .await
@@ -2239,7 +2234,7 @@ async fn admit_navigation(
     match egress::navigation(url, navigator).map_err(|refused| refused.error())? {
         egress::Destination::JavaScript => {
             let document = page_reads::document_url(&CdpPage::of(&page.driver)).await?;
-            page.owner.interception().judge_javascript(url, &document)?;
+            page.owner.judge_javascript_navigation(url, &document)?;
             Ok(None)
         }
         egress::Destination::Network if charge == Charge::OneRequest => {
@@ -2431,10 +2426,11 @@ struct Pages {
 }
 
 impl Pages {
-    /// The events of the open page `page_id`, which its owner holds, or
-    /// `closed`.
-    fn events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
-        self.sessions.page_events(page_id)
+    /// The owner of the open page `page_id`, or `closed`.
+    fn owner(&self, page_id: &PageId) -> Result<crate::page_owner::PageOwner, CallError> {
+        self.sessions
+            .page_owner(page_id)
+            .ok_or_else(|| sessions::page_closed(page_id))
     }
 
     /// Navigates the page `page_id` to `destination` for the call
@@ -2521,12 +2517,12 @@ impl Pages {
         };
         let _files = navigator
             .reads_files()
-            .then(|| page.owner.interception().allow_files(navigator));
+            .then(|| page.owner.allow_file_navigation(navigator));
         let events = context.events();
         let deadline = page.driver.navigation_deadline(timeout)?;
-        let blocked_before = page.owner.interception().lists_blocked();
+        let blocked_before = page.owner.filter_lists_blocked();
         let applied_scriptlets = prepare_navigation_scriptlets(&page, destination).await;
-        page.owner.interception().clear_navigation_cache_hit();
+        page.owner.clear_navigation_cache_hit();
         let run_hooks = match self
             .prepare_before_goto(page_id, &page, destination, navigating, before_navigate)
             .await
@@ -2551,7 +2547,7 @@ impl Pages {
         settle_request(
             &page,
             request_reservation,
-            page.owner.interception().take_navigation_cache_hit(),
+            page.owner.take_navigation_cache_hit(),
         )
         .await;
         // A failure the interception left while the navigation ran, such
@@ -2633,10 +2629,10 @@ impl Pages {
         // the browser and the Filter lists touched its navigation, which
         // loads it once more with blocking off (ADR 0047); then its Page
         // check (ADRs 0006 and 0092).
-        let page_events = self.events(page_id)?;
-        page_events.judged(&response.request_id);
-        let mut received = page_events
-            .answered_at(&response.request_id)
+        page.owner.mark_document_judged(&response.request_id);
+        let mut received = page
+            .owner
+            .response_answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
         let judging = arrival::judging(page, page_id, target.destination, self.blocks.as_ref());
         let DetectedNavigation {
@@ -2657,7 +2653,6 @@ impl Pages {
             block = self
                 .reclassify_replaced_navigation(
                     page,
-                    &page_events,
                     &mut response,
                     &mut received,
                     &mut read,
@@ -2665,7 +2660,7 @@ impl Pages {
                 )
                 .await;
         }
-        let touched = page.owner.interception().lists_blocked() > outcome.blocked_before;
+        let touched = page.owner.filter_lists_blocked() > outcome.blocked_before;
         let provenance = NavProvenance {
             blocked_before: outcome.blocked_before,
             applied_scriptlets: outcome.applied_scriptlets,
@@ -2741,7 +2736,7 @@ impl Pages {
         } = doc;
         stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
         if !block.checks_the_browser() {
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
             return Err(blocked::blocked(block, &response, received));
         }
         let initial = challenge_ladder::ChallengeInitial {
@@ -2780,7 +2775,6 @@ impl Pages {
     async fn reclassify_replaced_navigation(
         &self,
         page: &OpenPage,
-        page_events: &PageEvents,
         response: &mut PageResponse,
         received: &mut std::time::SystemTime,
         read: &mut recovery::NavigationRead,
@@ -2788,7 +2782,7 @@ impl Pages {
     ) -> Option<Block> {
         let initial_request_id = response.request_id.clone();
         let block = self
-            .reclassify_replaced_document(page, page_events, response, received, read.markers())
+            .reclassify_replaced_document(page, response, received, read.markers())
             .await;
         if response.request_id != initial_request_id {
             let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
@@ -2810,7 +2804,6 @@ impl Pages {
     async fn reclassify_replaced_document(
         &self,
         page: &OpenPage,
-        page_events: &PageEvents,
         response: &mut PageResponse,
         received: &mut std::time::SystemTime,
         markers: &[String],
@@ -2820,13 +2813,13 @@ impl Pages {
         {
             return None;
         }
-        let (current_loader, current_response, current_received) = page_events.document()?;
+        let (current_loader, current_response, current_received) = page.owner.current_document()?;
         if current_loader == PageEvents::loader_of(&response.request_id) {
             return None;
         }
         let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         if !block_plan.markers.is_empty() {
-            if let Some(body) = page_events.response_body_text(&response.request_id).await {
+            if let Some(body) = page.owner.response_body_text(&response.request_id).await {
                 if let Some(found) = self.blocks.classify(response, block_plan.party, &body) {
                     return Some(found);
                 }
@@ -2839,7 +2832,8 @@ impl Pages {
                 return Some(found);
             }
         }
-        page_events.judged(&current_response.request_id);
+        page.owner
+            .mark_document_judged(&current_response.request_id);
         *response = current_response;
         *received = current_received;
         let current_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
@@ -2880,7 +2874,7 @@ impl Pages {
             )
             .await
         {
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
             return Err(error);
         }
         self.wall_ask_verdict(page_id, page, Some(context)).await?;
@@ -2888,9 +2882,9 @@ impl Pages {
             // `WaitUntil::Commit` returns before the document body finishes
             // transferring; discard any held cache entry so an unfinished or
             // cut document cannot enter the Response cache (ADR 0118, #4912).
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
         } else {
-            page.owner.interception().commit_cached_navigation().await;
+            page.owner.commit_cached_navigation().await;
         }
         record_navigation_provenance(
             page_id,
@@ -2950,12 +2944,7 @@ impl Pages {
         if self.in_flight_gestures.is_active(page_id) {
             return Ok(());
         }
-        if self
-            .events(page_id)
-            .ok()
-            .and_then(|ev| ev.document())
-            .is_some()
-        {
+        if page.owner.current_document().is_some() {
             self.sessions
                 .persist_page_state(
                     page,
@@ -2994,7 +2983,7 @@ impl Pages {
         {
             Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
             Err(error) => {
-                page.owner.interception().discard_cached_navigation();
+                page.owner.discard_cached_navigation();
                 let recovered = Box::pin(self.recover_logged_out(
                     page_id,
                     page,
@@ -3055,7 +3044,6 @@ impl Pages {
             .call(
                 PageEvent::read(context.surface().acts_for_model()),
                 guard::ask(
-                    &page.driver,
                     &page.owner,
                     operation,
                     crate::locator::LocatorRef::of(&locator),
@@ -3086,7 +3074,6 @@ impl Pages {
             .call(
                 PageEvent::read(context.surface().acts_for_model()),
                 guard::count(
-                    &page.driver,
                     &page.owner,
                     operation,
                     crate::locator::LocatorRef::of(&locator),
@@ -3309,14 +3296,13 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let steps = page.owner.interception().engine_requests()?;
-        let events = self.events(&params.page_id)?;
+        let steps = page.owner.engine_requests()?;
         let limits = Limits::of_run(page.run.identity.settings());
         let placeholders = self.placeholders(&page, &params)?;
         if let Some(placeholders) = &placeholders {
             placeholders.admit_driver(&page.driver, &params.url, params.post_data.is_some())?;
         }
-        let observer = events.observer();
+        let observer = page.owner.response_observer();
         let request = browser_fetch::Request {
             url: &params.url,
             method: params.method.as_deref(),
@@ -3356,28 +3342,39 @@ impl Pages {
         // says, beside the call, never before it (ADR 0086).
         self.sessions
             .read_robots_txt_for_response(&page, steps, &fetched.response.url);
-        let kept =
-            match fetched.body {
-                browser_fetch::Body::Whole(bytes) => {
-                    let handle = page.run.files.store_body(bytes.into()).await.map_err(
-                        |error| {
-                            CallError::protocol(
-                                ProtocolFailure::InternalError,
-                                format!(
-                                    "the response's body was not kept in the Run's folder: {error}"
-                                ),
-                            )
-                        },
-                    )?;
-                    Requested::Whole(handle)
-                }
-                browser_fetch::Body::Cut { received, expected } => Requested::Cut {
-                    url: fetched.response.url.clone(),
-                    received,
-                    expected,
-                },
-            };
-        events.keep_requested(fetched.response.request_id.clone(), kept);
+        let kept = match fetched.body {
+            browser_fetch::Body::Whole(bytes) => {
+                let content_type = fetched
+                    .response
+                    .headers
+                    .get("content-type")
+                    .map(String::as_str);
+                let handle = page
+                    .run
+                    .files
+                    .store_body(
+                        bytes.into(),
+                        goodfetch_engine::run_files::BodyEncodingHint::content_type(content_type),
+                    )
+                    .await
+                    .map_err(|error| {
+                        CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            format!(
+                                "the response's body was not kept in the Run's folder: {error}"
+                            ),
+                        )
+                    })?;
+                Requested::Whole(handle)
+            }
+            browser_fetch::Body::Cut { received, expected } => Requested::Cut {
+                url: fetched.response.url.clone(),
+                received,
+                expected,
+            },
+        };
+        page.owner
+            .keep_requested_body(fetched.response.request_id.clone(), kept);
         self.sessions
             .persist_page_state(
                 &page,
@@ -3510,7 +3507,7 @@ impl Pages {
             .life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
                 page.owner
-                    .reads(CdpPage::of(&page.driver))
+                    .reads()
                     .await?
                     .evaluate(prepared, operation)
                     .await
@@ -3542,9 +3539,10 @@ impl Pages {
         let page = self.opened(&params.page_id, Some(context)).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         page.sending(PAGE_ADD_INIT_SCRIPT.name).await?;
-        let scripts = page.owner.init_scripts();
-        let pending = pending.unwrap_or_else(|| scripts.begin());
-        let registering = scripts.register(source, pending, &params.page_id);
+        let pending = pending.unwrap_or_else(|| page.owner.begin_init_script());
+        let registering = page
+            .owner
+            .register_init_script(source, pending, &params.page_id);
         let registered = page
             .life
             .call(
@@ -3621,7 +3619,7 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<OpenPage, CallError> {
         let mut page = self.sessions.page(page_id).await?;
-        if page.owner.challenge().is_active() {
+        if page.owner.is_challenge_active() {
             if let Some(context) = context {
                 page.life
                     .call(PageEvent::Read, async {
@@ -3631,7 +3629,7 @@ impl Pages {
             }
             tokio::select! {
                 biased;
-                () = page.owner.challenge().wait_until_idle() => {}
+                () = page.owner.wait_until_challenge_idle() => {}
                 () = page.life.terminal() => {}
             }
             page = self.sessions.page(page_id).await?;
@@ -3656,7 +3654,7 @@ impl Pages {
         .await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
-        page.owner.interception().ensure_fetch_if_wanted().await?;
+        page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 
@@ -3772,6 +3770,10 @@ impl Pages {
         .await?;
         if read_encoding {
             response.encoding = read.take_encoding();
+            if let Some(encoding) = response.encoding.as_deref() {
+                page.owner
+                    .record_document_encoding(&response.request_id, encoding);
+            }
         }
         let consent_observed = if read.consent_detected() {
             ConsentObserved::Detected {
@@ -3789,18 +3791,11 @@ impl Pages {
     }
 
     /// Formats a `blocked` error for `block` on `response`, recording the
-    /// response's wall-clock arrival time from `page_id`'s events (#4784).
-    fn blocked_error(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        block: Block,
-        response: &PageResponse,
-    ) -> CallError {
-        let received = self
-            .events(page_id)
-            .ok()
-            .and_then(|ev| ev.answered_at(&response.request_id))
+    /// response's wall-clock arrival time from `page`'s owner (#4784).
+    fn blocked_error(page: &OpenPage, block: Block, response: &PageResponse) -> CallError {
+        let received = page
+            .owner
+            .response_answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
         blocked::blocked(block, response, received)
     }
@@ -3822,20 +3817,16 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
-        let walls = page.owner.consent_walls();
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
-            if walls.mark_detected(loader.as_deref()) {
-                page.owner
-                    .hiding()
-                    .consent_detected(page.driver.main_frame(), loader.as_deref());
-            }
+            page.owner
+                .note_consent_detected_in_frame(page.driver.main_frame(), loader.as_deref());
             loader
         } else {
             None
         };
         let waited = tokio::select! {
             biased;
-            waited = walls.verdict_until(
+            waited = page.owner.await_consent_verdict_until(
                 detected_loader.as_deref(),
                 deadline.end(),
                 page.clock,
@@ -3859,7 +3850,7 @@ impl Pages {
             VerdictWait::Settled => {}
         }
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
-        if let Some((domain, wall)) = walls.take_ask() {
+        if let Some((domain, wall)) = page.owner.take_consent_ask() {
             let before = crate::consent::snapshot_consent_state(&page.driver).await;
             let paused = match Box::pin(self.pause_with_origin(
                 goodfetch_protocol::page::pause::PagePauseParams {
@@ -3884,14 +3875,14 @@ impl Pages {
                             == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
                     {
                         if let Some(wall) = wall {
-                            walls.put(wall);
+                            page.owner.put_consent_wall(wall);
                         }
                         self.consent_wall(page_id)?;
                     }
                     return Err(error);
                 }
             };
-            let loader_id = page.owner.events().document().map(|(loader, _, _)| loader);
+            let loader_id = page.owner.current_document().map(|(loader, _, _)| loader);
             let target = ConsentPauseTarget {
                 page_id,
                 session_id: &page.session,
@@ -3925,7 +3916,7 @@ impl Pages {
         let walled = self
             .sessions
             .page_owner(page_id)
-            .and_then(|owner| blocked::consent_wall(owner.consent_walls(), owner.events()));
+            .and_then(|owner| blocked::consent_wall(&owner));
         walled.map_or(Ok(()), Err)
     }
 
@@ -3939,11 +3930,7 @@ impl Pages {
         page_id: &PageId,
         waiting: Option<&'static str>,
     ) -> Result<(), UnjudgedOutcome> {
-        let Some((response, received, requested)) = self
-            .events(page_id)
-            .ok()
-            .and_then(|events| events.take_unjudged())
-        else {
+        let Some((response, received, requested)) = page.owner.take_unjudged_document() else {
             return Ok(());
         };
         record_navigation_observation(page, Some(PageEvents::loader_of(&response.request_id)));
@@ -3965,7 +3952,7 @@ impl Pages {
         .map_err(UnjudgedOutcome::Error)?;
         if let Some(block) = block_plan.classify(&response, detected.markers()) {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
             if block.checks_the_browser() {
                 return Err(UnjudgedOutcome::Challenge {
                     initial: Box::new(challenge_ladder::ChallengeInitial {
@@ -3988,7 +3975,7 @@ impl Pages {
                     })
                     .await
                     .map_err(UnjudgedOutcome::Error)?;
-                page.owner.interception().commit_cached_navigation().await;
+                page.owner.commit_cached_navigation().await;
                 self.sessions
                     .persist_page_state(
                         page,
@@ -4001,7 +3988,7 @@ impl Pages {
                 Ok(())
             }
             Err(error) => {
-                page.owner.interception().discard_cached_navigation();
+                page.owner.discard_cached_navigation();
                 Err(UnjudgedOutcome::Recoverable { error, requested })
             }
         }
@@ -4046,10 +4033,10 @@ impl Pages {
                         )
                         .await
                     {
-                        page.owner.interception().discard_cached_navigation();
+                        page.owner.discard_cached_navigation();
                         return Err(error);
                     }
-                    page.owner.interception().commit_cached_navigation().await;
+                    page.owner.commit_cached_navigation().await;
                     Ok(())
                 }
                 Err(UnjudgedOutcome::Recoverable { error, requested }) => {
@@ -4076,10 +4063,10 @@ impl Pages {
                         )
                         .await
                     {
-                        page.owner.interception().discard_cached_navigation();
+                        page.owner.discard_cached_navigation();
                         return Err(error);
                     }
-                    page.owner.interception().commit_cached_navigation().await;
+                    page.owner.commit_cached_navigation().await;
                     Ok(())
                 }
                 Err(UnjudgedOutcome::Error(error)) => Err(error),
@@ -4104,10 +4091,7 @@ impl Pages {
     /// The failure a route's handler, or else a dialog handler, left on
     /// `page` for the call it blocked or its next call.
     fn left_failure(page: &OpenPage) -> Option<CallError> {
-        page.owner
-            .interception()
-            .take_failure()
-            .or_else(|| page.owner.dialogs().take_failure())
+        page.owner.take_left_failure()
     }
 
     /// The formats the request names, read from one serialization of the
@@ -4214,9 +4198,9 @@ impl Pages {
             .trace
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
-        let cosmetic = page.owner.interception().cosmetic();
+        let cosmetic = page.owner.cosmetic_rules();
         let clean_up_version = cosmetic.as_ref().map(|c| c.version.clone());
-        let hidden = page.owner.hiding().runner_hidden();
+        let hidden = page.owner.runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
         let resolve_needs_plugin =
             plugin.is_some() && plugin_extractor::resolve_needs_main(resolve.as_ref());
@@ -4257,9 +4241,7 @@ impl Pages {
             .await;
         let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
         if let Some(read) = read {
-            page.owner
-                .interception()
-                .record_removed_fields(read.removed_fields());
+            page.owner.record_removed_fields(read.removed_fields());
             if let Some(entry) = read.entry(&params.page_id, Some(&page.session)) {
                 record_formats_provenance(page, entry).await;
             }
@@ -4405,7 +4387,7 @@ impl Pages {
         let read_event = PageEvent::read(context.surface().acts_for_model());
         let reading = page
             .life
-            .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
+            .call(read_event, page.owner.reads())
             .await?
             .counting(Row::PageFieldReadCommands);
         // A document replaced under the read is read once more in the next
@@ -4467,12 +4449,7 @@ async fn prepare_navigation_scriptlets(
     destination: Destination<'_>,
 ) -> Option<crate::interception::AppliedScriptlets> {
     match destination {
-        Destination::Url(url) => {
-            page.owner
-                .interception()
-                .prepare_page_scriptlets(&CdpPage::of(&page.driver), url)
-                .await
-        }
+        Destination::Url(url) => page.owner.prepare_page_scriptlets(url).await,
         _ => None,
     }
 }
@@ -4501,10 +4478,11 @@ async fn record_page_blocking(
     let Some(response) = &navigated.response else {
         return;
     };
-    let interception = page.owner.interception();
-    let blocking = interception.lists_for(&response.url) == crate::interception::Lists::On;
+    let blocking = page.owner.filter_lists_for(&response.url) == crate::interception::Lists::On;
     let blocked_requests = if blocking {
-        interception.lists_blocked().saturating_sub(blocked_before)
+        page.owner
+            .filter_lists_blocked()
+            .saturating_sub(blocked_before)
     } else {
         0
     };
@@ -4518,7 +4496,7 @@ async fn record_page_blocking(
             "url": &response.url,
             "actor": crate::navigation_provenance::ProvenanceActor::OrdinaryFiltering,
             "blocking": blocking,
-            "clean_up_rules": blocking.then(|| interception.blocking_version()).flatten(),
+            "clean_up_rules": blocking.then(|| page.owner.filter_lists_version()).flatten(),
             "blocked_requests": blocked_requests,
         })
     })
@@ -4552,7 +4530,6 @@ async fn record_scriptlets_for_url(
 ) {
     let applied = page
         .owner
-        .interception()
         .take_pending_scriptlets()
         .map(|(_, applied)| applied)
         .or(fallback);
@@ -4685,7 +4662,7 @@ struct ConsentPauseTarget<'a> {
     session_id: &'a SessionId,
     run: &'a BrowserRun,
     driver: &'a crate::cdp::driver::PageDriver,
-    accepted_consent: &'a crate::sync::AsyncMutex<crate::consent_walls::ConsentAcceptedState>,
+    accepted_consent: &'a crate::sync::AsyncMutex<crate::sessions::ConsentAcceptedState>,
     domain: &'a str,
     loader_id: Option<&'a str>,
     person: Option<&'a str>,
@@ -4890,27 +4867,8 @@ fn resolve_call_force(
 }
 
 fn validate_html_page_formats(formats: &FormatsRequest) -> Result<(), CallError> {
-    if formats.ocr.is_some() {
-        return Err(crate::convert::map_convert_error(
-            goodfetch_extractor::ConvertError::Unsupported {
-                content_type: None,
-                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::OcrAssetsUnavailable,
-                fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
-            },
-            None,
-        ));
-    }
-    if formats.per_page_markdown.is_some() || formats.layout.is_some() {
-        return Err(crate::convert::map_convert_error(
-            goodfetch_extractor::ConvertError::Unsupported {
-                content_type: Some("text/html".to_owned()),
-                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
-                fix: "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown` or `text` for HTML.".to_owned(),
-            },
-            None,
-        ));
-    }
-    Ok(())
+    goodfetch_extractor::validate_html_page_formats(formats)
+        .map_err(|err| CallError::from_wire(err.into_error_object(None)))
 }
 
 async fn evaluate_locator_in_frames(
@@ -4922,7 +4880,7 @@ async fn evaluate_locator_in_frames(
     (operation, form): (&'static str, Form),
 ) -> Result<page_functions::Returned, CallError> {
     let cdp = CdpPage::of(&page.driver);
-    let reads = page.owner.reads(cdp.clone()).await?;
+    let reads = page.owner.reads().await?;
     let frames = match guard::frames::resolve(
         &cdp,
         &reads,

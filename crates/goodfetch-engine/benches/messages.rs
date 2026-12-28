@@ -472,7 +472,10 @@ async fn store_body(params: StoreBody, context: CallContext) -> Result<BodyHandl
         return Err(failed("the body's Run began before".to_owned()));
     };
     run.files
-        .store_body(vec![b'x'; BODY_BYTES].into())
+        .store_body(
+            vec![b'x'; BODY_BYTES].into(),
+            goodfetch_engine::run_files::BodyEncodingHint::default(),
+        )
         .await
         .map_err(|error| failed(error.to_string()))
 }

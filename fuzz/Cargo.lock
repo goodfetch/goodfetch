@@ -2593,6 +2593,7 @@ dependencies = [
  "getrandom 0.3.4",
  "goodfetch-confinement",
  "goodfetch-counted-work",
+ "goodfetch-encoding",
  "goodfetch-protocol",
  "goodfetch-saved-file",
  "goodfetch-sync",

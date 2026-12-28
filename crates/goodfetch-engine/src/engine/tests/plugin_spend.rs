@@ -28,8 +28,7 @@ use crate::plugin_gate::PluginFetch;
 use crate::plugin_host::instance::{
     CallFailure, InMemoryPeer, InMemoryPlugin, PluginInstance, Scope,
 };
-use crate::plugin_host::spend::PluginSpend;
-use crate::runs::RunSpendAccountant;
+use crate::plugin_host::spend::{PluginSpend, SpendAccountant};
 use crate::settings::{Layers, Policy, SettingsError, Values, resolve};
 use crate::sync::Mutex;
 
@@ -223,7 +222,7 @@ fn spend_contribution(
                         PluginFetch::of(&resolved, &manifest.name, clock, owner.blocking_threads())
                             .unwrap(),
                     );
-                    let accountant = RunSpendAccountant::new(
+                    let accountant = SpendAccountant::new(
                         crate::tasks::TaskStarter::clone(owner),
                         parts.charging.clone(),
                         parts.warnings.clone(),
@@ -702,8 +701,7 @@ fn an_operator_price_override_replaces_the_declared_price_in_reservation() {
 }
 
 fn record_stream_contribution() -> Contribution {
-    use crate::plugin_gate::proxy::{StreamAccountant as _, StreamRecord, StreamTransport};
-    use crate::runs::RunStreamAccountant;
+    use crate::plugin_gate::proxy::{StreamAccountant, StreamRecord, StreamTransport};
 
     let op: &'static Operation = Box::leak(Box::new(Operation {
         name: "test.record_stream",
@@ -726,7 +724,7 @@ fn record_stream_contribution() -> Contribution {
         |params: Value, context| async move {
             let id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
             let parts = context.runs().live(id).await.unwrap();
-            let accountant = RunStreamAccountant::new(parts.charging.clone(), parts.trace.clone());
+            let accountant = StreamAccountant::new(parts.charging.clone(), parts.trace.clone());
             accountant
                 .record(StreamRecord {
                     plugin: "kettle".to_owned(),
@@ -741,7 +739,7 @@ fn record_stream_contribution() -> Contribution {
     ))
 }
 
-/// Recording a Plugin stream through `RunStreamAccountant` adds its bytes and
+/// Recording a Plugin stream through `StreamAccountant` adds its bytes and
 /// time to `run.report`'s `usage.plugin_streams` (without leaking into
 /// `usage.other`) and writes a destination record to `trace/plugin-streams.jsonl`
 /// through `RunTrace`'s writer (ADR 0033, issue 833).
@@ -904,12 +902,11 @@ async fn seed_run_report_plugins_and_usage(
     owner: &crate::tasks::TaskOwner,
     parts: crate::runs::RunParts,
 ) {
-    use crate::plugin_gate::proxy::{StreamAccountant as _, StreamRecord, StreamTransport};
+    use crate::plugin_gate::proxy::{StreamAccountant, StreamRecord, StreamTransport};
     use crate::plugin_kinds::{
-        Accounts as _, DeclaredUnit, PluginCall, ReportedSpend, SpendAccountant as _,
+        Accounts as _, DeclaredUnit, PluginCall, ReportedSpend, SpendAccountant,
     };
     use crate::run::accounts::RunAccounts;
-    use crate::runs::{RunSpendAccountant, RunStreamAccountant};
 
     seed_run_report_plugins(&parts).await;
 
@@ -929,7 +926,7 @@ async fn seed_run_report_plugins_and_usage(
     accounts.call_starts(&call_info).await.unwrap();
     accounts.call_ended(&call_info).await.unwrap();
 
-    let streams = RunStreamAccountant::new(parts.charging.clone(), parts.trace.clone());
+    let streams = StreamAccountant::new(parts.charging.clone(), parts.trace.clone());
     streams
         .record(StreamRecord {
             plugin: "first-party-notify".to_owned(),
@@ -940,7 +937,7 @@ async fn seed_run_report_plugins_and_usage(
         })
         .await;
 
-    let spend = RunSpendAccountant::new(
+    let spend = SpendAccountant::new(
         crate::tasks::TaskStarter::clone(owner),
         parts.charging.clone(),
         parts.warnings.clone(),

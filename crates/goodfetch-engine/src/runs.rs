@@ -88,8 +88,6 @@ use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::run::{
     AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope,
     MAX_PROGRESS_MESSAGE_CHARACTERS, NothingDone, Presence, ProgressMessage, RUN_IN_USE,
-    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
-    RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL,
     RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunConflictReason, RunId, RunIndexRow,
     RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
     RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
@@ -118,26 +116,22 @@ pub(crate) use self::end::StopPhase;
 #[doc(hidden)]
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
-pub use self::plugin_effects::RunEffectJournal;
-pub use self::plugin_spend::{
-    RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
-};
 pub use self::progress::{
     HUMAN_PAUSE_ENDED_NOTIFICATION, HUMAN_PAUSE_STARTED_NOTIFICATION, PartValue, PauseHeld,
     PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
 };
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{
-    ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings, read_usage_from_connection,
-};
+pub use self::report::{ExplainPart, ReportPart, read_usage_from_connection};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{
     ActiveEffects, ExternalDriverGuard, ObservedEffect, ObservedEffectState, RunSendWindow,
 };
 pub use self::writer::{Writer, test_writer};
+pub use crate::plugin_kinds::{limit_not_understood, limit_reached};
 pub use crate::run_state::UnsupportedFolder;
+pub use crate::run_warnings::{RUN_WARNING_NOTIFICATION, ReportWarnings};
 
 use self::beside::{Order, Queues, Reach, Reply};
 use self::ended::{EndedHere, EndedRuns};
@@ -194,8 +188,7 @@ use crate::run_index::RunIndex;
 use crate::run_key::{KeyError, RunKey, StoredKey};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
-    BatchSync, Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables,
-    Syncing,
+    Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
 };
 use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
@@ -7200,14 +7193,22 @@ impl Registry {
             .with_engine_identity(self.setup.engine_identity.clone(), behind_gateway)
             .with_recipe(identity.recipe().cloned())
             .with_audit(self.setup.engine.audit().clone())
-            .with_run_recorder(report::RunPluginRecorder::new(state.clone()))
-            .with_spend(RunSpendAccountant::new(
+            .with_run_recorder(crate::plugin_kinds::run_plugins::PluginRunRecorder::new(
+                state.clone(),
+            ))
+            .with_spend(crate::plugin_kinds::SpendAccountant::new(
                 crate::tasks::TaskStarter::clone(owner),
                 charging.clone(),
                 warnings.clone(),
             ))
-            .with_streams(RunStreamAccountant::new(charging.clone(), trace.clone()))
-            .with_effects_journal(RunEffectJournal::new(state.clone(), clock))
+            .with_streams(crate::plugin_kinds::StreamAccountant::new(
+                charging.clone(),
+                trace.clone(),
+            ))
+            .with_effects_journal(crate::plugin_kinds::PluginEffectJournal::new(
+                state.clone(),
+                clock,
+            ))
             .with_shim(self.setup.engine.plugin_shim().clone())
             .with_governor(self.setup.governor.clone())
             .with_sdk_handlers(sdk_handlers)
@@ -8000,7 +8001,7 @@ impl Registry {
             folder: self.folder(run_id),
             disk: self.disk_of(run_id),
             entropy: self.setup.entropy.fork(),
-            host: Arc::new(self.decisions()),
+            host: self.decisions(),
             connection: client.connection,
             behind_gateway: client.behind_gateway,
             limits: Arc::clone(&self.limits),
@@ -8704,214 +8705,196 @@ impl Decisions {
             .await;
         Ok(run)
     }
-}
 
-impl opening::OpeningHost for Decisions {
-    fn forget(&self, run_id: RunId) -> opening::OpeningFuture<'_, Result<(), Gone>> {
-        Box::pin(async move { self.ask(|answer| Decision::Forget { run_id, answer }).await })
+    /// Forgets any remembered end of `run_id` after its crashed state was discarded.
+    async fn forget(&self, run_id: RunId) -> Result<(), Gone> {
+        self.ask(|answer| Decision::Forget { run_id, answer }).await
     }
 
-    fn check_found(
+    /// Compares a Run found on disk against what the start declared, recording
+    /// a finished match in the registry.
+    async fn check_found(
         &self,
         run_id: RunId,
         declared: opening::Declared,
         found: Found,
-    ) -> opening::OpeningFuture<'_, Result<opening::FoundRun, StartError>> {
-        Box::pin(async move {
-            self.ask(|answer| Decision::CheckFound {
-                run_id,
-                declared: Box::new(declared),
-                found: Box::new(found),
-                answer,
-            })
-            .await?
+    ) -> Result<opening::FoundRun, StartError> {
+        self.ask(|answer| Decision::CheckFound {
+            run_id,
+            declared: Box::new(declared),
+            found: Box::new(found),
+            answer,
         })
+        .await?
     }
 
-    fn was_stopped_by_limit(
-        &self,
-        run_id: RunId,
-    ) -> opening::OpeningFuture<'_, Result<bool, StartError>> {
-        Box::pin(async move {
-            let report = self
-                .ask(|answer| Decision::ReportOf { run_id, answer })
-                .await?;
-            // A Run whose run file holds no report, killed while it ran, was
-            // stopped by no Limit; one whose file cannot be read fails the
-            // resume that follows with that cause.
-            let Ok(ended) = report.resolve().await else {
-                return Ok(false);
-            };
-            Ok(matches!(
-                &*ended.borrow(),
-                Some(Ended::Report(report) | Ended::Unwritten(report))
-                    if matches!(report.stop_reason, Some(StopReason::Limit(_)))
-            ))
-        })
+    /// Whether the interrupted Run `run_id` was stopped by a Limit.
+    async fn was_stopped_by_limit(&self, run_id: RunId) -> Result<bool, StartError> {
+        let report = self
+            .ask(|answer| Decision::ReportOf { run_id, answer })
+            .await?;
+        // A Run whose run file holds no report, killed while it ran, was
+        // stopped by no Limit; one whose file cannot be read fails the
+        // resume that follows with that cause.
+        let Ok(ended) = report.resolve().await else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            &*ended.borrow(),
+            Some(Ended::Report(report) | Ended::Unwritten(report))
+                if matches!(report.stop_reason, Some(StopReason::Limit(_)))
+        ))
     }
 
-    fn machine(&self) -> opening::OpeningFuture<'_, Result<String, RunError>> {
-        Box::pin(self.machine())
-    }
-
-    fn may_resume(
+    /// Decides in the loop whether this engine may resume the Run.
+    async fn may_resume(
         &self,
         request: opening::MayResumeRequest,
-    ) -> opening::OpeningFuture<'_, Result<(Option<Lifecycle>, checkpoint::Held), RunError>> {
-        Box::pin(async move {
-            let (decided, held) = self
-                .ask(|answer| Decision::MayResume {
-                    request: Box::new(request),
-                    answer,
-                })
-                .await?;
-            Ok((decided?, held))
-        })
+    ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
+        let (decided, held) = self
+            .ask(|answer| Decision::MayResume {
+                request: Box::new(request),
+                answer,
+            })
+            .await?;
+        Ok((decided?, held))
     }
 
-    fn sdk_handlers(
+    /// The SDK handlers registered on `connection`, if any.
+    async fn sdk_handlers(
         &self,
         connection: Option<ConnectionId>,
-    ) -> opening::OpeningFuture<'_, Result<Option<SdkHandlers>, Gone>> {
-        Box::pin(async move {
-            self.ask(|answer| Decision::SdkHandlers { connection, answer })
-                .await
-        })
+    ) -> Result<Option<SdkHandlers>, Gone> {
+        self.ask(|answer| Decision::SdkHandlers { connection, answer })
+            .await
     }
 
-    fn reopen_check(
-        &self,
-        kind: RunKind,
-    ) -> opening::OpeningFuture<'_, Result<Option<ReopenCheck>, Gone>> {
-        Box::pin(async move {
-            self.ask(|answer| Decision::ReopenCheck { kind, answer })
-                .await
-        })
+    /// The kind's reopen check registered for `kind`, if any.
+    async fn reopen_check(&self, kind: RunKind) -> Result<Option<ReopenCheck>, Gone> {
+        self.ask(|answer| Decision::ReopenCheck { kind, answer })
+            .await
     }
 
-    fn forget_ended(
+    /// Forgets remembered ended/unrecorded state for `run_id` and returns any
+    /// unrecorded redone report to carry into the resumed Run.
+    async fn forget_ended(
         &self,
         run_id: RunId,
-    ) -> opening::OpeningFuture<'_, Result<Option<goodfetch_protocol::run::RedoneReport>, Gone>>
-    {
-        Box::pin(async move {
-            self.ask(|answer| Decision::ForgetEnded { run_id, answer })
-                .await
-        })
+    ) -> Result<Option<goodfetch_protocol::run::RedoneReport>, Gone> {
+        self.ask(|answer| Decision::ForgetEnded { run_id, answer })
+            .await
     }
 
-    fn activate_started(
+    /// Makes a newly started Run live in the registry and returns its [`RunParts`].
+    async fn activate_started(
         &self,
         activation: opening::StartedActivation,
-    ) -> opening::OpeningFuture<'_, Result<RunParts, Gone>> {
-        Box::pin(async move {
-            let timers = LiveTimers {
-                timeout: activation.timeout,
-                interval: activation.checkpoint_interval,
-            };
-            let prepared = self
-                .ask(|answer| Decision::PrepareStarted {
-                    activation: Box::new(activation),
-                    answer,
-                })
-                .await?;
-            let run = self
-                .finish_go_live(prepared, Lifecycle::Running, timers)
-                .await?;
-            Ok(parts(&run))
-        })
+    ) -> Result<RunParts, Gone> {
+        let timers = LiveTimers {
+            timeout: activation.timeout,
+            interval: activation.checkpoint_interval,
+        };
+        let prepared = self
+            .ask(|answer| Decision::PrepareStarted {
+                activation: Box::new(activation),
+                answer,
+            })
+            .await?;
+        let run = self
+            .finish_go_live(prepared, Lifecycle::Running, timers)
+            .await?;
+        Ok(parts(&run))
     }
 
-    fn activate_resumed(
+    /// Makes a reopened Run live in the registry and returns its [`RunParts`].
+    async fn activate_resumed(
         &self,
         activation: opening::ResumedActivation,
-    ) -> opening::OpeningFuture<'_, Result<RunParts, Gone>> {
-        Box::pin(async move {
-            let opening::ResumedActivation {
-                run_id,
-                folder,
-                state,
-                connection,
-                behind_gateway,
-                settings,
-                keys,
-                extra_limit_scopes,
-                recorded,
-                fixed_settings,
-                weakened,
-                changed,
-                was_running,
-                lifecycle,
-                progress_message,
-                writer,
-                lock,
-                detached,
-                timeout,
-                checkpoint_interval,
-            } = activation;
-            let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
-            let (recipe, recording) = parse_recorded_inputs(&recorded.inputs).unwrap_or_default();
-            let strict_replay = is_strict_replay(recording.as_ref());
-            let (run, let_finish, disk_owner) = self
-                .ask(|answer| Decision::NewResumedRun {
-                    params: Box::new(NewResumedRun {
-                        run_id: id,
-                        kind,
-                        state,
-                        connection,
-                        behind_gateway,
-                        settings,
-                        tags,
-                        recipe,
-                        strict_replay,
-                        keys,
-                        extra_limit_scopes,
-                        run_instance: recorded.run_instance.clone(),
-                    }),
-                    answer,
-                })
-                .await?;
-            trace_changes(&run, &changed).await;
-            run.shared.charging.read_limits(&disk_owner).await;
-            if was_running {
-                warn_over_charged(&run).await;
-            }
-            run.shared
-                .progress
-                .resumed(lifecycle, progress_message.clone());
-            let prepared = self
-                .ask(|answer| Decision::PrepareResumedLive {
-                    params: Box::new(PrepareResumedLive {
-                        run_id,
-                        run,
-                        let_finish,
-                        folder,
-                        recorded,
-                        fixed_settings,
-                        weakened,
-                        progress_message,
-                        writer,
-                        lock,
-                        // A detached Run is no Connection's, so no Connection's end
-                        // stops it (ADR 0102).
-                        connection: connection.filter(|_| !detached),
-                        lifecycle,
-                    }),
-                    answer,
-                })
-                .await?;
-            let run = self
-                .finish_go_live(
-                    prepared,
+    ) -> Result<RunParts, Gone> {
+        let opening::ResumedActivation {
+            run_id,
+            folder,
+            state,
+            connection,
+            behind_gateway,
+            settings,
+            keys,
+            extra_limit_scopes,
+            recorded,
+            fixed_settings,
+            weakened,
+            changed,
+            was_running,
+            lifecycle,
+            progress_message,
+            writer,
+            lock,
+            detached,
+            timeout,
+            checkpoint_interval,
+        } = activation;
+        let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
+        let (recipe, recording) = parse_recorded_inputs(&recorded.inputs).unwrap_or_default();
+        let strict_replay = is_strict_replay(recording.as_ref());
+        let (run, let_finish, disk_owner) = self
+            .ask(|answer| Decision::NewResumedRun {
+                params: Box::new(NewResumedRun {
+                    run_id: id,
+                    kind,
+                    state,
+                    connection,
+                    behind_gateway,
+                    settings,
+                    tags,
+                    recipe,
+                    strict_replay,
+                    keys,
+                    extra_limit_scopes,
+                    run_instance: recorded.run_instance.clone(),
+                }),
+                answer,
+            })
+            .await?;
+        trace_changes(&run, &changed).await;
+        run.shared.charging.read_limits(&disk_owner).await;
+        if was_running {
+            warn_over_charged(&run).await;
+        }
+        run.shared
+            .progress
+            .resumed(lifecycle, progress_message.clone());
+        let prepared = self
+            .ask(|answer| Decision::PrepareResumedLive {
+                params: Box::new(PrepareResumedLive {
+                    run_id,
+                    run,
+                    let_finish,
+                    folder,
+                    recorded,
+                    fixed_settings,
+                    weakened,
+                    progress_message,
+                    writer,
+                    lock,
+                    // A detached Run is no Connection's, so no Connection's end
+                    // stops it (ADR 0102).
+                    connection: connection.filter(|_| !detached),
                     lifecycle,
-                    LiveTimers {
-                        timeout,
-                        interval: checkpoint_interval,
-                    },
-                )
-                .await?;
-            Ok(parts(&run))
-        })
+                }),
+                answer,
+            })
+            .await?;
+        let run = self
+            .finish_go_live(
+                prepared,
+                lifecycle,
+                LiveTimers {
+                    timeout,
+                    interval: checkpoint_interval,
+                },
+            )
+            .await?;
+        Ok(parts(&run))
     }
 }
 
@@ -9987,7 +9970,7 @@ async fn write_end_and_notify(
                 };
                 write_end(connection, &report)?;
                 if let Some(pending) = pending_redone {
-                    report::add_redone(connection, pending)?;
+                    crate::run_warnings::add_redone(connection, pending)?;
                 }
                 Ok(Some(report))
             })
@@ -10006,7 +9989,7 @@ async fn write_end_and_notify(
             };
             write_end(connection, &report)?;
             if let Some(pending) = pending_redone {
-                report::add_redone(connection, pending)?;
+                crate::run_warnings::add_redone(connection, pending)?;
             }
             Ok(Some(report))
         })
@@ -10051,9 +10034,7 @@ pub mod lifecycle;
 mod list;
 mod opening;
 pub mod outcome;
-mod plugin_effects;
 mod plugin_secret;
-mod plugin_spend;
 mod progress;
 mod reader;
 mod reindex;
@@ -10216,17 +10197,7 @@ fn watch_politeness_store_degraded(
 /// when it has none.
 fn durability_of(settings: Option<&RunSettings>) -> Durability {
     settings.map_or_else(Durability::default, |settings| {
-        let resolved = settings.resolved();
-        let interval = resolved.get(&RUN_STATE_COMMIT_INTERVAL);
-        Durability {
-            per_attempt: resolved.get(&RUN_STATE_BATCH_PER_ATTEMPT),
-            pages: resolved.get(&RUN_STATE_BATCH_PAGES),
-            interval: resolved.get(&RUN_STATE_BATCH_INTERVAL),
-            bytes: resolved.get(&RUN_STATE_BATCH_BYTES),
-            sync: BatchSync::named(resolved.get(&RUN_STATE_BATCH_SYNC), interval).expect(
-                "invariant: the settings resolver lets only `run_state.batch.sync`'s choices through",
-            ),
-        }
+        Durability::from_resolved(settings.resolved())
     })
 }
 

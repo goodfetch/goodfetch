@@ -868,3 +868,59 @@ fn goodfetch_test_lazyfs_outside_dev_dependencies_fails(#[case] dependencies: &s
     );
     assert_eq!(outcome.code, 1);
 }
+
+#[test]
+fn goodfetch_rpc_client_allows_protocol_and_dev_test_support_and_rejects_engine() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    workspace.write("crates/goodfetch-rpc-client/src/lib.rs", b"");
+    workspace.write(
+        "crates/goodfetch-rpc-client/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-rpc-client\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "goodfetch-protocol = { path = \"../goodfetch-protocol\" }\n",
+            "goodfetch-runtime = { path = \"../goodfetch-runtime\" }\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "goodfetch-test-support = { path = \"../goodfetch-test-support\" }\n",
+        )
+        .as_bytes(),
+    );
+
+    let ok = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(ok.findings(), vec![], "{}", ok.stderr);
+    assert_eq!(ok.code, 0);
+
+    workspace.write(
+        "crates/goodfetch-rpc-client/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-rpc-client\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "goodfetch-protocol = { path = \"../goodfetch-protocol\" }\n",
+            "goodfetch-engine = { path = \"../goodfetch-engine\" }\n",
+        )
+        .as_bytes(),
+    );
+
+    let fail = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(
+        fail.findings(),
+        vec![finding(
+            "rpc-client-depends-on-more-than-protocol",
+            "goodfetch-rpc-client"
+        )],
+        "{}",
+        fail.stderr
+    );
+    assert_eq!(fail.code, 1);
+}

@@ -65,6 +65,13 @@ impl Turn {
         }
     }
 
+    /// This turn with each CDP command it sends counted on `row` as well
+    /// (`C3.commands`, ADR 0140).
+    pub(crate) fn counting(mut self, row: Row) -> Self {
+        self.cdp = self.cdp.counting(row);
+        self
+    }
+
     /// Focuses follow-up calls on this turn onto the matched child frame
     /// `(session, frame_id, context)` until the next [`Self::check`].
     pub(crate) fn focus_child_frame(

@@ -6,6 +6,7 @@
 //! Covers: story:11-84
 
 mod locators;
+mod response_decoding;
 
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};

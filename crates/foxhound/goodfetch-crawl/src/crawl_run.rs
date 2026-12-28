@@ -490,8 +490,9 @@ impl CrawlRun {
         page_id: &'a PageId,
         request_id: Option<&'a str>,
         body: Vec<u8>,
+        encoding: goodfetch_engine::run_files::BodyEncodingHint<'a>,
     ) -> impl Future<Output = Option<goodfetch_fetch_tier::PageFacts>> + 'a {
-        tiers.replace_body(&self.browser, page_id, request_id, body)
+        tiers.replace_body(&self.browser, page_id, request_id, body, encoding)
     }
 
     /// Opens a light-browser page on `tiers` for this Run.
@@ -508,6 +509,7 @@ impl CrawlRun {
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,
         pinned: (&'a Home, &'a PinnedBy),
+        before_navigate: Option<goodfetch_fetch_tier::BeforeNavigate<'a>>,
         context: &'a CallContext,
     ) -> impl Future<Output = Result<(PageId, Navigated), CallError>> + 'a {
         tiers.open_light(
@@ -518,6 +520,7 @@ impl CrawlRun {
             choice,
             hand_over,
             pinned,
+            before_navigate,
             context,
         )
     }

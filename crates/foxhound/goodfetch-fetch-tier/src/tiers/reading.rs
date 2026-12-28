@@ -140,11 +140,17 @@ impl BrowserReader {
                 )
             })
             .flatten();
+        let content_type_header = document
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone());
         self.served.learn_browser_not_document(
             &self.hand_over,
             document.page_id,
             super::served::NotDocument::new(
                 essence,
+                content_type_header,
                 document.request_id.to_owned(),
                 body_bytes,
                 forced,

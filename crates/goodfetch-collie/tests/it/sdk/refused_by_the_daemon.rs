@@ -46,6 +46,9 @@ const HANDS_OVER: &str = "connect/daemon-hands-over.json";
 /// The Daemon of the home that answers `hello`.
 const REACHED_DAEMON: &str = "connect/reached-daemon.json";
 
+/// The Daemon of the home that accepts `hello` and never answers it.
+const HELLO_NEVER_ANSWERED: &str = "connect/hello-never-answered.json";
+
 /// The `fix` [`REFUSED_BY_VERSION`]'s refusal gives.
 const VERSION_FIX: &str = "Upgrade the engine to a version that speaks protocol 0.1, or use a Client of the engine's own version.";
 
@@ -324,6 +327,101 @@ fn no_pick_serving_in_time_after_a_handover_fails_with_deadline_exceeded() {
     let logs = Home::new(env.home().to_owned()).logs();
     let fix = error.fix().unwrap_or_default();
     assert!(fix.contains(&logs.display().to_string()), "{fix}");
+}
+
+/// Handover timeouts configured via `goodfetch.toml` preserve
+/// `SettingsLayer::ProjectConfiguration` provenance and configured total
+/// duration both when no pick serves in time and when the pick stalls `hello`.
+/// Covers: story:11-292, setting:timeout.connect
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes project config and runs blocking connect on its own thread while spawning the pick"
+)]
+fn handover_timeouts_preserve_project_configuration_provenance() {
+    let env = TestEnv::new();
+    let project_file = env.folder().join("goodfetch.toml");
+    std::fs::write(
+        &project_file,
+        "version = \"0.1\"\n\n[settings.timeout]\nconnect = 300\n",
+    )
+    .unwrap();
+    let (handing, _) = scripted(&env, HANDS_OVER, &hello(SCRIPTED_DAEMON_TOKEN), "socket");
+
+    let refused = real_time_runtime().block_on(async {
+        Collie::connect(
+            ConnectOptions::default()
+                .environment(env.env_os())
+                .project(&project_file),
+        )
+        .await
+    });
+
+    played_whole(&handing);
+    let error = refused.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::DEADLINE_EXCEEDED, "{error:?}");
+    let details: DeadlineExceededDetails = error.details().unwrap();
+    assert_eq!(details.waited_for, WaitedFor::HELLO);
+    assert_eq!(details.elapsed, 300);
+    assert_eq!(
+        (
+            details.limit.key.as_str(),
+            details.limit.value.as_u64(),
+            details.limit.layer,
+            details.limit.origin,
+        ),
+        (
+            "timeout.connect",
+            Some(300),
+            SettingsLayer::ProjectConfiguration,
+            None,
+        )
+    );
+
+    // Second path: handover succeeds in finding a pick, then the pick stalls
+    // `hello`, hitting `open_daemon` with a `rest()`-reduced `Project` timeout.
+    let env2 = TestEnv::new();
+    let project_file2 = env2.folder().join("goodfetch.toml");
+    std::fs::write(
+        &project_file2,
+        "version = \"0.1\"\n\n[settings.timeout]\nconnect = 400\n",
+    )
+    .unwrap();
+    let (handing2, _) = scripted(&env2, HANDS_OVER, &hello(SCRIPTED_DAEMON_TOKEN), "socket");
+    let options = ConnectOptions::default()
+        .environment(env2.env_os())
+        .project(&project_file2);
+    let (pick, refused2) = std::thread::scope(|scope| {
+        let connecting = scope.spawn(|| blocking::Collie::connect(options));
+        played_whole(&handing2);
+        let (pick, _) = scripted(
+            &env2,
+            HELLO_NEVER_ANSWERED,
+            &hello(SCRIPTED_DAEMON_TOKEN),
+            "socket",
+        );
+        (pick, connecting.join().unwrap())
+    });
+    played_whole(&pick);
+    let error2 = refused2.unwrap_err();
+    assert_eq!(error2.code(), ErrorCode::DEADLINE_EXCEEDED, "{error2:?}");
+    let details2: DeadlineExceededDetails = error2.details().unwrap();
+    assert_eq!(details2.waited_for, WaitedFor::HELLO);
+    assert_eq!(details2.elapsed, 400);
+    assert_eq!(
+        (
+            details2.limit.key.as_str(),
+            details2.limit.value.as_u64(),
+            details2.limit.layer,
+            details2.limit.origin,
+        ),
+        (
+            "timeout.connect",
+            Some(400),
+            SettingsLayer::ProjectConfiguration,
+            None,
+        )
+    );
 }
 
 /// A program linking the engine records itself in the home's list of

@@ -1075,16 +1075,14 @@ async fn attempt(
     let progress = request.window.progress.clone();
     let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
     let mut last = Seen::waiting(Step::Attached, "the action waited its turn on the page");
-    let Some(turn_guard) = budget.run_before_deadline(request.owner.turn()).await else {
+    let command_row = request.action.commands(request.human_input.is_some());
+    let Some(turn) = budget
+        .run_before_deadline(request.owner.guard_turn(request.operation))
+        .await
+    else {
         return Err(deadline_error(&request, last, budget.spent()));
     };
-    let turn_guard = turn_guard?;
-    let mut turn = Turn::granted(
-        CdpPage::of(page),
-        request.owner.worlds().clone(),
-        request.operation,
-        turn_guard,
-    );
+    let mut turn = turn?.counting(command_row);
     let mut tracker = DispatchTracker::new(dispatched, request.force);
     if let Action::DragTo(ref target) = request.action {
         return drag::run(
@@ -1119,12 +1117,11 @@ async fn attempt(
     }
     let mut isolated_probed = false;
     let mut verified_identity: Option<TargetIdentity> = None;
-    let mut routed = request.owner.interception().routed();
+    let mut routed = request.owner.routed_requests();
     let mut should_yield = false;
     loop {
         if should_yield {
             turn = yield_if_routed(
-                page,
                 &request,
                 turn,
                 &mut routed,
@@ -1549,7 +1546,6 @@ pub(super) fn check_slice(routed: &watch::Receiver<usize>) -> Duration {
 /// closes the oneshot receiver so `GestureOrder` immediately releases the
 /// turn back to the next waiter.
 pub(super) async fn yield_if_routed(
-    page: &PageDriver,
     request: &Request<'_>,
     turn: Turn,
     routed: &mut watch::Receiver<usize>,
@@ -1582,23 +1578,20 @@ pub(super) async fn yield_if_routed(
         );
         return Err(tracker.deadline_error(request, last, budget.spent()));
     }
-    let Some(turn_guard) = budget.run_before_deadline(request.owner.turn()).await else {
+    let Some(turn) = budget
+        .run_before_deadline(request.owner.guard_turn(request.operation))
+        .await
+    else {
         let last = std::mem::replace(
             last,
             Seen::waiting(Step::Attached, "the action waited its turn on the page"),
         );
         return Err(tracker.deadline_error(request, last, budget.spent()));
     };
-    let turn_guard = match turn_guard {
-        Ok(turn_guard) => turn_guard,
-        Err(error) => return Err(tracker.map_error(error, request, budget.spent())),
-    };
-    Ok(Turn::granted(
-        CdpPage::of(page),
-        request.owner.worlds().clone(),
-        request.operation,
-        turn_guard,
-    ))
+    match turn {
+        Ok(turn) => Ok(turn.counting(request.action.commands(request.human_input.is_some()))),
+        Err(error) => Err(tracker.map_error(error, request, budget.spent())),
+    }
 }
 
 /// Builds `target_unsupported` immediately when an action matched an element
@@ -2590,11 +2583,7 @@ pub(crate) async fn wait(
         matches: Vec::new(),
     };
     // One ask of the Page's owner grants every check of the wait.
-    let checking = wait
-        .owner
-        .reads(CdpPage::of(page))
-        .await?
-        .counting(Row::ActionCheckCommands);
+    let checking = wait.owner.reads().await?.counting(Row::ActionCheckCommands);
     let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
     let query =
         check::LocatorQueryRef::new(wait.locator.selector, wait.locator.by, wait.locator.steps);
@@ -2722,7 +2711,6 @@ impl Question {
 /// `target_not_unique` when more than one element matches; `selector_invalid`,
 /// `pattern_unsupported` or `invalid_params` when the locator is invalid.
 pub(crate) async fn ask(
-    page: &PageDriver,
     owner: &PageOwner,
     operation: &'static str,
     locator: LocatorRef<'_>,
@@ -2732,16 +2720,7 @@ pub(crate) async fn ask(
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
     if !locator.frames.is_empty() {
-        return frames::ask(
-            page,
-            owner,
-            operation,
-            locator,
-            test_id_attribute,
-            form,
-            question,
-        )
-        .await;
+        return frames::ask(owner, operation, locator, test_id_attribute, form, question).await;
     }
     let argument = check::wait_argument(
         check::LocatorQueryRef {
@@ -2754,7 +2733,7 @@ pub(crate) async fn ask(
         Duration::ZERO,
         test_id_attribute,
     );
-    let reads = owner.reads(CdpPage::of(page)).await?;
+    let reads = owner.reads().await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
         .await?
@@ -2794,7 +2773,6 @@ pub(super) fn interpret_answer(
 /// `selector_invalid`, `pattern_unsupported` or `invalid_params` when the
 /// locator is invalid.
 pub(crate) async fn count(
-    page: &PageDriver,
     owner: &PageOwner,
     operation: &'static str,
     locator: LocatorRef<'_>,
@@ -2802,7 +2780,7 @@ pub(crate) async fn count(
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
     if !locator.frames.is_empty() {
-        return frames::count(page, owner, operation, locator, test_id_attribute).await;
+        return frames::count(owner, operation, locator, test_id_attribute).await;
     }
     let argument = check::wait_argument(
         check::LocatorQueryRef {
@@ -2815,7 +2793,7 @@ pub(crate) async fn count(
         Duration::ZERO,
         test_id_attribute,
     );
-    let reads = owner.reads(CdpPage::of(page)).await?;
+    let reads = owner.reads().await?;
     let Some(seen) = reads
         .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
         .await?

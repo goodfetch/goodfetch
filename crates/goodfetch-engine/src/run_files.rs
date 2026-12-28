@@ -39,7 +39,7 @@ mod save;
 mod store;
 
 pub(crate) use carry::{CarryError, drop_chunks, pack, unpack};
-pub use live::RunFiles;
+pub use live::{BodyEncodingHint, RunFiles, canonical_encoding};
 pub(crate) use save::save;
 pub use save::{SaveError, Saving};
 pub use store::{FileKind, KeepError, Kept, KeptExport, Record, export_file};

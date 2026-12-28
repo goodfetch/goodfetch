@@ -16,8 +16,6 @@ import {
   alsoInNamespace,
   ensureRunOpen,
   ensureRunViewOpen,
-  limitList,
-  timeoutOf,
   warnEntry,
   type ClientConnection,
   type RunHost,
@@ -51,6 +49,7 @@ import {
   warnDeprecatedSettings,
   type CrawlSettings,
 } from "./generated/settings.ts";
+import { prepareRunInputs } from "./run-inputs.ts";
 
 /** What `Foxhound.startBatch` takes: Run identity, extraction, Limits, timeout, settings, recording, and detachment. */
 export interface StartBatchOptions {
@@ -194,33 +193,17 @@ export async function startBatchRun(
 ): Promise<BatchRun> {
   warnEntry(foxhoundOperations, "batch.start");
   options.signal?.throwIfAborted();
-  const settings = settingsOnWire(options.settings);
-  const limits = limitList(options.limits);
-  const timeout = timeoutOf(options.timeout, "timeout.run");
-  const detached = options.detached === true;
-  const prepared = await connection.prepareRecording(options.recording);
-  const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
-  const project = connection.project();
+  const { params: runInputs, detached, recordPath } = await prepareRunInputs(connection, options);
   const params: BatchStartParams = {
     inputs: [...inputs],
-    ...(options.runId === undefined ? {} : { runId: options.runId }),
-    ...(options.checkpoint === undefined ? {} : { checkpoint: options.checkpoint }),
-    ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
     ...(options.extraction === undefined ? {} : { extraction: options.extraction }),
-    ...(limits.length === 0 ? {} : { limits }),
-    ...(timeout === undefined ? {} : { timeout }),
-    ...(settings === undefined ? {} : { settings }),
-    ...(prepared.recording === undefined ? {} : { recording: prepared.recording }),
-    ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
-    ...(project === undefined ? {} : { project }),
-    ...(detached ? { detached } : {}),
+    ...runInputs,
   };
   const { signal } = options;
   let batchStarted: BatchStarted | undefined;
   return connection.startRun(
     "batch.start",
     async () => {
-      warnDeprecatedSettings(params.settings);
       const started = await crawlHost.calls.call(
         "batch.start",
         params,

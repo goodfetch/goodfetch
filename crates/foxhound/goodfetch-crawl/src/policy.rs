@@ -160,32 +160,6 @@ pub(crate) fn lease_for(wait: Duration) -> Duration {
     wait + (wait / 10).max(Duration::from_secs(10))
 }
 
-/// Opens a Response recording for replay from base64-encoded bytes (when sent
-/// from a remote Client) or from `recording_path` on the engine's machine
-/// (ADR 0105).
-pub(crate) async fn open_replay_bytes_or_path(
-    recording_path: &str,
-    recording_bytes: Option<&str>,
-    settings: &Resolved,
-    context: &goodfetch_engine::CallContext,
-) -> Result<goodfetch_engine::response_recording::Replayed, CallError> {
-    if let Some(encoded) = recording_bytes {
-        let bytes = data_encoding::BASE64
-            .decode(encoded.as_bytes())
-            .map_err(|error| {
-                goodfetch_engine::response_recording::recording_invalid_error(
-                    recording_path,
-                    format!("invalid base64 recording bytes: {error}"),
-                )
-            })?;
-        return context
-            .engine()
-            .open_replay_bytes(recording_path, bytes::Bytes::from(bytes), settings)
-            .await;
-    }
-    context.engine().open_replay(recording_path, settings).await
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

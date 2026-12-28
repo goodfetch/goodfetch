@@ -15,7 +15,9 @@
 //! lines each, and the one failure translation they all answer through.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Operation;
@@ -1263,8 +1265,8 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     let settings =
         open_collie_run_settings(params.project, params.recipe, &params.settings, &context).await?;
     let prepared = prepare_recording(
-        recording_mode,
-        recording_bytes,
+        recording_mode.as_ref(),
+        recording_bytes.as_deref(),
         settings.resolved(),
         None,
         &context,
@@ -1272,7 +1274,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     .await?;
     let inputs = start_inputs(
         params.plan,
-        prepared.recording_input.clone(),
+        prepared.recording_input().cloned(),
         recipe_ref.as_ref(),
     );
     let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
@@ -1299,7 +1301,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .map_err(start_error)?;
     let started = match started {
         Started::New(run) => {
-            prepared.attach(&context, run.identity.id(), Some(run.state.clone()));
+            prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
             RunStarted {
                 run_id: run.identity.id().clone(),
                 started_as: StartedAs::New,
@@ -1309,6 +1311,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
+            let recording_guard = prepared.attach_for_resume(&context, run_id.clone(), false);
             let started = resume_run(
                 &context,
                 None,
@@ -1323,13 +1326,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 params.accept_plugin_change,
             )
             .await?;
-            let state = context
-                .runs()
-                .live(started.run_id.clone())
-                .await
-                .ok()
-                .map(|live| live.state.clone());
-            prepared.attach(&context, &started.run_id, state);
+            recording_guard.commit_for_started(&context, &started).await;
             started
         }
         Started::Ended(ended) => ended,
@@ -1338,11 +1335,110 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     Ok(started)
 }
 
-struct PreparedRecording {
+/// Prepared Response recording state shared across Collie and Foxhound Run
+/// starts and resumes (ADR 0105, #4868): owns replay-vs-record mode selection,
+/// Base64 decoding, `strict_replay` validation and digest pinning,
+/// `StartInput::Recording` JSON encoding, software header formatting, and
+/// attachment onto the engine's `Recordings` table.
+pub struct PreparedRecording {
     replayed: Option<crate::response_recording::Replayed>,
     record_path: Option<String>,
     recording_input: Option<Value>,
+    strict_input: Option<crate::response_recording::StrictRecordingInput>,
     software: String,
+}
+
+/// Guarded pre-resume attachment of a [`PreparedRecording`]: attaches the
+/// recording before [`resume_run`] so a resumed driver observes replay or
+/// record state immediately on startup, binds live
+/// [`RunState`](crate::run_state::RunState) on commit when recording, and
+/// automatically detaches via
+/// [`Recordings::take_report_of`](crate::response_recording::Recordings::take_report_of)
+/// if dropped uncommitted (on resume failure, non-resumed outcome, or
+/// cancellation).
+#[must_use = "commit the pre-resume recording attachment once the Run is live, or drop to detach"]
+pub struct RecordingAttachment {
+    rollback: Option<(crate::response_recording::Recordings, RunId)>,
+    recorder: Option<Arc<crate::response_recording::Recorder>>,
+}
+
+impl RecordingAttachment {
+    /// Commits the pre-resume attachment once the Run is live, binding `state`
+    /// onto any attached recorder and disarming automatic rollback detachment.
+    pub fn commit(mut self, state: Option<crate::run_state::RunState>) {
+        self.rollback = None;
+        if let (Some(recorder), Some(state)) = (self.recorder.take(), state) {
+            recorder.attach_run_state(state);
+        }
+    }
+
+    /// Commits the pre-resume attachment if `started` activated a resumed Run
+    /// (`StartedAs::Resumed`), looking up and binding its live
+    /// [`RunState`](crate::run_state::RunState) when recording; otherwise drops
+    /// uncommitted so any pre-attached recording is detached.
+    ///
+    /// # Cancel safety
+    ///
+    /// Disarms rollback synchronously before awaiting the live-Run lookup so
+    /// cancellation never detaches an already-live Run's recording; the
+    /// recorder still flushes staged exchanges at Run end if dropped before
+    /// `attach_run_state` completes.
+    pub async fn commit_for_started(mut self, context: &CallContext, started: &RunStarted) {
+        if started.started_as != StartedAs::Resumed {
+            return;
+        }
+        self.rollback = None;
+        if let Some(recorder) = self.recorder.take()
+            && let Ok(live) = context.runs().live(started.run_id.clone()).await
+        {
+            recorder.attach_run_state(live.state.clone());
+        }
+    }
+}
+
+impl Drop for RecordingAttachment {
+    fn drop(&mut self) {
+        if let Some((recordings, run_id)) = self.rollback.take() {
+            let _ = recordings.take_report_of(&run_id);
+        }
+    }
+}
+
+/// Opens a Response recording for replay from Base64-encoded bytes (when sent
+/// from a remote Client, preserving `recording_path` metadata even for
+/// zero-byte archives per ADR 0105) or from `recording_path` on the engine's
+/// machine.
+///
+/// # Errors
+///
+/// Returns `recording_invalid` when `recording_bytes` is invalid Base64 or when
+/// reading, decoding, or parsing the WARC recording fails.
+///
+/// # Cancel safety
+///
+/// Read-only decode and blocking WARC parse; dropping the future attaches
+/// nothing to any Run.
+pub async fn open_replay_bytes_or_path(
+    recording_path: &str,
+    recording_bytes: Option<&str>,
+    settings: &Resolved,
+    context: &CallContext,
+) -> Result<crate::response_recording::Replayed, CallError> {
+    if let Some(encoded) = recording_bytes {
+        let bytes = data_encoding::BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|error| {
+                crate::response_recording::recording_invalid_error(
+                    recording_path,
+                    format!("invalid base64 recording bytes: {error}"),
+                )
+            })?;
+        return context
+            .engine()
+            .open_replay_bytes(recording_path, bytes::Bytes::from(bytes), settings)
+            .await;
+    }
+    context.engine().open_replay(recording_path, settings).await
 }
 
 /// Validates a `strict_replay` Run's effective settings, Plugins, callbacks,
@@ -1459,14 +1555,70 @@ fn strict_recording_conflict(run_id: &RunId, message: &str) -> CallError {
     )
 }
 
-async fn prepare_recording(
-    recording: Option<Recording>,
-    recording_bytes: Option<String>,
-    settings: &crate::settings::Resolved,
+/// Prepares a Response recording for a Run start or resume (ADR 0105, #4868),
+/// handling replay-vs-record mode selection, Base64 decoding, `strict_replay`
+/// validation and digest pinning, `StartInput::Recording` JSON encoding, and
+/// software header formatting.
+///
+/// # Errors
+///
+/// Returns `replay_not_allowed` when `strict_replay` validation fails or
+/// `recording_invalid` when the replay archive or Base64 bytes cannot be read.
+///
+/// # Cancel safety
+///
+/// Read-only validation and archive opening; dropping the future attaches
+/// nothing to any Run.
+pub async fn prepare_recording(
+    recording: Option<&Recording>,
+    recording_bytes: Option<&str>,
+    settings: &Resolved,
     checkpoint: Option<&str>,
     context: &CallContext,
 ) -> Result<PreparedRecording, CallError> {
-    let (replayed, recording_input) = match recording.as_ref() {
+    prepare_recording_with_strict_check(
+        recording,
+        recording_bytes,
+        settings,
+        checkpoint,
+        context,
+        |_| std::future::ready(Ok(None)),
+    )
+    .await
+}
+
+/// As [`prepare_recording`], running a caller-supplied `strict_check` step when
+/// `recording` is in [`RecordingMode::StrictReplay`] (for Product-level checks
+/// such as Foxhound's crawl-Hook refusal and per-Label restriction digest,
+/// without coupling `goodfetch-engine` to Product types; ADR 0087).
+///
+/// `strict_check` runs only in `strict_replay` mode and returns an optional
+/// `label_restrictions_fingerprint` digest pinned into
+/// [`StrictRecordingInput`](crate::response_recording::StrictRecordingInput).
+///
+/// # Errors
+///
+/// Returns any `replay_not_allowed` error from engine or caller strict-replay
+/// validation, or `recording_invalid` if the replay archive or Base64 bytes
+/// cannot be read.
+///
+/// # Cancel safety
+///
+/// Read-only validation and archive opening; dropping the future attaches
+/// nothing to any Run.
+pub async fn prepare_recording_with_strict_check<'r, F, Fut>(
+    recording: Option<&'r Recording>,
+    recording_bytes: Option<&str>,
+    settings: &Resolved,
+    checkpoint: Option<&str>,
+    context: &CallContext,
+    strict_check: F,
+) -> Result<PreparedRecording, CallError>
+where
+    F: FnOnce(&'r Recording) -> Fut,
+    Fut: Future<Output = Result<Option<String>, CallError>>,
+{
+    let (replayed, strict_input, recording_input) = match recording {
         Some(recording)
             if matches!(
                 recording.mode,
@@ -1474,61 +1626,49 @@ async fn prepare_recording(
             ) =>
         {
             let strict = recording.mode == RecordingMode::StrictReplay;
-            let fingerprint = if strict {
-                Some(
-                    validate_strict_replay_for_context(
-                        settings,
-                        recording.allow_remote_transfer,
-                        checkpoint,
-                        context,
-                    )
-                    .await?,
+            let fingerprints = if strict {
+                let base_fp = validate_strict_replay_for_context(
+                    settings,
+                    recording.allow_remote_transfer,
+                    checkpoint,
+                    context,
                 )
+                .await?;
+                let label_fp = strict_check(recording).await?;
+                Some((base_fp, label_fp))
             } else {
                 None
             };
-            let replayed = if let Some(encoded) = recording_bytes {
-                let bytes = data_encoding::BASE64
-                    .decode(encoded.as_bytes())
-                    .map_err(|error| {
-                        crate::response_recording::recording_invalid_error(
-                            &recording.path,
-                            format!("invalid base64 recording bytes: {error}"),
-                        )
-                    })?;
-                context
-                    .engine()
-                    .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
+            let replayed =
+                open_replay_bytes_or_path(&recording.path, recording_bytes, settings, context)
                     .await?
-                    .with_strict(strict)
-            } else {
-                context
-                    .engine()
-                    .open_replay(&recording.path, settings)
-                    .await?
-                    .with_strict(strict)
-            };
-            let input_value = if let Some(restrictions_fingerprint) = fingerprint {
-                serde_json::to_value(crate::response_recording::StrictRecordingInput::new(
+                    .with_strict(strict);
+            let strict_input = fingerprints.map(|(restrictions_fingerprint, label_fingerprint)| {
+                crate::response_recording::StrictRecordingInput::new(
                     recording,
                     replayed.archive_sha256().to_owned(),
                     restrictions_fingerprint,
-                ))
-                .expect("invariant: strict recording input encodes as JSON")
+                )
+                .with_label_restrictions_fingerprint(label_fingerprint)
+            });
+            let input_value = if let Some(ref strict_input) = strict_input {
+                serde_json::to_value(strict_input)
+                    .expect("invariant: strict recording input encodes as JSON")
             } else {
                 serde_json::to_value(recording).expect("invariant: a recording encodes as JSON")
             };
-            (Some(replayed), Some(input_value))
+            (Some(replayed), strict_input, Some(input_value))
         }
         Some(recording) => (
             None,
+            None,
             Some(serde_json::to_value(recording).expect("invariant: a recording encodes as JSON")),
         ),
-        None => (None, None),
+        None => (None, None, None),
     };
     let record_path = recording
         .filter(|recording| recording.mode == RecordingMode::Record)
-        .map(|recording| recording.path);
+        .map(|recording| recording.path.clone());
     let software = format!(
         "{} {}",
         context.identity().product.name(),
@@ -1538,15 +1678,45 @@ async fn prepare_recording(
         replayed,
         record_path,
         recording_input,
+        strict_input,
         software,
     })
 }
 
 impl PreparedRecording {
-    fn attach(
+    /// Whether this prepared recording replays a WARC archive (`replay` or
+    /// `strict_replay`).
+    #[must_use]
+    pub const fn is_replaying(&self) -> bool {
+        self.replayed.is_some()
+    }
+
+    /// Encoded `StartInput::Recording` JSON value (`StrictRecordingInput` when
+    /// in `strict_replay` mode, otherwise the base `Recording`).
+    #[must_use]
+    pub const fn recording_input(&self) -> Option<&Value> {
+        self.recording_input.as_ref()
+    }
+
+    /// Pinned `StrictRecordingInput` when prepared for `strict_replay`.
+    #[must_use]
+    pub const fn strict_input(&self) -> Option<&crate::response_recording::StrictRecordingInput> {
+        self.strict_input.as_ref()
+    }
+
+    /// Consumes the preparation and returns its opened replay archive, if any.
+    #[must_use]
+    pub fn into_replayed(self) -> Option<crate::response_recording::Replayed> {
+        self.replayed
+    }
+
+    /// Directly attaches the prepared replay archive or recorder to a newly
+    /// started Run, binding `state` when recording.
+    pub fn attach(
         self,
         context: &CallContext,
         run_id: &RunId,
+        stage_for_attempt: bool,
         state: Option<crate::run_state::RunState>,
     ) {
         if let Some(replayed) = self.replayed {
@@ -1559,8 +1729,8 @@ impl PreparedRecording {
                 path,
                 run_id.clone(),
                 self.software,
-                false,
-                context.daemon().is_none(),
+                stage_for_attempt,
+                !context.is_daemon(),
             );
             if let Some(state) = state {
                 recorder.attach_run_state(state);
@@ -1569,6 +1739,44 @@ impl PreparedRecording {
                 .engine()
                 .recordings()
                 .attach_recorder(run_id.clone(), recorder);
+        }
+    }
+
+    /// Attaches the prepared replay archive or recorder before [`resume_run`]
+    /// and returns a rollback-safe [`RecordingAttachment`] guard that detaches
+    /// automatically if dropped uncommitted.
+    pub fn attach_for_resume(
+        self,
+        context: &CallContext,
+        run_id: RunId,
+        stage_for_attempt: bool,
+    ) -> RecordingAttachment {
+        if let Some(replayed) = self.replayed {
+            let recordings = context.engine().recordings().clone();
+            recordings.attach(run_id.clone(), replayed);
+            RecordingAttachment {
+                rollback: Some((recordings, run_id)),
+                recorder: None,
+            }
+        } else if let Some(path) = self.record_path {
+            let recorder = context.engine().new_recorder(
+                path,
+                run_id.clone(),
+                self.software,
+                stage_for_attempt,
+                !context.is_daemon(),
+            );
+            let recordings = context.engine().recordings().clone();
+            recordings.attach_recorder(run_id.clone(), Arc::clone(&recorder));
+            RecordingAttachment {
+                rollback: Some((recordings, run_id)),
+                recorder: Some(recorder),
+            }
+        } else {
+            RecordingAttachment {
+                rollback: None,
+                recorder: None,
+            }
         }
     }
 }
@@ -2134,7 +2342,7 @@ impl ResumePreflight {
             .resume_checked(resume, Some(self.recorded))
             .await
             .map_err(|error| run_error(error, context))?;
-        if let Resumed::New { run, .. } = &resumed {
+        if let Resumed::New { run, kind, .. } = &resumed {
             if let Some(replayed) = self.replayed {
                 context
                     .engine()
@@ -2145,14 +2353,19 @@ impl ResumePreflight {
                 && let Ok(recording) = serde_json::from_value::<Recording>(value)
             {
                 let prepared = prepare_recording(
-                    Some(recording),
+                    Some(&recording),
                     None,
                     self.settings.resolved(),
                     None,
                     context,
                 )
                 .await?;
-                prepared.attach(context, run.identity.id(), Some(run.state.clone()));
+                prepared.attach(
+                    context,
+                    run.identity.id(),
+                    matches!(kind, RunKind::Crawl),
+                    Some(run.state.clone()),
+                );
             }
         }
         Ok(Reopened {

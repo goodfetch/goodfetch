@@ -1847,3 +1847,259 @@ fn remote_object_checkpoint_resume_preserves_not_in_product_for_others_part_sett
         "expected no leftover staged checkpoint files on Collie"
     );
 }
+
+const PROBE_PREPARED_RECORDING: Operation = Operation {
+    name: "test.probe_prepared_recording",
+    description: "Exercises public PreparedRecording, open_replay_bytes_or_path, and RecordingAttachment.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+/// `goodfetch_engine::run` exposes `open_replay_bytes_or_path`,
+/// `prepare_recording`, `prepare_recording_with_strict_check`,
+/// `PreparedRecording`, and guarded `RecordingAttachment`:
+/// - `open_replay_bytes_or_path` decodes Base64 (preserving path metadata for
+///   empty archives) and rejects invalid Base64 with `recording_invalid`;
+/// - `prepare_recording_with_strict_check` runs the caller strict check only
+///   for `strict_replay` and pins its returned label fingerprint in both
+///   `strict_input()` and `recording_input()`;
+/// - `attach_for_resume` attaches immediately, detaches automatically via
+///   `Recordings::take_report_of` when dropped uncommitted, and binds live
+///   `RunState` on `commit` so non-staged captures persist into SQLite (#5145).
+#[test]
+fn prepared_recording_public_seam_handles_strict_check_base64_and_guarded_resume_attachment() {
+    use bytes::Bytes;
+    use goodfetch_protocol::run::{Recording, RecordingMode};
+
+    use crate::response_cache::{CacheRequest, Capture as _, ResponseHead};
+    use crate::run::{
+        open_replay_bytes_or_path, prepare_recording, prepare_recording_with_strict_check,
+    };
+
+    let env = TestEnv::new();
+    let warc_file = env.folder().join("prepared.warc");
+    std::fs::write(&warc_file, MINIMAL_WARC).unwrap();
+    let warc_path = warc_file.to_string_lossy().into_owned();
+    let out_warc = env.folder().join("recorded-out.warc");
+    let out_path = out_warc.to_string_lossy().into_owned();
+
+    let contribution = Contribution::new("test-prepared-recording").with_handler(Handler::new(
+        &PROBE_PREPARED_RECORDING,
+        |params: Value, context: CallContext| async move {
+            let warc_path = params["warc_path"].as_str().unwrap().to_owned();
+            let out_path = params["out_path"].as_str().unwrap().to_owned();
+            let settings = crate::settings::resolve(
+                &crate::settings::Layers::default(),
+                Product::Collie,
+                Product::Collie,
+            )
+            .expect("default settings resolve");
+
+            // 1. open_replay_bytes_or_path: empty Base64 preserves path metadata; bad Base64 fails.
+            let empty =
+                open_replay_bytes_or_path("/virtual/empty.warc", Some(""), &settings, &context)
+                    .await?;
+            assert_eq!(empty.report().file, "/virtual/empty.warc");
+            let bad = open_replay_bytes_or_path(
+                "bad.warc",
+                Some("!!!not-base64!!!"),
+                &settings,
+                &context,
+            )
+            .await
+            .expect_err("invalid Base64 must fail");
+            assert_eq!(bad.code(), "recording_invalid");
+
+            // 2. prepare_recording_with_strict_check skips caller check in plain replay mode.
+            let replay_rec = Recording {
+                mode: RecordingMode::Replay,
+                path: warc_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let plain = prepare_recording_with_strict_check(
+                Some(&replay_rec),
+                None,
+                &settings,
+                None,
+                &context,
+                |_| async {
+                    Err::<Option<String>, CallError>(CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        "strict check must not run for plain replay",
+                    ))
+                },
+            )
+            .await?;
+            assert!(plain.is_replaying());
+            assert!(plain.strict_input().is_none());
+            assert_eq!(
+                plain.recording_input().and_then(|v| v.get("mode")),
+                Some(&json!("replay"))
+            );
+
+            // 3. prepare_recording_with_strict_check pins label fingerprint for strict_replay.
+            let strict_rec = Recording {
+                mode: RecordingMode::StrictReplay,
+                path: warc_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let strict_prepared = prepare_recording_with_strict_check(
+                Some(&strict_rec),
+                None,
+                &settings,
+                None,
+                &context,
+                |_| async { Ok(Some("abc123label".to_owned())) },
+            )
+            .await?;
+            assert!(strict_prepared.is_replaying());
+            assert_eq!(
+                strict_prepared
+                    .strict_input()
+                    .and_then(|s| s.label_restrictions_fingerprint.as_deref()),
+                Some("abc123label")
+            );
+            assert_eq!(
+                strict_prepared
+                    .recording_input()
+                    .and_then(|v| v.get("label_restrictions_fingerprint")),
+                Some(&json!("abc123label"))
+            );
+
+            // 4. Guarded pre-resume attachment detaches replay automatically on drop.
+            let drop_replay_id = RunId::parse("guard-drop-replay").unwrap();
+            {
+                let _guard =
+                    strict_prepared.attach_for_resume(&context, drop_replay_id.clone(), true);
+                assert!(
+                    context
+                        .engine()
+                        .recordings()
+                        .is_strict_replaying(&drop_replay_id)
+                );
+            }
+            assert!(!context.engine().recordings().is_replaying(&drop_replay_id));
+
+            // 5. Guarded pre-resume attachment detaches recorder automatically on drop.
+            let record_rec = Recording {
+                mode: RecordingMode::Record,
+                path: out_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let drop_record_id = RunId::parse("guard-drop-record").unwrap();
+            let rec_prepared =
+                prepare_recording(Some(&record_rec), None, &settings, None, &context).await?;
+            assert!(!rec_prepared.is_replaying());
+            {
+                let _guard =
+                    rec_prepared.attach_for_resume(&context, drop_record_id.clone(), false);
+                assert!(
+                    context
+                        .engine()
+                        .recordings()
+                        .recorder(&drop_record_id)
+                        .is_some()
+                );
+            }
+            assert!(
+                context
+                    .engine()
+                    .recordings()
+                    .recorder(&drop_record_id)
+                    .is_none()
+            );
+
+            // 6. Committing a pre-resume recorder binds live RunState so captures persist directly.
+            let live_id = RunId::parse("guard-commit-record").unwrap();
+            let live_run = context
+                .runs()
+                .live(live_id.clone())
+                .await
+                .expect("live Run must exist");
+            let commit_prepared =
+                prepare_recording(Some(&record_rec), None, &settings, None, &context).await?;
+            let guard = commit_prepared.attach_for_resume(&context, live_id.clone(), false);
+            guard.commit(Some(live_run.state.clone()));
+            let recorder = context
+                .engine()
+                .recordings()
+                .recorder(&live_id)
+                .expect("committed recorder stays attached");
+            let bound_url = url::Url::parse("https://example.test/bound").unwrap();
+            let seq = recorder
+                .capture(
+                    CacheRequest::new("GET", &bound_url, &[], Bytes::new()),
+                    ResponseHead {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    },
+                    Bytes::from_static(b"bound"),
+                    false,
+                    context.engine().clock().timestamp().into(),
+                )
+                .await;
+            // When RunState is bound and stage_for_attempt is false, capture writes directly
+            // to SQLite and returns a positive rowid without STAGED_BIT (high bit clear).
+            assert!(
+                seq > 0 && (seq & (1_u64 << 63)) == 0,
+                "expected persisted seq, got {seq:#x}"
+            );
+
+            Ok::<Value, CallError>(json!({ "ok": true }))
+        },
+    ));
+
+    let (probe, finished) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            let started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "guard-commit-record" }),
+            )
+            .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let probe = call(
+                &mut client,
+                2,
+                "test.probe_prepared_recording",
+                json!({ "warc_path": warc_path, "out_path": out_path }),
+            )
+            .await;
+            let finished = call(
+                &mut client,
+                3,
+                "run.finish",
+                json!({ "run_id": "guard-commit-record" }),
+            )
+            .await;
+            (probe, finished)
+        },
+    );
+
+    assert_eq!(probe["result"]["ok"], json!(true), "probe failed: {probe}");
+    assert_eq!(
+        finished["result"]["recording"]["responses_used"],
+        json!(1),
+        "finish report: {finished}"
+    );
+    assert!(
+        out_warc.is_file(),
+        "expected WARC written at {}",
+        out_warc.display()
+    );
+}

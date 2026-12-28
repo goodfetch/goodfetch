@@ -379,7 +379,7 @@ impl HeldPages {
 
     /// The page `page`, still held, is held as `next`, `renamed`, from now
     /// on: whether it was held.
-    fn renamed(&self, page: &PageId, next: PageId, renamed: OpenPage) -> bool {
+    pub(super) fn renamed(&self, page: &PageId, next: PageId, renamed: OpenPage) -> bool {
         let earlier = {
             let mut held = self.held();
             let Some(earlier) = held.pages.remove(page) else {
@@ -401,7 +401,7 @@ impl HeldPages {
     }
 
     /// The page `page` goes.
-    fn remove(&self, page: &PageId) -> Option<OpenPage> {
+    pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
         let mut held = self.held();
         held.order.retain(|id| id != page);
         held.pages.remove(page)

@@ -116,6 +116,21 @@ impl Harness {
     }
 
     async fn start_with_settings(env: &TestEnv, settings: serde_json::Map<String, Value>) -> Self {
+        Self::start_with(env, settings, watch::channel(None).1).await
+    }
+
+    async fn start_with_control_holder(
+        env: &TestEnv,
+        control_holder: watch::Receiver<Option<String>>,
+    ) -> Self {
+        Self::start_with(env, serde_json::Map::new(), control_holder).await
+    }
+
+    async fn start_with(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+        control_holder: watch::Receiver<Option<String>>,
+    ) -> Self {
         let page_id = PageId("page-consent-race".to_owned());
         let session_id = SessionId("session-consent-race".to_owned());
         let (live, mut engine) = LiveRun::start_with_settings(env, settings).await;
@@ -171,7 +186,7 @@ impl Harness {
                     on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
                         cache_tags.lock().push(domain.to_owned());
                     })),
-                    control_holder: watch::channel(None).1,
+                    control_holder,
                 },
                 &sheets,
                 &walls,
@@ -4790,5 +4805,155 @@ fn drive_control_watch_applies_initial_held_state_immediately() {
 
         tokio::join!(watcher, driver);
         assert_eq!(*applied.lock(), vec![true]);
+    });
+}
+
+/// When a new page opens while a person already holds Live view control,
+/// `drive_control_watch` captures the initial `control_snapshot` immediately
+/// so a subsequent `person_answer` (`accepted`) diffs and records the
+/// consent-set cookies as verified in `accepted_consent` (Disp B4, ADR 0048).
+#[test]
+fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_held() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // Initial `drive_control_watch` runs `apply_control_change(true)` ->
+        // `snapshot_consent_state`: `Storage.getCookies`, then
+        // `Page.createIsolatedWorld` (guard world not yet cached), then
+        // `Runtime.callFunctionOn` (`READ_PAGE_STORAGE`).
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[replay::answer(&pre_cookies, json!({ "cookies": [] }))])
+            .await;
+        let pre_world = h.next_command().await;
+        assert_eq!(pre_world["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &pre_world,
+                json!({ "executionContextId": 90 }),
+            )])
+            .await;
+        let pre_storage = h.next_command().await;
+        assert_eq!(pre_storage["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &pre_storage,
+                json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+            )])
+            .await;
+        // Let `apply_control_change` finish storing `control_snapshot` (no
+        // frames are registered yet, so no `SET_CONTROL` command is emitted).
+        h.assert_no_command().await;
+
+        // Navigate the main frame; `begin()` starts the runner with
+        // `control_held: true` and reuses the already-captured baseline.
+        h.played
+            .send(&[frame_navigated("loader-held", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true),
+            "expected START to report control_held=true: {start_cmd}"
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // Person clicks accept in Live view; runner reports `person_answer`.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        // Post-answer snapshot diffs against the pre-captured baseline
+        // (guard world 91 is already cached, so no extra `createIsolatedWorld`).
+        let post_cookies = h.next_command().await;
+        assert_eq!(post_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[replay::answer(
+                &post_cookies,
+                json!({ "cookies": [consent_cookie("person_consent_ok", "consent.test")] }),
+            )])
+            .await;
+        let post_storage = h.next_command().await;
+        assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &post_storage,
+                json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+            )])
+            .await;
+
+        // Wait for the spawned `record_person_consent_answer` task to finish
+        // recording both `accepted_consent` and the `consent_wall_accepted` Audit entry.
+        for _ in 0..1024 {
+            let has_audit = h
+                .live
+                .run
+                .engine
+                .audit()
+                .export()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                });
+            if has_audit {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            !recorded_consent.is_empty(),
+            "expected person consent acceptance to record consent-set cookie diff"
+        );
+        assert!(
+            recorded_consent.is_verified("consent.test"),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
     });
 }

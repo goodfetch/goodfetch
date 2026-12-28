@@ -4,13 +4,12 @@
 use std::collections::BTreeSet;
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::admission::Admission;
 use goodfetch_protocol::foxhound::frontier::Seed;
 use goodfetch_protocol::run::{RUN_BUSY, RunDetails};
 use tokio::sync::oneshot;
 
 use super::continuous::{forget_stale_identities, stamp_unseen_visits};
-use super::{DeliveryState, fill, show_counted};
+use super::{DeliveryState, show_counted, wall_ms};
 use crate::crawl_run::CrawlRun;
 use crate::partition::DomainHandoffSnapshot;
 use crate::progress::SharedInFlight;
@@ -32,12 +31,10 @@ pub(super) struct PartitionHandoffs {
 }
 
 impl PartitionHandoffs {
-    pub(super) fn open(admission: &mut Admission, initial_held: Vec<String>) -> Self {
+    pub(super) fn open(state: &mut RunState, initial_held: Vec<String>) -> Self {
         let mut handoffs = Self::default();
-        for domain in initial_held {
-            admission.fence_key(&domain);
-            handoffs.held_incoming.insert(domain);
-        }
+        state.fence_domains(&initial_held);
+        handoffs.held_incoming.extend(initial_held);
         handoffs
     }
 
@@ -48,16 +45,12 @@ impl PartitionHandoffs {
     pub(super) async fn resolve_ready_drains(
         &mut self,
         run: &CrawlRun,
-        admission: &mut Admission,
         state: &mut RunState,
         in_flight: &SharedInFlight,
     ) {
         let mut remaining = Vec::new();
         for drain in std::mem::take(&mut self.pending_drains) {
-            let ready = drain
-                .domains
-                .iter()
-                .all(|d| admission.in_flight(d) == 0 && !state.has_undrawn_for(d));
+            let ready = drain.domains.iter().all(|d| state.domain_idle(d));
             if !ready {
                 remaining.push(drain);
                 continue;
@@ -65,40 +58,22 @@ impl PartitionHandoffs {
             // Write the current Run-state batch first before reading/removing
             // moving domain state (2026-11-07 Foxhound refactor amendment,
             // story 45, ADR 0142).
-            let result = match state.seal().await {
-                Ok(()) => match state.export_and_remove_domains(drain.domains.clone()).await {
-                    Ok((snapshots, tally)) => {
-                        // Keep `drain.domains` fenced in `admission` and retained
-                        // in `state.kept` until `commit_drained_domain` runs
-                        // post-ack (or `rollback_drained_domains` unfences them
-                        // on a surviving source after failure, #4475).
-                        state.replace_tally(tally);
-                        show_counted(run, state, in_flight, []).await;
-                        Ok(snapshots)
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            %error,
-                            run_id = %run.identity().id(),
-                            domains = ?drain.domains,
-                            "exporting moving domains during Partition handoff failed"
-                        );
-                        for d in &drain.domains {
-                            admission.unfence_key(d);
-                        }
-                        Err(error)
-                    }
-                },
+            let result = match state.drain_fenced_domains(drain.domains.clone()).await {
+                Ok(snapshots) => {
+                    // Keep `drain.domains` fenced in `admission` and retained
+                    // in `state.kept` until `commit_drained_domain` runs
+                    // post-ack (or `rollback_drained_domains` unfences them
+                    // on a surviving source after failure, #4475).
+                    show_counted(run, state, in_flight, []).await;
+                    Ok(snapshots)
+                }
                 Err(error) => {
                     tracing::error!(
                         %error,
                         run_id = %run.identity().id(),
                         domains = ?drain.domains,
-                        "sealing Run state before Partition handoff failed"
+                        "sealing or exporting moving domains during Partition handoff failed"
                     );
-                    for d in &drain.domains {
-                        admission.unfence_key(d);
-                    }
                     Err(error)
                 }
             };
@@ -120,35 +95,25 @@ pub(super) async fn answered(
     in_flight: &SharedInFlight,
     ask: Message,
 ) -> bool {
-    let DeliveryState {
-        admission,
-        state,
-        handoffs,
-    } = delivery;
+    let DeliveryState { state, handoffs } = delivery;
     let question = match ask {
         Message::Question(question) => question,
         Message::Permit(PermitAsk { id, key, answer }) => {
-            let permit = admission
-                .permit(&id, &key, run.identity().clock().now())
-                .await;
+            let permit = state.permit(&id, &key, run.identity().clock().now()).await;
             // The attempt no longer waits for it: its end gives back what
             // was taken.
             let _ = answer.send(permit);
             return false;
         }
         Message::ReleaseLeadPermit { id, key, answer } => {
-            admission.release_lead_permit(&id, &key).await;
+            state.release_lead_permit(&id, &key).await;
             let _ = answer.send(());
             return false;
         }
         Message::Partition(command) => {
             return handle_partition_command(
                 run,
-                DeliveryState {
-                    admission,
-                    state,
-                    handoffs,
-                },
+                DeliveryState { state, handoffs },
                 in_flight,
                 command,
             )
@@ -159,13 +124,12 @@ pub(super) async fn answered(
     if is_seeding && let Some(forget_ms) = state.forget_after_ms() {
         forget_stale_identities(run, state, forget_ms).await;
     }
-    let Some(added) = state.answer(question).await else {
+    if !state.answer(question).await {
         return false;
-    };
+    }
     if is_seeding && state.forget_after_ms().is_some() {
         stamp_unseen_visits(run, "seeding").await;
     }
-    state.enqueue_pending(added, |item| admission.enqueue(item));
     show_counted(run, state, in_flight, []).await;
     true
 }
@@ -178,33 +142,30 @@ async fn handle_partition_command(
 ) -> bool {
     match command {
         PartitionCommand::FenceDomains { domains, answer } => {
-            for d in &domains {
-                delivery.admission.fence_key(d);
-            }
+            delivery.state.fence_domains(&domains);
             let _ = answer.send(Ok(()));
             false
         }
         PartitionCommand::FenceAndDrain { domains, answer } => {
-            for d in &domains {
-                delivery.admission.fence_key(d);
-            }
+            delivery.state.fence_domains(&domains);
             delivery
                 .handoffs
                 .pending_drains
                 .push(PendingDomainDrain { domains, answer });
             delivery
                 .handoffs
-                .resolve_ready_drains(run, delivery.admission, delivery.state, in_flight)
+                .resolve_ready_drains(run, delivery.state, in_flight)
                 .await;
             true
         }
         PartitionCommand::HoldIncoming { domains, answer } => {
             // Keep admission fenced on write failure. The publisher must retry
             // until the receiver can also recover these holds after a restart.
-            for domain in &domains {
-                delivery.admission.fence_key(domain);
-                delivery.handoffs.held_incoming.insert(domain.clone());
-            }
+            delivery.state.fence_domains(&domains);
+            delivery
+                .handoffs
+                .held_incoming
+                .extend(domains.iter().cloned());
             let result = run
                 .state()
                 .write(move |connection| {
@@ -224,15 +185,16 @@ async fn handle_partition_command(
         PartitionCommand::Unfence { domains, answer } => {
             // Installation can purge the whole visible prefix as already
             // seen. Restore its successors while the gate is still fenced.
-            for key in &domains {
-                if let Err(error) = fill(run, delivery.state, delivery.admission, Some(key)).await {
-                    let _ = answer.send(Err(error));
-                    return false;
-                }
+            if let Err(error) = delivery
+                .state
+                .unfence_domains(&domains, wall_ms(run.identity()), !run.is_let_finish())
+                .await
+            {
+                let _ = answer.send(Err(error));
+                return false;
             }
             for d in &domains {
                 delivery.handoffs.held_incoming.remove(d);
-                delivery.admission.unfence_key(d);
             }
             let _ = answer.send(Ok(()));
             true
@@ -253,15 +215,7 @@ async fn handle_partition_command(
             .await
         }
         PartitionCommand::SealAndListDomains { answer } => {
-            let result = match delivery.state.seal().await {
-                Ok(()) => delivery.state.distinct_domains().await.map(|persisted| {
-                    let mut all: BTreeSet<String> = persisted.into_iter().collect();
-                    all.extend(delivery.admission.known_keys());
-                    all.extend(delivery.state.undrawn_domains());
-                    all.into_iter().collect()
-                }),
-                Err(error) => Err(error),
-            };
+            let result = delivery.state.seal_and_list_domains().await;
             let _ = answer.send(result);
             false
         }
@@ -279,24 +233,14 @@ async fn finish_drained_command(
     preserve_held_incoming: bool,
     answer: oneshot::Sender<Result<(), StateError>>,
 ) -> bool {
-    let DeliveryState {
-        admission,
-        state,
-        handoffs,
-    } = delivery;
-    admission.remove_key(domain_key);
-    state.remove_domain_pending(domain_key);
-    if preserve_held_incoming {
-        if handoffs.held_incoming.contains(domain_key) {
-            admission.fence_key(domain_key);
-        } else {
-            admission.unfence_key(domain_key);
-        }
+    let DeliveryState { state, handoffs } = delivery;
+    let keep_fenced = if preserve_held_incoming {
+        handoffs.held_incoming.contains(domain_key)
     } else {
         handoffs.held_incoming.remove(domain_key);
-        admission.unfence_key(domain_key);
-    }
-    state.apply_drained_tally_deltas();
+        false
+    };
+    state.finish_drained_domain(domain_key, keep_fenced);
     show_counted(run, state, in_flight, []).await;
     let _ = answer.send(Ok(()));
     true
@@ -309,29 +253,10 @@ async fn install_handoff_command(
     snapshot: crate::partition::DomainHandoffSnapshot,
     answer: oneshot::Sender<Result<usize, StateError>>,
 ) -> bool {
-    let DeliveryState {
-        admission,
-        state,
-        handoffs,
-    } = delivery;
-    let domain_key = snapshot.domain_key.clone();
-    admission.fence_key(&domain_key);
-    handoffs.held_incoming.insert(domain_key.clone());
-    match state.install_domain_handoff(snapshot).await {
-        Ok(installed) => {
-            let committed = state.commits();
-            if !installed.purged_ids.is_empty() {
-                for id in &installed.purged_ids {
-                    admission.withdraw(&domain_key, id);
-                }
-                let purged_count = i64::try_from(installed.purged_ids.len()).unwrap_or(i64::MAX);
-                state.gone(installed.purged_ids.into_iter().map(|id| (id, committed)));
-                state.apply_purged_pending(purged_count);
-            }
-            let count = installed.added.len();
-            state.changed(installed.changed);
-            let added = state.added(installed.added, committed);
-            state.enqueue_pending(added, |item| admission.enqueue(item));
+    let DeliveryState { state, handoffs } = delivery;
+    handoffs.held_incoming.insert(snapshot.domain_key.clone());
+    match state.install_handoff(snapshot).await {
+        Ok(count) => {
             show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(count));
         }
@@ -349,11 +274,7 @@ async fn admit_forwarded_command(
     seeds: Vec<Seed>,
     answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
 ) -> bool {
-    let DeliveryState {
-        admission,
-        state,
-        handoffs,
-    } = delivery;
+    let DeliveryState { state, handoffs } = delivery;
     if seeds.is_empty() {
         let _ = answer.send(Ok(Ok(0)));
         return false;
@@ -374,7 +295,7 @@ async fn admit_forwarded_command(
     }
     let count = seeds.len();
     let (seeds_tx, seeds_rx) = oneshot::channel();
-    let added = state
+    let answered = state
         .answer(Question::Stored(Box::new(Ask::Seeds {
             seeds,
             answer: seeds_tx,
@@ -388,13 +309,12 @@ async fn admit_forwarded_command(
         Err(_) => Err(StateError::Closed),
     };
     let _ = answer.send(result);
-    let Some(added) = added else {
+    if !answered {
         return false;
-    };
+    }
     if state.forget_after_ms().is_some() {
         stamp_unseen_visits(run, "forwarded_seeds").await;
     }
-    state.enqueue_pending(added, |item| admission.enqueue(item));
     show_counted(run, state, in_flight, []).await;
     true
 }

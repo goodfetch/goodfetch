@@ -9,15 +9,19 @@ mod revisits;
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::admission::{Keys, Waiting};
+use goodfetch_engine::admission::{Admission, Keys, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::{
     BatchRows, BatchWriter, RunState as EngineRunState, RunStateOptions,
 };
+use goodfetch_engine::settings::{Layers, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_fetch_tier::{HttpFrom, TierChoice};
+use goodfetch_frontier::{DomainKeys, DomainQueues};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::continuous::{RevisitDomainShare, RevisitOrder};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
@@ -183,6 +187,24 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
 
 #[expect(
     clippy::disallowed_methods,
+    reason = "tests construct DomainQueues with seeded Entropy (ADR 0059)"
+)]
+pub(super) fn test_admission(
+    env: &TestEnv,
+    owner: &TaskOwner,
+    bound: usize,
+    continuous: bool,
+) -> Admission {
+    let mut gate = DomainQueues::new(DomainKeys::default(), bound, Entropy::seeded(env.seed()));
+    if continuous {
+        gate = gate.with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
+    }
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    Admission::owned(Box::new(gate), &resolved, owner.state_owner())
+}
+
+#[expect(
+    clippy::disallowed_methods,
     reason = "tests use the deterministic Clock and Entropy (ADR 0059)"
 )]
 async fn stored_run(
@@ -285,7 +307,15 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
                 choices.classify(&sampled, Weighed::Matched, false, NOW);
             }
 
-            let mut state = RunState::owned(pool, choices, opening, stored, owner.state_owner());
+            let admission = test_admission(&env, &owner, 64, false);
+            let mut state = RunState::owned(
+                admission,
+                pool,
+                choices,
+                opening,
+                stored,
+                owner.state_owner(),
+            );
             let was_whole = state.kept.whole().is_some();
 
             state.spill();

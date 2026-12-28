@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use goodfetch_engine::admission::{Placement, Waiting};
+use goodfetch_engine::admission::Placement;
 use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{
     self, DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, RevisitRow, ScheduledRevisit,
@@ -413,7 +413,7 @@ impl RevisitTracker {
 
     /// Retain the earliest missing place in each of the two kinds of
     /// scheduled work. A pending source can displace a scheduled source.
-    fn defer(&mut self, key: String, position: QueuePosition) {
+    pub(super) fn defer(&mut self, key: String, position: QueuePosition) {
         let tails = self.outside.entry(key).or_default();
         let first = if position.source {
             &mut tails.sources
@@ -425,6 +425,14 @@ impl RevisitTracker {
         }
     }
 
+    pub(super) fn is_active(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+    }
+
+    pub(super) fn mark_queued(&mut self, id: String, key: String, position: QueuePosition) {
+        self.active.insert(id, ActiveRevisit::Queued(key, position));
+    }
+
     pub(super) fn enqueued(&mut self, placement: Placement) {
         if let Placement::Displaced(id) = placement
             && let Some((key, position)) = self.dequeue(&id)
@@ -433,20 +441,25 @@ impl RevisitTracker {
         }
     }
 
-    fn queue_due(&mut self, entry: DueEntry, place: impl FnOnce(Waiting) -> Placement) {
-        if self.active.contains_key(&entry.work_item) {
-            return;
-        }
-        let id = entry.work_item.clone();
-        let key = entry.domain_key.clone();
-        let position = entry.position;
-        match place(entry.into_waiting()) {
-            Placement::Declined => self.defer(key, position),
-            accepted => {
-                self.enqueued(accepted);
-                self.active.insert(id, ActiveRevisit::Queued(key, position));
+    /// Removes all queued (unleased) revisits and clears deferred tails,
+    /// returning `(withdrawn_id_key_pairs, affected_source_domains)` so
+    /// [`RunState`] can withdraw them from `Admission` and refill pending
+    /// sources for affected domains.
+    pub(super) fn drain_unleased(&mut self) -> (Vec<(String, String)>, BTreeSet<String>) {
+        let mut withdrawn = Vec::new();
+        let mut source_keys = BTreeSet::new();
+        self.active.retain(|id, active| match active {
+            ActiveRevisit::Queued(key, position) => {
+                withdrawn.push((key.clone(), id.clone()));
+                if position.source {
+                    source_keys.insert(key.clone());
+                }
+                false
             }
-        }
+            ActiveRevisit::InFlight => true,
+        });
+        self.outside.clear();
+        (withdrawn, source_keys)
     }
 
     /// An admitted revisit is outside the queue, even if the corresponding
@@ -555,40 +568,6 @@ impl RunState {
             .record_committed(leased, row, outcome, committed);
     }
 
-    /// A pending request can displace an accepted revisit. Save its place
-    /// for the next refill before offering another request to the gate.
-    pub(crate) fn enqueue_pending(
-        &mut self,
-        items: impl IntoIterator<Item = Waiting>,
-        mut place: impl FnMut(Waiting) -> Placement,
-    ) {
-        for item in items {
-            self.revisits.enqueued(place(item));
-        }
-    }
-
-    /// A due source can displace a pending one. Restore each affected
-    /// queue before the next admission, even if a page still waits there.
-    #[must_use]
-    pub(crate) fn drop_unleased_revisits(
-        &mut self,
-        mut withdraw: impl FnMut(&str, &str),
-    ) -> BTreeSet<String> {
-        let mut keys = BTreeSet::new();
-        self.revisits.active.retain(|id, active| match active {
-            ActiveRevisit::Queued(key, position) => {
-                withdraw(key, id);
-                if position.source {
-                    keys.insert(key.clone());
-                }
-                false
-            }
-            ActiveRevisit::InFlight => true,
-        });
-        self.revisits.outside.clear();
-        keys
-    }
-
     pub(crate) fn bring_revisit_forward(&mut self, scheduled: ScheduledRevisit, committed: u64) {
         self.revisits.update_schedule(scheduled, committed);
     }
@@ -652,11 +631,7 @@ impl RunState {
 
     /// Offer every expiry before choosing a domain. A held key retains
     /// its own queue, without blocking the next time window.
-    pub(crate) async fn enqueue_due_revisits(
-        &mut self,
-        now_ms: u64,
-        mut place: impl FnMut(Waiting) -> Placement,
-    ) -> Result<(), StateError> {
+    pub(crate) async fn enqueue_due_revisits(&mut self, now_ms: u64) -> Result<(), StateError> {
         self.revisits.seen(self.stored.commits());
         let Some(first) = self.revisits.next_due.filter(|&due| due <= now_ms) else {
             return Ok(());
@@ -678,9 +653,9 @@ impl RunState {
                 while let Some(earlier) =
                     changes.next_if(|item| due_order(item) < due_order(&entry))
                 {
-                    self.revisits.queue_due(earlier, &mut place);
+                    self.offer_due_revisit(earlier);
                 }
-                self.revisits.queue_due(entry, &mut place);
+                self.offer_due_revisit(entry);
             }
             match window.next {
                 Some(cursor) if cursor.0 <= now_ms => from = cursor,
@@ -688,22 +663,21 @@ impl RunState {
             }
         };
         for entry in changes {
-            self.revisits.queue_due(entry, &mut place);
+            self.offer_due_revisit(entry);
         }
         self.revisits.next_due = next.into_iter().chain(batch.next).min();
         Ok(())
     }
 
-    pub(crate) fn has_deferred_revisits(&self, key: &str) -> bool {
+    pub(super) fn has_deferred_revisits(&self, key: &str) -> bool {
         self.revisits.outside.contains_key(key)
     }
 
-    /// The gate still owns the other lanes, their share and the next turn.
-    pub(crate) async fn refill_revisits(
+    /// Refills deferred revisits for `key` through the single gate-offer seam.
+    pub(super) async fn refill_revisits(
         &mut self,
         key: &str,
         now_ms: u64,
-        mut place: impl FnMut(Waiting) -> Placement,
     ) -> Result<(), StateError> {
         self.revisits.seen(self.stored.commits());
         let Some(tails) = self.revisits.outside.remove(key) else {
@@ -722,12 +696,12 @@ impl RunState {
                         .inspect_err(|_| self.revisits.recheck())?
                 };
                 for entry in window.entries {
-                    if self.revisits.active.contains_key(&entry.work_item)
+                    if self.revisits.is_active(&entry.work_item)
                         || self.revisits.shadows(&entry.work_item)
                     {
                         continue;
                     }
-                    self.revisits.queue_due(entry, &mut place);
+                    self.offer_due_revisit(entry);
                     offered += 1;
                 }
                 let Some(next) = window.next else { break };
@@ -739,7 +713,7 @@ impl RunState {
             }
         }
         for entry in self.revisits.unwritten_window(Some(key), 0, now_ms).entries {
-            self.revisits.queue_due(entry, &mut place);
+            self.offer_due_revisit(entry);
         }
         Ok(())
     }

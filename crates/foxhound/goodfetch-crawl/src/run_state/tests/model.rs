@@ -1355,11 +1355,19 @@ impl Subject {
             let (pool, opening) = stored.open(Entropy::seeded(seed), false).await.unwrap();
             let (asking, asked) = mailbox(CountedWork::default());
             let state_owner = owner.state_owner();
+            let admission = super::test_admission(&self.env, &owner, 64, false);
             Crawl {
                 owner,
                 writer,
                 stored: stored.clone(),
-                state: RunState::owned(pool, TierChoices::default(), opening, stored, state_owner),
+                state: RunState::owned(
+                    admission,
+                    pool,
+                    TierChoices::default(),
+                    opening,
+                    stored,
+                    state_owner,
+                ),
                 asking,
                 asked,
                 leases: Leases::new(Clock::paused(start_time), "model", 1)
@@ -2359,9 +2367,9 @@ proptest! {
                             gate.arm_wake();
                             if !gate.allows_plan(in_flight.len(), 1) {
                                 let armed_with_bytes = pending.read() > 0;
-                                let g = gate.clone();
+                                let wake = gate.wake();
                                 held_wake = Some((
-                                    Box::pin(async move { g.notified().await; }),
+                                    Box::pin(async move { wake.notified().await; }),
                                     armed_with_bytes,
                                 ));
                             }
@@ -2500,8 +2508,8 @@ proptest! {
                         } else {
                             gate.arm_wake();
                             if !gate.allows_plan(in_flight.len(), effective_bodies) {
-                                let g = gate.clone();
-                                held_wake = Some(Box::pin(async move { g.notified().await; }));
+                                let wake = gate.wake();
+                                held_wake = Some(Box::pin(async move { wake.notified().await; }));
                             }
                         }
                     }

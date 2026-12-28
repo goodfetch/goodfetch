@@ -68,7 +68,7 @@
 
 use futures_util::StreamExt as _;
 use goodfetch_engine::CallContext;
-use goodfetch_engine::admission::{Admission, Wakes};
+use goodfetch_engine::admission::Wakes;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Level;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -92,7 +92,7 @@ use tokio::time::Instant;
 use crate::crawl_run::CrawlRun;
 use crate::policy::CrawlPolicy;
 use crate::progress::{self, SharedInFlight};
-use crate::run_state::{AnalysisAdmission, RunState, StateError};
+use crate::run_state::{AnalysisAdmission, RunState};
 use crate::serving::{Opened, Server};
 use crate::tier_choice::TierChoices;
 
@@ -213,7 +213,6 @@ type PressureWatch = tokio::sync::watch::Receiver<(
 )>;
 
 struct DeliveryState<'a> {
-    admission: &'a mut Admission,
     state: &'a mut RunState,
     handoffs: &'a mut PartitionHandoffs,
 }
@@ -257,22 +256,21 @@ async fn deliver(args: DeliverArgs<'_>) {
         handing,
         yield_policy,
     } = args;
-    let Some((mut admission, mut state)) =
-        opened(run, settings, choices, arrivals, &fetching.labels).await
-    else {
+    let Some(mut state) = opened(run, settings, choices, arrivals, &fetching.labels).await else {
         return;
     };
     state.configure_analysis_budget(handing.pending_bytes.clone());
+    let analysis_wake = state.analysis_wake();
     let held_seconds = run.identity().metrics().f64_counter(&ANALYSIS_HELD_SECONDS);
     let mut held_since: Option<Instant> = None;
     let mut handoffs = PartitionHandoffs::open(
-        &mut admission,
+        &mut state,
         std::mem::take(&mut arrivals.initial_held_domains),
     );
     // Its before-request Hooks run before each request's Permit is taken
     // (#2905, the owner's decision of 2026-11-07 on #1546).
     if fetching.hooks.before_request() {
-        admission.permit_after_hooks();
+        state.permit_after_hooks();
     }
     let (in_flight, mut halt) = (
         &fetching.in_flight,
@@ -281,9 +279,9 @@ async fn deliver(args: DeliverArgs<'_>) {
             .map(Halt::Stop)
             .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed)),
     );
-    show_counted(run, &state, in_flight, []).await;
-    let run_leases = leases_of(run, arrivals, &admission, yield_policy);
-    let mut wakes = admission.wakes();
+    show_counted(run, &mut state, in_flight, []).await;
+    let run_leases = leases_of(run, arrivals, &state, yield_policy);
+    let mut wakes = state.take_wakes();
     let mut queued = run.identity().metrics().level(&WORK_ITEM_QUEUED);
     let lessons = Lessons::of(run.identity(), state.frontier());
     let mut pages = Pages::new(run, in_flight, lessons);
@@ -320,7 +318,7 @@ async fn deliver(args: DeliverArgs<'_>) {
             &mut seen_snapshot,
             &mut effective_resolved,
             &mut read,
-            &mut admission,
+            &mut state,
             &mut wakes,
         )
         .await;
@@ -334,7 +332,6 @@ async fn deliver(args: DeliverArgs<'_>) {
         if !pending_rate_limit.is_empty() {
             settlement::resolve_pending_rate_limit(settlement::ResolvePendingRateLimitArgs {
                 run,
-                admission: &mut admission,
                 state: &mut state,
                 in_flight,
                 pending: &mut pending_rate_limit,
@@ -348,7 +345,6 @@ async fn deliver(args: DeliverArgs<'_>) {
             run,
             read: &read,
             run_leases: &run_leases,
-            admission: &mut admission,
             state: &mut state,
             servers,
             pages: &mut pages,
@@ -374,13 +370,12 @@ async fn deliver(args: DeliverArgs<'_>) {
             && (halt.is_some() || !undrawn)
         {
             if undrawn {
-                release(run, &state).await;
+                release(run, &mut state).await;
             }
             match idled(IdledArgs {
                 run,
                 resolved: effective_resolved.as_ref(),
                 delivery: DeliveryState {
-                    admission: &mut admission,
                     state: &mut state,
                     handoffs: &mut handoffs,
                 },
@@ -427,19 +422,13 @@ async fn deliver(args: DeliverArgs<'_>) {
         let now = run.identity().clock().now();
         flush_analysis_held(now, &mut held_since, &held_seconds);
         if budget_held
-            && (state.undrawn() > 0 || admission.ready_at(now).is_some_and(|ready| ready <= now))
+            && (state.undrawn() > 0 || state.ready_at(now).is_some_and(|ready| ready <= now))
         {
             held_since = Some(now);
         }
         let mut wake = wake_with_websub(
             run,
-            next_wake_at(
-                run,
-                &read,
-                &admission,
-                &state,
-                free && !starved && !budget_held,
-            ),
+            next_wake_at(run, &read, &state, free && !starved && !budget_held),
             websub.as_deref(),
         );
         let has_pending_rate_limit = !pending_rate_limit.is_empty();
@@ -462,17 +451,17 @@ async fn deliver(args: DeliverArgs<'_>) {
         };
         show(ShowProgressArgs {
             run,
-            admission: &mut admission,
             resolved: effective_resolved.as_ref(),
             policy: read.policy,
             servers,
             gates,
-            state: &state,
+            state: &mut state,
             in_flight,
         })
         .await;
         let settles = !settling.is_empty();
         let has_websub = websub.is_some();
+        let per_attempt = state.per_attempt();
         tokio::select! {
             biased;
             () = run.identity().owner().cancelled() => {
@@ -483,8 +472,8 @@ async fn deliver(args: DeliverArgs<'_>) {
                 );
                 pages.shutdown().await;
                 abandoned(&mut settling).await;
-                admission.close().await;
-                release(run, &state).await;
+                state.close_admission().await;
+                release(run, &mut state).await;
                 return;
             }
             reason = run.identity().stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
@@ -499,7 +488,6 @@ async fn deliver(args: DeliverArgs<'_>) {
                 answered(
                     run,
                     DeliveryState {
-                        admission: &mut admission,
                         state: &mut state,
                         handoffs: &mut handoffs,
                     },
@@ -509,11 +497,10 @@ async fn deliver(args: DeliverArgs<'_>) {
                 .await;
                 enforce_memory_budget(run, &mut state).await;
             }
-            () = admission.serve_politeness() => {}
+            () = state.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 completed(CompletedArgs {
                     run,
-                    admission: &mut admission,
                     servers: servers.as_mut_slice(),
                     state: &mut state,
                     fetching,
@@ -524,20 +511,20 @@ async fn deliver(args: DeliverArgs<'_>) {
                 })
                 .await;
                 enforce_memory_budget(run, &mut state).await;
-                handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
+                handoffs.resolve_ready_drains(run, &mut state, in_flight).await;
             }
             changed = synced_commits.changed(), if has_pending_rate_limit && !synced_writer_closed => {
                 if changed.is_err() {
                     synced_writer_closed = true;
                 }
             }
-            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+            Ok(()) = pressure.changed(), if !per_attempt => {
                 let (level, source) = *pressure.borrow_and_update();
                 apply_memory_pressure(run, &mut state, is_memory_pressure(level, source)).await;
             }
             moved = taught.taken() => {
-                if let Err(error) = merged(run, (&mut admission, &mut state), in_flight, moved).await {
-                    end(run, &mut admission, failed(run.identity(), &error)).await;
+                if let Err(error) = merged(run, &mut state, in_flight, moved).await {
+                    end(run, &mut state, failed(run.identity(), &error)).await;
                     return;
                 }
             }
@@ -547,7 +534,7 @@ async fn deliver(args: DeliverArgs<'_>) {
                     &mut seen_snapshot,
                     &mut effective_resolved,
                     &mut read,
-                    &mut admission,
+                    &mut state,
                     &mut wakes,
                 )
                 .await;
@@ -563,7 +550,7 @@ async fn deliver(args: DeliverArgs<'_>) {
                 .await;
                 settling.push(settlement);
             }
-            () = state.wait_for_analysis_budget(), if budget_held => {}
+            () = analysis_wake.notified(), if budget_held => {}
             () = sleep_until(run.identity().clock(), wake), if wake.is_some() => {}
             () = run.governor().share().turn(WorkKind::Http), if free && starved => {}
             // With no attempt running, nothing else settles a Session of
@@ -572,7 +559,7 @@ async fn deliver(args: DeliverArgs<'_>) {
             // own admission may wait for that turn, so the loop leaves it
             // to the page and draws again as an attempt ends (#2178).
             () = run.governor().share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
-            key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
+            key = next_wake(wakes.as_mut()) => state.wake(key.as_deref()),
         }
     }
 }
@@ -641,12 +628,11 @@ fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
 
 struct ShowProgressArgs<'a> {
     run: &'a CrawlRun,
-    admission: &'a mut Admission,
     resolved: &'a Resolved,
     policy: CrawlPolicy,
     servers: &'a mut [Serving],
     gates: progress::RoomGates,
-    state: &'a RunState,
+    state: &'a mut RunState,
     in_flight: &'a SharedInFlight,
 }
 
@@ -657,7 +643,6 @@ struct ShowProgressArgs<'a> {
 async fn show(args: ShowProgressArgs<'_>) {
     let ShowProgressArgs {
         run,
-        admission,
         resolved,
         policy,
         servers,
@@ -668,13 +653,13 @@ async fn show(args: ShowProgressArgs<'_>) {
     let serving = servers.iter_mut().any(Serving::serves);
     let handlers = servers.iter().map(|server| server.in_flight).sum();
     let now = run.identity().clock().now();
-    let rate = admission.rate_held(now);
+    let rate = state.rate_held(now);
     if !serving {
         gates.handlers = progress::HandlerRoom::Held;
     }
     let room = progress::room(gates, rate);
     let concurrency = policy.handler_concurrency;
-    let queued = admission.queued(now, HELD_DOMAINS);
+    let queued = state.queued(now, HELD_DOMAINS);
     let waiting_for_session = state.undrawn_domains();
     progress::show(
         run,
@@ -703,11 +688,12 @@ fn count_queued(state: &RunState, servers: &[Serving], count: &mut Level) {
 /// outcomes written (ADR 0102; #2167).
 async fn show_counted<'a>(
     run: &CrawlRun,
-    state: &RunState,
+    state: &mut RunState,
     in_flight: &SharedInFlight,
     ended: impl IntoIterator<Item = &'a str>,
 ) {
-    in_flight.lock().await.settled(run, ended, state.tally());
+    let tally = state.tally();
+    in_flight.lock().await.settled(run, ended, tally);
 }
 
 /// The ending of a crawl whose state or admission failed with `error`, or
@@ -729,8 +715,8 @@ pub(crate) fn failed(run: &RunIdentity, error: &dyn std::fmt::Display) -> Ending
 }
 
 /// Ends the Run as `ending` says, once its admission gave back what it held.
-async fn end(run: &CrawlRun, admission: &mut Admission, ending: Ending) {
-    admission.close().await;
+async fn end(run: &CrawlRun, state: &mut RunState, ending: Ending) {
+    state.close_admission().await;
     run.end(ending).await;
 }
 
@@ -762,32 +748,10 @@ async fn warn_rotated(run: &CrawlRun, rotated: Rotated) {
     }
 }
 
-/// Put back pending requests and any displaced visits for the same key.
-async fn fill(
-    run: &CrawlRun,
-    state: &mut RunState,
-    admission: &mut Admission,
-    key: Option<&str>,
-) -> Result<(), StateError> {
-    let pending = state.waiting(key, admission.bound()).await?;
-    state.enqueue_pending(pending, |item| admission.enqueue(item));
-    if let Some(key) = key
-        && !run.is_let_finish()
-        && state.has_deferred_revisits(key)
-    {
-        state
-            .refill_revisits(key, wall_ms(run.identity()), |item| admission.enqueue(item))
-            .await?;
-    }
-    Ok(())
-}
-
 /// Writes what the gate changed into the run file.
-async fn journal(run: &CrawlRun, state: &RunState, admission: &mut Admission) {
+async fn journal(run: &CrawlRun, state: &mut RunState) {
     let clock = run.identity().clock();
-    if let Some(journal) = admission.journal(clock.wall(), clock.now())
-        && let Err(error) = state.journal(journal).await
-    {
+    if let Err(error) = state.journal(clock.wall(), clock.now()).await {
         tracing::warn!(%error, run_id = %run.identity().id(), "the crawl's per-domain queues were not journaled");
     }
 }
@@ -811,7 +775,7 @@ fn count_retry(run: &RunIdentity) {
 }
 
 /// Returns the leased work items to pending, without counting them.
-async fn release(run: &CrawlRun, state: &RunState) {
+async fn release(run: &CrawlRun, state: &mut RunState) {
     if let Err(error) = state.release().await {
         tracing::warn!(%error, run_id = %run.identity().id(), "the crawl's leases were not released");
     }

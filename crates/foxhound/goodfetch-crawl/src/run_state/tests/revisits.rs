@@ -1,22 +1,27 @@
 //! Admission of due sources and pages after reopening a Continuous crawl.
 
+use std::time::{Duration, SystemTime};
+
 use goodfetch_counted_work::Row;
-use goodfetch_engine::admission::{Ended, Gate as _, Held, Placement, Waiting};
+use goodfetch_engine::admission::{Ended, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_frontier::revisit::{self, RevisitRow};
-use goodfetch_frontier::{DomainKeys, DomainQueues, LANE_FIRST_VISIT};
-use goodfetch_protocol::foxhound::continuous::{RevisitDomainShare, RevisitOrder};
+use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use rusqlite::{Connection, params};
 
-use super::{EngineRunState, KEY, NOW, RunState, TierChoices, stored_run};
-use crate::work_items;
+use super::{EngineRunState, KEY, NOW, RunState, TierChoices, stored_run, test_admission};
+use crate::work_items::{self, Leased};
+
+fn wall_now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(NOW)
+}
 
 fn schedule(connection: &Connection) -> rusqlite::Result<()> {
     let mut add = connection.prepare_cached(
@@ -66,6 +71,11 @@ fn schedule(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn schedule_with_first(connection: &Connection) -> rusqlite::Result<()> {
+    schedule(connection)?;
+    super::pending::page(connection, "first")
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "open the Run with the test's deterministic Entropy (ADR 0059)"
@@ -89,7 +99,9 @@ async fn reopened(
         .open(Entropy::seeded(env.seed()), true)
         .await
         .unwrap();
+    let admission = test_admission(env, owner, 64, true);
     let state = RunState::owned(
+        admission,
         pool,
         TierChoices::default(),
         opening,
@@ -110,20 +122,27 @@ fn first_visit() -> Waiting {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "admit all requests at the same paused instant with seeded Entropy (ADR 0059)"
-)]
-fn admitted(env: &TestEnv, due: Vec<Waiting>) -> Vec<String> {
-    let now = Clock::paused(env.start_time()).now();
-    let mut gate = DomainQueues::new(DomainKeys::default(), 64, Entropy::seeded(env.seed()))
-        .with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
-    let first = gate.enqueue(first_visit());
-    assert_eq!(first, Placement::Queued);
-    for waiting in due {
-        assert_eq!(gate.enqueue(waiting), Placement::Queued);
-    }
-    std::iter::from_fn(|| gate.admit(now).map(|admitted| admitted.id)).collect()
+async fn admit_one(state: &mut RunState, clock: &Clock) -> Option<Leased> {
+    state
+        .admit_ready(clock.now(), wall_now(), wall_now(), 1, None, true, |_| None)
+        .await
+        .unwrap()
+        .leased
+        .pop()
+}
+
+async fn return_done(state: &mut RunState, leased: &Leased, clock: &Clock) {
+    state
+        .return_turn(
+            leased.waiting.clone(),
+            None,
+            clock.now(),
+            wall_now(),
+            Ended::Done,
+            None,
+            false,
+        )
+        .await;
 }
 
 /// Covers: `setting:crawl.revisit.order`, `setting:crawl.revisit.domain_share`
@@ -141,24 +160,28 @@ fn resumed_turn_preserves_source_priority_forefront_and_position(
     let metrics = Metrics::none();
     let order = goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let (mut state, writer) = reopened(&env, &owner, budget, &metrics, schedule).await;
+        let (mut state, writer) =
+            reopened(&env, &owner, budget, &metrics, schedule_with_first).await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "use the test's paused clock (ADR 0059)"
+        )]
+        let clock = Clock::paused(env.start_time());
 
         if spill_on_pressure {
             state.revisits.spill();
         }
-        let mut due = Vec::new();
-        state
-            .enqueue_due_revisits(NOW, |item| {
-                due.push(item);
-                Placement::Queued
-            })
-            .await
-            .unwrap();
+        state.open_queues().await.unwrap();
+        state.enqueue_due_revisits(NOW).await.unwrap();
+        let mut order = Vec::new();
+        while let Some(leased) = admit_one(&mut state, &clock).await {
+            order.push(leased.crawl_request.id);
+        }
 
         drop(state);
         drop(writer);
         owner.wait().await;
-        admitted(&env, due)
+        order
     });
     assert_eq!(
         order,
@@ -174,12 +197,17 @@ fn resumed_turn_preserves_source_priority_forefront_and_position(
 
 /// Covers: `setting:crawl.revisit.order`
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "use the test's paused clock (ADR 0059)"
+)]
 fn an_unwritten_revisit_keeps_its_place_after_a_spill() {
     let env = TestEnv::new();
     let metrics = Metrics::none();
-    let due = goodfetch_test_support::runtime().block_on(async {
+    let admitted = goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (mut state, writer) = reopened(&env, &owner, 1_000_000, &metrics, schedule).await;
+        let clock = Clock::paused(env.start_time());
         let work = metrics.counted_work().clone();
         let lease = writer
             .read(move |connection| {
@@ -199,41 +227,46 @@ fn an_unwritten_revisit_keeps_its_place_after_a_spill() {
         );
         state.revisits.spill();
 
-        let mut due = Vec::new();
-        state
-            .enqueue_due_revisits(NOW - 1, |item| {
-                due.push(item);
-                Placement::Queued
-            })
-            .await
-            .unwrap();
+        state.enqueue_due_revisits(NOW - 1).await.unwrap();
+        let mut admitted = Vec::new();
+        while let Some(item) = admit_one(&mut state, &clock).await {
+            admitted.push((item.waiting, item.is_revisit));
+        }
 
         drop(state);
         drop(writer);
         owner.wait().await;
-        due
+        admitted
     });
     assert_eq!(
-        due,
-        [Waiting {
-            id: "front".to_owned(),
-            key: KEY.to_owned(),
-            priority: 0,
-            order: 6,
-            forefront: true,
-            lane: goodfetch_frontier::LANE_REVISIT,
-        }]
+        admitted,
+        [(
+            Waiting {
+                id: "front".to_owned(),
+                key: KEY.to_owned(),
+                priority: 0,
+                order: 6,
+                forefront: true,
+                lane: LANE_FIRST_VISIT,
+            },
+            true,
+        )]
     );
 }
 
 /// Covers: `setting:crawl.revisit.order`
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "use the test's paused clock (ADR 0059)"
+)]
 fn an_earlier_source_read_keeps_its_priority_before_the_writer_commits() {
     let env = TestEnv::new();
     let metrics = Metrics::none();
-    let due = goodfetch_test_support::runtime().block_on(async {
+    let admitted = goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (mut state, writer) = reopened(&env, &owner, 0, &metrics, schedule).await;
+        let clock = Clock::paused(env.start_time());
         let mut source = writer
             .read(|connection| revisit::get(connection, "sitemap"))
             .await
@@ -242,29 +275,26 @@ fn an_earlier_source_read_keeps_its_priority_before_the_writer_commits() {
         source.row.next_visit_at = Some(NOW - 1);
         state.bring_revisit_forward(source, state.stored.commits());
 
-        let mut due = Vec::new();
-        state
-            .enqueue_due_revisits(NOW - 1, |item| {
-                due.push(item);
-                Placement::Queued
-            })
-            .await
-            .unwrap();
+        state.enqueue_due_revisits(NOW - 1).await.unwrap();
+        let mut admitted = Vec::new();
+        while let Some(item) = admit_one(&mut state, &clock).await {
+            admitted.push(item.waiting);
+        }
 
         drop(state);
         drop(writer);
         owner.wait().await;
-        due
+        admitted
     });
     assert_eq!(
-        due,
+        admitted,
         [Waiting {
             id: "sitemap".to_owned(),
             key: KEY.to_owned(),
             priority: 1,
             order: 2,
             forefront: false,
-            lane: goodfetch_frontier::LANE_SOURCE,
+            lane: LANE_SOURCE,
         }]
     );
 }
@@ -277,6 +307,11 @@ fn burst(connection: &Connection) -> rusqlite::Result<()> {
             .map(|n| (n, KEY, NOW - 1))
             .chain([(145, "small.test", NOW), (146, "later.test", NOW + 100)]),
     )
+}
+
+fn burst_with_first(connection: &Connection) -> rusqlite::Result<()> {
+    burst(connection)?;
+    super::pending::page(connection, "first")
 }
 
 fn scheduled_pages<'a>(
@@ -310,27 +345,19 @@ fn scheduled_pages<'a>(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "use the test's paused clock and seeded Entropy (ADR 0059)"
+    reason = "use the test's paused clock (ADR 0059)"
 )]
-fn with_gate(
+fn with_state(
     budget: u64,
     seed: fn(&Connection) -> rusqlite::Result<()>,
-    test: impl AsyncFnOnce(&mut RunState, &EngineRunState, &mut DomainQueues, &Clock),
+    test: impl AsyncFnOnce(&mut RunState, &EngineRunState, &Clock),
 ) -> u64 {
     let env = TestEnv::new();
     let metrics = Metrics::none();
     goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (mut state, writer) = reopened(&env, &owner, budget, &metrics, seed).await;
-        let mut gate = DomainQueues::new(DomainKeys::default(), 64, Entropy::seeded(env.seed()))
-            .with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
-        test(
-            &mut state,
-            &writer,
-            &mut gate,
-            &Clock::paused(env.start_time()),
-        )
-        .await;
+        test(&mut state, &writer, &Clock::paused(env.start_time())).await;
         drop(state);
         drop(writer);
         owner.wait().await;
@@ -343,7 +370,7 @@ fn with_gate(
 #[case::room_for_all_domains(128 * 1024, 0)]
 #[case::one_queue_per_domain(48 * 1024, 1)]
 fn each_reopened_revisit_domain_needs_room_for_its_queue(#[case] budget: u64, #[case] reads: u64) {
-    let fills = with_gate(
+    let fills = with_state(
         budget,
         |db| {
             let sites: Vec<_> = (1..=64).map(|id| format!("site-{id}.test")).collect();
@@ -352,12 +379,13 @@ fn each_reopened_revisit_domain_needs_room_for_its_queue(#[case] budget: u64, #[
                 (1..).zip(&sites).map(|(id, key)| (id, key.as_str(), NOW)),
             )
         },
-        async |state, _, gate, clock| {
-            state
-                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-                .await
-                .unwrap();
-            assert_eq!(std::iter::from_fn(|| gate.admit(clock.now())).count(), 64);
+        async |state, _, clock| {
+            state.enqueue_due_revisits(NOW).await.unwrap();
+            let mut count = 0;
+            while admit_one(state, clock).await.is_some() {
+                count += 1;
+            }
+            assert_eq!(count, 64);
         },
     );
     assert_eq!(fills, reads);
@@ -366,7 +394,7 @@ fn each_reopened_revisit_domain_needs_room_for_its_queue(#[case] budget: u64, #[
 /// Covers: `setting:run_state.memory.budget`
 #[test]
 fn reopening_a_schedule_spills_when_a_validator_exceeds_the_budget() {
-    let reads = with_gate(
+    let reads = with_state(
         8192,
         |db| {
             schedule(db)?;
@@ -374,12 +402,12 @@ fn reopening_a_schedule_spills_when_a_validator_exceeds_the_budget() {
                 .execute(["v".repeat(9000)])?;
             Ok(())
         },
-        async |state, _, gate, clock| {
-            state
-                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-                .await
-                .unwrap();
-            assert_eq!(gate.admit(clock.now()).unwrap().id, "sitemap");
+        async |state, _, clock| {
+            state.enqueue_due_revisits(NOW).await.unwrap();
+            assert_eq!(
+                admit_one(state, clock).await.unwrap().crawl_request.id,
+                "sitemap"
+            );
         },
     );
     assert_eq!(reads, 1);
@@ -405,19 +433,19 @@ fn the_reopened_schedule_shares_the_budget_with_pending_work(
     #[case] budget: u64,
     #[case] expected_reads: u64,
 ) {
-    let reads = with_gate(
+    let reads = with_state(
         budget,
         |db| {
             long_pending_url(db)?;
             long_validator(db)
         },
-        async |state, _, gate, clock| {
+        async |state, _, clock| {
             assert_eq!(state.waiting(None, 1).await.unwrap(), [first_visit()]);
-            state
-                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-                .await
-                .unwrap();
-            assert_eq!(gate.admit(clock.now()).unwrap().id, "sitemap");
+            state.enqueue_due_revisits(NOW).await.unwrap();
+            assert_eq!(
+                admit_one(state, clock).await.unwrap().crawl_request.id,
+                "sitemap"
+            );
         },
     );
     assert_eq!(reads, expected_reads);
@@ -462,25 +490,27 @@ fn a_pending_arrival_uses_the_room_left_by_revisits(
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn a_later_due_source_and_forefront_page_compete_before_the_domain_turn(#[case] budget: u64) {
-    with_gate(budget, burst, async |state, _, gate, clock| {
-        assert_eq!(gate.enqueue(first_visit()), Placement::Queued);
-        state
-            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-            .await
-            .unwrap();
+    with_state(budget, burst_with_first, async |state, _, clock| {
+        state.open_queues().await.unwrap();
+        state.enqueue_due_revisits(NOW).await.unwrap();
         let mut taken = Vec::new();
         while taken.len() < 6 {
-            let item = gate.admit(clock.now()).unwrap();
-            gate.ended(&item.key, clock.now(), Ended::Done);
-            if item.key == KEY {
-                taken.push(item.id);
+            let item = admit_one(state, clock).await.unwrap();
+            return_done(state, &item, clock).await;
+            if item.waiting.key == KEY {
+                taken.push(item.crawl_request.id);
             }
         }
         assert_eq!(
             taken,
             ["sitemap", "feed", "first", "latest", "front", "priority"]
         );
-        assert!(gate.waiting_under(KEY) <= 64);
+        let waiting: usize = state
+            .queued(clock.now(), 8)
+            .into_iter()
+            .map(|group| group.requests)
+            .sum();
+        assert!(waiting <= 65);
     });
 }
 
@@ -489,27 +519,37 @@ fn a_later_due_source_and_forefront_page_compete_before_the_domain_turn(#[case] 
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn a_held_domain_cannot_hide_a_smaller_ready_domain_or_its_next_wake(#[case] budget: u64) {
-    with_gate(budget, burst, async |state, _, gate, clock| {
+    with_state(budget, burst, async |state, _, clock| {
+        state.enqueue_due_revisits(NOW).await.unwrap();
         state
-            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+            .return_turn(
+                Waiting {
+                    id: "hold".to_owned(),
+                    key: KEY.to_owned(),
+                    priority: 0,
+                    order: 0,
+                    forefront: false,
+                    lane: 0,
+                },
+                None,
+                clock.now(),
+                wall_now(),
+                Ended::Until(clock.now() + Duration::from_secs(60)),
+                None,
+                false,
+            )
+            .await;
+        let small = admit_one(state, clock)
             .await
-            .unwrap();
-        gate.hold(
-            KEY,
-            clock.now() + std::time::Duration::from_secs(60),
-            Held::BackOff,
-        );
-        let small = gate
-            .admit(clock.now())
             .expect("the small domain has a turn");
-        assert_eq!(small.id, "page-145");
+        assert_eq!(small.crawl_request.id, "page-145");
         assert_eq!(state.next_revisit_due_at(), Some(NOW + 100));
-        assert!(gate.admit(clock.now()).is_none());
-        state
-            .enqueue_due_revisits(NOW + 100, |item| gate.enqueue(item))
-            .await
-            .unwrap();
-        assert_eq!(gate.admit(clock.now()).unwrap().id, "page-146");
+        assert!(admit_one(state, clock).await.is_none());
+        state.enqueue_due_revisits(NOW + 100).await.unwrap();
+        assert_eq!(
+            admit_one(state, clock).await.unwrap().crawl_request.id,
+            "page-146"
+        );
     });
 }
 
@@ -521,29 +561,14 @@ fn a_burst_drains_in_order_without_rereading_earlier_windows(
     #[case] budget: u64,
     #[case] max_fills: u64,
 ) {
-    let fills = with_gate(budget, burst, async |state, _, gate, clock| {
-        state
-            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-            .await
-            .unwrap();
+    let fills = with_state(budget, burst, async |state, _, clock| {
+        state.enqueue_due_revisits(NOW).await.unwrap();
         let mut order = Vec::new();
-        while let Some(item) = gate.admit(clock.now()) {
-            let leases = state
-                .leasable(vec![(item.id.clone(), item.key.clone())])
-                .await
-                .unwrap();
-            assert_eq!(leases.len(), 1);
-            assert!(leases[0].is_revisit);
-            assert_eq!(leases[0].crawl_request.id, item.id);
-            gate.ended(&item.key, clock.now(), Ended::Done);
-            if item.refill.needed() {
-                state
-                    .refill_revisits(&item.key, NOW, |item| gate.enqueue(item))
-                    .await
-                    .unwrap();
-            }
-            if item.key == KEY {
-                order.push(item.id);
+        while let Some(item) = admit_one(state, clock).await {
+            assert!(item.is_revisit);
+            return_done(state, &item, clock).await;
+            if item.waiting.key == KEY {
+                order.push(item.crawl_request.id);
             }
         }
         let expected = ["sitemap", "feed", "latest", "front", "priority", "z", "a"]
@@ -588,21 +613,22 @@ fn due_feeds(db: &Connection) -> rusqlite::Result<()> {
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget: u64) {
-    with_gate(budget, due_feeds, async |state, _, gate, clock| {
+    with_state(budget, due_feeds, async |state, _, clock| {
         let site = super::pending::FEEDS;
-        let pending = state.waiting(Some(site), gate.bound()).await.unwrap();
-        state.enqueue_pending(pending, |item| gate.enqueue(item));
-        state
-            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-            .await
-            .unwrap();
-        assert_eq!(gate.waiting_under(site), gate.bound());
+        state.fill(Some(site), NOW, true).await.unwrap();
+        state.enqueue_due_revisits(NOW).await.unwrap();
+        let queued: usize = state
+            .queued(clock.now(), 8)
+            .into_iter()
+            .map(|group| group.requests)
+            .sum();
+        assert_eq!(queued, 64);
 
-        for key in state.drop_unleased_revisits(|key, id| gate.withdraw(key, id)) {
-            let pending = state.waiting(Some(&key), gate.bound()).await.unwrap();
-            state.enqueue_pending(pending, |item| gate.enqueue(item));
-        }
-        assert_eq!(gate.admit(clock.now()).unwrap().id, "128");
+        state.drop_unleased_revisits().await.unwrap();
+        assert_eq!(
+            admit_one(state, clock).await.unwrap().crawl_request.id,
+            "128"
+        );
     });
 }
 
@@ -610,7 +636,7 @@ fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn a_hint_in_the_open_batch_gets_the_same_first_turn_after_spill(#[case] budget: u64) {
-    with_gate(budget, burst, async |state, writer, gate, clock| {
+    with_state(budget, burst, async |state, writer, clock| {
         let mut earlier = writer
             .read(|db| revisit::get(db, "page-146"))
             .await
@@ -618,11 +644,11 @@ fn a_hint_in_the_open_batch_gets_the_same_first_turn_after_spill(#[case] budget:
             .unwrap();
         earlier.row.next_visit_at = Some(NOW - 2);
         state.bring_revisit_forward(earlier, state.stored.commits());
-        state
-            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
-            .await
-            .unwrap();
-        assert_eq!(gate.admit(clock.now()).unwrap().id, "page-146");
+        state.enqueue_due_revisits(NOW).await.unwrap();
+        assert_eq!(
+            admit_one(state, clock).await.unwrap().crawl_request.id,
+            "page-146"
+        );
     });
 }
 
@@ -633,7 +659,7 @@ fn revisit_overlay_rejects_stale_commits_and_clears_on_advance_and_seal(
     #[case] budget: u64,
     #[case] expect_resident: bool,
 ) {
-    with_gate(budget, burst, async |state, writer, _gate, _clock| {
+    with_state(budget, burst, async |state, writer, _clock| {
         let mut first = writer
             .read(|db| revisit::get(db, "page-146"))
             .await

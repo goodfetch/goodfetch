@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use goodfetch_engine::CallContext;
-use goodfetch_engine::admission::{Admission, SecondCopies};
+use goodfetch_engine::admission::SecondCopies;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
@@ -276,15 +276,15 @@ impl Read {
     }
 }
 
-/// Refreshes `read`, `admission`, and `wakes` from the engine's settings
-/// snapshot when its read counter advanced, applying only tightened Operator
-/// policy caps downward-only and reading no file (ADRs 0031 and 0140).
+/// Refreshes `read`, `state`'s `Admission`, and `wakes` from the engine's
+/// settings snapshot when its read counter advanced, applying only tightened
+/// Operator policy caps downward-only and reading no file (ADRs 0031 and 0140).
 pub(super) async fn refresh_tightened_caps(
     settings: &RunSettings,
     seen_snapshot: &mut u64,
     effective_resolved: &mut std::borrow::Cow<'_, Resolved>,
     read: &mut Read,
-    admission: &mut Admission,
+    state: &mut RunState,
     wakes: &mut Option<goodfetch_engine::admission::Wakes>,
 ) {
     let current = settings.snapshot_read();
@@ -294,9 +294,9 @@ pub(super) async fn refresh_tightened_caps(
     *seen_snapshot = current;
     if let Some(tightened) = settings.apply_snapshot_caps(effective_resolved.as_ref()) {
         read.tighten_from(&tightened);
-        admission.apply_tightened_caps(&tightened).await;
+        state.apply_tightened_caps(&tightened).await;
         if wakes.is_none() {
-            *wakes = admission.wakes();
+            *wakes = state.take_wakes();
         }
         *effective_resolved = std::borrow::Cow::Owned(tightened);
     }

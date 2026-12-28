@@ -14,7 +14,7 @@ use rstest::rstest;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use super::{EngineRunState, KEY, RunState, TierChoices, stored_run};
+use super::{EngineRunState, KEY, RunState, TierChoices, stored_run, test_admission};
 use crate::work_items;
 
 pub(super) const FEEDS: &str = "feeds.test";
@@ -73,7 +73,9 @@ fn with_pending(
             .open(Entropy::seeded(env.seed()), continuous)
             .await
             .unwrap();
+        let admission = test_admission(&env, &owner, BOUND, continuous);
         let mut state = RunState::owned(
+            admission,
             pool,
             TierChoices::default(),
             opening,

@@ -50,9 +50,9 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 
-use goodfetch_engine::admission::{Admission, Journal, Waiting};
+use goodfetch_engine::admission::{Admission, Waiting};
 use goodfetch_engine::governor::RunShare;
-use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
+use goodfetch_engine::ledger::ChargeError;
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
 use goodfetch_engine::runs::CompletenessReason;
@@ -92,6 +92,7 @@ mod asks;
 mod budget;
 mod kept;
 mod overlay;
+mod queue;
 mod revisits;
 mod stored;
 mod tally;
@@ -102,6 +103,8 @@ pub(crate) use asks::{
     mailbox,
 };
 use budget::AnalysisBudget;
+pub(crate) use budget::AnalysisWake;
+pub(crate) use queue::AdmitBatch;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
 
@@ -521,6 +524,8 @@ fn value_bytes(value: &Value) -> usize {
 
 /// The crawl's Run state, which its delivery loop owns.
 pub(crate) struct RunState {
+    /// Per-domain admission gate, rate cap, and shared Politeness (ADR 0087).
+    admission: Admission,
     pool: SessionPool,
     /// Browser holds, indexed by the exact attempt including its retry epoch.
     browser_holds: HashMap<AttemptKey<String>, SessionId>,
@@ -632,6 +637,7 @@ pub(crate) type Claim = Pin<Box<dyn Future<Output = Result<Vec<String>, ChargeEr
 
 impl RunState {
     pub(crate) fn owned(
+        admission: Admission,
         pool: SessionPool,
         choices: TierChoices,
         (tally, whole, revisits): Opening,
@@ -639,6 +645,7 @@ impl RunState {
         owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
         Self {
+            admission,
             pool,
             browser_holds: HashMap::new(),
             pending_lends: BTreeMap::new(),
@@ -712,11 +719,11 @@ impl RunState {
         AnalysisAdmission::Held
     }
 
-    /// Resolves when pending analysis bytes decrease after
-    /// [`check_analysis_admission`](Self::check_analysis_admission) returned
-    /// [`AnalysisAdmission::Held`].
-    pub(crate) async fn wait_for_analysis_budget(&self) {
-        self.analysis_budget.notified().await;
+    /// Returns a cloneable wake handle for awaiting analysis-budget releases
+    /// alongside `&mut RunState` Politeness serving in delivery's `select!`
+    /// loop.
+    pub(crate) fn analysis_wake(&self) -> AnalysisWake {
+        self.analysis_budget.wake()
     }
 
     /// How many new Leases (each holding `bodies_per_lease` bodies together)
@@ -830,38 +837,14 @@ impl RunState {
         self.stored.keys()
     }
 
-    /// Exports and removes moving `domains` from the sealed run file and
-    /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
-    pub(crate) async fn export_and_remove_domains(
-        &self,
-        domains: Vec<String>,
-    ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
-        self.stored.export_and_remove_domains(domains).await
-    }
-
-    /// Installs a handed-off domain's snapshot into this Partition's run file
-    /// (ADR 0054).
-    pub(crate) async fn install_domain_handoff(
-        &self,
-        snapshot: crate::partition::DomainHandoffSnapshot,
-    ) -> Result<crate::work_items::InstalledHandoff, StateError> {
-        self.stored.install_domain_handoff(snapshot).await
-    }
-
-    /// Lists every distinct domain key persisted in the sealed run file
-    /// (ADR 0054 and ADR 0142).
-    pub(crate) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
-        self.stored.distinct_domains().await
-    }
-
     /// Flushes any accumulated tier-choice counts to the run file.
-    pub(crate) async fn flush_counted(&self, counted: Counted) -> Result<(), StateError> {
+    pub(crate) async fn flush_counted(&mut self, counted: Counted) -> Result<(), StateError> {
         self.stored.count(counted).await
     }
 
     /// Closes the crawl's intake when no work item is pending or leased.
     pub(crate) async fn close_if_drained(
-        &self,
+        &mut self,
         counted: Counted,
         unwritten: (Failure, u32),
         ended_at: SystemTime,
@@ -872,27 +855,8 @@ impl RunState {
     }
 
     /// Returns leased work items to pending without counting them.
-    pub(crate) async fn release(&self) -> Result<(), StateError> {
+    pub(crate) async fn release(&mut self) -> Result<(), StateError> {
         self.stored.release().await
-    }
-
-    /// Writes `journal`, what the per-domain queues changed.
-    pub(crate) async fn journal(&self, journal: Journal) -> Result<(), StateError> {
-        self.stored.journal(journal).await
-    }
-
-    /// Keys any unkeyed pending work items, offering each to `admission` and
-    /// sealing keyed rounds.
-    pub(crate) async fn key_unkeyed(
-        &mut self,
-        admission: &mut Admission,
-        found: Unkeyed,
-    ) -> Result<bool, StateError> {
-        self.stored
-            .key_unkeyed(admission, found, |placement| {
-                self.revisits.enqueued(placement);
-            })
-            .await
     }
 
     /// Applies any pending post-ack drained-domain tally decrements queued on
@@ -1052,7 +1016,7 @@ impl RunState {
     /// Finalizes a staged `crawl.retry.rate_limit` retry back to terminal
     /// `Blocked(RateLimit)` when durable batch proof did not arrive in time.
     pub(crate) async fn finalize_unproved_rate_limit_block(
-        &self,
+        &mut self,
         id: String,
         ended_at: SystemTime,
     ) -> Result<Ran<Changed>, StateError> {
@@ -1232,14 +1196,15 @@ impl RunState {
     /// Answers `question`, what another task asks of the crawl's Run
     /// state: an escalated attempt's draw from memory
     /// ([`RunState::escalated`]), any other from the run file
-    /// ([`Stored::answer`]), counting what its write changed: the work
-    /// items it added, each keyed, for the loop to offer their domains'
-    /// queues, when the loop waited for the write itself.
-    pub(crate) async fn answer(&mut self, question: Question) -> Option<Vec<Waiting>> {
+    /// ([`Stored::answer`]), counting what its write changed and offering any
+    /// newly added work items to `Admission` through the single gate-offer
+    /// seam. Returns `true` when the loop waited for the write itself and may
+    /// have new work.
+    pub(crate) async fn answer(&mut self, question: Question) -> bool {
         let ask = match question {
             Question::Lend { request, phase } => {
                 self.lend(request, phase).await;
-                return None;
+                return false;
             }
             Question::Stored(ask) => *ask,
             Question::Escalated { escalated, answer } => {
@@ -1256,16 +1221,20 @@ impl RunState {
                     );
                     self.resolve_lends();
                 }
-                return None;
+                return false;
             }
         };
-        let (added, changed) = self.stored.answer(ask, self.revisits.enabled).await?;
+        let Some((added, changed)) = self.stored.answer(ask, self.revisits.enabled).await else {
+            return false;
+        };
         self.changed(changed);
         // The ask was answered just now: its job ran before at most the
         // commits acknowledged now, and a later stamp only keeps it a
         // commit longer.
         let committed = self.stored.commits();
-        Some(self.added(added, committed))
+        let waiting = self.added(added, committed);
+        self.enqueue_pending(waiting);
+        true
     }
 
     async fn lend(&mut self, request: std::sync::Weak<asks::LendRequest>, phase: LendPhase) {
@@ -1371,55 +1340,6 @@ impl RunState {
         drawn
     }
 
-    /// Leases each pending work item of `asked`, by ID with the domain key
-    /// its queue admitted it under, in that order, and draws, in memory,
-    /// the Session that serves each and how its tier is chosen. Each one's
-    /// row is the one the crawl kept of a change the run file's readers
-    /// may not see yet, else read in one read transaction beside the
-    /// writer; one whose attempt is in flight, or that ended or was merged
-    /// in such a change, is left out. Its claim is one job of the
-    /// run-state writer, queued now and, at a level that batches attempts,
-    /// not waited for (#2168); at one where each attempt is a batch of its
-    /// own, it is in the file before the fetch, as before. The claim also
-    /// journals `charges`, what `run` charged for them (ADR 0138), and
-    /// writes the rows the draws before it decided: what they changed in
-    /// the pool, and each tier choice's count of requests served. Every
-    /// job queued after it runs after it, its attempts' outcomes included,
-    /// and a work item it finds changed since its row was read is not
-    /// leased: its attempt's outcome then finds its lease lost.
-    ///
-    /// # Errors
-    ///
-    /// The run file's, or an earlier claim's that failed.
-    pub(crate) async fn lease(
-        &mut self,
-        charging: &RunCharging,
-        charges: UnjournaledCharges,
-        asked: Vec<(String, String)>,
-        mut reserved_bytes: Vec<AttemptBytes>,
-        drawing: &Drawing<'_>,
-    ) -> Result<Vec<Drawn>, StateError> {
-        let leased = self.leasable(asked).await?;
-        let job = self.claim(&leased);
-        let claim = self
-            .stored
-            .queue_claim(charging, charges, leased.len(), job)
-            .await?;
-        self.claiming(claim, &leased);
-        let mut drawn = Vec::with_capacity(leased.len());
-        for leased in leased {
-            let planned = self.plan(drawing, leased);
-            let attempt_bytes = reserved_bytes.pop().expect(
-                "invariant: caller pre-reserved one AttemptBytes per asked work item before claiming",
-            );
-            match self.draw(drawing, planned, attempt_bytes) {
-                Ok(one) => drawn.push(one),
-                Err(waits) => self.undrawn.push_back(*waits),
-            }
-        }
-        Ok(drawn)
-    }
-
     /// Pre-reserves analysis budget slots for up to `room` undrawn work items
     /// in queue order before calling [`redraw`](Self::redraw).
     fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
@@ -1438,7 +1358,7 @@ impl RunState {
     /// `reserved_bytes.len()` work items whose request waits for a Session of
     /// the browser client to have room or for a browser-page place (#2178):
     /// those drawn now, each still waiting kept in its turn.
-    pub(crate) fn redraw(
+    pub(super) fn redraw(
         &mut self,
         drawing: &Drawing<'_>,
         reserved_bytes: Vec<AttemptBytes>,
@@ -1484,32 +1404,11 @@ impl RunState {
             .collect()
     }
 
-    /// Whether the work item `id` was leased and waits for its Session to
-    /// be drawn.
-    pub(crate) fn waits_to_draw(&self, id: &str) -> bool {
-        self.undrawn
-            .iter()
-            .any(|planned| planned.leased.crawl_request.id == id)
-    }
-
     /// Whether any undrawn leased work item belongs to `domain_key`.
-    pub(crate) fn has_undrawn_for(&self, domain_key: &str) -> bool {
+    pub(super) fn has_undrawn_for(&self, domain_key: &str) -> bool {
         self.undrawn
             .iter()
             .any(|planned| planned.leased.waiting.key == domain_key)
-    }
-
-    /// Removes all pending entries for `domain_key` from in-memory `kept`
-    /// after `domain_key` has been handed off to another Partition (ADR 0054).
-    pub(crate) fn remove_domain_pending(&mut self, domain_key: &str) {
-        self.revisits.remove_domain(domain_key);
-        self.kept.remove_domain(domain_key);
-    }
-
-    /// Replaces the in-memory `Tally` after a Partition domain handoff removed
-    /// rows for handed-off domains from the run file (ADR 0054).
-    pub(crate) fn replace_tally(&mut self, tally: Tally) {
-        self.tally = Arc::new(tally);
     }
 
     /// Each pending work item of `asked`, by ID with the domain key its

@@ -3,33 +3,30 @@
 
 use std::time::SystemTime;
 
-use goodfetch_engine::admission::{Admission, Ended};
 use goodfetch_engine::governor::Permit;
-use goodfetch_engine::ledger::{ChargeError, Refusal, UnjournaledCharges};
+use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_fetch_tier::{FetchAdmission, HttpTier, ReservedSend, RunHandOver};
+use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::progress::{InFlightPhase, InFlightRequest};
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::usage::REQUESTS;
 
 use super::attempt::{Tiering, leased_count};
-use super::continuous::{advance_revisits, warn_domains_behind};
+use super::continuous::{advance_revisits, warn_domain_behind};
 use super::fetching::{Fetching, HandOverArgs, Read, ServedArgs};
 use super::pages::{Pages, Start};
-use super::politeness::end_unsent;
 use super::revisit::plan_revisit_for_lease;
 use super::watch::Watch;
-use super::{Serving, active_in_flight, end, failed, fill, show_counted, warn_rotated};
+use super::{Serving, active_in_flight, end, failed, show_counted, warn_rotated};
 use crate::crawl_run::CrawlRun;
 use crate::lease::Leases;
-use crate::run_state::{Drawing, Drawn, DrawnSession, RunState, StateError};
+use crate::run_state::{AdmitBatch, Drawing, Drawn, DrawnSession, RunState, StateError};
 use crate::work_items::Leased;
 
 pub(super) struct PrepareAndLeaseArgs<'a> {
     pub(super) run: &'a std::sync::Arc<CrawlRun>,
     pub(super) read: &'a Read,
     pub(super) run_leases: &'a Leases,
-    pub(super) admission: &'a mut Admission,
     pub(super) state: &'a mut RunState,
     pub(super) servers: &'a mut [Serving],
     pub(super) pages: &'a mut Pages,
@@ -47,7 +44,6 @@ pub(super) async fn prepare_and_lease(args: PrepareAndLeaseArgs<'_>) -> bool {
         run,
         read,
         run_leases,
-        admission,
         state,
         servers,
         pages,
@@ -63,7 +59,7 @@ pub(super) async fn prepare_and_lease(args: PrepareAndLeaseArgs<'_>) -> bool {
     {
         run_leases.set_clean_up_rules(Some(switched.to_version));
     }
-    if !advance_revisits(run, read, stopping, admission, state).await {
+    if !advance_revisits(run, read, stopping, state).await {
         return false;
     }
     if !stopping
@@ -76,14 +72,13 @@ pub(super) async fn prepare_and_lease(args: PrepareAndLeaseArgs<'_>) -> bool {
                 fetching,
                 handing,
             },
-            admission,
             servers,
             pages,
         )
         .await
     {
         tracing::error!(%error, run_id = %run.identity().id(), "the crawl's work items could not be leased");
-        end(run, admission, failed(run.identity(), &error)).await;
+        end(run, state, failed(run.identity(), &error)).await;
         return false;
     }
     true
@@ -110,7 +105,7 @@ struct Pooled<'a> {
 /// other work item, so no more wait than its Connections have room for
 async fn record_in_flight_start(
     run: &std::sync::Arc<CrawlRun>,
-    pooled: &Pooled<'_>,
+    pooled: &mut Pooled<'_>,
     leased: &crate::work_items::Leased,
     fetches: Option<FetchTier>,
 ) {
@@ -149,7 +144,6 @@ async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
     run_leases: &Leases,
     mut pooled: Pooled<'_>,
-    admission: &mut Admission,
     servers: &mut [Serving],
     pages: &mut Pages,
 ) -> Result<(), StateError> {
@@ -163,7 +157,7 @@ async fn lease_to_servers(
         // passes any turn it waits for to the Runs that wait.
         let now = run.identity().clock().now();
         let undrawn = pooled.state.undrawn();
-        if undrawn == 0 && admission.ready_at(now).is_none_or(|ready| ready > now) {
+        if undrawn == 0 && pooled.state.ready_at(now).is_none_or(|ready| ready > now) {
             run.governor().share().pass(WorkKind::Http);
             return Ok(());
         }
@@ -192,7 +186,7 @@ async fn lease_to_servers(
             run.governor().share().pass(WorkKind::Http);
             return Ok(());
         }
-        let served = served(run, admission, reserved_bytes, &mut pooled).await?;
+        let served = served(run, reserved_bytes, &mut pooled).await?;
         in_flight_total += served.len();
         let notices = pooled.state.drain_pool_notices();
         for rotated in notices.rotated {
@@ -226,8 +220,9 @@ async fn lease_to_servers(
                 policy.lease_length(),
             );
             server.in_flight += 1;
-            let copies = admission.second_copies();
-            let reserved_send = ReservedSend::at(admission.reserved_send(&leased.crawl_request.id));
+            let copies = pooled.state.second_copies();
+            let reserved_send =
+                ReservedSend::at(pooled.state.reserved_send(&leased.crawl_request.id));
             let fetching = &pooled.fetching;
             let (tiering, reader) = fetching.served(ServedArgs {
                 state: pooled.state,
@@ -240,7 +235,7 @@ async fn lease_to_servers(
                 site_files,
                 second_copies: &copies,
                 settings: pooled.read.pool,
-                permits_after_hooks: admission.permits_after_hooks(),
+                permits_after_hooks: pooled.state.permits_after_hooks(),
             });
             let tiering = tiering.session_flags(status, holds_login);
             let (tiering, reader) = attach_warc(run, tiering, reader);
@@ -269,7 +264,7 @@ async fn lease_to_servers(
                 .tier()
                 .or(leased.is_source().then_some(FetchTier::Http));
             let handling = fetching.handling(&leased.crawl_request.label, hand_over);
-            record_in_flight_start(run, &pooled, &leased, fetches).await;
+            record_in_flight_start(run, &mut pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
                 server: place,
                 context: server.context.clone(),
@@ -315,120 +310,6 @@ fn in_flight_request(
     }
 }
 
-/// Admits up to `room` work items ready now, leases them and draws their
-/// Sessions, then fills again each domain's queue that drained. Each one
-/// first charges the request it is against the Limits that hold the Run
-/// (ADR 0041): once one has nothing left, or one the engine cannot
-/// evaluate covers it, the Run is asked to stop at its next safe point and
-/// nothing more is admitted.
-async fn admit(
-    run: &CrawlRun,
-    admission: &mut Admission,
-    reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
-    pooled: &mut Pooled<'_>,
-) -> Result<Vec<Drawn>, StateError> {
-    let room = reserved_bytes.len();
-    let now = run.identity().clock().now();
-    let mut ids = Vec::new();
-    let mut keys = Vec::new();
-    let mut drained = Vec::new();
-    let mut refused = Vec::new();
-    let mut charges = UnjournaledCharges::default();
-    while ids.len() < room {
-        let Some(admitted) = admission.admit(now).await else {
-            break;
-        };
-        // Claim the group before a truncated lane refills. Otherwise a
-        // second turn can miss its head or offer the same request twice.
-        let refill_first = admitted.refill.before_next_turn();
-        if let Some(until) = admitted.refused_until {
-            if admitted.refill.needed() {
-                drained.push(admitted.key.clone());
-            }
-            refused.push((admitted, until));
-            if refill_first {
-                break;
-            }
-            continue;
-        }
-        match run
-            .charging()
-            .charge_unjournaled(&mut charges, REQUESTS, 1)
-            .await
-        {
-            Ok(()) => {}
-            Err(ChargeError::Refused(Refusal::Reached(_) | Refusal::NotUnderstood(_))) => break,
-            Err(error) => return Err(error.into()),
-        }
-        if admitted.refill.needed() {
-            drained.push(admitted.key.clone());
-        }
-        ids.push(admitted.id);
-        keys.push(admitted.key);
-        if refill_first {
-            break;
-        }
-    }
-    if pooled.fetching.continuous && ids.len() < room && pooled.state.has_queued_revisits() {
-        warn_domains_behind(run, admission, pooled.state, now).await;
-    }
-    if !refused.is_empty() {
-        let labels = std::sync::Arc::clone(&pooled.fetching.labels);
-        let fallback = pooled.read.run_revisit_on_error;
-        let finish = run.is_let_finish();
-        end_unsent(
-            run.identity(),
-            pooled.state,
-            admission,
-            refused,
-            move |label| (!finish).then(|| labels.revisit_on_error(label, fallback)),
-        )
-        .await?;
-        show_counted(run, pooled.state, &pooled.fetching.in_flight, []).await;
-    }
-    let asked: Vec<(String, String)> = ids.into_iter().zip(keys).collect();
-    let drawn = if asked.is_empty() {
-        drop(reserved_bytes);
-        Vec::new()
-    } else {
-        leased_and_drawn(run, charges, asked.clone(), reserved_bytes, pooled).await?
-    };
-    // A work item a rule learned later merged after the gate took it is
-    // no longer pending: it gives its domain's turn back unsent.
-    for (id, key) in &asked {
-        if !drawn
-            .iter()
-            .any(|drawn| drawn.leased.crawl_request.id == *id)
-            && !pooled.state.waits_to_draw(id)
-        {
-            admission.ended(id, key, None, now, Ended::Done).await;
-        }
-    }
-    for key in drained {
-        fill(run, pooled.state, admission, Some(&key)).await?;
-    }
-    Ok(drawn)
-}
-
-/// Leases each pending work item of `asked`, by ID with its domain key, in
-/// `pooled`'s Run state, whose claim journals `charges`, and draws the
-/// Session that serves each and how its tier is chosen (ADR 0142); one
-/// whose request needs the browser and finds no Session of that client
-/// with room nor a browser-page place waits in the Run state (#2178).
-async fn leased_and_drawn(
-    run: &CrawlRun,
-    charges: UnjournaledCharges,
-    asked: Vec<(String, String)>,
-    reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
-    pooled: &mut Pooled<'_>,
-) -> Result<Vec<Drawn>, StateError> {
-    let drawing = drawing(run, pooled);
-    pooled
-        .state
-        .lease(run.charging(), charges, asked, reserved_bytes, &drawing)
-        .await
-}
-
 /// The HTTP admissions the Run's share gives now, at most `room`, and no
 /// more than the `undrawn` work items that wait to be drawn while any does
 /// (#2178).
@@ -444,20 +325,43 @@ fn http_admissions(run: &CrawlRun, room: usize, undrawn: usize) -> Vec<Permit> {
 }
 
 /// At most `reserved_bytes.len()` work items to start now, each with its
-/// Sessions drawn: while any leased waits for a Session of the browser client
-/// to have room or for a browser-page place, those drawn again, in their turn;
-/// else those [`admit`] admits now (#2178).
+/// Sessions drawn, delegating redraw vs. batch admission, charging, refusal
+/// settlement, stale-turn return, and domain refill to [`RunState::serve_batch`].
 async fn served(
     run: &CrawlRun,
-    admission: &mut Admission,
     reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
     pooled: &mut Pooled<'_>,
 ) -> Result<Vec<Drawn>, StateError> {
-    if pooled.state.undrawn() == 0 {
-        return admit(run, admission, reserved_bytes, pooled).await;
-    }
     let drawing = drawing(run, pooled);
-    Ok(pooled.state.redraw(&drawing, reserved_bytes))
+    let clock = run.identity().clock();
+    let labels = std::sync::Arc::clone(&pooled.fetching.labels);
+    let fallback = pooled.read.run_revisit_on_error;
+    let finish = run.is_let_finish();
+    let batch = pooled
+        .state
+        .serve_batch(AdmitBatch {
+            now: clock.now(),
+            wall: clock.wall(),
+            ended_at: run.identity().point_in_time(),
+            charging: run.charging(),
+            reserved_bytes,
+            drawing: &drawing,
+            refill_revisits: !finish,
+            on_error: move |label: &str| {
+                (!finish).then(|| labels.revisit_on_error(label, fallback))
+            },
+        })
+        .await?;
+    for domain in batch.behind_domains {
+        warn_domain_behind(run, &domain).await;
+    }
+    if batch.ended_unsent > 0 {
+        for _ in 0..batch.ended_unsent {
+            record_outcome(run.identity(), RESPONSE_UNAVAILABLE.name);
+        }
+        show_counted(run, pooled.state, &pooled.fetching.in_flight, []).await;
+    }
+    Ok(batch.drawn)
 }
 
 /// What the Run's settings say of a draw in `pooled`, at the Run's wall

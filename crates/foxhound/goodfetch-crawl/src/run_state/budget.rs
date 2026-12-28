@@ -3,6 +3,19 @@
 
 use goodfetch_fetch_tier::{AttemptBytes, BudgetScope, PendingBytes};
 
+/// Cloneable wake handle sharing the Run's `Arc`-backed [`PendingBytes`]
+/// counter so delivery's `select!` loop awaits analysis-budget wakeups
+/// alongside `&mut RunState` Politeness serving without borrow conflicts.
+#[derive(Clone, Debug)]
+pub(crate) struct AnalysisWake(PendingBytes);
+
+impl AnalysisWake {
+    /// Resolves when pending bytes decrease after [`AnalysisBudget::arm_wake`].
+    pub(crate) async fn notified(&self) {
+        self.0.notified().await;
+    }
+}
+
 /// Per-Run byte budget deciding whether the crawl's Run state may issue new
 /// Leases given the Run's current pending analysis bytes.
 #[derive(Clone, Debug)]
@@ -125,8 +138,8 @@ impl AnalysisBudget {
         self.pending.disarm_wake();
     }
 
-    /// Resolves when pending bytes decrease after [`Self::arm_wake`].
-    pub(crate) async fn notified(&self) {
-        self.pending.notified().await;
+    /// Returns a cloneable wake handle sharing the Run's pending-bytes notifier.
+    pub(crate) fn wake(&self) -> AnalysisWake {
+        AnalysisWake(self.pending.clone())
     }
 }

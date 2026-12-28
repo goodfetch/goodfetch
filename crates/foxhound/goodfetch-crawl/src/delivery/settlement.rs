@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
-use goodfetch_engine::admission::{Admission, Ended, Waiting};
+use goodfetch_engine::admission::{Ended, Waiting};
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
 use goodfetch_protocol::foxhound::report::{LASTMOD_GENERATED, RATE_LIMIT_RETRY_UNPROVED};
 use goodfetch_protocol::run::RunWarning;
@@ -147,43 +147,47 @@ pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
     }
     let now_ms = wall_ms(run.identity());
     let outcomes = state.outcome_writer();
-    let planned = attempts.into_iter().map(|scored_attempt| {
-        let ScoredAttempt {
-            attempt,
-            settling,
-            scored,
-        } = scored_attempt;
-        // A Label can override the Run's retry policy for handlers and Hooks (ADR 0104).
-        let policy = read.policy.under_label(
-            fetching
-                .labels
-                .retries_handler_failed(&attempt.leased.crawl_request.label),
-        );
-        let revisit = planned_revisit(run, read, state, fetching, &attempt, now_ms, settling.held);
-        let claim_judgement = planned_claim_judgement(read, fetching, &attempt, revisit.as_ref());
-        let source_options =
-            source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
-        let outcome = PlannedOutcome {
-            policy,
-            held: settling.held.is_some(),
-            touch_visited: read.forget_after_enabled,
-            attempt,
-            scored,
-            revisit,
-            claim_judgement,
-            source_options,
-        };
-        (settling, outcome)
-    });
+    let planned: Vec<_> = attempts
+        .into_iter()
+        .map(|scored_attempt| {
+            let ScoredAttempt {
+                attempt,
+                settling,
+                scored,
+            } = scored_attempt;
+            // A Label can override the Run's retry policy for handlers and Hooks (ADR 0104).
+            let policy = read.policy.under_label(
+                fetching
+                    .labels
+                    .retries_handler_failed(&attempt.leased.crawl_request.label),
+            );
+            let revisit =
+                planned_revisit(run, read, state, fetching, &attempt, now_ms, settling.held);
+            let claim_judgement =
+                planned_claim_judgement(read, fetching, &attempt, revisit.as_ref());
+            let source_options =
+                source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
+            let outcome = PlannedOutcome {
+                policy,
+                held: settling.held.is_some(),
+                touch_visited: read.forget_after_enabled,
+                attempt,
+                scored,
+                revisit,
+                claim_judgement,
+                source_options,
+            };
+            (settling, outcome)
+        })
+        .collect();
 
     if run.has_warc() {
         // Each SQLite outcome must commit or roll back its WARC append before
         // the next attempt touches the file (ADR 0122).
-        let prepared: Vec<_> = planned.collect();
         let run = std::sync::Arc::clone(run);
         return Box::pin(async move {
-            let mut finished = Vec::with_capacity(prepared.len());
-            for (settling, outcome) in prepared {
+            let mut finished = Vec::with_capacity(planned.len());
+            for (settling, outcome) in planned {
                 let queued = queue_outcome(&run, &outcomes, outcome).await;
                 finished.push((settling, queued.finished(&outcomes).await));
             }
@@ -206,7 +210,6 @@ pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
 
 pub(super) struct CompletedArgs<'a> {
     pub(super) run: &'a CrawlRun,
-    pub(super) admission: &'a mut Admission,
     pub(super) servers: &'a mut [Serving],
     pub(super) state: &'a mut RunState,
     pub(super) fetching: &'a Fetching<'a>,
@@ -222,7 +225,6 @@ pub(super) struct CompletedArgs<'a> {
 pub(super) async fn completed(args: CompletedArgs<'_>) {
     let CompletedArgs {
         run,
-        admission,
         servers,
         state,
         fetching,
@@ -304,9 +306,9 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         .iter()
         .map(|(settling, _)| settling.waiting.id.as_str());
     show_counted(run, state, &fetching.in_flight, ended).await;
-    returned(run, admission, state, returning.into_iter()).await;
-    state.enqueue_pending(keyed, |item| admission.enqueue(item));
-    journal(run, state, admission).await;
+    returned(run, state, returning.into_iter()).await;
+    state.enqueue_pending(keyed);
+    journal(run, state).await;
 }
 
 struct SettleOutcomeAgainArgs<'a> {
@@ -454,15 +456,15 @@ fn scored(
 }
 
 /// Returns, in their order, each settled attempt's domain turn to
-/// `admission`, holding its domain first until the time its response asked
+/// `state`, holding its domain first until the time its response asked
 /// past the Run's longest wait, and puts its work item back in its queue
 /// when it waits again, counting a retry but not a release.
 async fn returned(
     run: &CrawlRun,
-    admission: &mut Admission,
     state: &mut RunState,
     settled: impl Iterator<Item = (Settling, Again)>,
 ) {
+    let clock = run.identity().clock();
     for (settling, again) in settled {
         let Settling {
             waiting,
@@ -471,39 +473,26 @@ async fn returned(
             held,
             ..
         } = settling;
-        let effective_key = domain_key.as_deref().unwrap_or(&waiting.key);
-        if let Some(asked) = held {
-            let clock = run.identity().clock();
-            if let Ok(wait) = asked.duration_since(clock.wall()) {
-                admission.refuse(
-                    effective_key,
-                    goodfetch_engine::retry_after::saturating_add_instant(clock.now(), wait),
-                    asked,
-                );
-            }
-        }
-        admission
-            .ended(
-                &waiting.id,
-                &waiting.key,
-                domain_key.as_deref(),
-                run.identity().clock().now(),
-                domain,
-            )
-            .await;
         if again == Again::Retried || again == Again::RateLimitRetried {
             count_retry(run.identity());
         }
-        if !matches!(again, Again::Not) {
-            state.enqueue_pending([waiting], |item| admission.enqueue(item));
-        }
+        state
+            .return_turn(
+                waiting,
+                domain_key.as_deref(),
+                clock.now(),
+                clock.wall(),
+                domain,
+                held,
+                !matches!(again, Again::Not),
+            )
+            .await;
     }
 }
 
 /// Arguments for [`resolve_pending_rate_limit`].
 pub(super) struct ResolvePendingRateLimitArgs<'a> {
     pub(super) run: &'a CrawlRun,
-    pub(super) admission: &'a mut Admission,
     pub(super) state: &'a mut RunState,
     pub(super) in_flight: &'a crate::progress::SharedInFlight,
     pub(super) pending: &'a mut Vec<PendingRateLimitRetry>,
@@ -519,7 +508,6 @@ pub(super) struct ResolvePendingRateLimitArgs<'a> {
 pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs<'_>) {
     let ResolvePendingRateLimitArgs {
         run,
-        admission,
         state,
         in_flight,
         pending,
@@ -540,7 +528,7 @@ pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs
             state.settled(item.leased, Again::Retried, item.written_commits);
             if !halting {
                 count_retry(run.identity());
-                state.enqueue_pending([item.waiting], |waiting| admission.enqueue(waiting));
+                state.enqueue_pending([item.waiting]);
             }
             continue;
         }

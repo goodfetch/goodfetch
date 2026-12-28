@@ -25,7 +25,7 @@ use crate::work_items::{self, Leased};
 pub(super) async fn plan_revisit_for_lease(
     run: &std::sync::Arc<CrawlRun>,
     fetching: &Fetching<'_>,
-    state: &RunState,
+    state: &mut RunState,
     leased: &Leased,
     tiering: Tiering,
 ) -> (Tiering, Option<ConditionalRevisit>) {

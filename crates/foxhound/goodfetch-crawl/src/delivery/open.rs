@@ -3,7 +3,6 @@
 
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallContext;
-use goodfetch_engine::admission::Admission;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::local_addresses::{BlockSizes, LocalAddresses, Rotation, System};
 use goodfetch_engine::run_identity::RunIdentity;
@@ -13,7 +12,6 @@ use goodfetch_fetch_tier::{
     ContentTypes, FetchTiers, HopChecks, HttpFrom, HttpTier, LocalSource, RunHandOver,
 };
 use goodfetch_frontier::Bounds;
-use goodfetch_frontier::queue_position::PendingBound;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
 use goodfetch_protocol::foxhound::continuous::{
@@ -35,7 +33,7 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::run::{EndingError, NothingDone};
-use goodfetch_session_pool::{Ladder, LadderRung, LocalAddressing, SessionPool};
+use goodfetch_session_pool::{Ladder, LadderRung, LocalAddressing};
 
 use super::attempt::run_hand_over;
 use super::fetching::{
@@ -51,7 +49,7 @@ use crate::labels;
 use crate::lease::Leases;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{InFlight, PausedRequests};
-use crate::run_state::{Opening, RunState, Stored, Unkeyed, Within};
+use crate::run_state::{RunState, Stored, Unkeyed, Within};
 use crate::serving::{self, Crawls, Opened, OpeningGuard};
 use crate::tier_choice::{self, Sampling, TierChoices};
 use crate::work_items::{self, Changed, Failure};
@@ -321,7 +319,7 @@ fn sampling(resolved: &Resolved) -> Sampling {
 pub(super) fn leases_of(
     run: &CrawlRun,
     arrivals: &Opened,
-    admission: &Admission,
+    state: &RunState,
     yield_policy: Option<crate::yield_check::YieldPolicy>,
 ) -> Leases {
     let handler_timeout = Deadline::of_resolved(
@@ -337,7 +335,7 @@ pub(super) fn leases_of(
     .staging_in(arrivals.staging.clone())
     .checking_against(arrivals.datasets.clone())
     .counting_on(run.identity().metrics().counted_work().clone())
-    .keyed_by(admission.keys())
+    .keyed_by(state.keys().clone())
     .with_yield_policy(yield_policy)
 }
 
@@ -569,18 +567,9 @@ pub(super) async fn opened(
     choices: TierChoices,
     arrivals: &Opened,
     labels: &labels::Declared,
-) -> Option<(Admission, RunState)> {
-    match open(run, settings, arrivals, labels).await {
-        Ok((admission, (pool, opening), stored)) => Some((
-            admission,
-            RunState::owned(
-                pool,
-                choices,
-                opening,
-                stored,
-                run.identity().owner().state_owner(),
-            ),
-        )),
+) -> Option<RunState> {
+    match open(run, settings, choices, arrivals, labels).await {
+        Ok(state) => Some(state),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity().id(), "the crawl's admission could not open");
             run.end(failed(run.identity(), &error)).await;
@@ -589,20 +578,19 @@ pub(super) async fn opened(
     }
 }
 
-/// Opens the Run's admission, the gate Foxhound's composition passes in,
-/// and what its Run state reads and writes of the run file, each work
-/// item it adds with no attempt keyed as that gate keys it; keys the work
-/// items not keyed yet and fills each domain's queue; and opens its
-/// Session pool from the run file, on an `Entropy` of its own, with what
-/// else its Run state starts from ([`Opening`]).
+/// Opens the Run's admission through `goodfetch-engine`'s ADR 0087 `Gates`
+/// seam, keys any unkeyed pending work items, opens the Session pool and
+/// in-memory caches, transfers `Admission` ownership into [`RunState`], and
+/// seeds the per-domain queues while fencing durably `draining_out` domains.
 async fn open(
     run: &CrawlRun,
     settings: &RunSettings,
+    choices: TierChoices,
     arrivals: &Opened,
     labels: &labels::Declared,
-) -> Result<(Admission, (SessionPool, Opening), Stored), String> {
+) -> Result<RunState, String> {
     let resolved = settings.resolved();
-    let mut admission = run
+    let admission = run
         .admission(resolved)
         .await
         .map_err(|error| error.to_string())?
@@ -625,33 +613,10 @@ async fn open(
         run.identity().metrics(),
     );
     stored
-        .key_unkeyed(&mut admission, Unkeyed::Opening, drop)
+        .key_all_unkeyed(Unkeyed::Opening)
         .await
         .map_err(|error| error.to_string())?;
-    // As the crawl opens it has claimed nothing: the run file holds every
-    // pending work item. Keep durably `draining_out` domains fenced and out of
-    // Admission so a resumed source never concurrently fetches a domain that
-    // was already activated on a receiver (#4475, #4502).
-    let invariants = &arrivals.invariants;
-    let has_draining = invariants.has_draining_out();
-    if has_draining {
-        for domain in invariants.draining_out_domains() {
-            admission.fence_key(&domain);
-        }
-    }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
-    let bound = PendingBound::for_run(continuous, admission.bound());
-    for waiting in stored
-        .waiting(None, bound, false)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        if has_draining && invariants.is_draining_out(&waiting.key) {
-            continue;
-        }
-        // No revisits have entered the queues while opening.
-        let _ = admission.enqueue(waiting);
-    }
     let (pool, opening) = stored
         .open(run.fork_entropy().await, continuous)
         .await
@@ -672,7 +637,23 @@ async fn open(
     let pool = pool
         .with_ladder(ladder)
         .with_exempt_pools(labels.exempt_pools(resolved));
-    Ok((admission, (pool, opening), stored))
+    let mut state = RunState::owned(
+        admission,
+        pool,
+        choices,
+        opening,
+        stored,
+        run.identity().owner().state_owner(),
+    );
+    // As the crawl opens it has claimed nothing: the run file holds every
+    // pending work item. Keep durably `draining_out` domains fenced and out of
+    // Admission so a resumed source never concurrently fetches a domain that
+    // was already activated on a receiver (#4475, #4502).
+    state
+        .open_queues()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(state)
 }
 
 /// The Run's proxy-tier escalation ladder from its configured `proxy.provider`,

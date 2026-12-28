@@ -5,20 +5,16 @@
 
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::admission::{Admission, Admitted, Ended};
+use goodfetch_engine::admission::Ended;
 use goodfetch_engine::retry_after::{self, RetryAfter};
-use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_fetch_tier::CutResponseHead;
 use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::foxhound::block::BlockCause;
-use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
 use tokio::time::Instant;
 
 use super::attempt::Answer;
 use super::document_answer::{self, Document};
-use super::failure::{Why, unsent};
-use crate::run_state::{RunState, StateError};
+use super::failure::Why;
 
 /// What an attempt's ending says of its domain (ADRs 0021, 0053, 0086 and
 /// 0118; the `backoff_classes` rule): what its handler's failure says
@@ -198,33 +194,6 @@ pub(super) fn held_past_bound(
             .duration_since(asked)
             .is_ok_and(|wait| wait > longest_wait)
     })
-}
-
-/// A hold past the Run's wait limit ends each admitted item without a
-/// send (ADR 0118). Even a stale admission must give its turn back.
-pub(super) async fn end_unsent(
-    identity: &RunIdentity,
-    state: &mut RunState,
-    admission: &mut Admission,
-    refused: Vec<(Admitted, SystemTime)>,
-    on_error: impl Fn(&str) -> Option<u64> + Send + 'static,
-) -> Result<(), StateError> {
-    let items = refused
-        .iter()
-        .map(|(admitted, until)| (admitted.id.clone(), unsent(*until), *until));
-    let ended = state
-        .end_unsent(items, identity.point_in_time(), on_error)
-        .await;
-    let now = identity.clock().now();
-    for (admitted, _) in refused {
-        admission
-            .ended(&admitted.id, &admitted.key, None, now, Ended::Done)
-            .await;
-    }
-    for _ in 0..ended? {
-        record_outcome(identity, RESPONSE_UNAVAILABLE.name);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

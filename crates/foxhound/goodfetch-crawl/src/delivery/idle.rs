@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use goodfetch_engine::admission::Admission;
 use goodfetch_engine::runs::Ending;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
@@ -11,15 +10,13 @@ use goodfetch_protocol::foxhound::crawl::CRAWL_KEEP_ALIVE;
 use goodfetch_protocol::run::StopReason;
 use tokio::time::Instant;
 
-use super::continuous::{
-    due_instant, enqueue_due_revisits, handle_websub_event, next_websub_event, wake_with_websub,
-};
+use super::continuous::{due_instant, handle_websub_event, next_websub_event, wake_with_websub};
 use super::failure::AttemptFailure;
 use super::partition::answered;
 use super::websub;
 use super::{
     ContinuousHandles, DeliveryState, Halt, PressureWatch, Serving, apply_memory_pressure, end,
-    failed, fill, is_memory_pressure, release, show_counted, sleep_until, wall_ms,
+    failed, is_memory_pressure, release, show_counted, sleep_until, wall_ms,
 };
 use crate::crawl_run::CrawlRun;
 use crate::policy::CrawlPolicy;
@@ -57,12 +54,7 @@ pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
     let IdledArgs {
         run,
         resolved,
-        delivery:
-            DeliveryState {
-                admission,
-                state,
-                handoffs,
-            },
+        delivery: DeliveryState { state, handoffs },
         servers,
         arrivals,
         in_flight,
@@ -75,16 +67,14 @@ pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
         halt,
         starved,
     } = args;
-    handoffs
-        .resolve_ready_drains(run, admission, state, in_flight)
-        .await;
+    handoffs.resolve_ready_drains(run, state, in_flight).await;
     match halt {
         Some(Halt::Stop(reason)) => {
-            end(run, admission, Ending::Stopped(reason)).await;
+            end(run, state, Ending::Stopped(reason)).await;
             return Idled::Ended;
         }
         Some(Halt::SinkFailed(reason)) => {
-            end(run, admission, failed(run.identity(), &reason)).await;
+            end(run, state, failed(run.identity(), &reason)).await;
             return Idled::Ended;
         }
         None => {}
@@ -99,11 +89,7 @@ pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
         return again(
             waited(WaitedArgs {
                 run,
-                delivery: DeliveryState {
-                    admission,
-                    state,
-                    handoffs,
-                },
+                delivery: DeliveryState { state, handoffs },
                 servers,
                 arrivals,
                 in_flight,
@@ -119,18 +105,14 @@ pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
         return Idled::Waits;
     }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
-    match when_idle(run, admission, state, continuous).await {
+    match when_idle(run, state, continuous).await {
         Ok(Idle::Admit) if !starved => Idled::Again(None),
         Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
         Ok(Idle::Done) => again(
             drained(DrainedArgs {
                 run,
                 resolved,
-                delivery: DeliveryState {
-                    admission,
-                    state,
-                    handoffs,
-                },
+                delivery: DeliveryState { state, handoffs },
                 servers,
                 arrivals,
                 in_flight,
@@ -144,7 +126,7 @@ pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
         ),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity().id(), "the crawl's work items could not be read");
-            end(run, admission, failed(run.identity(), &error)).await;
+            end(run, state, failed(run.identity(), &error)).await;
             Idled::Ended
         }
     }
@@ -232,7 +214,7 @@ async fn drained(args: DrainedArgs<'_>) -> Waited {
             failed(args.run.identity(), &error)
         }
     };
-    end(args.run, args.delivery.admission, ending).await;
+    end(args.run, args.delivery.state, ending).await;
     Waited::Ended
 }
 
@@ -321,12 +303,7 @@ struct WaitedArgs<'a> {
 async fn waited(args: WaitedArgs<'_>) -> Waited {
     let WaitedArgs {
         run,
-        delivery:
-            DeliveryState {
-                admission,
-                state,
-                handoffs,
-            },
+        delivery: DeliveryState { state, handoffs },
         servers,
         arrivals,
         in_flight,
@@ -337,16 +314,17 @@ async fn waited(args: WaitedArgs<'_>) -> Waited {
     } = args;
     let has_websub = websub.is_some();
     loop {
+        let per_attempt = state.per_attempt();
         tokio::select! {
             biased;
             () = run.identity().owner().cancelled() => {
-                admission.close().await;
+                state.close_admission().await;
                 release(run, state).await;
                 return Waited::Ended;
             }
             reason = run.identity().stopping() => return Waited::Stop(reason),
             reason = run.sink_failed() => return Waited::SinkFailed(reason),
-            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+            Ok(()) = pressure.changed(), if !per_attempt => {
                 let (level, source) = *pressure.borrow_and_update();
                 apply_memory_pressure(run, state, is_memory_pressure(level, source)).await;
             }
@@ -364,7 +342,6 @@ async fn waited(args: WaitedArgs<'_>) -> Waited {
                 if answered(
                     run,
                     DeliveryState {
-                        admission: &mut *admission,
                         state: &mut *state,
                         handoffs: &mut *handoffs,
                     },
@@ -376,7 +353,7 @@ async fn waited(args: WaitedArgs<'_>) -> Waited {
                     return Waited::Again;
                 }
             }
-            () = admission.serve_politeness() => {}
+            () = state.serve_politeness() => {}
         }
     }
 }
@@ -398,21 +375,22 @@ enum Idle {
 /// seal, knowing in memory each change of the open batch (ADR 0142).
 async fn when_idle(
     run: &CrawlRun,
-    admission: &mut Admission,
     state: &mut RunState,
     continuous: bool,
 ) -> Result<Idle, StateError> {
-    if admission.ready_at(run.identity().clock().now()).is_some() {
+    if state.ready_at(run.identity().clock().now()).is_some() {
         return Ok(Idle::Wait);
     }
-    if state.key_unkeyed(admission, Unkeyed::Running).await? {
+    if state.key_unkeyed(Unkeyed::Running).await? {
         state.spill();
     }
-    fill(run, state, admission, None).await?;
-    if continuous && !run.is_let_finish() {
-        enqueue_due_revisits(run, admission, state).await?;
+    let let_finish = run.is_let_finish();
+    let now_ms = wall_ms(run.identity());
+    state.fill(None, now_ms, !let_finish).await?;
+    if continuous && !let_finish {
+        state.enqueue_due_revisits(now_ms).await?;
     }
-    if admission.ready_at(run.identity().clock().now()).is_some() {
+    if state.ready_at(run.identity().clock().now()).is_some() {
         return Ok(Idle::Admit);
     }
     Ok(if state.any_pending().await? {

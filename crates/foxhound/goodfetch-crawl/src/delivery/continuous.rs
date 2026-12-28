@@ -3,12 +3,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::admission::Admission;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS_FORGET_AFTER, CRAWL_CONTINUOUS_RETENTION,
 };
-use goodfetch_protocol::foxhound::progress::HELD_DOMAINS;
 use goodfetch_protocol::foxhound::report::{CONTINUOUS_NO_SINK, REVISIT_DOMAIN_BEHIND};
 use goodfetch_protocol::foxhound::sink::SINKS;
 use goodfetch_protocol::run::RunWarning;
@@ -16,9 +14,9 @@ use tokio::time::Instant;
 
 use super::fetching::Read;
 use super::websub;
-use super::{end, failed, fill, now_ms_of, wall_ms};
+use super::{end, failed, now_ms_of, wall_ms};
 use crate::crawl_run::CrawlRun;
-use crate::run_state::{RunState, StateError};
+use crate::run_state::RunState;
 
 /// Periodic retention and identity-forgetting state for a Continuous crawl
 /// (ADR 0139).
@@ -254,23 +252,21 @@ pub(super) async fn advance_revisits(
     run: &CrawlRun,
     read: &Read,
     stopping: bool,
-    admission: &mut Admission,
     state: &mut RunState,
 ) -> bool {
     if !read.continuous {
         return true;
     }
     if run.is_let_finish() {
-        let keys = state.drop_unleased_revisits(|key, id| admission.withdraw(key, id));
-        for key in keys {
-            if let Err(error) = fill(run, state, admission, Some(&key)).await {
-                end(run, admission, failed(run.identity(), &error)).await;
-                return false;
-            }
+        if let Err(error) = state.drop_unleased_revisits().await {
+            end(run, state, failed(run.identity(), &error)).await;
+            return false;
         }
-    } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
+    } else if !stopping
+        && let Err(error) = state.enqueue_due_revisits(wall_ms(run.identity())).await
+    {
         tracing::error!(%error, run_id = %run.identity().id(), "the crawl's due revisits could not be read");
-        end(run, admission, failed(run.identity(), &error)).await;
+        end(run, state, failed(run.identity(), &error)).await;
         return false;
     }
     true
@@ -280,7 +276,6 @@ pub(super) async fn advance_revisits(
 pub(super) fn next_wake_at(
     run: &CrawlRun,
     read: &Read,
-    admission: &Admission,
     state: &RunState,
     can_lease: bool,
 ) -> Option<tokio::time::Instant> {
@@ -288,7 +283,7 @@ pub(super) fn next_wake_at(
         return None;
     }
     let now_instant = run.identity().clock().now();
-    let admission_wake = admission.ready_at(now_instant);
+    let admission_wake = state.ready_at(now_instant);
     let revisit_wake = (read.continuous && !run.is_let_finish())
         .then(|| {
             state
@@ -375,49 +370,20 @@ pub(super) fn due_instant(run: &CrawlRun, now_instant: Instant, due_ms: u64) -> 
     now_instant + Duration::from_millis(due_ms.saturating_sub(now_ms))
 }
 
-/// Pulls any due Continuous crawl revisits at `run`'s current wall clock and
-/// enqueues them into `admission`'s per-domain queues.
-pub(super) async fn enqueue_due_revisits(
-    run: &CrawlRun,
-    admission: &mut Admission,
-    state: &mut RunState,
-) -> Result<(), StateError> {
-    state
-        .enqueue_due_revisits(wall_ms(run.identity()), |waiting| {
-            admission.enqueue(waiting)
-        })
-        .await
-}
-
-/// Emits [`REVISIT_DOMAIN_BEHIND`] once per domain that has due revisits
+/// Emits [`REVISIT_DOMAIN_BEHIND`] for a domain that has due revisits
 /// waiting while Politeness holds its requests (ADR 0086, ADR 0139).
-pub(super) async fn warn_domains_behind(
-    run: &CrawlRun,
-    admission: &mut Admission,
-    state: &mut RunState,
-    now: Instant,
-) {
-    let queued = admission.queued(now, HELD_DOMAINS);
-    for group in queued {
-        if group.held.is_none() {
-            continue;
-        }
-        for (domain, _) in group.sample {
-            if state.has_queued_revisit_for(&domain) && state.mark_revisit_domain_behind(&domain) {
-                let warning = RunWarning {
-                    code: REVISIT_DOMAIN_BEHIND.to_owned(),
-                    message: format!(
-                        "Domain `{domain}` fell behind its revisit schedule because Politeness limits hold its requests (ADR 0086, ADR 0139)."
-                    ),
-                    sessions: Vec::new(),
-                    folder: None,
-                    path: None,
-                    details: None,
-                };
-                if let Err(error) = run.warnings().warn(warning).await {
-                    tracing::warn!(%error, run_id = %run.identity().id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");
-                }
-            }
-        }
+pub(super) async fn warn_domain_behind(run: &CrawlRun, domain: &str) {
+    let warning = RunWarning {
+        code: REVISIT_DOMAIN_BEHIND.to_owned(),
+        message: format!(
+            "Domain `{domain}` fell behind its revisit schedule because Politeness limits hold its requests (ADR 0086, ADR 0139)."
+        ),
+        sessions: Vec::new(),
+        folder: None,
+        path: None,
+        details: None,
+    };
+    if let Err(error) = run.warnings().warn(warning).await {
+        tracing::warn!(%error, run_id = %run.identity().id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");
     }
 }

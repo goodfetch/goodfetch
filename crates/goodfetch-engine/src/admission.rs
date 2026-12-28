@@ -669,7 +669,7 @@ impl Wakes {
 impl Admission {
     /// Admission through `gate` under the rate cap `settings` give, binding
     /// the rate-cap state to `owner` (ADR 0148).
-    fn owned(gate: Box<dyn Gate>, settings: &Resolved, owner: crate::sync::StateOwner) -> Self {
+    pub fn owned(gate: Box<dyn Gate>, settings: &Resolved, owner: crate::sync::StateOwner) -> Self {
         Self {
             gate,
             rate: Arc::new(Mutex::owned(

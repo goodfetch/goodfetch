@@ -191,17 +191,22 @@ pub(crate) struct RunPowers {
 /// Baseline cookies and `localStorage` captured for one main-frame document
 /// while a person holds Live view control (ADR 0048).
 ///
-/// Keyed by `loader` and paired with `holder` and `active` so:
-/// - [`begin`] never overwrites an active snapshot for the same `loader`;
+/// Keyed by `navigation` (`page_id`, main `loader_id`) and paired with
+/// `holder`, `state: Option<Carried>`, and `active` so:
+/// - a failed or timed-out baseline capture still commits an active entry with
+///   `state: None`, preventing [`begin`] or force-takeover from re-snapshotting
+///   post-accept state and preserving `holder` (`Actor::Person` + `grant_id`)
+///   while failing closed via `mark_scope_unconfirmed`;
+/// - [`begin`] never overwrites an active snapshot for the same `navigation`;
 /// - [`apply_control_change`] on release marks `active = false` instead of
 ///   wiping `state` and `holder`, preserving the baseline and `Actor::Person`
 ///   attribution for an in-flight `person_answer` arriving right after release;
 /// - a subsequent control takeover refreshes an inactive snapshot;
 /// - [`react_navigated`] clears it on the next main-frame load.
 struct ControlSnapshot {
-    loader: String,
+    navigation: NavigationKey,
     holder: String,
-    state: crate::cdp::carried::Carried,
+    state: Option<crate::cdp::carried::Carried>,
     active: bool,
 }
 
@@ -228,11 +233,11 @@ async fn bounded_snapshot_consent_state(
         .flatten()
 }
 
-/// Whether `control_snapshot` needs a fresh baseline capture for `loader`:
+/// Whether `control_snapshot` needs a fresh baseline capture for `navigation`:
 /// true when missing, inactive (control was released since capture), or pinned
 /// to a different main-frame document load.
-fn needs_control_snapshot(snapshot: Option<&ControlSnapshot>, loader: &str) -> bool {
-    snapshot.is_none_or(|snap| !snap.active || snap.loader != loader)
+fn needs_control_snapshot(snapshot: Option<&ControlSnapshot>, navigation: &NavigationKey) -> bool {
+    snapshot.is_none_or(|snap| !snap.active || &snap.navigation != navigation)
 }
 
 impl Consent {
@@ -595,53 +600,70 @@ async fn drive_control_watch<F, Fut>(
 
 /// Applies a Live view control takeover (`held == true`) or release
 /// (`held == false`) to every frame of this page without polling (ADR 0048).
+///
+/// Never sends `SET_CONTROL(held: true)` to any frame before an active
+/// [`ControlSnapshot`] for the current main-frame navigation is committed.
 async fn apply_control_change(shared: &Shared, held: bool) {
-    if held {
-        let main_loader = {
+    enum TakeoverPlan {
+        Skip,
+        Notify(Vec<(TargetSession, ExecutionContextId)>),
+        Capture(NavigationKey),
+    }
+
+    let contexts = if held {
+        let plan = {
+            let mut guard = shared.control_snapshot.lock().await;
             let frames = shared.frames.lock().await;
-            match frames.main_frame_document() {
-                Some((_, _, Some(_), loader)) => Some(loader),
-                _ => None,
-            }
-        };
-        if let Some(main_loader) = main_loader {
-            let should_capture = {
-                let mut guard = shared.control_snapshot.lock().await;
-                if needs_control_snapshot(guard.as_ref(), &main_loader) {
-                    shared.control_holder.borrow().is_some()
+            if let Some(holder) = shared.control_holder.borrow().clone()
+                && let Some(main_nav) = frames.main_navigation().cloned()
+            {
+                let contexts = frames.contexts_for_navigation(&main_nav);
+                if contexts.is_empty() {
+                    TakeoverPlan::Skip
+                } else if needs_control_snapshot(guard.as_ref(), &main_nav) {
+                    TakeoverPlan::Capture(main_nav)
                 } else {
-                    if let (Some(snap), Some(holder)) =
-                        (guard.as_mut(), shared.control_holder.borrow().clone())
-                    {
+                    if let Some(snap) = guard.as_mut() {
                         snap.holder = holder;
                     }
-                    false
+                    TakeoverPlan::Notify(contexts)
                 }
-            };
-            if should_capture {
+            } else {
+                TakeoverPlan::Skip
+            }
+        };
+        match plan {
+            TakeoverPlan::Skip => Vec::new(),
+            TakeoverPlan::Notify(contexts) => contexts,
+            TakeoverPlan::Capture(main_nav) => {
                 let before = bounded_snapshot_consent_state(&shared.driver).await;
                 let mut guard = shared.control_snapshot.lock().await;
-                let same_document = matches!(
-                    shared.frames.lock().await.main_frame_document(),
-                    Some((_, _, Some(_), ref loader)) if loader == &main_loader
-                );
-                if same_document
+                let frames = shared.frames.lock().await;
+                if frames.main_navigation() == Some(&main_nav)
                     && let Some(holder) = shared.control_holder.borrow().clone()
-                    && needs_control_snapshot(guard.as_ref(), &main_loader)
                 {
-                    *guard = before.map(|state| ControlSnapshot {
-                        loader: main_loader,
-                        holder,
-                        state,
-                        active: true,
-                    });
+                    if needs_control_snapshot(guard.as_ref(), &main_nav) {
+                        *guard = Some(ControlSnapshot {
+                            navigation: main_nav.clone(),
+                            holder,
+                            state: before,
+                            active: true,
+                        });
+                    } else if let Some(snap) = guard.as_mut() {
+                        snap.holder = holder;
+                    }
+                    frames.contexts_for_navigation(&main_nav)
+                } else {
+                    Vec::new()
                 }
             }
         }
-    } else if let Some(snap) = shared.control_snapshot.lock().await.as_mut() {
-        snap.active = false;
-    }
-    let contexts = shared.frames.lock().await.all_contexts();
+    } else {
+        if let Some(snap) = shared.control_snapshot.lock().await.as_mut() {
+            snap.active = false;
+        }
+        shared.frames.lock().await.all_contexts()
+    };
     for (target_session, context) in contexts {
         let _ = shared
             .driver
@@ -980,14 +1002,18 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             let _ = shared.walls.take();
             let _ = shared.walls.take_ask();
             let (person, before) = {
-                let holder = shared.control_holder.borrow().clone();
                 let snapshot = shared.control_snapshot.lock().await;
+                let holder = shared.control_holder.borrow().clone();
                 let matching = snapshot
                     .as_ref()
-                    .filter(|snap| snap.loader == frame.navigation.loader_id);
-                let person = holder.or_else(|| matching.map(|snap| snap.holder.clone()));
+                    .filter(|snap| snap.navigation == frame.navigation);
+                let person = if let Some(snap) = matching.filter(|snap| !snap.active) {
+                    Some(snap.holder.clone())
+                } else {
+                    holder.or_else(|| matching.map(|snap| snap.holder.clone()))
+                };
                 let before = (answer == PersonConsentAnswer::Accepted)
-                    .then(|| matching.map(|snap| snap.state.clone()))
+                    .then(|| matching.and_then(|snap| snap.state.clone()))
                     .flatten();
                 (person, before)
             };
@@ -1051,6 +1077,70 @@ async fn attach(
     }
 }
 
+/// Ensures an active [`ControlSnapshot`] is committed for `frame`'s owning
+/// main-frame load before [`begin`] sends `START(control_held: true)` on any
+/// frame (main or child). Returns `None` when the frame's document was
+/// superseded while awaiting capture, or `Some(control_held)` to pass to
+/// `START` (ADR 0048).
+async fn prepare_begin_control(
+    shared: &Shared,
+    session: &TargetSession,
+    frame: &str,
+    context: ExecutionContextId,
+    loader: &str,
+) -> Option<bool> {
+    enum BeginControl {
+        NotHeld,
+        Held,
+        Capture(NavigationKey),
+    }
+
+    let action = {
+        let guard = shared.control_snapshot.lock().await;
+        let frames = shared.frames.lock().await;
+        if !frames.is_current(session, frame, context, loader) {
+            return None;
+        }
+        let nav = frames.navigation_of(session, frame)?;
+        if shared.control_holder.borrow().is_some() && frames.main_navigation() == Some(&nav) {
+            if needs_control_snapshot(guard.as_ref(), &nav) {
+                BeginControl::Capture(nav)
+            } else {
+                BeginControl::Held
+            }
+        } else {
+            BeginControl::NotHeld
+        }
+    };
+    match action {
+        BeginControl::NotHeld => Some(false),
+        BeginControl::Held => Some(true),
+        BeginControl::Capture(owning_nav) => {
+            let before = bounded_snapshot_consent_state(&shared.driver).await;
+            let mut guard = shared.control_snapshot.lock().await;
+            let frames = shared.frames.lock().await;
+            if !frames.is_current(session, frame, context, loader) {
+                return None;
+            }
+            let same_main = frames.main_navigation() == Some(&owning_nav);
+            drop(frames);
+            if same_main && let Some(holder) = shared.control_holder.borrow().clone() {
+                if needs_control_snapshot(guard.as_ref(), &owning_nav) {
+                    *guard = Some(ControlSnapshot {
+                        navigation: owning_nav,
+                        holder,
+                        state: before,
+                        active: true,
+                    });
+                }
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+    }
+}
+
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
 async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &str) {
@@ -1072,46 +1162,14 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
     {
         return;
     }
-    if !shared
-        .frames
-        .lock()
-        .await
-        .is_current(session, frame, context, loader)
-    {
+    let Some(control_held) = prepare_begin_control(shared, session, frame, context, loader).await
+    else {
         return;
-    }
-    if shared.control_holder.borrow().is_some() && shared.driver.is_main_frame(session, frame) {
-        let should_capture = {
-            let guard = shared.control_snapshot.lock().await;
-            needs_control_snapshot(guard.as_ref(), loader)
-        };
-        if should_capture {
-            let before = bounded_snapshot_consent_state(&shared.driver).await;
-            let mut guard = shared.control_snapshot.lock().await;
-            let current = shared
-                .frames
-                .lock()
-                .await
-                .is_current(session, frame, context, loader);
-            if !current {
-                return;
-            }
-            if let Some(holder) = shared.control_holder.borrow().clone()
-                && needs_control_snapshot(guard.as_ref(), loader)
-            {
-                *guard = before.map(|state| ControlSnapshot {
-                    loader: loader.to_owned(),
-                    holder,
-                    state,
-                    active: true,
-                });
-            }
-        }
-    }
+    };
     let options = json!({
         "binding": BINDING,
         "answering": shared.answering,
-        "control_held": shared.control_holder.borrow().is_some(),
+        "control_held": control_held,
     });
     // The runner's start detects in the document from its first script on,
     // apart from the read that judges it once its navigation ended (ADR

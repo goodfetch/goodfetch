@@ -189,10 +189,10 @@ impl Frames {
     pub(super) fn navigation_of(
         &self,
         session: &TargetSession,
-        frame: &FrameId,
+        frame: &str,
     ) -> Option<NavigationKey> {
         self.owning_navigations
-            .get(&(session.clone(), frame.clone()))
+            .get(&(session.clone(), frame.to_owned()))
             .cloned()
     }
 
@@ -272,11 +272,25 @@ impl Frames {
     }
 
     /// Every live `(session, guard-world context)` currently tracked on this
-    /// page, so an event such as Live view control takeover notifies every
+    /// page, so an event such as Live view control release notifies every
     /// frame without polling (ADR 0048).
     pub(super) fn all_contexts(&self) -> Vec<(TargetSession, ExecutionContextId)> {
         self.contexts
             .iter()
+            .map(|((session, _), context)| (session.clone(), *context))
+            .collect()
+    }
+
+    /// Every live `(session, guard-world context)` whose owning main-frame
+    /// navigation matches `navigation`, so Live view control takeover notifies
+    /// only frames belonging to the snapshotted document load (ADR 0048).
+    pub(super) fn contexts_for_navigation(
+        &self,
+        navigation: &NavigationKey,
+    ) -> Vec<(TargetSession, ExecutionContextId)> {
+        self.contexts
+            .iter()
+            .filter(|(key, _)| self.owning_navigations.get(*key) == Some(navigation))
             .map(|((session, _), context)| (session.clone(), *context))
             .collect()
     }

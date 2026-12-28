@@ -5750,3 +5750,833 @@ fn person_consent_answer_preserves_person_and_baseline_on_immediate_control_rele
         h.finish().await;
     });
 }
+
+/// Builds a child-frame `Page.frameNavigated` event under `parent_id`.
+fn child_frame_navigated(frame_id: &str, parent_id: &str, loader: &str, url: &str) -> Value {
+    replay::event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "parentId": parent_id,
+                "loaderId": loader,
+                "url": url,
+                "domainAndRegistry": "consent.test",
+                "securityOrigin": "https://consent.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    )
+}
+
+/// Regression for R4 B1: when `apply_control_change(true)`'s baseline snapshot
+/// fails during `begin()`'s `Runtime.addBinding`, it still commits an active
+/// `ControlSnapshot { state: None, active: true }` for the load so `begin()`
+/// does NOT capture a post-accept baseline (preventing a silent verified empty
+/// diff), and the person's acceptance fails closed (`mark_scope_unconfirmed`)
+/// while preserving `Actor::Person` and `grant_id`.
+#[test]
+fn person_consent_answer_fails_closed_without_resnapshotting_when_apply_control_snapshot_fails() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Navigate main frame with control unheld; pause `begin()` at
+        //    `Runtime.addBinding` after context 91 is registered.
+        h.played
+            .send(&[frame_navigated("loader-fail-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+
+        // 2. Person takes control while `begin()` is awaiting `Runtime.addBinding`,
+        //    and `apply_control_change(true)`'s baseline snapshot fails over CDP.
+        control_tx.send_replace(Some("grant:g-99".to_owned()));
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        // `apply_control_change(true)` commits `state: None, active: true` and
+        // sends `SET_CONTROL(held: true)` to context 91.
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 91);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // 3. `Runtime.addBinding` completes: `begin()` must see the active
+        //    `state: None` snapshot for `loader-fail-race`, emit NO second
+        //    snapshot, and go straight to `START(control_held: true)`.
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            start_cmd["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin() must not re-snapshot after a failed active apply_control_change snapshot: {start_cmd}"
+        );
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. Flushed `person_answer` fails closed without running a post-snapshot
+        //    and preserves `Actor::Person` + `grant_id`.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "failed baseline must keep consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-99".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["grant_id"] == json!("g-99")
+            }),
+            "expected Actor::Person with grant_id after failed baseline: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B1 (immediate release after failed baseline) and R4 N2:
+/// when baseline capture fails (`state: None`) and the person clicks Accept and
+/// immediately releases Live view control, the retained inactive
+/// `ControlSnapshot` still preserves `Actor::Person` + `grant_id` while failing
+/// closed via `mark_scope_unconfirmed`.
+#[test]
+fn person_consent_answer_preserves_person_on_failed_baseline_and_immediate_release() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(Some("grant:g-42".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        h.played
+            .send(&[frame_navigated("loader-fail-release", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+        // Fail `begin()`'s baseline snapshot.
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // Person releases control immediately, then the in-flight `person_answer`
+        // arrives after `apply_control_change(false)` marks `snap.active = false`.
+        control_tx.send_replace(None);
+        let release_cmd = h.next_command().await;
+        assert_eq!(release_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            release_cmd["params"]["arguments"][0]["value"]["held"],
+            json!(false)
+        );
+        h.played
+            .send(&[replay::answer(
+                &release_cmd,
+                json!({ "result": { "type": "string", "value": "resumed" } }),
+            )])
+            .await;
+
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "failed baseline + immediate release must keep consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-42".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["grant_id"] == json!("g-42")
+            }),
+            "failed baseline + immediate release must preserve Actor::Person and grant_id: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B2 (mid-snapshot navigation): when the main frame
+/// navigates from `loader-1` to `loader-2` while `apply_control_change(true)`'s
+/// baseline snapshot for `loader-1` is in flight, `apply_control_change(true)`
+/// must NOT send `SET_CONTROL(held: true)` to `loader-2`'s context without a
+/// committed baseline; `begin(loader-2)` captures `loader-2`'s clean baseline
+/// before `START(control_held: true)`.
+#[test]
+fn apply_control_change_skips_set_control_when_main_navigates_mid_snapshot() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Start `loader-1` while control is not held.
+        h.played
+            .send(&[frame_navigated("loader-1", "https://consent.test/first")])
+            .await;
+        let create_1 = h.next_command().await;
+        assert_eq!(create_1["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_1, 91).await;
+
+        // 2. Person takes control: `apply_control_change(true)` starts
+        //    snapshotting `loader-1`; hold `Storage.getCookies`.
+        control_tx.send_replace(Some("alice".to_owned()));
+        let cookies_1 = h.next_command().await;
+        assert_eq!(cookies_1["method"], "Storage.getCookies");
+
+        // 3. While `loader-1`'s snapshot is in flight, main frame navigates to
+        //    `loader-2`; `begin(loader-2)` creates context 92 and pauses on
+        //    `Runtime.addBinding`.
+        h.played
+            .send(&[frame_navigated("loader-2", WALL_URL)])
+            .await;
+        let create_2 = h.next_command().await;
+        assert_eq!(create_2["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_2,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_2 = h.next_command().await;
+        assert_eq!(bind_2["method"], "Runtime.addBinding");
+
+        // 4. Finish `loader-1`'s in-flight snapshot: `same_document` is false,
+        //    so `apply_control_change(true)` must NOT send `SET_CONTROL(true)`
+        //    to context 92.
+        h.played
+            .send(&[replay::answer(&cookies_1, json!({ "cookies": [] }))])
+            .await;
+        let storage_1 = h.next_command().await;
+        assert_eq!(storage_1["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &storage_1,
+                origin_storage_value("https://consent.test", &[]),
+            )])
+            .await;
+        h.assert_no_command().await;
+
+        // 5. Complete `Runtime.addBinding` for `loader-2`: `begin(loader-2)`
+        //    captures the clean baseline for `loader-2` before `START`.
+        h.played.send(&[replay::answer(&bind_2, json!({}))]).await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+        let start_2 = h.next_command().await;
+        assert_eq!(start_2["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_2["params"]["executionContextId"], 92);
+        assert_eq!(
+            start_2["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_2,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 6. Person accepts on `loader-2`: exact consent diff is verified.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected verified consent diff on loader-2"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B2 (live subframe while main frame `context == None`):
+/// when a child iframe completes `begin()` before the main frame creates its
+/// guard world and a person then takes Live view control,
+/// `apply_control_change(true)` must capture and commit `ControlSnapshot` for
+/// the main navigation BEFORE sending `SET_CONTROL(held: true)` to the
+/// subframe.
+#[test]
+fn apply_control_change_captures_baseline_before_notifying_subframe_when_main_context_not_ready() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Main frame navigates and pauses on `Page.createIsolatedWorld`
+        //    so `main_frame_document()` has `context == None`.
+        h.played
+            .send(&[frame_navigated("loader-main", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_main["params"]["frameId"], FRAME);
+
+        // 2. Child iframe finishes `begin()` with `control_held: false`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-1",
+                FRAME,
+                "loader-sub",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_sub["params"]["frameId"], "subframe-1");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+        let start_sub = h.next_command().await;
+        assert_eq!(start_sub["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_sub["params"]["executionContextId"], 92);
+        assert_eq!(
+            start_sub["params"]["arguments"][0]["value"]["control_held"],
+            json!(false)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_sub,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 3. Person takes control while main frame still has no context:
+        //    `apply_control_change(true)` must capture baseline (starting with
+        //    `Storage.getCookies` and coalescing on `create_main`), NOT send
+        //    `SET_CONTROL(true)` to subframe context 92 ahead of the baseline.
+        control_tx.send_replace(Some("alice".to_owned()));
+        let pre_cookies = h.next_command().await;
+        assert_eq!(
+            pre_cookies["method"], "Storage.getCookies",
+            "must capture baseline before sending SET_CONTROL(true) to subframe 92: {pre_cookies}"
+        );
+        h.played
+            .send(&[replay::answer(
+                &pre_cookies,
+                json!({ "cookies": [consent_cookie("session_auth", "consent.test")] }),
+            )])
+            .await;
+        h.assert_no_command().await;
+
+        // 4. Complete `create_main`: hold `begin(main)`'s `Runtime.addBinding`
+        //    until `apply_control_change(true)` finishes reading storage and
+        //    sends `SET_CONTROL(true)` to subframe 92.
+        h.played
+            .send(&[replay::answer(
+                &create_main,
+                json!({ "executionContextId": 91 }),
+            )])
+            .await;
+
+        let mut baseline_storage_done = false;
+        let mut saw_sub_set_control = false;
+        let mut pending_bind_main: Option<Value> = None;
+        while !saw_sub_set_control {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str().unwrap_or("") {
+                "Runtime.addBinding" => {
+                    pending_bind_main = Some(cmd);
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                    if decl.starts_with("function setControl(") {
+                        assert!(
+                            baseline_storage_done,
+                            "SET_CONTROL(true) must not be sent before baseline snapshot commits: {cmd}"
+                        );
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+                        if cmd["params"]["executionContextId"] == 92 {
+                            saw_sub_set_control = true;
+                        }
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "string", "value": "paused" } }),
+                            )])
+                            .await;
+                    } else {
+                        assert_eq!(cmd["params"]["executionContextId"], 91);
+                        baseline_storage_done = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me")],
+                                ),
+                            )])
+                            .await;
+                    }
+                }
+                other => {
+                    panic!("unexpected CDP command before subframe SET_CONTROL: {other} ({cmd})")
+                }
+            }
+        }
+
+        // Release `begin(main)`'s `Runtime.addBinding` (answering any main
+        // `SET_CONTROL(true)` along the way) and verify `begin(main)` skips
+        // duplicate snapshot and sends `START(true)`.
+        let bind_main = loop {
+            if let Some(cmd) = pending_bind_main.take() {
+                break cmd;
+            }
+            let cmd = h.next_command().await;
+            if cmd["method"] == "Runtime.addBinding" {
+                break cmd;
+            }
+            assert_eq!(
+                cmd["method"], "Runtime.callFunctionOn",
+                "expected Runtime.addBinding or main SET_CONTROL(true): {cmd}"
+            );
+            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+            assert!(
+                decl.starts_with("function setControl("),
+                "expected main SET_CONTROL(true), got: {cmd}"
+            );
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        };
+        assert_eq!(bind_main["method"], "Runtime.addBinding");
+        h.played
+            .send(&[replay::answer(&bind_main, json!({}))])
+            .await;
+
+        let mut saw_main_start = false;
+        while !saw_main_start {
+            let cmd = h.next_command().await;
+            assert_eq!(
+                cmd["method"], "Runtime.callFunctionOn",
+                "begin(main) must not re-snapshot once apply_control_change committed baseline: {cmd}"
+            );
+            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+            if decl.starts_with("function setControl(") {
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "paused" } }),
+                    )])
+                    .await;
+            } else {
+                assert!(decl.starts_with("function start("), "expected START: {cmd}");
+                assert_eq!(cmd["params"]["executionContextId"], 91);
+                assert_eq!(
+                    cmd["params"]["arguments"][0]["value"]["control_held"],
+                    json!(true)
+                );
+                saw_main_start = true;
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "started" } }),
+                    )])
+                    .await;
+            }
+        }
+
+        // 5. Person accepts inside subframe 92: diff against the clean baseline
+        //    is verified instead of unconfirmed or empty.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "subframe acceptance must verify against baseline captured before SET_CONTROL(true)"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B3: when Live view control is already held and a child
+/// iframe's `begin()` finishes ahead of `begin(main)`, `begin(child)` commits
+/// `ControlSnapshot` for the owning main-frame load BEFORE sending
+/// `START(control_held: true)`, and `begin(main)` later reuses that active
+/// snapshot without re-snapshotting post-accept state.
+#[test]
+fn subframe_begin_commits_control_snapshot_before_start_when_control_held() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        // 1. Main frame navigates while control is held; pause `begin(main)`
+        //    at `Runtime.addBinding` after context 91 is created.
+        h.played
+            .send(&[frame_navigated("loader-main", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_main,
+                json!({ "executionContextId": 91 }),
+            )])
+            .await;
+        let bind_main = h.next_command().await;
+        assert_eq!(bind_main["method"], "Runtime.addBinding");
+
+        // 2. Child iframe commits and runs `begin(child)` before `begin(main)`
+        //    finishes: it must capture the clean baseline BEFORE `START(true)`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-1",
+                FRAME,
+                "loader-sub",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_sub["params"]["frameId"], "subframe-1");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        let start_sub = h.next_command().await;
+        assert_eq!(start_sub["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_sub["params"]["executionContextId"], 92);
+        assert!(
+            start_sub["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "expected START on subframe 92 after baseline snapshot: {start_sub}"
+        );
+        assert_eq!(
+            start_sub["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_sub,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 3. `begin(main)` now completes `Runtime.addBinding`: it must NOT
+        //    re-snapshot (which could capture post-accept state) and must go
+        //    straight to `START(control_held: true)`.
+        h.played
+            .send(&[replay::answer(&bind_main, json!({}))])
+            .await;
+        let start_main = h.next_command().await;
+        assert_eq!(start_main["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_main["params"]["executionContextId"], 91);
+        assert!(
+            start_main["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin(main) must reuse subframe-committed ControlSnapshot without re-snapshotting: {start_main}"
+        );
+        assert_eq!(
+            start_main["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_main,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. Person accepts in subframe 92: diff against the pre-accept
+        //    baseline is verified with only consent-set items recorded.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "subframe acceptance must verify against subframe-committed baseline"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}

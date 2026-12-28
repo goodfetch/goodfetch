@@ -915,7 +915,7 @@ impl Ledger {
     /// # Errors
     ///
     /// When the ledger cannot be written.
-    pub fn apply_retained_slice(&self, slice: &BackupSlice) -> Result<bool, LedgerError> {
+    pub(crate) fn apply_retained_slice(&self, slice: &BackupSlice) -> Result<bool, LedgerError> {
         let mut kept = self.group.direct_connection.lock();
         self.on_created(&mut kept, |connection| {
             immediate(connection, |transaction| {
@@ -949,7 +949,7 @@ impl Ledger {
     /// # Errors
     ///
     /// When the ledger cannot be written.
-    pub fn apply_retained_charge(
+    pub(crate) fn apply_retained_charge(
         &self,
         slice_id: SliceId,
         charged: u64,

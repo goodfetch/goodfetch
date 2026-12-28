@@ -20,10 +20,10 @@ use std::time::Duration;
 
 use goodfetch_protocol::connection::TIMEOUT_HELLO;
 use goodfetch_protocol::group::{
-    GROUP_KUBERNETES_API_URL, GROUP_KUBERNETES_CA_PATH, GROUP_KUBERNETES_JOIN_TOKEN_PATH,
-    GROUP_KUBERNETES_LEASE_PERIOD, GROUP_KUBERNETES_NAMESPACE, GROUP_KUBERNETES_POD_NAME,
-    GROUP_KUBERNETES_STATEFULSET, GROUP_KUBERNETES_TOKEN_PATH, KUBERNETES_JOIN_AUDIENCE,
-    KUBERNETES_LEAD_ANNOTATION, KUBERNETES_LEAD_ENV,
+    GROUP_KUBERNETES_API_URL, GROUP_KUBERNETES_CA_PATH, GROUP_KUBERNETES_LEASE_PERIOD,
+    GROUP_KUBERNETES_NAMESPACE, GROUP_KUBERNETES_POD_NAME, GROUP_KUBERNETES_STATEFULSET,
+    GROUP_KUBERNETES_TOKEN_PATH, KUBERNETES_JOIN_AUDIENCE, KUBERNETES_LEAD_ANNOTATION,
+    KUBERNETES_LEAD_ENV,
 };
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
@@ -54,7 +54,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Configuration for a Daemon group pod running in a Kubernetes `StatefulSet`.
 #[derive(Clone, Debug)]
-pub struct KubernetesConfig {
+pub(in crate::group) struct KubernetesConfig {
     /// Kubernetes API server base URL (e.g. `https://10.96.0.1:443`).
     pub api_url: String,
     /// Explicitly configured namespace (`group.kubernetes.namespace` or
@@ -69,15 +69,13 @@ pub struct KubernetesConfig {
     /// When `None` (unauthenticated test endpoints only), omits `Authorization`.
     pub token_path: Option<PathBuf>,
     /// Path to the Kubernetes cluster CA bundle PEM file.
-    pub ca_path: PathBuf,
-    /// Path to the projected `ServiceAccount` token of audience `goodfetch-group`.
-    pub join_token_path: PathBuf,
+    pub(super) ca_path: PathBuf,
     /// Lease period within which the Lead Daemon must re-read its `StatefulSet`
     /// or stop acting as Lead Daemon (`30s` by default).
-    pub lease_period: Duration,
+    pub(super) lease_period: Duration,
     /// Per-request timeout when talking to the Kubernetes API server, derived
     /// from `timeout.hello` (`5s` by default; ADR 0059).
-    pub request_timeout: Duration,
+    pub(super) request_timeout: Duration,
 }
 
 impl KubernetesConfig {
@@ -85,7 +83,7 @@ impl KubernetesConfig {
     /// process environment map. Returns `None` when `group.kubernetes.statefulset`
     /// is unset (VM mode).
     #[must_use]
-    pub fn from_settings(
+    pub(super) fn from_settings(
         resolved: &Resolved,
         environment: &BTreeMap<OsString, OsString>,
         fallback_pod_name: &str,
@@ -122,8 +120,6 @@ impl KubernetesConfig {
 
         let token_path = get_or_default::<&str>(Some(resolved), &GROUP_KUBERNETES_TOKEN_PATH);
         let ca_path = get_or_default::<&str>(Some(resolved), &GROUP_KUBERNETES_CA_PATH);
-        let join_token_path =
-            get_or_default::<&str>(Some(resolved), &GROUP_KUBERNETES_JOIN_TOKEN_PATH);
         let lease_period: Duration = get_or_default(Some(resolved), &GROUP_KUBERNETES_LEASE_PERIOD);
         let request_timeout = crate::waits::at_least_one_ms(get_or_default::<Duration>(
             Some(resolved),
@@ -137,7 +133,6 @@ impl KubernetesConfig {
             pod_name,
             token_path: Some(PathBuf::from(token_path)),
             ca_path: PathBuf::from(ca_path),
-            join_token_path: PathBuf::from(join_token_path),
             lease_period,
             request_timeout,
         })
@@ -165,8 +160,7 @@ fn in_cluster_api_url(environment: &BTreeMap<OsString, OsString>) -> Option<Stri
 
 /// Failure talking to or validating against the Kubernetes API.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum KubernetesError {
+pub(in crate::group) enum KubernetesError {
     /// Invalid API URL or request construction error.
     #[error("invalid Kubernetes API URL `{url}`: {message}")]
     InvalidUrl {
@@ -214,7 +208,7 @@ pub enum KubernetesError {
 
 /// Verified Kubernetes pod identity from `TokenReview` + pod ownership lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedPodJoin {
+pub(in crate::group) struct VerifiedPodJoin {
     /// Authenticated pod name.
     pub pod_name: String,
     /// Authenticated pod UID when supplied by `TokenReview`.
@@ -225,7 +219,7 @@ pub struct VerifiedPodJoin {
 
 /// Relevant fields of the Daemon group's `StatefulSet`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatefulSetState {
+pub(in crate::group) struct StatefulSetState {
     /// Desired replica count (`spec.replicas`, defaulting to 1 per Kubernetes).
     pub replicas: u32,
     /// Pod named as Lead Daemon by `spec.template` (`goodfetch.io/lead`
@@ -237,7 +231,7 @@ pub struct StatefulSetState {
 
 /// Relevant fields of a pod in the `StatefulSet`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PodState {
+pub(in crate::group) struct PodState {
     /// Pod name (`metadata.name`).
     pub name: String,
     /// Pod UID (`metadata.uid`).
@@ -252,7 +246,7 @@ pub struct PodState {
 
 /// Concrete client for Kubernetes `TokenReview`, `StatefulSet`, and `Pod` APIs.
 #[derive(Clone)]
-pub struct KubernetesClient {
+pub(in crate::group) struct KubernetesClient {
     config: KubernetesConfig,
     clock: Clock,
     blocking: BlockingThreads,
@@ -261,7 +255,7 @@ pub struct KubernetesClient {
 impl KubernetesClient {
     /// Creates a client for `config` using `clock` and `blocking`.
     #[must_use]
-    pub fn new(config: KubernetesConfig, clock: Clock, blocking: BlockingThreads) -> Self {
+    pub(super) fn new(config: KubernetesConfig, clock: Clock, blocking: BlockingThreads) -> Self {
         Self {
             config,
             clock,
@@ -271,26 +265,8 @@ impl KubernetesClient {
 
     /// The resolved Kubernetes configuration.
     #[must_use]
-    pub fn config(&self) -> &KubernetesConfig {
+    pub(super) fn config(&self) -> &KubernetesConfig {
         &self.config
-    }
-
-    /// Reads the projected `ServiceAccount` join token file (audience
-    /// `goodfetch-group`) on the blocking pool.
-    ///
-    /// # Errors
-    ///
-    /// [`KubernetesError::File`] if the token file cannot be read or is empty.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel-safe: performs only a read-only file read with no side effects.
-    pub async fn read_join_token(
-        &self,
-        override_path: Option<&str>,
-    ) -> Result<SecretString, KubernetesError> {
-        let path = override_path.map_or_else(|| self.config.join_token_path.clone(), PathBuf::from);
-        read_secret_file(&self.blocking, path).await
     }
 
     /// Verifies a joining pod's projected `ServiceAccount` token through
@@ -307,7 +283,7 @@ impl KubernetesClient {
     ///
     /// Cancel-safe: performs only idempotent Kubernetes API reads/reviews and
     /// mutates no local state.
-    pub async fn verify_pod_join(
+    pub(super) async fn verify_pod_join(
         &self,
         projected_token: &SecretString,
         expected_pod_name: &str,
@@ -417,7 +393,7 @@ impl KubernetesClient {
     /// # Cancel safety
     ///
     /// Cancel-safe: performs only a read-only GET request with no side effects.
-    pub async fn read_statefulset(&self) -> Result<StatefulSetState, KubernetesError> {
+    pub(super) async fn read_statefulset(&self) -> Result<StatefulSetState, KubernetesError> {
         let ns = self.resolved_namespace().await;
         let path = format!(
             "/apis/apps/v1/namespaces/{ns}/statefulsets/{}",
@@ -460,7 +436,10 @@ impl KubernetesClient {
     /// # Cancel safety
     ///
     /// Cancel-safe: performs only a read-only GET request with no side effects.
-    pub async fn read_pod(&self, pod_name: &str) -> Result<Option<PodState>, KubernetesError> {
+    pub(super) async fn read_pod(
+        &self,
+        pod_name: &str,
+    ) -> Result<Option<PodState>, KubernetesError> {
         let valid_name = GroupMemberName::new(pod_name).map_err(|_| {
             KubernetesError::JoinRefused(format!("invalid Kubernetes pod name `{pod_name}`"))
         })?;
@@ -512,7 +491,7 @@ impl KubernetesClient {
     ///
     /// Cancel-safe: performs only a read-only pod lookup and an optional sleep;
     /// dropping the future leaves no partial state.
-    pub async fn verify_former_lead_cleared(
+    pub(super) async fn verify_former_lead_cleared(
         &self,
         former_lead_pod: &str,
         force_deleted: bool,
@@ -1087,7 +1066,6 @@ mod tests {
             pod_name: pod_name.to_owned(),
             token_path: None,
             ca_path: PathBuf::from("/nonexistent/ca.crt"),
-            join_token_path: PathBuf::from("/nonexistent/join-token"),
             lease_period,
             request_timeout: Duration::from_secs(5),
         }
@@ -1412,6 +1390,11 @@ mod tests {
                 let cfg = KubernetesConfig::from_settings(resolved, &env, "fallback-0").unwrap();
                 assert_eq!(cfg.pod_name, "setting-pod-0");
                 assert_eq!(cfg.namespace.as_deref(), Some("default"));
+                let join_token_path = crate::settings::get_or_default::<&str>(
+                    Some(resolved),
+                    &goodfetch_protocol::group::GROUP_KUBERNETES_JOIN_TOKEN_PATH,
+                );
+                assert!(!join_token_path.is_empty());
                 owner.stop().await;
             });
     }

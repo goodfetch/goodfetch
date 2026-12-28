@@ -743,7 +743,9 @@ impl AuditLog {
     /// # Errors
     ///
     /// When the store cannot be read, or is of another major.
-    pub fn member_progress(&self) -> Result<std::collections::BTreeMap<String, u64>, AuditError> {
+    pub(crate) fn member_progress(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, u64>, AuditError> {
         self.store.member_progress()
     }
 
@@ -760,7 +762,7 @@ impl AuditLog {
     /// # Cancel safety
     ///
     /// Dropping the future may leave the restored entries committed.
-    pub async fn restore_from_backup(
+    pub(crate) async fn restore_from_backup(
         &self,
         entries: Vec<ExportedAuditEntry>,
         expected_head: Option<goodfetch_protocol::group::BackupAuditHead>,

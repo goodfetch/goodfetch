@@ -99,7 +99,7 @@ pub fn record_cut(
 /// # Errors
 ///
 /// SQLite errors while querying the table.
-pub fn read_views(
+pub(crate) fn read_views(
     connection: &Connection,
     writer_live: bool,
 ) -> rusqlite::Result<Vec<RawCdpAttachView>> {

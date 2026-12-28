@@ -259,7 +259,7 @@ impl Leadership {
 
     /// Whether this promoted Lead Daemon still needs more previous Group
     /// members to record its lead epoch before changing membership.
-    pub fn needs_previous_majority(&self) -> bool {
+    pub(in crate::group) fn needs_previous_majority(&self) -> bool {
         match &self.state {
             State::Unconfirmed {
                 previous_members,
@@ -507,7 +507,9 @@ impl Leadership {
 
     /// Confirms this Lead Daemon's lead epoch from its Kubernetes `StatefulSet`'s
     /// `spec.template` (ADR 0055, issue 247).
-    pub fn confirm_from_kubernetes(&mut self) -> Result<LeadSnapshot, LeadRefusal> {
+    pub(in crate::group) fn confirm_from_kubernetes(
+        &mut self,
+    ) -> Result<LeadSnapshot, LeadRefusal> {
         match &mut self.state {
             State::NotLead => Err(LeadRefusal::NotLead),
             State::Fenced { epoch, higher } => Err(LeadRefusal::Fenced(LeadEpochStaleDetails {
@@ -557,7 +559,7 @@ impl Leadership {
     /// `StatefulSet` confirmation succeeds (ADR 0055, issue 247): called when
     /// the Lead Daemon cannot re-read its `StatefulSet` within the lease period
     /// or when a re-read no longer names it.
-    pub fn self_fence(&mut self, reason: &str) -> bool {
+    pub(in crate::group) fn self_fence(&mut self, reason: &str) -> bool {
         match &mut self.state {
             State::Confirmed {
                 epoch,

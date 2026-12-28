@@ -1050,6 +1050,7 @@ impl Peering {
             Leadership::not_lead(&kept.name)
         };
         let control_state = ReplicatedState::new(Arc::clone(&services.control_stores));
+        let state_owner = services.owner.as_ref().map(|owner| owner.state_owner());
         Ok(Self {
             identity,
             name: kept.name.clone(),
@@ -1058,18 +1059,16 @@ impl Peering {
             clock,
             epochs: AsyncMutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
             leadership: Mutex::new(leadership),
-            k8s_lease_deadline: Mutex::new(None),
-            re_reporting: backup::ReReportingGate::expecting(expected_re_report),
+            k8s_lease_deadline: owned_mutex(None, state_owner.as_ref()),
+            re_reporting: backup::ReReportingGate::expecting(
+                expected_re_report,
+                state_owner.clone(),
+            ),
             control_state: AsyncMutex::new(control_state),
             control_wake: Arc::new(tokio::sync::Notify::new()),
-            control_refresh: services.owner.as_ref().map_or_else(
-                || Mutex::new(control_state::ControlRefreshSlot::default()),
-                |owner| {
-                    Mutex::owned(
-                        control_state::ControlRefreshSlot::default(),
-                        owner.state_owner(),
-                    )
-                },
+            control_refresh: owned_mutex(
+                control_state::ControlRefreshSlot::default(),
+                state_owner.as_ref(),
             ),
             lead_reachability: limits::LeadReachability::default(),
             token_cache: limits::TokenCheckCache::default(),
@@ -1078,14 +1077,11 @@ impl Peering {
             directory: routing::MemberDirectory::default(),
             live_view_tokens: routing::LiveViewTokens::default(),
             moved_runs: routing::MovedRuns::default(),
-            active_links: services.owner.as_ref().map_or_else(
-                || Mutex::new(ActiveLinks::default()),
-                |owner| Mutex::owned(ActiveLinks::default(), owner.state_owner()),
-            ),
-            ledger_mutation_lock: AsyncMutex::new(()),
-            writeback_lock: AsyncMutex::new(()),
+            active_links: owned_mutex(ActiveLinks::default(), state_owner.as_ref()),
+            ledger_mutation_lock: owned_async_mutex((), state_owner.as_ref()),
+            writeback_lock: owned_async_mutex((), state_owner.as_ref()),
             group_owner: std::sync::OnceLock::new(),
-            role_tasks: Mutex::new(None),
+            role_tasks: owned_mutex(None, state_owner.as_ref()),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
@@ -2207,6 +2203,20 @@ fn is_not_hello(line: &[u8]) -> bool {
         decode(line.to_vec()),
         Ok(Incoming::Request { call, .. }) if call.method() == HELLO
     )
+}
+
+fn owned_mutex<T>(value: T, owner: Option<&crate::sync::StateOwner>) -> Mutex<T> {
+    match owner {
+        Some(owner) => Mutex::owned(value, owner.clone()),
+        None => Mutex::new(value),
+    }
+}
+
+fn owned_async_mutex<T>(value: T, owner: Option<&crate::sync::StateOwner>) -> AsyncMutex<T> {
+    match owner {
+        Some(owner) => AsyncMutex::owned(value, owner.clone()),
+        None => AsyncMutex::new(value),
+    }
 }
 
 /// Maps a [`LeadRefusal`] to its wire [`CallError`].

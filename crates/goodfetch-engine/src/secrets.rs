@@ -526,7 +526,7 @@ impl DriverSlot {
     /// Resolves Secret references using all configured providers (including
     /// shared providers such as Vault, AWS, GCP, Azure, Kubernetes and env)
     /// under machine `settings`.
-    pub fn for_machine(&self, settings: &Resolved) -> Option<RunSecrets> {
+    pub(crate) fn for_machine(&self, settings: &Resolved) -> Option<RunSecrets> {
         let redaction = if settings.get::<bool>(&SECURITY_REDACTION) {
             Redaction::On
         } else {

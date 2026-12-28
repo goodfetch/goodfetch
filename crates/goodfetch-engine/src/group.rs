@@ -33,7 +33,7 @@ pub mod drain;
 mod errors;
 mod identity;
 mod join_tokens;
-pub mod kubernetes;
+mod kubernetes;
 mod leadership;
 mod operations;
 mod peer_tls;
@@ -52,15 +52,9 @@ pub use authority::{
     GroupMemberCertificate, GroupMemberKey, GroupMemberName, GroupMemberNameInvalid,
     GroupMemberPublicKey, GroupMemberPublicKeyInvalid, RevocationList,
 };
-pub use backup::{
-    parse_and_validate_backup, serialize_backup, unwrap_ca_key, wrap_ca_key, write_backup_file,
-};
+pub use backup::serialize_backup;
 pub use drain::{DrainMode, classify_drain, classify_sigterm_drain, pod_ordinal};
 pub use join_tokens::{JOIN_TOKEN_LIFETIME, JoinToken, JoinTokenRefused};
-pub use kubernetes::{
-    KubernetesClient, KubernetesConfig, KubernetesError, PodState, StatefulSetState,
-    VerifiedPodJoin,
-};
 pub use leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 pub use operations::contribution;
 pub use peer_tls::{

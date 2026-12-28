@@ -925,7 +925,7 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Cancel-safe: dropping the future only discards the read query.
-    pub async fn snapshot_for_backup(&self) -> Result<Vec<BackupSavedIdentity>, StoreError> {
+    pub(crate) async fn snapshot_for_backup(&self) -> Result<Vec<BackupSavedIdentity>, StoreError> {
         let rows = self
             .store
             .read(Some(Vec::new()), |file, connection| {
@@ -964,7 +964,10 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Cancel-safe: dropping the future only discards the read query.
-    pub async fn export_sealed_row(&self, name: String) -> Result<Option<String>, StoreError> {
+    pub(crate) async fn export_sealed_row(
+        &self,
+        name: String,
+    ) -> Result<Option<String>, StoreError> {
         let raw = self
             .store
             .read(Some(None), move |file, connection| {
@@ -992,7 +995,7 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Not cancel-safe: dropping the future may still commit the write.
-    pub async fn restore_from_backup(
+    pub(crate) async fn restore_from_backup(
         &self,
         records: &[BackupSavedIdentity],
     ) -> Result<(), StoreError> {

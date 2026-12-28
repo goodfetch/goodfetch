@@ -48,13 +48,21 @@ struct ReReportingState {
 }
 
 impl ReReportingGate {
-    /// Creates a gate expecting re-reports from every member in `expected`.
-    pub(super) fn expecting(expected: BTreeSet<String>) -> Self {
+    /// Creates a gate expecting re-reports from every member in `expected`,
+    /// wired to `owner` for ADR 0148 panic propagation when present.
+    pub(super) fn expecting(
+        expected: BTreeSet<String>,
+        owner: Option<crate::sync::StateOwner>,
+    ) -> Self {
+        let state = ReReportingState {
+            expected,
+            reported: BTreeSet::new(),
+        };
         Self {
-            inner: Mutex::new(ReReportingState {
-                expected,
-                reported: BTreeSet::new(),
-            }),
+            inner: match owner {
+                Some(owner) => Mutex::owned(state, owner),
+                None => Mutex::new(state),
+            },
         }
     }
 
@@ -317,7 +325,6 @@ impl Peering {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let nonce = u64::try_from(millis).unwrap_or(0) ^ lead_epoch.get();
         let backup_id = format!("e{}-{millis}", lead_epoch.get());
 
         let saved_identities = engine
@@ -356,7 +363,7 @@ impl Peering {
 
         let bytes = serialize_backup(&doc).map_err(|error| internal(&error))?;
         let (location, size, sha256) =
-            write_backup_location(&destination, &backup_id, bytes, nonce, engine, resolved).await?;
+            write_backup_location(&destination, &backup_id, bytes, engine, resolved).await?;
 
         self.announce_backup_to_members(&doc).await;
 
@@ -913,7 +920,7 @@ mod tests {
         let expected: BTreeSet<String> = ["worker-a".to_owned(), "worker-b".to_owned()]
             .into_iter()
             .collect();
-        let gate = ReReportingGate::expecting(expected);
+        let gate = ReReportingGate::expecting(expected, None);
 
         let err = gate.require_slices_allowed().unwrap_err();
         assert_eq!(err.code(), "group_re_reporting");

@@ -3,7 +3,6 @@
 //! format-version validation, and local run journaled-Usage scanning
 //! (ADRs 0015, 0055 and 0066, issue 246).
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
@@ -41,7 +40,7 @@ use crate::tasks::BlockingThreads;
 /// # Errors
 ///
 /// [`KeyError::NoRandomness`] if the OS generator cannot supply a nonce.
-pub fn wrap_ca_key(
+pub(in crate::group) fn wrap_ca_key(
     authority_name: &str,
     ca_key_pkcs8_der: &[u8],
     kek: &SecretString,
@@ -56,7 +55,7 @@ pub fn wrap_ca_key(
 ///
 /// [`KeyError::DoesNotOpen`] if `kek` is wrong, the associated `authority_name`
 /// differs, or the ciphertext was modified.
-pub fn unwrap_ca_key(
+pub(in crate::group) fn unwrap_ca_key(
     authority_name: &str,
     wrapped: &[u8],
     kek: &SecretString,
@@ -159,7 +158,7 @@ pub fn serialize_backup(document: &GroupBackupDocument) -> Result<Vec<u8>, serde
 /// # Errors
 ///
 /// [`CallError`] with `format_version_unsupported` or `invalid_params`.
-pub fn parse_and_validate_backup(bytes: &[u8]) -> Result<GroupBackupDocument, CallError> {
+fn parse_and_validate_backup(bytes: &[u8]) -> Result<GroupBackupDocument, CallError> {
     // Check `format_version` before full deserialization so a newer minor or
     // another major with unknown fields still yields `format_version_unsupported`.
     let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
@@ -196,48 +195,17 @@ pub fn parse_and_validate_backup(bytes: &[u8]) -> Result<GroupBackupDocument, Ca
     })
 }
 
-/// Atomically writes `bytes` to a local file `path` (temp file in the same
-/// directory, `sync_all`, rename, directory sync — like a Checkpoint in ADR
-/// 0002), returning `(size, sha256_hex)`.
+/// Atomically writes `bytes` to a local file `path` through
+/// [`durable::create_and_replace`] (ADR 0116; `0600` on Unix, POSIX rename
+/// semantics on Windows, folder-sync durability), returning `(size, sha256_hex)`.
 ///
 /// Blocks; callers run this inside a blocking policy.
 ///
 /// # Errors
 ///
-/// I/O error if the directory, temporary file, sync, or rename fails.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "atomic backup file write runs inside owner.blocking or a synchronous corpus writer"
-)]
-pub fn write_backup_file(path: &Path, bytes: &[u8], nonce: u64) -> std::io::Result<(u64, String)> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("group-backup.json");
-    let tmp_path = parent.join(format!(".{file_name}.{nonce}.tmp"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    durable::sync_folder(parent)?;
+/// I/O error if creating parent folders, writing, syncing, or renaming fails.
+fn write_backup_file(path: &Path, bytes: &[u8]) -> std::io::Result<(u64, String)> {
+    durable::create_and_replace(path, bytes)?;
     let digest = HEXLOWER.encode(&Sha256::digest(bytes));
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     Ok((size, digest))
@@ -317,7 +285,6 @@ pub(crate) async fn write_backup_location(
     destination: &str,
     backup_id: &str,
     bytes: Vec<u8>,
-    nonce: u64,
     engine: &EngineContext,
     resolved: &Resolved,
 ) -> Result<(String, u64, String), CallError> {
@@ -335,7 +302,7 @@ pub(crate) async fn write_backup_location(
                 };
             let display = target.display().to_string();
             let (size, sha256) = blocking
-                .run(move || write_backup_file(&target, &bytes, nonce))
+                .run(move || write_backup_file(&target, &bytes))
                 .await
                 .map_err(|error| {
                     CallError::protocol(

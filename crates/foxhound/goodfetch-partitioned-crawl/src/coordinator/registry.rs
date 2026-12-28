@@ -19,7 +19,10 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{RUN_BUSY, RUN_NOT_FOUND, RunDetails, RunId};
 use serde_json::{Map, Value};
 
-use super::forwarder::{DomainBudget, ForwardDurabilityPolicy, ForwarderHandle, ForwardingSources};
+use super::forwarder::{
+    DomainBudget, ForwardDurabilityPolicy, ForwarderHandle, ForwardingSources,
+    report_domain_bytes_for_record,
+};
 use super::{
     Incoming, MAX_HANDOFF_HISTORY_ENTRIES, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL,
     MAX_PARTITION_RUN_ENTRIES, MAX_PREPARED_ENTRIES, OutboundHandoffKey, OutboundHandoffPhase,
@@ -785,26 +788,6 @@ impl State {
         durability_policies.insert(run_id, policy);
     }
 
-    pub(super) fn durability_policy_for(
-        &self,
-        record: &PartitionedCrawlRecord,
-        run_id: &RunId,
-        settings: &Map<String, Value>,
-    ) -> ForwardDurabilityPolicy {
-        let previous = self
-            .registry
-            .read()
-            .durability_policies
-            .get(run_id)
-            .copied()
-            .unwrap_or_else(|| ForwardDurabilityPolicy::for_record(record));
-        let policy = previous.with_settings(settings);
-        if policy != previous {
-            self.set_durability_policy(run_id.clone(), policy);
-        }
-        policy
-    }
-
     pub(super) fn report_limit(&self, id: &RunId) -> Option<u64> {
         self.registry.read().report_limit(id)
     }
@@ -1027,7 +1010,7 @@ impl State {
         settlements: impl IntoIterator<Item = ForwardingSettlement>,
         update: ForwardingUpdate,
     ) -> bool {
-        let domain_bytes = ForwardDurabilityPolicy::for_record(record).report_domain_bytes;
+        let domain_bytes = report_domain_bytes_for_record(record);
         let mut remaining: Vec<_> = incoming.into_iter().collect();
         let mut advanced = false;
         for mut next in settlements {
@@ -2084,7 +2067,7 @@ impl State {
             } else {
                 let mut record = record;
                 if !record.incomplete_forwards.is_empty() {
-                    let budget = ForwardDurabilityPolicy::for_record(&record).report_domain_bytes;
+                    let budget = report_domain_bytes_for_record(&record);
                     Self::trim_forwarding(&mut record, budget);
                 }
                 registry
@@ -2116,8 +2099,7 @@ impl State {
                 let Some(existing) = current else {
                     let mut record = record;
                     if !record.incomplete_forwards.is_empty() {
-                        let budget =
-                            ForwardDurabilityPolicy::for_record(&record).report_domain_bytes;
+                        let budget = report_domain_bytes_for_record(&record);
                         Self::trim_forwarding(&mut record, budget);
                     }
                     *attempts = if force_committed

@@ -115,10 +115,12 @@ use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
-/// Callback invoked when a crawl starts or resumes with its [`CallContext`] so
-/// sibling contributions (such as `goodfetch-partitioned-crawl`) can capture
-/// host engine handles during auto-resume on Daemon restart (#4504).
-pub type CallContextObserver = Arc<dyn Fn(&RunId, &CallContext) + Send + Sync>;
+/// Callback invoked when a crawl resumes with its [`CallContext`] and resolved
+/// settings so sibling contributions (such as `goodfetch-partitioned-crawl`)
+/// can attach runtime forwarders under the Engine's authoritative settings
+/// resolution (#4504, #5141).
+pub type CallContextObserver =
+    Arc<dyn Fn(&RunId, &CallContext, &goodfetch_engine::settings::Resolved) + Send + Sync>;
 
 /// A place in a live Partition's mailbox for a hold on incoming domains.
 /// Dropping it unused releases the place without fencing any domain.
@@ -1103,7 +1105,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
                 if let Some(attach) = start_resume_attachments.take(run.identity.id(), &context) {
                     attach(run.identity.id(), &context);
                 } else if let Some(observer) = context_observer.get() {
-                    observer(run.identity.id(), &context);
+                    observer(run.identity.id(), &context, settings.resolved());
                 }
                 let (redeclared, crawls, tiers, feed_row_source) = (
                     redeclaring.clone(),

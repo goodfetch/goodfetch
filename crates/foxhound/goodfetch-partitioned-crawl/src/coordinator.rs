@@ -73,7 +73,8 @@ use serde_json::{Map, Value, json};
 
 use self::forwarder::{
     DEFAULT_FORWARD_DELIVERY_DEADLINE, DomainBudget, ForwardDurabilityPolicy, ForwarderHandle,
-    ForwarderTarget, prepare_forwarder,
+    ForwarderTarget, prepare_forwarder, report_domain_bytes_for_record,
+    report_domain_bytes_from_resolved,
 };
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
@@ -1212,7 +1213,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
     let resume_state = Arc::downgrade(state);
     state
         .runtime
-        .on_call_context(Arc::new(move |run_id, context| {
+        .on_call_context(Arc::new(move |run_id, context, resolved| {
             let Some(resume_state) = resume_state.upgrade() else {
                 return;
             };
@@ -1220,13 +1221,11 @@ fn register_resume_context_observer(state: &Arc<State>) {
                 && let Some(peer) = context.engine().group_peer()
             {
                 let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
-                // A concurrent refused request can update the guard's cache.
-                // Only the accepted resume can change the stored budget.
                 let durability = ForwardDurabilityPolicy {
-                    report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
-                        .report_domain_bytes,
-                    ..resume_state.durability_policy_for(&record, run_id, &Map::new())
+                    report_domain_bytes: report_domain_bytes_for_record(&record),
+                    ..ForwardDurabilityPolicy::from_resolved(resolved)
                 };
+                resume_state.set_durability_policy(run_id.clone(), durability);
                 let run_folder = resume_state.run_folder(run_id).or_else(|| {
                     resume_state
                         .per_major()
@@ -1453,9 +1452,9 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
 
         // On `run.resume` for an individual Partition Run, reject while a
         // prepared `crawl.start` is opening the same Run ID; otherwise cache
-        // any explicit `domain_keys` / `durability` overrides from
-        // `RunResumeParams` and let `register_resume_context_observer` spawn
-        // the Partition's forwarder once when the resume driver runs (#4478).
+        // any explicit `domain_keys` overrides from `RunResumeParams` and let
+        // `prepare_resume_partition` / `register_resume_context_observer`
+        // resolve durability from `Resolved` once the resume driver runs (#4478, #5141).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
         {
@@ -1468,8 +1467,6 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
             }
             if let Some((record, _partition_idx)) = run_ops_state.partition_of(&params.run_id) {
                 let _ = run_ops_state.domain_keys_for(&record, &params.run_id, &params.settings);
-                let _ =
-                    run_ops_state.durability_policy_for(&record, &params.run_id, &params.settings);
                 return None;
             }
         }
@@ -1958,9 +1955,7 @@ async fn register_and_launch_partitioned_crawl(
         created_at,
         start_token: Some(token.clone()),
         domain_keys: domain_keys.overrides().clone(),
-        report_domain_bytes: Some(
-            ForwardDurabilityPolicy::from_resolved(resolved).report_domain_bytes,
-        ),
+        report_domain_bytes: Some(report_domain_bytes_from_resolved(resolved)),
         start_params: Some(params.clone()),
         known_domains: initial_domains.clone(),
         departed: Vec::new(),
@@ -2941,7 +2936,7 @@ impl ForwardingEvidence {
 
     fn for_retry(self, earlier: Option<Self>, mut current: PartitionedCrawlRecord) -> Option<Self> {
         let mut workers = Vec::<UnpublishedWorker>::new();
-        let bytes = ForwardDurabilityPolicy::for_record(&current).report_domain_bytes;
+        let bytes = report_domain_bytes_for_record(&current);
         let committed = std::mem::take(&mut current.forwarding_settlements);
         current.incomplete_forwards.clear();
         for mut round in earlier.into_iter().chain([self]) {
@@ -3065,7 +3060,7 @@ async fn poll_forwarders(
     let mut progress = ForwardingProgress::Settled;
     let bytes = state
         .report_limit(&current.crawl_id)
-        .unwrap_or_else(|| ForwardDurabilityPolicy::for_record(current).report_domain_bytes);
+        .unwrap_or_else(|| report_domain_bytes_for_record(current));
     let mut budget = DomainBudget::new(bytes);
     for slot in &current.map.slots {
         let response = query_slot_forward_status(state, peer, slot).await;
@@ -3135,7 +3130,7 @@ fn apply_incomplete_forwards_to_report(report: &mut RunReport, current: &Partiti
         return;
     }
     report.completeness = Completeness::Incomplete;
-    let domain_bytes = ForwardDurabilityPolicy::for_record(current).report_domain_bytes;
+    let domain_bytes = report_domain_bytes_for_record(current);
     let mut domains = forwarder::ReportDomains::new(domain_bytes);
     let mut count = 0u64;
     let mut unknown = false;
@@ -3513,7 +3508,7 @@ async fn handle_resume(
         context,
     )
     .await?;
-    let budget = ForwardDurabilityPolicy::from_resolved(resolved.resolved()).report_domain_bytes;
+    let budget = report_domain_bytes_from_resolved(resolved.resolved());
     Box::pin(state.restrict_reports(&record.crawl_id, budget, async {
         let mut lifecycles = Vec::with_capacity(record.map.slots.len());
         let mut any_resumed = false;

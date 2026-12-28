@@ -15,6 +15,12 @@ handoff = []
 peer_handlers = []
 registry = ["forwarder"]
 
+[submodules."coordinator::forwarder"]
+outbox = []
+
+[submodules."coordinator::forwarder::outbox"]
+store = []
+
 [submodules."coordinator::handoff"]
 handlers = ["membership"]
 membership = []

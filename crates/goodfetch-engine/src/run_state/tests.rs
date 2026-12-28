@@ -2158,3 +2158,123 @@ fn is_stopped_cleanly_distinguishes_write_last_from_writer_panic() {
     assert_eq!(last_panic_res, Err(RunStateError::Closed));
     assert!(!last_stopped_cleanly);
 }
+
+#[test]
+fn durability_from_resolved_honors_presets_overrides_and_operator_locks() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::settings::{Layers, Policy, Values, resolve};
+
+    let resolve_run = |settings: serde_json::Value| {
+        let layers = Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                settings.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+        Durability::from_resolved(&resolved)
+    };
+
+    assert_eq!(resolve_run(json!({})), Durability::BATCH);
+    let full = resolve_run(json!({ "run_state": { "durability": "full" } }));
+    assert!(full.per_attempt);
+    assert_eq!(full.sync, crate::run_state::BatchSync::Each);
+    let fast = resolve_run(json!({ "run_state": { "durability": "fast" } }));
+    assert!(fast.per_attempt);
+    assert_eq!(fast.sync, crate::run_state::BatchSync::Never);
+    let periodic = resolve_run(json!({
+        "run_state": { "durability": "periodic", "commit_interval": 2500 }
+    }));
+    assert!(periodic.per_attempt);
+    assert_eq!(
+        periodic.sync,
+        crate::run_state::BatchSync::Interval(Duration::from_millis(2500))
+    );
+    assert_eq!(
+        resolve_run(json!({ "run_state": { "durability": "off" } })),
+        Durability::OFF
+    );
+
+    // Explicit `run_state.batch.sync` overrides the preset's sync choice.
+    assert_eq!(
+        resolve_run(json!({
+            "run_state": { "durability": "off", "batch": { "sync": "each" } }
+        }))
+        .sync,
+        crate::run_state::BatchSync::Each
+    );
+    assert_eq!(
+        resolve_run(json!({
+            "run_state": { "durability": "batch", "batch": { "sync": "off" } }
+        }))
+        .sync,
+        crate::run_state::BatchSync::Off
+    );
+    assert_eq!(
+        resolve_run(json!({
+            "run_state": { "durability": "batch", "batch": { "sync": "never" } }
+        }))
+        .sync,
+        crate::run_state::BatchSync::Never
+    );
+    assert_eq!(
+        resolve_run(json!({
+            "run_state": { "durability": "fast", "batch": { "sync": "each" } }
+        }))
+        .sync,
+        crate::run_state::BatchSync::Each
+    );
+
+    // Operator policy lock on `run_state.batch.sync` rejects conflicting lower
+    // overrides and sets the effective `BatchSync` cleanly when honored.
+    let locked_policy = Policy {
+        settings: Values::read(
+            SettingsLayer::OperatorPolicy,
+            json!({ "run_state": { "durability": "off" } })
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        lock: Values::read(
+            SettingsLayer::OperatorPolicy,
+            json!({ "run_state": { "batch": { "sync": "each" } } })
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Policy::default()
+    };
+    let conflicting = Layers {
+        operator_policy: locked_policy.clone(),
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            json!({ "run_state": { "durability": "off" } })
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    assert!(matches!(
+        resolve(&conflicting, Product::Foxhound, Product::Foxhound),
+        Err(crate::settings::SettingsError::Locked { .. })
+    ));
+    let honored = Layers {
+        operator_policy: locked_policy,
+        ..Layers::default()
+    };
+    let resolved = resolve(&honored, Product::Foxhound, Product::Foxhound).unwrap();
+    assert_eq!(
+        Durability::from_resolved(&resolved).sync,
+        crate::run_state::BatchSync::Each
+    );
+}

@@ -3473,18 +3473,15 @@ fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
     use goodfetch_engine::settings::{Layers, Values, resolve};
     use goodfetch_protocol::settings::SettingsLayer;
 
-    use super::ForwardDurabilityPolicy;
+    use super::{ForwardDurabilityPolicy, report_domain_bytes_from_resolved};
 
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    let crawl = registered_crawl(&state, "budget");
-    let run = &crawl.map.slots[0].run_id;
     let initial = json!({
         "run_state": {"memory": {"budget": 0}},
         "crawl": {"forwarding": {"max_report_domain_bytes": 17}}
     });
     let layers = Layers {
-        run: Values::read(
-            SettingsLayer::Run,
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
             initial.as_object().unwrap(),
             Product::Foxhound,
         )
@@ -3494,15 +3491,41 @@ fn resuming_with_only_a_report_budget_preserves_the_spill_policy() {
     let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
     let policy = ForwardDurabilityPolicy::from_resolved(&resolved);
     assert_eq!(policy.report_domain_bytes, 17);
-    state.set_durability_policy(run.clone(), policy);
-    let settings = json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}});
-    let resumed = state.durability_policy_for(&crawl, run, settings.as_object().unwrap());
+    assert_eq!(report_domain_bytes_from_resolved(&resolved), 17);
+    assert_eq!(policy.memory_budget_bytes, 0);
+
+    let resumed_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({"crawl": {"forwarding": {"max_report_domain_bytes": 0}}})
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..layers
+    };
+    let resumed_resolved = resolve(&resumed_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let resumed = ForwardDurabilityPolicy::from_resolved(&resumed_resolved);
     assert_eq!(resumed.report_domain_bytes, 0);
     assert_eq!(resumed.memory_budget_bytes, 0);
-    let restored = state.durability_policy_for(&crawl, run, &serde_json::Map::new());
-    assert_eq!(restored, resumed);
-    let spill = json!({"run_state": {"memory": {"budget": 4096}}});
-    let changed = state.durability_policy_for(&crawl, run, spill.as_object().unwrap());
+
+    let changed_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({
+                "run_state": {"memory": {"budget": 4096}},
+                "crawl": {"forwarding": {"max_report_domain_bytes": 0}}
+            })
+            .as_object()
+            .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..resumed_layers
+    };
+    let changed_resolved = resolve(&changed_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let changed = ForwardDurabilityPolicy::from_resolved(&changed_resolved);
     assert_eq!(changed.memory_budget_bytes, 4096);
     assert_eq!(changed.report_domain_bytes, 0);
 }
@@ -5534,12 +5557,7 @@ async fn full_registration_supplies_the_report_budget_after_an_early_map_and_res
     restarted.bind_store(store);
     restarted.hydrate().await.unwrap();
     let loaded = restarted.get_known(&early.crawl_id).unwrap();
-    let policy = restarted.durability_policy_for(
-        &loaded,
-        &early.map.slots[0].run_id,
-        &serde_json::Map::new(),
-    );
-    assert_eq!(policy.report_domain_bytes, 17);
+    assert_eq!(super::report_domain_bytes_for_record(&loaded), 17);
     owner.stop().await;
 }
 
@@ -6232,7 +6250,13 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
                 .key("https://interrupted.test/page"),
             "int-group"
         );
-        let durability = state.durability_policy_for(&record, id, &serde_json::Map::new());
+        let durability = state
+            .registry
+            .read()
+            .durability_policies
+            .get(id)
+            .copied()
+            .unwrap();
         assert!(durability.persist_pending && !durability.sync_writes);
 
         // 2. Checkpoint-backed Partition start (`start_prepared_partition` ->
@@ -6261,7 +6285,13 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             ckpt_release.is_ok(),
             "explicit start_resume_attach must propagate opening StartTicket on checkpoint start: {ckpt_release:?}"
         );
-        let durability = state.durability_policy_for(&record, id, &serde_json::Map::new());
+        let durability = state
+            .registry
+            .read()
+            .durability_policies
+            .get(id)
+            .copied()
+            .unwrap();
         assert!(!durability.persist_pending && !durability.sync_writes);
 
         // 3. Standalone `run.resume` must attach via standalone observer without
@@ -8314,7 +8344,7 @@ pub(super) async fn durable_links_with_refused_delete(
     let mut exited = predecessor.handle().cancel_for_replacement();
     predecessor.spawn(None);
     exited.wait_for(|&done| done).await.unwrap();
-    let path = folder.join(super::forwarder::FORWARD_OUTBOX_FILE);
+    let path = folder.join(super::forwarder::outbox::FORWARD_OUTBOX_FILE);
     owner
         .blocking_threads()
         .run(move || {
@@ -8443,9 +8473,10 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
 /// instead of terminating with `no_live_owner`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_reclassified_run_busy_retries_until_unfenced() {
+    use super::forwarder::outbox::ForwardOutbox;
     use super::forwarder::{
-        DrainOutcome, ForwardDurabilityPolicy, ForwardOutbox, ForwarderDrainContext,
-        ForwarderTarget, drain_outbound_windows,
+        DrainOutcome, ForwardDurabilityPolicy, ForwarderDrainContext, ForwarderTarget,
+        drain_outbound_windows,
     };
     use crate::sync::RwLock;
     use goodfetch_frontier::DomainKeys;

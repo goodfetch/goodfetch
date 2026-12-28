@@ -1244,9 +1244,11 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         );
         assert!(
             !state_driver
-                .durability_policy_for(&missing_record, &missing_part, &Map::new())
-                .persist_pending,
-            "build_run_ops_guard must cache explicit durability policy for context_observer"
+                .registry
+                .read()
+                .durability_policies
+                .contains_key(&missing_part),
+            "refused run.resume must NOT cache durability from raw JSON before engine resolution"
         );
 
         // 2. Start a real Partition Run, pause it, then resume it:
@@ -1365,7 +1367,8 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
                     "settings": {"crawl":{"forwarding":{"max_report_domain_bytes":17}}}
                 },
                 "settings": {
-                    "crawl": { "domain_keys": { "extra.test": "extra-group" } }
+                    "crawl": { "domain_keys": { "extra.test": "extra-group" } },
+                    "run_state": { "durability": "off", "batch": { "sync": "each" } }
                 }
             }),
         )
@@ -1406,6 +1409,18 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
             "extra-group",
             "resumed partition must keep explicit domain_keys override"
         );
+        let resumed_policy = state_driver
+            .registry
+            .read()
+            .durability_policies
+            .get(&live_part)
+            .copied()
+            .expect("accepted standalone run.resume must cache resolved durability policy");
+        assert!(
+            resumed_policy.persist_pending && resumed_policy.sync_writes,
+            "standalone run.resume must honor explicit run_state.batch.sync: each over durability: off"
+        );
+        assert_eq!(resumed_policy.report_domain_bytes, 17);
 
         let aborted = send_rpc(
             &mut writer,

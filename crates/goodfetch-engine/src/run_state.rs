@@ -54,7 +54,9 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::formats::{Compatibility, RUN_STATE};
 use goodfetch_protocol::run::RedoneReport;
 use goodfetch_protocol::run::durability::{
-    BATCH_BYTES, BATCH_INTERVAL_MS, BATCH_PAGES, BatchThreshold, MEMORY_BUDGET, SYNC_EACH,
+    BATCH_BYTES, BATCH_INTERVAL_MS, BATCH_PAGES, BatchThreshold, MEMORY_BUDGET,
+    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
+    RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL, SYNC_EACH,
     SYNC_INTERVAL, SYNC_NEVER, SYNC_OFF,
 };
 use rusqlite::Connection;
@@ -68,6 +70,7 @@ pub type LimitScopeReader = std::sync::Arc<
 
 use crate::clock::Clock;
 use crate::metrics::Metrics;
+use crate::settings::Resolved;
 use crate::sqlite_store::{
     self, Access, Counting, File, Folder, FormatRefusal, FullFsync, OpenError, Opening, Schema,
     Synchronous, Wait, WalOnClose, run_cached,
@@ -443,6 +446,23 @@ impl Durability {
     /// `periodic`'s preset, one synced batch every `commit_interval`.
     pub const fn periodic(commit_interval: std::time::Duration) -> Self {
         Self::per_attempt(BatchSync::Interval(commit_interval))
+    }
+
+    /// How a Run's resolved settings write its run file: `run_state.durability`'s
+    /// preset unfolded into the `run_state.batch.*` keys with any explicit
+    /// layer overrides and Operator policy locks, plus `run_state.commit_interval`
+    /// at `sync: interval` (ADR 0142).
+    pub fn from_resolved(resolved: &Resolved) -> Self {
+        let interval = resolved.get(&RUN_STATE_COMMIT_INTERVAL);
+        Self {
+            per_attempt: resolved.get(&RUN_STATE_BATCH_PER_ATTEMPT),
+            pages: resolved.get(&RUN_STATE_BATCH_PAGES),
+            interval: resolved.get(&RUN_STATE_BATCH_INTERVAL),
+            bytes: resolved.get(&RUN_STATE_BATCH_BYTES),
+            sync: BatchSync::named(resolved.get(&RUN_STATE_BATCH_SYNC), interval).expect(
+                "invariant: the settings resolver lets only `run_state.batch.sync`'s choices through",
+            ),
+        }
     }
 
     const fn per_attempt(sync: BatchSync) -> Self {

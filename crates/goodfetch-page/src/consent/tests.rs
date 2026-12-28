@@ -7937,7 +7937,7 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
             )])
             .await;
 
-        // 2. Non-empty `Message::Sheet` -> skipped (zero CSS command), immediate `ANSWER(true)`.
+        // 2. Non-empty `Message::Sheet` -> skipped (zero CSS command), immediate `ANSWER(false)` (N1).
         h.played
             .send(&[binding_called(
                 91,
@@ -7956,7 +7956,7 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
         );
         assert_eq!(
             sheet_blocked_ans["params"]["arguments"][0]["value"]["value"],
-            json!(true)
+            json!(false)
         );
         h.played
             .send(&[replay::answer(
@@ -8070,7 +8070,27 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
             )])
             .await;
 
-        // Next command must be Bob's `Storage.getCookies` (NOT a second `SET_CONTROL(false)`).
+        // Next command must NOT be a second `SET_CONTROL(false)`: frame 2 is
+        // still armed with Alice's seq, so Bob first advances frame 2 to a
+        // fail-closed pending `SET_CONTROL(true, s_pending)` before snapshot.
+        let bob_pending = h.next_command().await;
+        assert_eq!(bob_pending["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            bob_pending["params"]["arguments"][0]["value"]["held"],
+            json!(true),
+            "retaken partial release must advance still-armed frame to pending seq instead of sending SET_CONTROL(false): {bob_pending}"
+        );
+        let bob_pending_seq = bob_pending["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("Bob pending seq");
+        assert!(bob_pending_seq > rel_seq);
+        h.played
+            .send(&[replay::answer(
+                &bob_pending,
+                json!({ "result": { "type": "string", "value": "unchanged" } }),
+            )])
+            .await;
+
         answer_snapshot_commands(
             &mut h,
             vec![],
@@ -8084,7 +8104,7 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
             let bob_seq = cmd["params"]["arguments"][0]["value"]["seq"]
                 .as_u64()
                 .expect("Bob takeover seq");
-            assert!(bob_seq > rel_seq);
+            assert!(bob_seq > bob_pending_seq);
             h.played
                 .send(&[replay::answer(
                     &cmd,
@@ -8093,9 +8113,30 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
                 .await;
         }
 
-        // Direct coalesced release-then-retake skips stale `SET_CONTROL(false)`.
+        // Direct coalesced release-then-retake skips stale `SET_CONTROL(false)`,
+        // advances both armed frames to Carol's fail-closed pending seq before
+        // snapshot, and then broadcasts Carol's committed baseline seq.
         control_tx.send_replace(None);
         control_tx.send_replace(Some("carol".to_owned()));
+        let mut carol_pending_seq = 0u64;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(
+                cmd["params"]["arguments"][0]["value"]["held"],
+                json!(true),
+                "retaken release must never emit stale SET_CONTROL(false): {cmd}"
+            );
+            carol_pending_seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Carol pending seq");
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "unchanged" } }),
+                )])
+                .await;
+        }
         answer_snapshot_commands(
             &mut h,
             vec![],
@@ -8110,6 +8151,10 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
                 json!(true),
                 "retaken release must never emit stale SET_CONTROL(false): {cmd}"
             );
+            let carol_seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Carol committed seq");
+            assert!(carol_seq > carol_pending_seq);
             h.played
                 .send(&[replay::answer(
                     &cmd,
@@ -8117,6 +8162,838 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
                 )])
                 .await;
         }
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R7 B2: when Live view control is taken after
+/// `guard::check_element` returns `Readiness::Ready` (both on the main frame
+/// before `pointer_press` and on a child frame before `offset()`/`sheets.lift()`
+/// or inside `reach()`), `click()` MUST call `guard::landed_on` (`this.disarm()`)
+/// before returning `ANSWER(false)` and MUST NOT dispatch `mousePressed`,
+/// `DOM.scrollIntoViewIfNeeded`, or `mouseMoved` while control is held.
+#[test]
+fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach() {
+    runtime().block_on(async {
+        // Subcase A: main frame takes control while `check_element` is in flight.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-main", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({ "kind": "click", "id": 1, "handle": 7 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-main" } }),
+                            )])
+                            .await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        panic!("click() must never dispatch mouse input after control taken: {cmd}");
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            // Person takes control before `check_element` returns `Armed`.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 100.0, "y": 200.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(
+                                saw_disarm,
+                                "guard::landed_on (this.disarm()) must complete BEFORE ANSWER(false)"
+                            );
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase A: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!(false)));
+            h.finish().await;
+        }
+
+        // Subcase B: child frame takes control inside `reach()` right after initial
+        // `pointer(wait: 0)` — must skip `Input.dispatchMouseEvent(mouseMoved/mousePressed)`,
+        // disarm the guard, restore lifted sheets, and reply `ANSWER(false)`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-sub", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b2",
+                    FRAME,
+                    "loader-sub-b2",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "click", "id": 2, "handle": 9 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-sub" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.getFrameOwner" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "backendNodeId": 42 }))])
+                            .await;
+                    }
+                    "DOM.scrollIntoViewIfNeeded" => {
+                        h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    }
+                    "DOM.getBoxModel" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({
+                                    "model": {
+                                        "content": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "padding": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "border": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "margin": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "width": 100,
+                                        "height": 100,
+                                    }
+                                }),
+                            )])
+                            .await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        panic!("reach() must never dispatch mouseMoved/mousePressed after control taken: {cmd}");
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function pointer(") {
+                            // Control taken during `reach()`'s initial watch before any `mouseMoved`.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "waiting" } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(saw_disarm, "child-frame click abort must disarm guard first");
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase B: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!(false)));
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R7 B3: `eval_wall_decision()` and `frame_prompt_answer()`
+/// re-check `control_holder` immediately after every async CDP `.await` so
+/// taking Live view control mid-`SERVED_CONTENT_READ`, mid-`snapshot_consent_state`,
+/// or mid-`document_url_in` returns `"paused"` with zero `wall_consent` CSS,
+/// `UNLOCK_WALL`, `WALL_ALLOWANCE_USED`, `pending_accept_snapshot`, or
+/// `TopFrameWall` side effects.
+#[test]
+fn wall_and_frame_prompt_recheck_control_holder_after_cdp_awaits() {
+    runtime().block_on(async {
+        // Subcase A: `wall.domains` TOCTOU across `read_served_content(...).await`.
+        {
+            let env = TestEnv::new();
+            env.user_configuration("[settings.wall]\ndomains = [\"consent.test\"]\n");
+            let settings = json!({ "consent": { "handling": "answer" } })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with(&env, settings, control_rx).await;
+            h.sheets.styled_main();
+
+            h.played
+                .send(&[frame_navigated("loader-b3-wall", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "wall",
+                        "id": 1,
+                        "reason": "covers",
+                        "selector": "#cmp-wall",
+                    }),
+                )])
+                .await;
+
+            let url_cmd = h.next_command().await;
+            assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected document_url_in command, got {url_cmd}"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+
+            let served_cmd = h.next_command().await;
+            assert!(
+                served_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function servedContent(")),
+                "expected read_served_content command, got {served_cmd}"
+            );
+            // Person takes control while `SERVED_CONTENT_READ` is in flight.
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[replay::answer(
+                    &served_cmd,
+                    json!({
+                        "result": {
+                            "type": "object",
+                            "value": { "paid_section_empty": false, "main_words": 240 }
+                        }
+                    }),
+                )])
+                .await;
+
+            let mut wall_reply: Option<Value> = None;
+            while wall_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "CSS.createStyleSheet" | "CSS.setStyleSheetText" => {
+                        panic!(
+                            "eval_wall_decision must not inject wall_consent CSS under control: {cmd}"
+                        );
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            wall_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else if decl.contains("overflow") || decl.contains("scroll") {
+                            panic!(
+                                "eval_wall_decision must not execute UNLOCK_WALL under control: {cmd}"
+                            );
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase A: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(wall_reply, Some(json!("paused")));
+            assert_eq!(h.sheets.runner_hidden(), Vec::<String>::new());
+            assert!(h.wall_cache_tags.lock().is_empty());
+            assert!(
+                h.live
+                    .run
+                    .engine
+                    .audit()
+                    .export()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.entry.kind != goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED.name),
+                "must not audit WALL_ALLOWANCE_USED when paused"
+            );
+            h.finish().await;
+        }
+
+        // Subcase B: `consent.domains` TOCTOU across `snapshot_consent_state().await`.
+        {
+            let env = TestEnv::new();
+            env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
+            let settings = json!({ "consent": { "handling": "answer" } })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with(&env, settings, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b3-accept", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({ "kind": "wall", "id": 2, "reason": "covers" }),
+                )])
+                .await;
+
+            let url_cmd = h.next_command().await;
+            assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected document_url_in command, got {url_cmd}"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+
+            // Pause on `eval_wall_decision`'s `Storage.getCookies` while Alice takes control.
+            let snap_cookies = h.next_command().await;
+            assert_eq!(snap_cookies["method"], "Storage.getCookies");
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[replay::answer(&snap_cookies, json!({ "cookies": [] }))])
+                .await;
+
+            let mut wall_reply: Option<Value> = None;
+            while wall_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            wall_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase B: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(wall_reply, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Subcase C: `frame_prompt_answer` TOCTOU across top-frame `document_url_in`
+        // returning `None` after control is taken -> replies `"paused"` (not `"block"`)
+        // and records zero `TopFrameWall`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b3-fp", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b3",
+                    FRAME,
+                    "loader-sub-b3",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "frame_prompt", "id": 3, "pays": true }),
+                )])
+                .await;
+
+            let (owner_inner, _) = answer_frame_rect_on(
+                &mut h,
+                91,
+                json!({
+                    "visible": true,
+                    "left": 0.0,
+                    "top": 0.0,
+                    "right": 1280.0,
+                    "bottom": 720.0,
+                    "viewport_w": 1280.0,
+                    "viewport_h": 720.0,
+                    "center_hit": true,
+                    "selector": "#cmp-iframe",
+                }),
+            )
+            .await;
+            assert_eq!(owner_inner, Value::Null);
+
+            // Top-frame `document_url_in`: take control, then fail the URL read (`None`).
+            let top_url_cmd = h.next_command().await;
+            assert_eq!(top_url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                top_url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected top-frame document_url_in command, got {top_url_cmd}"
+            );
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[json!({
+                    "id": top_url_cmd["id"],
+                    "sessionId": top_url_cmd["sessionId"],
+                    "error": { "code": -32000, "message": "context gone" },
+                })])
+                .await;
+
+            // Drain both the `"paused"` reply and `drive_control_watch`'s
+            // takeover snapshot + `SET_CONTROL(true)` across both frames so
+            // `assert_no_command()` below is race-free.
+            let mut fp_reply: Option<Value> = None;
+            let mut set_control_seen = 0usize;
+            while fp_reply.is_none() || set_control_seen < 2 {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            fp_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            set_control_seen += 1;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase C: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(fp_reply, Some(json!("paused")));
+            // Unverified subframe Outcome(Wall) leaves `h.walls` empty (no TopFrameWall inserted).
+            h.played
+                .send(&[
+                    binding_called(92, &wall_outcome("https://consent.test/sub")),
+                    binding_called(92, &json!({ "kind": "settled" })),
+                ])
+                .await;
+            h.assert_no_command().await;
+            assert_eq!(h.walls.take(), None);
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R7 B5: during a force-takeover
+/// (`Some("grant:g-alice") -> Some("grant:g-bob")`), `apply_control_change(true)`
+/// aborts immediately before sending Alice's stale `SET_CONTROL(true, s_alice)`
+/// to remaining frames, and Bob's `plan_takeover_command` advances previously-armed
+/// frames to a fail-closed pending `s_pending` (`holder: "grant:g-bob", state: None`)
+/// BEFORE running Bob's baseline capture so a click by Bob during capture
+/// attributes strictly to Bob + unconfirmed scope (never Alice, never leaking
+/// `session_auth`), while Alice's queued `s_alice` still resolves cleanly.
+#[test]
+fn force_takeover_aborts_stale_dispatch_and_advances_armed_frame_to_pending_seq_before_capture() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        h.played
+            .send(&[frame_navigated("loader-b5", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_main, 91).await;
+
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-b5",
+                FRAME,
+                "loader-sub-b5",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_sub, 92).await;
+
+        // Alice takes control with empty `[]` baseline.
+        control_tx.send_replace(Some("grant:g-alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // Hold Alice's FIRST `SET_CONTROL(true, s_alice)` (one of ctx 91/92).
+        let alice_f1 = h.next_command().await;
+        assert_eq!(alice_f1["method"], "Runtime.callFunctionOn");
+        assert_eq!(alice_f1["params"]["arguments"][0]["value"]["held"], json!(true));
+        let armed_ctx = alice_f1["params"]["executionContextId"]
+            .as_i64()
+            .expect("armed context id");
+        let s_alice = alice_f1["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("s_alice");
+
+        // Bob force-takes control before Alice's dispatch reaches the second frame.
+        control_tx.send_replace(Some("grant:g-bob".to_owned()));
+        h.played
+            .send(&[replay::answer(
+                &alice_f1,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // Next command MUST be Bob's fail-closed pending `SET_CONTROL(true, s_pending)`
+        // strictly on `armed_ctx` (NEVER Alice's `s_alice` on the second frame!).
+        let bob_pending = h.next_command().await;
+        assert_eq!(bob_pending["method"], "Runtime.callFunctionOn");
+        assert_eq!(bob_pending["params"]["executionContextId"], json!(armed_ctx));
+        assert_eq!(bob_pending["params"]["arguments"][0]["value"]["held"], json!(true));
+        let s_pending = bob_pending["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("s_pending");
+        assert!(
+            s_pending > s_alice,
+            "second frame must never receive stale s_alice={s_alice}; expected pending seq > s_alice, got {bob_pending}"
+        );
+        h.played
+            .send(&[replay::answer(
+                &bob_pending,
+                json!({ "result": { "type": "string", "value": "unchanged" } }),
+            )])
+            .await;
+
+        // Bob's baseline capture now starts; hold `Storage.getCookies`.
+        let bob_cookies = h.next_command().await;
+        assert_eq!(bob_cookies["method"], "Storage.getCookies");
+
+        // Bob clicks Accept in `armed_ctx` while capture is in flight, tagging `s_pending`.
+        h.played
+            .send(&[binding_called(
+                armed_ctx,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                    "control_seq": s_pending,
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        // Bob's click during capture must fail closed (never sweep `session_auth`)
+        // and attribute strictly to `grant:g-bob` (never `grant:g-alice`).
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            recorded_consent.has_unconfirmed_scope()
+                && recorded_consent.unconfirmed_domains().contains("consent.test"),
+            "Bob's click during capture must mark consent.test unconfirmed"
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-bob".to_owned(),
+                        }
+                    && entry.entry.details["grant_id"] == json!("g-bob")
+            }),
+            "expected grant:g-bob attribution during capture, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().all(|entry| {
+                entry.entry.actor
+                    != goodfetch_protocol::audit::Actor::Person {
+                        name: "grant:g-alice".to_owned(),
+                    }
+            }),
+            "Bob's click must NEVER be attributed to Alice: {entries:?}"
+        );
+
+        // Complete Bob's baseline capture -> both frames receive `s_bob > s_pending`.
+        h.played
+            .send(&[replay::answer(
+                &bob_cookies,
+                json!({ "cookies": [consent_cookie("session_auth", "consent.test")] }),
+            )])
+            .await;
+        let bob_storage = h.next_command().await;
+        assert_eq!(bob_storage["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &bob_storage,
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )])
+            .await;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            let s_bob = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("s_bob");
+            assert!(s_bob > s_pending);
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        }
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R7 N2: when a child frame's owning main-frame navigation
+/// (`loader-old`) has already been superseded by a newer main navigation
+/// (`loader-new`) while a person holds Live view control,
+/// `prepare_begin_control` returns `None` instead of starting the superseded
+/// child frame with `control_held: false` (`autoAction: "optOut"`).
+#[test]
+fn superseded_subframe_prepare_begin_control_skips_unpaused_start_during_control() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        // 1. Main frame commits `loader-old` and starts under control.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-old",
+            "https://consent.test/old",
+            91,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // 2. Child frame attaches under `loader-old` and pauses on `Runtime.addBinding`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-stale",
+                FRAME,
+                "loader-sub-stale",
+                "https://consent.test/sub-old",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+
+        // 3. Main frame navigates to `loader-new` (superseding `loader-old`),
+        //    and starts under control on context 93.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-new",
+            WALL_URL,
+            93,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // 4. Release the superseded subframe's `Runtime.addBinding`:
+        //    `prepare_begin_control` must return `None` and emit ZERO `START`
+        //    command for context 92 (never `START(control_held: false)`!).
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+        h.assert_no_command().await;
 
         h.finish().await;
     });

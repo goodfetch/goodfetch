@@ -1,10 +1,14 @@
 use goodfetch_protocol::page::PageId;
+use rstest::rstest;
 use tokio::sync::watch;
 
+use crate::cdp::TargetSession;
 use crate::cdp::carried::Carried;
 use crate::navigation_provenance::NavigationKey;
 
-use super::{BaselineStep, ControlState, MAX_CONTROL_CAPTURE_ATTEMPTS, MAX_CONTROL_HISTORY};
+use super::{
+    BaselineStep, ControlState, MAX_CONTROL_CAPTURE_ATTEMPTS, MAX_CONTROL_HISTORY, PendingBaseline,
+};
 
 fn nav(loader: &str) -> NavigationKey {
     NavigationKey::new(PageId("page-control".to_owned()), loader)
@@ -147,8 +151,12 @@ fn observe_holder_detects_watch_coalesced_aba_and_force_takeover_without_mutatin
 /// falls back to the most recent released entry on the same navigation (even
 /// when a different `current_holder` is mid-capture), and falls back to
 /// `current_holder` with `before: None` when no entry exists for `navigation`.
-#[test]
-fn resolve_person_answer_handles_legacy_unsequenced_payloads_and_navigation_reset() {
+#[rstest]
+#[case::omitted(None)]
+#[case::zero(Some(0))]
+fn resolve_person_answer_handles_legacy_unsequenced_payloads_and_navigation_reset(
+    #[case] legacy_seq: Option<u64>,
+) {
     let (_tx, rx) = watch::channel(Some("grant:g-42".to_owned()));
     let mut state = ControlState::new(rx);
     let nav_1 = nav("loader-1");
@@ -161,12 +169,10 @@ fn resolve_person_answer_handles_legacy_unsequenced_payloads_and_navigation_rese
 
     // After release while Bob is mid-retake capture, omitted `None` and
     // `Some(0)` both resolve to Alice's released entry on `nav_1`.
-    for legacy_seq in [None, Some(0)] {
-        let resolved =
-            state.resolve_person_answer(&nav_1, legacy_seq, Some("grant:g-bob".to_owned()), true);
-        assert_eq!(resolved.person.as_deref(), Some("grant:g-42"));
-        assert_eq!(resolved.before, Some(s1.clone()));
-    }
+    let resolved =
+        state.resolve_person_answer(&nav_1, legacy_seq, Some("grant:g-bob".to_owned()), true);
+    assert_eq!(resolved.person.as_deref(), Some("grant:g-42"));
+    assert_eq!(resolved.before, Some(s1));
 
     // Navigation reset clears `active` and `history` while keeping strictly
     // monotonic `seq` and `release_epoch`.
@@ -189,7 +195,7 @@ fn resolve_person_answer_handles_legacy_unsequenced_payloads_and_navigation_rese
 
     // Unsequenced payload on `nav_2` with no committed entry falls back to
     // `current_holder` with `before: None`.
-    let fallback = state.resolve_person_answer(&nav_2, None, Some("alice".to_owned()), true);
+    let fallback = state.resolve_person_answer(&nav_2, legacy_seq, Some("alice".to_owned()), true);
     assert_eq!(fallback.person.as_deref(), Some("alice"));
     assert_eq!(fallback.before, None);
 }
@@ -218,11 +224,11 @@ fn advance_baseline_retries_on_epoch_mismatch_and_fails_closed_at_attempt_cap() 
     let step_retry = state.advance_baseline(
         current_nav.clone(),
         "alice".to_owned(),
-        Some((
-            current_nav.clone(),
+        Some(PendingBaseline {
+            navigation: current_nav.clone(),
             capture_epoch,
-            Some(carried_with("stale", "1")),
-        )),
+            state: Some(carried_with("stale", "1")),
+        }),
         1,
     );
     assert!(matches!(step_retry, BaselineStep::Capture { .. }));
@@ -232,11 +238,11 @@ fn advance_baseline_retries_on_epoch_mismatch_and_fails_closed_at_attempt_cap() 
     let step_cap = state.advance_baseline(
         current_nav.clone(),
         "alice".to_owned(),
-        Some((
-            current_nav.clone(),
+        Some(PendingBaseline {
+            navigation: current_nav.clone(),
             capture_epoch,
-            Some(carried_with("stale", "2")),
-        )),
+            state: Some(carried_with("stale", "2")),
+        }),
         MAX_CONTROL_CAPTURE_ATTEMPTS,
     );
     let BaselineStep::Ready(seq) = step_cap else {
@@ -248,12 +254,93 @@ fn advance_baseline_retries_on_epoch_mismatch_and_fails_closed_at_attempt_cap() 
 
     // Release-then-retake before `plan_release_command` locks: `observe_holder()`
     // sees `Some("bob")`, clears `active`, and bumps `release_epoch` so
-    // `plan_release_command` skips stale `SET_CONTROL(false)`.
+    // `plan_release_command` skips stale `SET_CONTROL(false)` without calling
+    // `mark_released()`.
     let epoch_before = state.release_epoch();
     tx.send_replace(None);
     tx.send_replace(Some("bob".to_owned()));
     assert_eq!(state.observe_holder().as_deref(), Some("bob"));
-    state.mark_released();
     assert!(!state.epoch_matches(epoch_before));
     assert_eq!(state.active_seq_for(&current_nav), None);
+}
+
+/// Regression for R7 B5 + B6:
+/// - `stale_armed_contexts` + `commit_pending_handoff` identifies only frames
+///   armed under an older epoch, assigns a fail-closed `state: None` pending
+///   sequence attributed to the new holder without overwriting `active`, and
+///   preserves the prior holder's immutable history entry.
+/// - Checking `observe_holder().is_some()` BEFORE `mark_released()` leaves an
+///   already-observed, already-committed new holder's `active` baseline
+///   (including `state: None`) and `release_epoch` completely intact.
+#[test]
+fn pending_handoff_tracks_stale_armed_contexts_and_stale_release_preserves_committed_holder() {
+    let (tx, rx) = watch::channel(Some("grant:g-alice".to_owned()));
+    let mut state = ControlState::new(rx);
+    let current_nav = nav("loader-b5-b6");
+    let main_ctx = (TargetSession("sess-main".to_owned()), 91);
+    let sub_ctx = (TargetSession("sess-main".to_owned()), 92);
+    let live = vec![main_ctx.clone(), sub_ctx.clone()];
+
+    // Alice commits baseline and arms main_ctx + sub_ctx at epoch 0.
+    let alice_epoch = state.release_epoch();
+    let alice_state = carried_with("stage", "alice");
+    let s_alice = state.commit_active(
+        current_nav.clone(),
+        "grant:g-alice".to_owned(),
+        Some(alice_state.clone()),
+    );
+    state.mark_armed(main_ctx.0.clone(), main_ctx.1, alice_epoch);
+    state.mark_armed(sub_ctx.0.clone(), sub_ctx.1, alice_epoch);
+    assert_eq!(
+        state.stale_armed_contexts(&live, alice_epoch),
+        Vec::<(TargetSession, i64)>::new()
+    );
+
+    // Partial release disarms main_ctx at release_epoch = 1, leaving sub_ctx armed at 0.
+    state.mark_disarmed(&main_ctx.0, main_ctx.1, alice_epoch + 1);
+
+    // Bob force-takes control: observe_holder clears Alice's active and bumps epoch.
+    tx.send_replace(Some("grant:g-bob".to_owned()));
+    assert_eq!(state.observe_holder().as_deref(), Some("grant:g-bob"));
+    let bob_epoch = state.release_epoch();
+    assert!(bob_epoch > alice_epoch);
+
+    let stale_contexts = state.stale_armed_contexts(&live, bob_epoch);
+    assert_eq!(stale_contexts, vec![sub_ctx.clone()]);
+
+    let s_pending = state.commit_pending_handoff(
+        current_nav.clone(),
+        "grant:g-bob".to_owned(),
+        bob_epoch,
+        &stale_contexts,
+    );
+    assert!(s_pending > s_alice);
+    // `active` stays `None` so Bob's real baseline capture still proceeds.
+    assert_eq!(state.active_seq_for(&current_nav), None);
+    // `sub_ctx` is now at `bob_epoch`, so a concurrent check at `bob_epoch` finds no stale frames.
+    assert_eq!(
+        state.stale_armed_contexts(&live, bob_epoch),
+        Vec::<(TargetSession, i64)>::new()
+    );
+
+    // Bob clicking during capture resolves `s_pending` -> Bob + fail-closed `before: None`;
+    // Alice's queued `s_alice` still resolves -> Alice + `alice_state`.
+    let bob_during_capture = state.resolve_person_answer(&current_nav, Some(s_pending), None, true);
+    assert_eq!(bob_during_capture.person.as_deref(), Some("grant:g-bob"));
+    assert_eq!(bob_during_capture.before, None);
+
+    let alice_queued = state.resolve_person_answer(&current_nav, Some(s_alice), None, true);
+    assert_eq!(alice_queued.person.as_deref(), Some("grant:g-alice"));
+    assert_eq!(alice_queued.before, Some(alice_state));
+
+    // B6: Bob commits a fail-closed `state: None` active baseline (e.g. from `begin()`).
+    // A subsequent stale release check sees `observe_holder() == Some("grant:g-bob")`
+    // (`changed == false`) and returns early WITHOUT calling `mark_released()`, leaving
+    // Bob's `active_seq_for` and `release_epoch` untouched.
+    let s_bob = state.commit_active(current_nav.clone(), "grant:g-bob".to_owned(), None);
+    let stable_bob_epoch = state.release_epoch();
+    let observed = state.observe_holder();
+    assert_eq!(observed.as_deref(), Some("grant:g-bob"));
+    assert_eq!(state.active_seq_for(&current_nav), Some(s_bob));
+    assert_eq!(state.release_epoch(), stable_bob_epoch);
 }

@@ -489,7 +489,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const runnerSrc = fs.readFileSync(0, "utf8");
 
-function makeHarness() {
+function makeHarness({ readable = false, top = true } = {}) {
   const sent = [];
   const initConfigs = [];
   const listeners = new Map();
@@ -499,6 +499,7 @@ function makeHarness() {
   class Element {
     constructor() {
       this.id = "";
+      this.localName = "div";
       this.isConnected = true;
       this.shadowRoot = null;
       this.parentElement = null;
@@ -542,17 +543,29 @@ function makeHarness() {
     set(v) { this._textContent = v; },
   });
 
-  const acceptBtn = Object.assign(new HTMLElement(), {
-    _isButton: true,
-    _innerText: "Accept all",
-  });
-  const dialog = Object.assign(new HTMLElement(), {
-    _isDialog: true,
-    _innerText: "We use cookies",
-    children: [acceptBtn],
-    _rect: { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
-  });
-  acceptBtn.parentElement = dialog;
+  const makePrompt = (id) => {
+    const btn = Object.assign(new HTMLElement(), {
+      localName: "button",
+      _isButton: true,
+      _innerText: "Accept all",
+    });
+    const dlg = Object.assign(new HTMLElement(), {
+      id,
+      localName: "dialog",
+      _isDialog: true,
+      _innerText: "We use cookies",
+      children: [btn],
+      _rect: readable
+        ? { left: 0, top: 620, right: 200, bottom: 720, width: 200, height: 100 }
+        : { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
+    });
+    btn.parentElement = dlg;
+    return { dialog: dlg, acceptBtn: btn };
+  };
+  const firstPrompt = makePrompt("cmp-wall");
+  const prompts = [firstPrompt];
+  const dialog = firstPrompt.dialog;
+  const acceptBtn = firstPrompt.acceptBtn;
 
   const document = {
     documentElement: null,
@@ -565,11 +578,12 @@ function makeHarness() {
     },
     createElement: () => ({ matches: () => true, querySelector: () => null }),
     querySelector: (sel) => (sel === "#cmp" ? dialog : null),
-    querySelectorAll: () => [],
-    elementFromPoint: () => dialog,
+    querySelectorAll: (sel) =>
+      prompts.filter((p) => p.dialog.id !== "" && sel === `#${p.dialog.id}`).map((p) => p.dialog),
+    elementFromPoint: () => (readable ? null : dialog),
     createTreeWalker: (_root, _what, filter) => {
       let idx = 0;
-      const nodes = [dialog];
+      const nodes = prompts.map((p) => p.dialog);
       return {
         nextNode() {
           while (idx < nodes.length) {
@@ -621,7 +635,7 @@ function makeHarness() {
     clearTimeout: () => {},
   };
   sandbox.window = sandbox;
-  sandbox.top = sandbox;
+  sandbox.top = top ? sandbox : {};
   sandbox.__bind = (raw) => sent.push(JSON.parse(raw));
 
   vm.createContext(sandbox);
@@ -641,12 +655,22 @@ function makeHarness() {
   });
 
   const api = vm.runInContext('globalThis[Symbol.for("goodfetch.consent")]', sandbox);
-  const fireTrustedAcceptClick = async () => {
+  const fireTrustedAcceptClick = async (targetPrompt = firstPrompt) => {
     for (const fn of [...listeners.keys()]) {
-      fn({ isTrusted: true, target: acceptBtn, composedPath: () => [acceptBtn, dialog] });
+      fn({
+        isTrusted: true,
+        target: targetPrompt.acceptBtn,
+        composedPath: () => [targetPrompt.acceptBtn, targetPrompt.dialog],
+      });
     }
     await new Promise((r) => global.setTimeout(r, 10));
   };
+  const addPrompt = (id) => {
+    const extra = makePrompt(id);
+    prompts.push(extra);
+    return extra;
+  };
+  const flush = () => new Promise((r) => global.setTimeout(r, 10));
   return {
     api,
     sent,
@@ -655,6 +679,8 @@ function makeHarness() {
     emit: (msg) => savedCallback(msg),
     domActions: () => lastDomActions,
     fireTrustedAcceptClick,
+    addPrompt,
+    flush,
   };
 }
 
@@ -708,7 +734,8 @@ function assertEq(actual, expected, label) {
 
     assertEq(h.api.setControl(false, 1), "stale", "case3 delayed setControl(false, 1)");
     assertEq(h.listeners.size, 1, "case3 onPersonClick still attached after stale release");
-    await h.fireTrustedAcceptClick();
+    const secondPrompt = h.addPrompt("cmp-wall-2");
+    await h.fireTrustedAcceptClick(secondPrompt);
     const answers = h.sent.filter((m) => m.kind === "person_answer");
     assertEq(answers.length, 2, "case3 second person_answer count");
     assertEq(answers[1].control_seq, 2, "case3 still emits control_seq: 2");
@@ -735,6 +762,169 @@ function assertEq(actual, expected, label) {
     assertEq(h.api.setControl(true, 2), "paused", "case5 setControl(true, 2)");
     const sheets = h.sent.filter((m) => m.kind === "sheet");
     assertEq(sheets[sheets.length - 1].text, "", "case5 unprehide clears rules and sends empty sheet");
+  }
+
+  // 6. R7 B4 Case A1: unsent SET_CONTROL(true) — setControl(false) ("unchanged") arrives
+  //    while heuristicLook is awaiting Wall, then ANSWER("paused") arrives. Must NOT settle
+  //    prematurely; must start a retry pass that emits a second Wall -> Outcome(Wall) -> settled.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case6 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const wall1 = h.sent.find((m) => m.kind === "wall");
+    if (!wall1) throw new Error(`case6 missing first wall: ${JSON.stringify(h.sent)}`);
+    assertEq(h.api.setControl(false, 2), "unchanged", "case6 setControl(false) while acting");
+    h.api.answer(wall1.id, "paused");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case6 must not settle before retry pass finishes",
+    );
+    // Retry pass created a new AutoConsent instance; drive its fallback to heuristics.
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const walls = h.sent.filter((m) => m.kind === "wall");
+    assertEq(walls.length, 2, "case6 retry pass re-asks wall");
+    h.api.answer(walls[1].id, "block");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "wall"),
+      true,
+      "case6 retry pass emits Outcome(Wall)",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      true,
+      "case6 settles after Outcome(Wall)",
+    );
+  }
+
+  // 7. R7 B4 Case A2: unsent SET_CONTROL(true) — ANSWER("paused") arrives BEFORE
+  //    setControl(false) ("unchanged"). Must NOT settle prematurely or spin; when
+  //    setControl(false) arrives, must trigger retry pass -> Outcome(Wall) -> settled.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case7 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const wall1 = h.sent.find((m) => m.kind === "wall");
+    if (!wall1) throw new Error(`case7 missing first wall: ${JSON.stringify(h.sent)}`);
+    h.api.answer(wall1.id, "paused");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case7 must not settle while awaiting control transition after paused",
+    );
+    assertEq(h.initConfigs.length, 1, "case7 must not spin-restart pass before control transition");
+    assertEq(h.api.setControl(false, 2), "unchanged", "case7 delayed setControl(false)");
+    assertEq(h.initConfigs.length, 2, "case7 setControl(false) triggers retry pass");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const walls = h.sent.filter((m) => m.kind === "wall");
+    assertEq(walls.length, 2, "case7 retry pass re-asks wall");
+    h.api.answer(walls[1].id, "block");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "wall"),
+      true,
+      "case7 retry pass emits Outcome(Wall)",
+    );
+    assertEq(h.sent.some((m) => m.kind === "settled"), true, "case7 settles after Outcome(Wall)");
+  }
+
+  // 8. R7 B4 Case A3: ANSWER("paused") arrives BEFORE setControl(true) — must settle once
+  //    setControl(true) arrives (so navigation does not stall while person holds control),
+  //    then re-run pass when setControl(false) releases.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case8 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const wall1 = h.sent.find((m) => m.kind === "wall");
+    h.api.answer(wall1.id, "paused");
+    await h.flush();
+    assertEq(h.sent.some((m) => m.kind === "settled"), false, "case8 pending before setControl(true)");
+    assertEq(h.api.setControl(true, 2), "paused", "case8 setControl(true)");
+    assertEq(h.sent.some((m) => m.kind === "settled"), true, "case8 settles upon setControl(true)");
+    assertEq(h.api.setControl(false, 3), "resumed", "case8 setControl(false)");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const walls = h.sent.filter((m) => m.kind === "wall");
+    assertEq(walls.length, 2, "case8 re-asks wall after release");
+    h.api.answer(walls[1].id, "block");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "wall"),
+      true,
+      "case8 emits Outcome(Wall) after release",
+    );
+  }
+
+  // 9. R7 B4 Case B: setControl(true) then setControl(false) while acting === true BEFORE
+  //    ANSWER("paused") arrives -> must queue pending pass and emit Outcome(Wall) instead of
+  //    settling silently.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case9 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const wall1 = h.sent.find((m) => m.kind === "wall");
+    assertEq(h.api.setControl(true, 2), "paused", "case9 setControl(true)");
+    assertEq(h.api.setControl(false, 3), "resumed", "case9 setControl(false) while acting");
+    assertEq(h.initConfigs.length, 1, "case9 defers pass until acting clears");
+    h.api.answer(wall1.id, "paused");
+    await h.flush();
+    assertEq(h.sent.some((m) => m.kind === "settled"), false, "case9 no premature settled");
+    assertEq(h.initConfigs.length, 2, "case9 starts deferred pass once paused answer unwinds");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const walls = h.sent.filter((m) => m.kind === "wall");
+    assertEq(walls.length, 2, "case9 retry pass re-asks wall");
+    h.api.answer(walls[1].id, "block");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "wall"),
+      true,
+      "case9 emits Outcome(Wall)",
+    );
+    assertEq(h.sent.some((m) => m.kind === "settled"), true, "case9 settles after Outcome(Wall)");
+  }
+
+  // 10. R7 N1: blocked non-empty Sheet returning ANSWER(false) must NOT report false
+  //     Outcome(Hidden), must clear answered and revert hiding.synced so releasing control
+  //     re-sends the exact same hiding CSS and reports Outcome(Hidden) only once applied.
+  {
+    const h = makeHarness({ readable: true });
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case10 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const sheet1 = h.sent.find((m) => m.kind === "sheet");
+    if (!sheet1) throw new Error(`case10 missing first sheet: ${JSON.stringify(h.sent)}`);
+    assertEq(sheet1.text, "#cmp-wall { display: none !important; }", "case10 first sheet text");
+    assertEq(h.api.setControl(true, 2), "paused", "case10 setControl(true)");
+    h.api.answer(sheet1.id, false);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "hidden"),
+      false,
+      "case10 blocked Sheet must never emit false Outcome(Hidden)",
+    );
+    assertEq(h.api.setControl(false, 3), "resumed", "case10 setControl(false)");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const sheets = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets.length, 2, "case10 retry pass re-sends identical CSS after blocked Sheet");
+    assertEq(sheets[1].text, sheet1.text, "case10 retry sheet carries identical CSS");
+    h.api.answer(sheets[1].id, true);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "hidden"),
+      true,
+      "case10 emits Outcome(Hidden) once Sheet is actually applied",
+    );
   }
 })().catch((err) => {
   console.error(err);

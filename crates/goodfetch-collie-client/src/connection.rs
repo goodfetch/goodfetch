@@ -35,7 +35,7 @@ use tokio_util::task::TaskTracker;
 
 pub(crate) use runtime::BlockingRuntime;
 pub use runtime::ConnectionRuntime;
-use runtime::{HandleTimerExt as _, Owned, joined, open_transport, timeout_on};
+use runtime::{Owned, enter_sleep_deadline, joined, open_transport, timeout_on};
 pub use save::SaveFile;
 use save::decode_chunk;
 
@@ -155,7 +155,7 @@ impl ClientConnection {
             network,
             endpoint,
             hello,
-            ConnectTimeout::Off,
+            ConnectTimeout::off(),
             ListenerQueue::DEFAULT,
             None,
             None,
@@ -208,7 +208,7 @@ impl ClientConnection {
         // (ADR 0081).
         let expiry = deadline
             .as_ref()
-            .map(|(after, _)| handle.enter_sleep_deadline(*after));
+            .map(|deadline| enter_sleep_deadline(&handle, deadline.remaining));
         let opened = open_transport(
             &tasks,
             &handle,
@@ -272,7 +272,7 @@ impl ClientConnection {
                     hello,
                     log_level,
                     bounds,
-                    deadline.as_ref().map(|(after, _)| *after),
+                    deadline.as_ref().map(|deadline| deadline.configured),
                     &said,
                 );
                 Ok((connection, said))
@@ -280,10 +280,10 @@ impl ClientConnection {
             Err(error) => {
                 connection.close().await?;
                 Err(match (error, deadline) {
-                    (error, Some((after, limit)))
+                    (error, Some(deadline))
                         if !error.is_answer() && error.code() == ErrorCode::DEADLINE_EXCEEDED =>
                     {
-                        connect_timeout::exceeded(after, limit)
+                        connect_timeout::exceeded(deadline.configured, deadline.limit)
                     }
                     (error, _) => error,
                 })

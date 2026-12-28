@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 
-use crate::call::{Call, Note, Query};
+use crate::call::{After, Call, Note, Query};
 use crate::connection::{BlockingRuntime, Closes, Core, SaveFile, close_timeout};
 use crate::error::Error;
 use crate::event_stream::{EventStream, Opens};
@@ -161,24 +161,9 @@ impl<Id> Host<Id> {
             Some(note) => call.note(note),
             None => call,
         };
-        if self.value.is_none() && matches!(method, "run.finish" | "run.stop" | "run.abort") {
-            let run = Arc::clone(&self.run);
-            call.on_settled(Box::new(move |outcome| {
-                Box::pin(async move { run.save_recording_on_end(outcome).await })
-            }))
-        } else if self.value.is_none() && method == "run.report" {
-            let run = Arc::clone(&self.run);
-            call.on_settled(Box::new(move |outcome| {
-                Box::pin(async move {
-                    if outcome.is_ok() {
-                        run.save_recording_on_end(outcome).await
-                    } else {
-                        outcome
-                    }
-                })
-            }))
-        } else {
-            call
+        match self.on_settled(method) {
+            Some(after) => call.on_settled(after),
+            None => call,
         }
     }
 
@@ -191,10 +176,39 @@ impl<Id> Host<Id> {
         })
     }
 
+    /// What settles after a Run call finishes, if anything: ending calls
+    /// (`run.finish`, `run.stop`, `run.abort`) save any armed Daemon Response
+    /// recording on both `Ok` and `Err` outcomes (ADRs 0105 and 0116), while
+    /// `run.report` saves only on an `Ok` reply whose `lifecycle` is ended.
+    fn on_settled(&self, method: &str) -> Option<After> {
+        if self.value.is_some() {
+            return None;
+        }
+        if matches!(method, "run.finish" | "run.stop" | "run.abort") {
+            let run = Arc::clone(&self.run);
+            Some(Box::new(move |outcome| {
+                Box::pin(async move { run.save_recording_on_end(outcome).await })
+            }))
+        } else if method == "run.report" {
+            let run = Arc::clone(&self.run);
+            Some(Box::new(move |outcome| {
+                Box::pin(async move {
+                    if outcome.as_ref().is_ok_and(says_ended) {
+                        run.save_recording_on_end(outcome).await
+                    } else {
+                        outcome
+                    }
+                })
+            }))
+        } else {
+            None
+        }
+    }
+
     /// The raw call of `operation` on the handle's value (ADR 0099), of
     /// the namespace `namespace`, its ID filling `param`. Whether the value
     /// is closed is read when it is awaited, and a reply that says the Run
-    /// ended notes it, as for [`Host::call`].
+    /// ended notes it and settles any armed recording, as for [`Host::call`].
     pub(crate) fn raw(
         &self,
         operation: &str,
@@ -206,12 +220,14 @@ impl<Id> Host<Id> {
     {
         let (run, value) = (Arc::clone(&self.run), self.value.clone());
         let note = self.note();
+        let on_settled = self.on_settled(operation);
         let value = RawValue {
             namespace,
             param,
             id: serde_json::to_value(&self.id).map_err(Error::shape),
             closed: Box::new(move || closed(&run, value.as_deref())),
             note,
+            on_settled,
         };
         self.run.open_raw(operation, Some(value))
     }
@@ -433,6 +449,7 @@ impl<Id> ConnectionHost<Id> {
             id: serde_json::to_value(&self.id).map_err(Error::shape),
             closed: Box::new(move || connection.is_closed()),
             note: None,
+            on_settled: None,
         };
         RawCall::new(
             self.connection.sender(),
@@ -441,6 +458,14 @@ impl<Id> ConnectionHost<Id> {
             Some(value),
         )
     }
+}
+
+/// Whether `reply` reports a Run `lifecycle` other than `running`.
+fn says_ended(reply: &Value) -> bool {
+    reply
+        .get("lifecycle")
+        .and_then(|lifecycle| Lifecycle::deserialize(lifecycle).ok())
+        .is_some_and(|lifecycle| lifecycle != Lifecycle::Running)
 }
 
 /// Whether the value `value` names in `run`, or the Run itself when it
@@ -900,10 +925,7 @@ impl HeldRun {
     /// Notes that the Run ended when `reply` says so: a Run report or a
     /// progress whose `lifecycle` is no longer `running`.
     fn note(&self, reply: &Value) {
-        let lifecycle = reply
-            .get("lifecycle")
-            .and_then(|lifecycle| Lifecycle::deserialize(lifecycle).ok());
-        if lifecycle.is_some_and(|lifecycle| lifecycle != Lifecycle::Running) {
+        if says_ended(reply) {
             let mut state = self.lock();
             if *state == State::Running {
                 *state = State::Ended;

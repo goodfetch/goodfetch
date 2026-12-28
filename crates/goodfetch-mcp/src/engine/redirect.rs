@@ -363,7 +363,7 @@ impl SupervisedEngineCall {
         let failure = match first_reply {
             Ok(Ok(outcome)) => {
                 let _ = guard.disarm_and_take_temp_link();
-                return Ok(outcome.result);
+                return outcome.into_value();
             }
             Ok(Err(failure)) => failure,
             Err(_) => {
@@ -532,7 +532,7 @@ async fn run_on_redirected_link(
     let second_reply = temp_reply_rx.await;
     close_disarmed(guard).await;
     match second_reply {
-        Ok(Ok(outcome)) => Ok(outcome.result),
+        Ok(Ok(outcome)) => outcome.into_value(),
         Ok(Err(second_failure)) => Err(second_failure.error),
         Err(_) => Err(connection_closed_error(
             "The redirected engine connection closed before answering.",

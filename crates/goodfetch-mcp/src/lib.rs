@@ -25,4 +25,6 @@ mod continuation_tests;
 #[cfg(test)]
 mod redirect_tests;
 #[cfg(test)]
+mod sequence_tests;
+#[cfg(test)]
 mod tests;

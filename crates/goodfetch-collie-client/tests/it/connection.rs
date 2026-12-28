@@ -597,13 +597,13 @@ fn open_within_against(
             let hello = lines.next_line().await.unwrap().unwrap();
             if let Some(after) = answer_after {
                 tokio::time::sleep(after).await;
-                writer.write_all(&reply(&hello, &said)).await.unwrap();
+                let _ = writer.write_all(&reply(&hello, &said)).await;
             }
             let mut read = Vec::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 read.push(serde_json::from_str(&line).unwrap());
             }
-            writer.shutdown().await.unwrap();
+            let _ = writer.shutdown().await;
             read
         };
         let client = async {
@@ -647,7 +647,7 @@ fn deadline_details(opened: Result<(), Error>) -> serde_json::Value {
 fn an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states() {
     use goodfetch_collie_client::ConnectTimeout;
 
-    let (opened, read) = open_within_against(ConnectTimeout::After(Duration::from_secs(5)), None);
+    let (opened, read) = open_within_against(ConnectTimeout::after(Duration::from_secs(5)), None);
     let details = deadline_details(opened);
     assert_eq!(
         details["limit"],
@@ -660,15 +660,54 @@ fn an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states() 
         "nothing but closing follows `hello`: {read:?}"
     );
 
-    let (opened, _) = open_within_against(ConnectTimeout::Default, None);
+    let (opened, _) = open_within_against(ConnectTimeout::default(), None);
     let details = deadline_details(opened);
     assert_eq!(
         details["limit"],
         serde_json::json!({"key": "timeout.connect", "value": 30_000, "layer": "default"})
     );
 
-    let (opened, _) = open_within_against(ConnectTimeout::Off, Some(Duration::from_secs(60)));
+    let (opened, _) = open_within_against(ConnectTimeout::off(), Some(Duration::from_secs(60)));
     opened.unwrap();
+}
+
+/// A `rest()`-reduced `Default` or `Project` `ConnectTimeout` bounds the
+/// `open_within` wait to its remaining duration while reporting the original
+/// `SettingLimit` layer, origin, and configured total duration on expiry.
+/// Covers: `setting:timeout.connect`
+#[test]
+fn rest_reduced_default_and_project_timeouts_expire_at_remaining_with_original_provenance() {
+    use goodfetch_collie_client::ConnectTimeout;
+
+    let reduced_default = ConnectTimeout::default()
+        .rest(Duration::from_secs(25))
+        .unwrap();
+    let (ok_default, _) = open_within_against(reduced_default, Some(Duration::from_millis(4_900)));
+    ok_default.unwrap();
+    let (expired_default, _) =
+        open_within_against(reduced_default, Some(Duration::from_millis(5_100)));
+    let details = deadline_details(expired_default);
+    assert_eq!(details["waited_for"], "hello");
+    assert_eq!(details["elapsed"], 30_000);
+    assert_eq!(
+        details["limit"],
+        serde_json::json!({"key": "timeout.connect", "value": 30_000, "layer": "default"})
+    );
+
+    let reduced_project = ConnectTimeout::project(Duration::from_secs(10))
+        .rest(Duration::from_secs(7))
+        .unwrap();
+    let (ok_project, _) = open_within_against(reduced_project, Some(Duration::from_millis(2_900)));
+    ok_project.unwrap();
+    let (expired_project, _) =
+        open_within_against(reduced_project, Some(Duration::from_millis(3_100)));
+    let details = deadline_details(expired_project);
+    assert_eq!(details["waited_for"], "hello");
+    assert_eq!(details["elapsed"], 10_000);
+    assert_eq!(
+        details["limit"],
+        serde_json::json!({"key": "timeout.connect", "value": 10_000, "layer": "project_configuration"})
+    );
 }
 
 /// A connection's own `timeout` of zero is refused before anything is
@@ -676,7 +715,7 @@ fn an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states() 
 /// Covers: `setting:timeout.connect`
 #[test]
 fn a_zero_connect_timeout_is_refused_before_hello() {
-    let refused = goodfetch_collie_client::ConnectTimeout::After(Duration::ZERO).check();
+    let refused = goodfetch_collie_client::ConnectTimeout::after(Duration::ZERO).check();
     let Err(error) = refused else {
         panic!("a zero timeout should be refused: {refused:?}");
     };

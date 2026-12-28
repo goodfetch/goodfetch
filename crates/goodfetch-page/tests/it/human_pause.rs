@@ -1686,7 +1686,7 @@ fn model_client_observes_nothing_during_human_pause_while_program_reads_normally
 /// `human_pause_declined` carrying the note on `decline`, recording each in
 /// the Audit log and removing the item from "Needs you".
 ///
-/// Covers: story:12-33, story:12-34, operation:human_pause.answer, error:human_pause_condition_unmet, error:human_pause_declined
+/// Covers: `story:12-33`, `story:12-34`, `operation:human_pause.answer`, `error:human_pause_condition_unmet`, `error:human_pause_declined`
 #[test]
 fn needs_you_lists_human_pause_and_human_pause_answer_checks_until_and_declines() {
     let env = TestEnv::new();

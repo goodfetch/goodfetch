@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use goodfetch_engine::CallError;
@@ -26,7 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cdp::live_view::{SessionPauseAnswering, WatchedTabs};
-use crate::sync::Mutex;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 /// Outcome returned by the waiting pause loop to the caller that delivered an
 /// answer.
@@ -147,10 +146,6 @@ impl ActivePauseEntry {
 }
 
 pub(super) struct ActivePausesInner {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "AtomicU64 generates unique Human pause IDs outside loom tests (ADR 0060)"
-    )]
     next_id: AtomicU64,
     pub(super) entries: Mutex<BTreeMap<String, ActivePauseEntry>>,
     revision: watch::Sender<u64>,

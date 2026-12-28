@@ -2957,7 +2957,7 @@ fn a_state_file_key_given_as_a_secret_reference_is_taken() {
 /// Browser and Profile directory sources require a non-empty `domains` list,
 /// `*` is accepted only when written explicitly, and partial wildcards such
 /// as `*.example.com` are refused (ADR 0056).
-/// Covers: story:12-91, setting:session.source, error:setting_invalid
+/// Covers: `story:12-91`, `setting:session.source`, `error:setting_invalid`
 #[rstest]
 #[case::profile_directory_empty_domains(json!({ "kind": "profile_directory", "path": "/tmp/p", "browser": "chrome", "domains": [] }))]
 #[case::installed_browser_empty_domains(json!({ "kind": "installed_browser", "browser": "chrome", "domains": [] }))]
@@ -3000,7 +3000,7 @@ fn session_source_explicit_star_and_upload_accepted(#[case] source: Value) {
 /// Full matrix of ADR 0056's `session.source` rules per source kind and Daemon
 /// mode (single-user, Daemon with accounts, Browser host, and Operator policy
 /// `session.allowed_sources`), checking every refusal names its fix.
-/// Covers: story:12-91, setting:session.source, setting:session.allowed_sources, error:setting_locked, error:setting_not_applicable, error:setting_invalid
+/// Covers: `story:12-91`, `setting:session.source`, `setting:session.allowed_sources`, `error:setting_locked`, `error:setting_not_applicable`, `error:setting_invalid`
 #[rstest]
 // Single-user Daemon / Attached engine (no accounts, no policy restriction): all valid kinds accepted.
 #[case::single_user_saved_identity(json!({ "kind": "saved_identity", "name": "work" }), false, None, false, false, false, None)]

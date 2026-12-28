@@ -955,7 +955,7 @@ fn model_and_recipe_login_actions_and_unlisted_navigations_wait_for_person_appro
 /// cannot be resolved instead of falling back to an unrestricted source policy
 /// (F-08).
 ///
-/// Covers: operation:identity.import, error:setting_invalid
+/// Covers: `operation:identity.import`, `error:setting_invalid`
 #[test]
 fn identity_import_fails_closed_when_machine_settings_are_corrupt() {
     let env = TestEnv::new();
@@ -986,7 +986,7 @@ fn identity_import_fails_closed_when_machine_settings_are_corrupt() {
 /// through either `identity.import` or `session.save_identity` are recorded as
 /// `session_source_domains_widened` in the Audit log (F-15).
 ///
-/// Covers: story:5-72, operation:identity.import, operation:session.save_identity, operation:audit.export
+/// Covers: `story:5-72`, `operation:identity.import`, `operation:session.save_identity`, `operation:audit.export`
 #[test]
 fn direct_person_import_and_save_identity_widening_are_audited() {
     let env = TestEnv::new();

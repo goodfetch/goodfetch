@@ -69,8 +69,8 @@ pub(super) struct Feed {
     pub(super) idle_warning_at: Option<Instant>,
     pub(super) idle_release_at: Option<Instant>,
     pub(super) request_timeout_at: Option<Instant>,
-    pub(super) commands: mpsc::UnboundedReceiver<FeedCommand>,
-    pub(super) mailboxes: BTreeMap<u64, mpsc::UnboundedSender<LiveViewEngineMessage>>,
+    pub(super) commands: mpsc::Receiver<FeedCommand>,
+    pub(super) mailboxes: BTreeMap<u64, (Holder, mpsc::Sender<LiveViewEngineMessage>)>,
 }
 
 impl Feed {
@@ -100,16 +100,17 @@ impl Feed {
         let stopping = self.kept.inner.owner.token().clone();
         let clock = self.kept.inner.clock;
         loop {
+            self.sync_joined_viewers();
             while let Ok(command) = self.commands.try_recv() {
+                self.sync_joined_viewers();
                 self.handle_command(command).await;
             }
-            let size = FrameSize::filling(self.viewers.borrow_and_update().values());
+            self.sync_left_viewers().await;
+            let size = FrameSize::filling(self.viewers.borrow().values().map(|v| &v.screen));
             let Some(size) = size else {
                 self.stop_capture().await;
                 if self.kept.retire() {
-                    while let Ok(command) = self.commands.try_recv() {
-                        self.handle_command(command).await;
-                    }
+                    self.sync_left_viewers().await;
                     return None;
                 }
                 continue;
@@ -140,6 +141,7 @@ impl Feed {
                 biased;
                 () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
                 Some(command) = self.commands.recv() => {
+                    self.sync_joined_viewers();
                     self.handle_command(command).await;
                     continue;
                 }
@@ -219,27 +221,53 @@ impl Feed {
         }
     }
 
-    async fn handle_command(&mut self, command: FeedCommand) {
-        match command {
-            FeedCommand::ViewerJoined { viewer, mailbox } => {
-                let current = self.control_message_for(viewer);
-                if self.control_lock.holder().is_some() || self.waiting_after_release {
-                    let _ = mailbox.send(current);
-                }
-                self.mailboxes.insert(viewer, mailbox);
+    fn sync_joined_viewers(&mut self) {
+        let joined: Vec<_> = {
+            let current = self.viewers.borrow();
+            current
+                .iter()
+                .filter(|(id, _)| !self.mailboxes.contains_key(id))
+                .map(|(&id, viewer)| (id, viewer.holder.clone(), viewer.mailbox.clone()))
+                .collect()
+        };
+        for (viewer, holder, mailbox) in joined {
+            if self.control_lock.holder().is_some() || self.waiting_after_release {
+                Self::deliver_notice(viewer, &mailbox, self.control_message_for(viewer));
             }
-            FeedCommand::ViewerLeft { holder } => {
-                self.mailboxes.remove(&holder.connection);
+            self.mailboxes.insert(viewer, (holder, mailbox));
+        }
+    }
+
+    async fn sync_left_viewers(&mut self) {
+        let left: Vec<_> = {
+            let current = self.viewers.borrow_and_update();
+            self.mailboxes
+                .keys()
+                .filter(|id| !current.contains_key(id))
+                .copied()
+                .collect()
+        };
+        for viewer in left {
+            if let Some((holder, _)) = self.mailboxes.remove(&viewer) {
                 let _ = self
                     .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None)
                     .await;
             }
+        }
+    }
+
+    async fn handle_command(&mut self, command: FeedCommand) {
+        match command {
             FeedCommand::Control {
                 holder,
                 role,
                 act,
                 reply,
             } => {
+                if !self.mailboxes.contains_key(&holder.connection) {
+                    let _ = reply.send(None);
+                    return;
+                }
                 let answer = match act {
                     LiveViewControlAct::Take => {
                         if role == ViewerRole::Viewer {
@@ -299,7 +327,7 @@ impl Feed {
                 input,
                 done,
             } => {
-                if role != ViewerRole::Viewer {
+                if self.mailboxes.contains_key(&holder.connection) && role != ViewerRole::Viewer {
                     let _ = self
                         .apply_lock_event(ControlLockEvent::Input(holder), Some(input))
                         .await;
@@ -575,9 +603,22 @@ impl Feed {
         }
     }
 
+    fn deliver_notice(
+        viewer: u64,
+        mailbox: &mpsc::Sender<LiveViewEngineMessage>,
+        message: LiveViewEngineMessage,
+    ) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = mailbox.try_send(message) {
+            tracing::debug!(
+                viewer,
+                "Live view viewer control mailbox full; dropping control notice"
+            );
+        }
+    }
+
     fn send_to(&self, viewer: u64, message: LiveViewEngineMessage) {
-        if let Some(mailbox) = self.mailboxes.get(&viewer) {
-            let _ = mailbox.send(message);
+        if let Some((_, mailbox)) = self.mailboxes.get(&viewer) {
+            Self::deliver_notice(viewer, mailbox, message);
         }
     }
 
@@ -605,8 +646,8 @@ impl Feed {
     }
 
     fn broadcast_control(&self) {
-        for (&viewer, mailbox) in &self.mailboxes {
-            let _ = mailbox.send(self.control_message_for(viewer));
+        for (&viewer, (_, mailbox)) in &self.mailboxes {
+            Self::deliver_notice(viewer, mailbox, self.control_message_for(viewer));
         }
     }
 

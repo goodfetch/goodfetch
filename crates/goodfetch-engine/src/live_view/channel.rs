@@ -178,29 +178,20 @@ where
         } => (session, screen, grant),
         Opening::GrantRefused(reason) => {
             let refused = error_message(&grant_invalid_error(reason));
-            end(
-                &mut sink,
-                &mut stream,
-                channel.clock,
-                channel.linger,
-                Some((refused, &channel.masks)),
-            )
-            .await;
+            end_channel(&channel, &mut sink, &mut stream, Some(refused)).await;
             return Ok(());
         }
         Opening::Refused(reason) => {
-            end(&mut sink, &mut stream, channel.clock, channel.linger, None).await;
+            end_channel(&channel, &mut sink, &mut stream, None).await;
             return Err(reason);
         }
         Opening::Invalid(reason) => {
             let error = CallError::protocol(ProtocolFailure::InvalidParams, reason);
-            let refused = error_message(&error);
-            end(
+            end_channel(
+                &channel,
                 &mut sink,
                 &mut stream,
-                channel.clock,
-                channel.linger,
-                Some((refused, &channel.masks)),
+                Some(error_message(&error)),
             )
             .await;
             return Ok(());
@@ -229,14 +220,7 @@ where
                 channel.live_view.grants().close(id).await;
             }
             let last = refusal(not_watched, &session, admission);
-            end(
-                &mut sink,
-                &mut stream,
-                channel.clock,
-                channel.linger,
-                Some((last, &channel.masks)),
-            )
-            .await;
+            end_channel(&channel, &mut sink, &mut stream, Some(last)).await;
             return Ok(());
         }
     };
@@ -259,20 +243,28 @@ where
     if let Some(id) = &grant_id {
         channel.live_view.grants().close(id).await;
     }
-    match ending {
-        Ending::Told(last) => {
-            end(
-                &mut sink,
-                &mut stream,
-                channel.clock,
-                channel.linger,
-                Some((last, &channel.masks)),
-            )
-            .await;
-        }
-        Ending::Gone => {}
+    if let Ending::Told(last) = ending {
+        end_channel(&channel, &mut sink, &mut stream, Some(last)).await;
     }
     Ok(())
+}
+
+async fn end_channel<S>(
+    channel: &Channel,
+    sink: &mut SplitSink<S, Message>,
+    stream: &mut futures_util::stream::SplitStream<S>,
+    last: Option<LiveViewEngineMessage>,
+) where
+    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
+{
+    end(
+        sink,
+        stream,
+        channel.clock,
+        channel.linger,
+        last.map(|message| (message, &channel.masks)),
+    )
+    .await;
 }
 
 async fn read_opening<S>(stream: &mut S, channel: &Channel) -> Opening

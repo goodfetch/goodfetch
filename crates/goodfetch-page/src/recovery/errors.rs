@@ -20,8 +20,6 @@ const LOGIN_SEGMENTS: [&str; 8] = [
     "authenticate",
 ];
 
-/// One compiled matcher of a Page check: URL patterns compiled once when its
-
 /// `logged_out` for the login page `response` answered, judged by `by`.
 pub(super) fn logged_out(response: &PageResponse, by: JudgedBy) -> CallError {
     logged_out_with_ladder(&response.url, response.status, by, Vec::new(), None, 0)

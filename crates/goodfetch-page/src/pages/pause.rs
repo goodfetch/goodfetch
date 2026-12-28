@@ -691,7 +691,6 @@ impl Pages {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "internal helper finishing a Human pause and recording its trace and audit entries across all five PauseOutcome variants"
     )]
     async fn finish_pause(
@@ -1108,20 +1107,8 @@ async fn wait_for_resolution(
         since,
     );
 
-    let mut until_fut = std::pin::pin!(async {
-        if let Some(until) = compiled_until {
-            until.wait(page, form).await
-        } else {
-            std::future::pending::<Result<(), CallError>>().await
-        }
-    });
-    let mut timer_fut = std::pin::pin!(async {
-        if let Some(limit) = deadline {
-            page.clock.sleep(limit.duration()).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    });
+    let mut until_fut = std::pin::pin!(wait_until_opt(page, form, compiled_until));
+    let mut timer_fut = std::pin::pin!(wait_deadline_opt(page, deadline));
 
     loop {
         tokio::select! {
@@ -1157,6 +1144,24 @@ async fn wait_for_resolution(
                 });
             }
         }
+    }
+}
+
+async fn wait_until_opt(
+    page: &OpenPage,
+    form: Form,
+    compiled_until: Option<&CompiledUntil>,
+) -> Result<(), CallError> {
+    match compiled_until {
+        Some(until) => until.wait(page, form).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_deadline_opt(page: &OpenPage, deadline: Option<&Deadline>) {
+    match deadline {
+        Some(limit) => page.clock.sleep(limit.duration()).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -2098,7 +2098,7 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
 /// `storageState` on a single-user engine need no passkey and record the
 /// clear-text export in the Audit log with `clear_text: true` and `domains`
 /// (ADR 0056; ticket #1075).
-/// Covers: story:12-91, story:12-92, operation:identity.import, operation:identity.export_storage_state
+/// Covers: `story:12-91`, `story:12-92`, `operation:identity.import`, `operation:identity.export_storage_state`
 #[test]
 fn state_file_upload_import_and_clear_text_export_audit() {
     let env = TestEnv::new();

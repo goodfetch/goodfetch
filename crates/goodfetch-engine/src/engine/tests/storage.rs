@@ -1829,7 +1829,7 @@ fn person_hold_ops(
 /// new, and stops with `resource: "storage"` as soon as the person hands back
 /// or leaves (ADR 0122).
 ///
-/// Covers: story:12-57, row:RT-03, setting:storage.critical_free
+/// Covers: `story:12-57`, `row:RT-03`, `setting:storage.critical_free`
 #[test]
 fn a_person_held_run_on_a_critical_filesystem_admits_nothing_new_and_stops_on_release() {
     let env = TestEnv::new();

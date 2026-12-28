@@ -569,7 +569,7 @@ fn send_json(socket: &mut WebSocket<TcpStream>, message: &Value) {
 /// entries holding take, hand back, input start and end with zero keystrokes
 /// or Secret canaries.
 ///
-/// Covers: story:12-50, story:12-52, story:12-53, story:12-54, story:12-56, setting:live_view.control.idle_warning, setting:live_view.control.idle_release, setting:live_view.control.request_timeout, error:permission_denied
+/// Covers: `story:12-50`, `story:12-52`, `story:12-53`, `story:12-54`, `story:12-56`, `setting:live_view.control.idle_warning`, `setting:live_view.control.idle_release`, `setting:live_view.control.request_timeout`, `error:permission_denied`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -748,7 +748,7 @@ fn control_lock_take_request_force_idle_release_input_and_audit_canaries() {
 /// `Page.bringToFront` (`window` tier) and records the takeover in the Audit
 /// log.
 ///
-/// Covers: story:12-37, operation:session.focus_window, command:session.focus-window
+/// Covers: `story:12-37`, `operation:session.focus_window`, `command:session.focus-window`
 #[cfg(target_os = "linux")]
 #[test]
 fn headful_session_focus_window_command_brings_window_to_front() {

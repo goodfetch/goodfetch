@@ -1674,7 +1674,7 @@ impl Peering {
             };
             match self
                 .ask_peer::<PeerLiveViewMintResult>(
-                    &kept,
+                    kept,
                     &route.member,
                     &route.peer_address,
                     GROUP_LIVE_VIEW_MINT,

@@ -38,8 +38,22 @@ use crate::tasks::{OwnerKind, TaskOwner};
 /// a frame before the driver falls back to the next tier.
 const MAX_FELL_BEHIND_RESTARTS: u32 = 3;
 
-/// The screens that watch one Session, by viewer.
-type Viewers = BTreeMap<u64, LiveViewScreen>;
+/// Bounded command queue depth from connected viewers to one Session's [`Feed`].
+const FEED_COMMAND_CAPACITY: usize = 64;
+
+/// Bounded per-viewer mailbox depth for directed control messages from [`Feed`].
+const VIEWER_MAILBOX_CAPACITY: usize = 64;
+
+/// Per-viewer state shared via the `viewers` watch channel.
+#[derive(Clone)]
+struct ActiveViewer {
+    screen: LiveViewScreen,
+    holder: Holder,
+    mailbox: mpsc::Sender<LiveViewEngineMessage>,
+}
+
+/// The active viewers that watch one Session, by viewer connection ID.
+type Viewers = BTreeMap<u64, ActiveViewer>;
 
 /// A Daemon's Live view; clones are the same one.
 #[derive(Clone)]
@@ -90,20 +104,21 @@ impl Watches {
         person: String,
     ) -> Option<Result<Viewing, NotWatched>> {
         let watch = self.open.get(session)?;
+        let (mailbox_tx, mailbox_rx) = mpsc::channel(VIEWER_MAILBOX_CAPACITY);
+        let active = ActiveViewer {
+            screen,
+            holder: Holder::new(viewer, person.clone()),
+            mailbox: mailbox_tx,
+        };
         let mut admitted = false;
         watch.viewers.send_if_modified(|viewers| {
             admitted = u64::try_from(viewers.len()).is_ok_and(|viewers| viewers < limit);
             if admitted {
-                viewers.insert(viewer, screen);
+                viewers.insert(viewer, active.clone());
             }
             admitted
         });
         Some(if admitted {
-            let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
-            let _ = watch.commands.send(FeedCommand::ViewerJoined {
-                viewer,
-                mailbox: mailbox_tx,
-            });
             Ok(Viewing::new(viewer, person, watch, mailbox_rx))
         } else {
             Err(NotWatched::ViewerLimit)
@@ -139,13 +154,6 @@ impl Watches {
 /// Commands routed from viewer channels to the single per-Session [`Feed`]
 /// actor that owns the control lock (ADR 0128).
 enum FeedCommand {
-    /// A new viewer joined the Session.
-    ViewerJoined {
-        viewer: u64,
-        mailbox: mpsc::UnboundedSender<LiveViewEngineMessage>,
-    },
-    /// A viewer disconnected from the Session.
-    ViewerLeft { holder: Holder },
     /// A viewer sent a control act (`take`, `hand_back`, `force`, `grant`, `deny`).
     Control {
         holder: Holder,
@@ -169,7 +177,7 @@ struct Watch {
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
     pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
-    commands: mpsc::UnboundedSender<FeedCommand>,
+    commands: mpsc::Sender<FeedCommand>,
 }
 
 /// Why a viewer was not admitted.
@@ -372,9 +380,15 @@ impl LiveView {
             frame: None,
             ended: None,
         });
-        let (viewers, watching) = watch::channel(Viewers::from([(viewer, screen)]));
-        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
+        let (commands_tx, commands_rx) = mpsc::channel(FEED_COMMAND_CAPACITY);
+        let (mailbox_tx, mailbox_rx) = mpsc::channel(VIEWER_MAILBOX_CAPACITY);
+        let holder = Holder::new(viewer, person.clone());
+        let active = ActiveViewer {
+            screen,
+            holder: holder.clone(),
+            mailbox: mailbox_tx.clone(),
+        };
+        let (viewers, watching) = watch::channel(Viewers::from([(viewer, active)]));
         let watch = Watch {
             feed: watches.next_number(),
             viewers: Arc::new(viewers),
@@ -383,8 +397,7 @@ impl LiveView {
             commands: commands_tx,
         };
         let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
-        let mut mailboxes = BTreeMap::new();
-        mailboxes.insert(viewer, mailbox_tx);
+        let mailboxes = BTreeMap::from([(viewer, (holder, mailbox_tx))]);
         let feed = Feed {
             kept: Kept {
                 inner: Arc::clone(&self.0),
@@ -482,8 +495,8 @@ pub(super) struct Viewing {
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
     pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
-    commands: mpsc::UnboundedSender<FeedCommand>,
-    mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+    commands: mpsc::Sender<FeedCommand>,
+    mailbox: mpsc::Receiver<LiveViewEngineMessage>,
     buffered: VecDeque<LiveViewEngineMessage>,
     tier: LiveViewTier,
     /// The tabs, the page shown, and the paused page it was told; none before
@@ -502,7 +515,7 @@ impl Viewing {
         viewer: u64,
         person: String,
         watch: &Watch,
-        mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+        mailbox: mpsc::Receiver<LiveViewEngineMessage>,
     ) -> Self {
         let mut showing = watch.showing.clone();
         showing.mark_changed();
@@ -543,6 +556,7 @@ impl Viewing {
                 act,
                 reply: tx,
             })
+            .await
             .is_err()
         {
             return None;
@@ -561,6 +575,7 @@ impl Viewing {
                 input,
                 done: tx,
             })
+            .await
             .is_ok()
         {
             let _ = rx.await;
@@ -597,8 +612,15 @@ impl Viewing {
     /// The viewer's screen is `screen` now.
     pub(super) fn set_screen(&self, screen: LiveViewScreen) {
         self.viewers.send_if_modified(|viewers| {
-            let before = viewers.insert(self.viewer, screen);
-            before != Some(screen)
+            let Some(entry) = viewers.get_mut(&self.viewer) else {
+                return false;
+            };
+            if entry.screen == screen {
+                false
+            } else {
+                entry.screen = screen;
+                true
+            }
         });
     }
 
@@ -721,13 +743,8 @@ impl Viewing {
 
 impl Drop for Viewing {
     fn drop(&mut self) {
-        let _ = self.commands.send(FeedCommand::ViewerLeft {
-            holder: self.holder(),
-        });
-        self.viewers.send_if_modified(|viewers| {
-            viewers.remove(&self.viewer);
-            true
-        });
+        self.viewers
+            .send_if_modified(|viewers| viewers.remove(&self.viewer).is_some());
     }
 }
 

@@ -616,6 +616,8 @@ class Fake(ByteStream):
 
 SETTINGS = {"sample": {"echo_repeats": 2}}
 
+caught = []
+
 async def run_async():
     crawl = AsyncCrawl()
     listing = crawl.label("listing")
@@ -625,7 +627,7 @@ async def run_async():
                 crawl, seeds=[seed("https://e.test/", listing)], settings=SETTINGS
             )
         except LabelUnhandledError:
-            pass
+            caught.append("async")
 
 def run_sync():
     crawl = Crawl()
@@ -636,10 +638,11 @@ def run_sync():
                 crawl, seeds=[seed("https://e.test/", listing)], settings=SETTINGS
             )
         except LabelUnhandledError:
-            pass
+            caught.append("sync")
 
 anyio.run(run_async)
 run_sync()
+assert caught == ["async", "sync"], caught
 print(json.dumps({"calls": len(calls)}))
 """
     completed = subprocess.run(

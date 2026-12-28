@@ -43,8 +43,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+version=$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")
+major="${version%%.*}"
+if [[ "$major" == "0" ]]; then
+  rest="${version#0.}"
+  major_folder="0.${rest%%.*}"
+else
+  major_folder="$major"
+fi
+
 render_manifests() {
-  sed "s|__GOODFETCH_IMAGE__|${image}|g" "$root/ci/release/k8s-group/manifests.yaml"
+  sed \
+    -e "s|__GOODFETCH_IMAGE__|${image}|g" \
+    -e "s|__GOODFETCH_MAJOR_FOLDER__|${major_folder}|g" \
+    "$root/ci/release/k8s-group/manifests.yaml"
 }
 
 if [[ -z "$cluster" ]]; then

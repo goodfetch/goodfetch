@@ -101,11 +101,20 @@ spec:
             - /bin/sh
             - -ec
             - |
-              mkdir -p /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
-              chown 10001:10001 /home/goodfetch/.goodfetch /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
+              target="/home/goodfetch/.goodfetch/__GOODFETCH_MAJOR_FOLDER__"
+              mkdir -p "$target" /var/lib/goodfetch-backups
+              for file in configuration.toml operator-policy.toml; do
+                if [ ! -f "$target/$file" ]; then
+                  cp "/etc/goodfetch-seed/$file" "$target/$file"
+                fi
+              done
+              chown -R 10001:10001 /home/goodfetch/.goodfetch /var/lib/goodfetch-backups
           volumeMounts:
             - name: goodfetch-home
               mountPath: /home/goodfetch/.goodfetch
+            - name: config
+              mountPath: /etc/goodfetch-seed
+              readOnly: true
             - name: backup-share
               mountPath: /var/lib/goodfetch-backups
       containers:
@@ -134,14 +143,6 @@ spec:
               mountPath: /home/goodfetch/.goodfetch
             - name: join-token
               mountPath: /var/run/secrets/goodfetch-group
-              readOnly: true
-            - name: config
-              mountPath: /home/goodfetch/.goodfetch/0.1/configuration.toml
-              subPath: configuration.toml
-              readOnly: true
-            - name: config
-              mountPath: /home/goodfetch/.goodfetch/0.1/operator-policy.toml
-              subPath: operator-policy.toml
               readOnly: true
             - name: backup-share
               mountPath: /var/lib/goodfetch-backups

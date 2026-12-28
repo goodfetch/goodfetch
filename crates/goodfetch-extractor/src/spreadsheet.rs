@@ -18,23 +18,17 @@ mod xlsx;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertResult, ConvertUnsupportedReason, DocumentOmission,
-    DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
+    ConvertUnsupportedReason, DocumentOmission, DocumentOmissionReason, DocumentPage,
+    DocumentPageStatus, DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::page::{Metadata, Table};
 
 use self::table_render::OutputBudget;
 pub(crate) use self::table_render::SheetLimits;
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
-use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
-    validate_family_convert_formats, validate_family_page_formats,
-};
 
 /// Canonical MIME type essence for OOXML `.xlsx` workbooks.
 pub(crate) const XLSX_CONTENT_TYPE: &str =
@@ -162,6 +156,11 @@ impl ParsedSpreadsheet {
     /// Combined Markdown across all readable sheets/slides in order.
     pub(crate) fn combined_markdown(&self) -> &str {
         &self.combined_markdown
+    }
+
+    /// Document metadata extracted from workbook/presentation properties.
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
     /// Projects sheets/slides into protocol [`DocumentPage`] entries in `1..=N`
@@ -329,85 +328,4 @@ fn assemble_parsed_spreadsheet(format: SpreadsheetFormat, raw: RawDocument) -> P
         combined_markdown: combined_markdown_parts.join("\n\n"),
         metadata: raw.metadata,
     }
-}
-
-const SPREADSHEET_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "Workbooks and presentations",
-    tables: true,
-    per_page_markdown: true,
-    supported_list: "`markdown`, `text`, `tables`, `per_page_markdown`, and `metadata`",
-};
-
-/// Validates requested `document.convert` formats for a workbook or
-/// presentation BEFORE parsing so incompatible combinations fail early.
-pub(crate) fn validate_spreadsheet_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &SPREADSHEET_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedSpreadsheet`] into a [`ConvertResult`].
-pub(crate) fn spreadsheet_convert_result(
-    parsed: &ParsedSpreadsheet,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    let content_type = parsed.content_type();
-    validate_spreadsheet_convert_formats(content_type, formats, fields)?;
-    Ok(project_convert_result(
-        DocumentOutput {
-            content_type,
-            encoding: None,
-            encoding_source: None,
-            markdown: &parsed.combined_markdown,
-            text: &parsed.combined_text,
-            tables: Some(&parsed.tables),
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        formats,
-        base_url,
-        raw_bytes_length,
-        || parsed.metadata.clone(),
-        |include_md| Some(parsed.project_pages(include_md)),
-    ))
-}
-
-/// Validates requested `page.formats` for a selected crawl workbook or
-/// presentation response BEFORE parsing.
-pub(crate) fn validate_spreadsheet_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &SPREADSHEET_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedSpreadsheet`] into a [`PageFormats`] answer for
-/// `page.formats`.
-pub(crate) fn spreadsheet_page_formats(
-    parsed: &ParsedSpreadsheet,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_spreadsheet_page_formats(parsed.content_type(), request)?;
-    Ok(project_page_formats(
-        &DocumentOutput {
-            content_type: parsed.content_type(),
-            encoding: None,
-            encoding_source: None,
-            markdown: &parsed.combined_markdown,
-            text: &parsed.combined_text,
-            tables: Some(&parsed.tables),
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        request,
-        url,
-        || parsed.metadata.clone(),
-        |include_md| Some(parsed.project_pages(include_md)),
-    ))
 }

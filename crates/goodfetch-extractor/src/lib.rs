@@ -52,8 +52,9 @@ pub use character_references::{decode_attribute_value, decode_text};
 pub use convert::{
     ConvertError, ConvertInput, DocumentParseOptions, ParsedDocument,
     classify_convert_content_type, convert_bytes, document_convert_result, document_page_formats,
-    is_builtin_document_content_type, parse_document, validate_document_convert_formats,
-    validate_document_page_formats,
+    is_builtin_document_content_type, parse_document, plugin_convert_result, plugin_page_formats,
+    validate_document_convert_formats, validate_document_page_formats, validate_html_page_formats,
+    validate_plugin_convert_formats, validate_plugin_convert_request, validate_plugin_page_formats,
 };
 pub use extractor::{
     Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,

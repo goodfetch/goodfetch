@@ -15,21 +15,13 @@ mod render;
 mod rtf;
 mod rtf_tables;
 
-use std::collections::BTreeMap;
-
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::convert::{
-    ConvertEncodingSource, ConvertFormats, ConvertResult, DocumentOmission, DocumentTextStatus,
-};
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::convert::{ConvertEncodingSource, DocumentOmission, DocumentTextStatus};
+use goodfetch_protocol::page::{Metadata, Table};
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
-use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
-    validate_family_convert_formats, validate_family_page_formats,
-};
 
 /// Canonical MIME type essence for OOXML `WordprocessingML` (`.docx`).
 pub(crate) const DOCX_CONTENT_TYPE: &str =
@@ -131,86 +123,6 @@ pub(crate) fn parse_word_document_with_budget(
         WordFormat::Odt => odt::parse_odt(bytes, budget),
         WordFormat::Rtf => rtf::parse_rtf(bytes, budget, forced_encoding, declared_charset),
     }
-}
-
-const WORD_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "Word-processing",
-    tables: true,
-    per_page_markdown: false,
-    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
-};
-
-/// Validates word-processing format compatibility for `document.convert` BEFORE
-/// parsing so incompatible representations and unavailable OCR fail immediately.
-pub(crate) fn validate_word_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &WORD_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedWordDocument`] into a [`ConvertResult`].
-pub(crate) fn word_convert_result(
-    parsed: &ParsedWordDocument,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    validate_word_convert_formats(parsed.content_type, formats, fields)?;
-    Ok(project_convert_result(
-        DocumentOutput {
-            content_type: parsed.content_type,
-            encoding: parsed.encoding.clone(),
-            encoding_source: parsed.encoding_source,
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: Some(&parsed.tables),
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        formats,
-        base_url,
-        raw_bytes_length,
-        || parsed.metadata.clone(),
-        |_| None,
-    ))
-}
-
-/// Validates word-processing format compatibility for `page.formats` BEFORE
-/// parsing.
-pub(crate) fn validate_word_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &WORD_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedWordDocument`] into a [`PageFormats`] answer for
-/// `page.formats`.
-pub(crate) fn word_page_formats(
-    parsed: &ParsedWordDocument,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_word_page_formats(parsed.content_type, request)?;
-    Ok(project_page_formats(
-        &DocumentOutput {
-            content_type: parsed.content_type,
-            encoding: parsed.encoding.clone(),
-            encoding_source: parsed.encoding_source,
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: Some(&parsed.tables),
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        request,
-        url,
-        || parsed.metadata.clone(),
-        |_| None,
-    ))
 }
 
 #[cfg(test)]

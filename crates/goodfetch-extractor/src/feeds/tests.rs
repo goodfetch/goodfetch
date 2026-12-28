@@ -323,6 +323,13 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
     ));
 
     // Offline ConvertResult projection (zero Dataset created)
+    let doc = crate::parse_document(
+        csv,
+        CSV_CONTENT_TYPE,
+        &crate::DocumentParseOptions::default(),
+        &CountedWork::default(),
+    )
+    .expect("parse csv via ParsedDocument");
     let formats = ConvertFormats {
         markdown: Some(true),
         text: Some(true),
@@ -330,8 +337,8 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
         metadata: Some(true),
         ..ConvertFormats::default()
     };
-    let res = feed_convert_result(
-        &parsed,
+    let res = crate::document_convert_result(
+        &doc,
         formats,
         &BTreeMap::new(),
         None,
@@ -354,7 +361,7 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
         ..ConvertFormats::default()
     };
     assert!(matches!(
-        validate_feed_convert_formats(CSV_CONTENT_TYPE, bad_html, &BTreeMap::new()),
+        crate::validate_document_convert_formats(CSV_CONTENT_TYPE, bad_html, &BTreeMap::new()),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             ..
@@ -366,7 +373,7 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
         ..ConvertFormats::default()
     };
     assert!(matches!(
-        validate_feed_convert_formats(CSV_CONTENT_TYPE, bad_ocr, &BTreeMap::new()),
+        crate::validate_document_convert_formats(CSV_CONTENT_TYPE, bad_ocr, &BTreeMap::new()),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
             ..
@@ -389,7 +396,7 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
         layout: None,
         ocr: None,
     };
-    let page_answer = feed_page_formats(&parsed, &page_req, "https://example.com/data.csv")
+    let page_answer = crate::document_page_formats(&doc, &page_req, "https://example.com/data.csv")
         .expect("page.formats projection");
     assert_eq!(page_answer.url, "https://example.com/data.csv");
     assert!(page_answer.markdown.is_some());
@@ -402,7 +409,7 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
         ..page_req
     };
     assert!(matches!(
-        validate_feed_page_formats(CSV_CONTENT_TYPE, &bad_page_req),
+        crate::validate_document_page_formats(CSV_CONTENT_TYPE, &bad_page_req, None, None),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             ..

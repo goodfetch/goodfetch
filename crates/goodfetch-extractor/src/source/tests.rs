@@ -443,8 +443,19 @@ fn source_projections_and_format_refusals() {
     assert_eq!(parsed.content_type, "text/typescript");
     assert_eq!(parsed.language, "tsx");
 
-    let conv = source_convert_result(
-        &parsed,
+    let doc = crate::parse_document(
+        src,
+        "text/plain",
+        &crate::DocumentParseOptions {
+            filename: Some("app.tsx"),
+            ..crate::DocumentParseOptions::default()
+        },
+        &CountedWork::default(),
+    )
+    .expect("parse source via ParsedDocument");
+
+    let conv = crate::document_convert_result(
+        &doc,
         ConvertFormats {
             markdown: Some(true),
             text: Some(true),
@@ -464,8 +475,8 @@ fn source_projections_and_format_refusals() {
             .is_some_and(|m| m.starts_with("```tsx\n"))
     );
 
-    let pf = source_page_formats(
-        &parsed,
+    let pf = crate::document_page_formats(
+        &doc,
         &FormatsRequest {
             markdown: Some(MarkdownFormat::Asked(Asked)),
             text: Some(Asked),
@@ -477,7 +488,7 @@ fn source_projections_and_format_refusals() {
     .expect("PageFormats");
     assert_eq!(pf.text.as_deref(), Some("export const x = 1;\n"));
 
-    let bad_fmt = validate_source_convert_formats(
+    let bad_fmt = crate::validate_document_convert_formats(
         "text/markdown",
         ConvertFormats {
             html: Some(HtmlKind::Main),
@@ -494,7 +505,7 @@ fn source_projections_and_format_refusals() {
         }
     ));
 
-    let bad_pf = validate_source_page_formats(
+    let bad_pf = crate::validate_document_page_formats(
         "text/markdown",
         &FormatsRequest {
             html: Some(HtmlFormat::Options(HtmlOptions {
@@ -502,6 +513,8 @@ fn source_projections_and_format_refusals() {
             })),
             ..FormatsRequest::default()
         },
+        None,
+        None,
     )
     .expect_err("page_formats html refused");
     assert!(matches!(

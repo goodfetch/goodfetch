@@ -19,10 +19,9 @@ use std::collections::BTreeMap;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertEncodingSource, ConvertFormats, ConvertResult, ConvertUnsupportedReason,
-    DocumentTextStatus,
+    ConvertEncodingSource, ConvertUnsupportedReason, DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
+use goodfetch_protocol::page::Metadata;
 
 pub(crate) use self::types::{
     SourceKind, SourceTypeSpec, is_supported_source_content_type, sniff_source_content_type,
@@ -35,10 +34,7 @@ use crate::bounded_io::{
     ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
-use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, code, project_convert_result, project_page_formats,
-    validate_family_convert_formats, validate_family_page_formats,
-};
+use crate::doc_formats::code;
 
 /// Maximum extracted output bytes across text + Markdown (32 MiB).
 pub(crate) const MAX_SOURCE_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -240,83 +236,6 @@ fn render_source_kind(
             }
         }
     }
-}
-
-const SOURCE_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "Source and Markdown",
-    tables: false,
-    per_page_markdown: false,
-    supported_list: "`markdown`, `text`, and `metadata`",
-};
-
-/// Validates requested `document.convert` formats for a source/Markdown file BEFORE parsing.
-pub(crate) fn validate_source_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &SOURCE_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedSource`] into a protocol [`ConvertResult`].
-pub(crate) fn source_convert_result(
-    parsed: &ParsedSource,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    validate_source_convert_formats(&parsed.content_type, formats, fields)?;
-    Ok(project_convert_result(
-        DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: Some(parsed.encoding.clone()),
-            encoding_source: Some(parsed.encoding_source),
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: None,
-            text_status: source_text_status(parsed),
-            omissions: &[],
-        },
-        formats,
-        base_url,
-        raw_bytes_length,
-        || parsed.metadata.clone(),
-        |_| None,
-    ))
-}
-
-/// Validates `page.formats` compatibility for a source/Markdown file BEFORE parsing.
-pub(crate) fn validate_source_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &SOURCE_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedSource`] into a [`PageFormats`] answer.
-pub(crate) fn source_page_formats(
-    parsed: &ParsedSource,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_source_page_formats(&parsed.content_type, request)?;
-    Ok(project_page_formats(
-        &DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: Some(parsed.encoding.clone()),
-            encoding_source: Some(parsed.encoding_source),
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: None,
-            text_status: source_text_status(parsed),
-            omissions: &[],
-        },
-        request,
-        url,
-        || parsed.metadata.clone(),
-        |_| None,
-    ))
 }
 
 pub(crate) fn source_text_status(parsed: &ParsedSource) -> DocumentTextStatus {

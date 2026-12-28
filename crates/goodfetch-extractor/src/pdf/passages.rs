@@ -8,11 +8,15 @@ use goodfetch_protocol::page::passages::{
 };
 use goodfetch_protocol::page::{FormatsRequest, PageFormats};
 
-use super::{ParsedPdf, incompatible_pdf_format, ocr_unavailable_error};
+use super::{PDF_CONTENT_TYPE, ParsedPdf};
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, PDF_FORMAT_POLICY, PagePassageProjection, project_page_formats,
+    validate_family_page_formats,
+};
 use crate::passages::{
     self, CanonicalExtraction, canonical_from_pages, extract_passages_with_selection,
-    links::number_markdown_links, reader_extraction_identity, resolve_in_canonical, source_sha256,
+    reader_extraction_identity, resolve_in_canonical, source_sha256,
 };
 
 /// Canonical extractor name identifying Goodfetch's offline PDF reader in
@@ -38,25 +42,7 @@ pub fn pdf_extraction_identity() -> ExtractionIdentity {
 /// / DOM-only formats (`html`, `links`, `images`, `media`, `tables`,
 /// `contacts`) are requested on a PDF.
 pub fn validate_pdf_page_formats(request: &FormatsRequest) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ocr_unavailable_error());
-    }
-    if request.html.is_some() {
-        return Err(incompatible_pdf_format(
-            "PDF documents have no HTML/DOM representation; request `markdown`, `text`, `per_page_markdown`, `layout`, `metadata`, or `passages` without `html`.",
-        ));
-    }
-    if request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.tables.is_some()
-        || request.contacts.is_some()
-    {
-        return Err(incompatible_pdf_format(
-            "PDF `page.formats` supports `markdown`, `text`, `per_page_markdown`, `layout`, `metadata`, and `passages`; omit HTML-only formats (`html`, `links`, `images`, `media`, `tables`, `contacts`).",
-        ));
-    }
-    Ok(())
+    validate_family_page_formats(PDF_CONTENT_TYPE, request, None, None, &PDF_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedPdf`] into a [`PageFormats`] answer for `page.formats`
@@ -99,60 +85,64 @@ pub fn pdf_page_formats_with_options(
     selection: Option<&PassageSelection>,
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
-    validate_pdf_page_formats(request)?;
+    validate_family_page_formats(
+        PDF_CONTENT_TYPE,
+        request,
+        resolve,
+        selection,
+        &PDF_FORMAT_POLICY,
+    )?;
 
-    let include_per_page_markdown = request.per_page_markdown.is_some();
-    let include_layout = request.layout.is_some();
-    let wants_passages = request.passages.is_some() || selection.is_some();
-    let needs_provenance = wants_passages || resolve.is_some();
+    let passages = parsed.project_passages(raw_bytes, request, resolve, selection)?;
 
-    let (passages_out, resolved_out) = if needs_provenance {
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: PDF_CONTENT_TYPE,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: None,
+            text_status: Some(parsed.text_status),
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        passages,
+        || parsed.metadata.clone(),
+        |include_md, include_layout| Some(parsed.project_pages(include_md, include_layout)),
+    ))
+}
+
+impl ParsedPdf {
+    pub(crate) fn project_passages(
+        &self,
+        raw_bytes: Option<&[u8]>,
+        request: &FormatsRequest,
+        resolve: Option<&PassageRef>,
+        selection: Option<&PassageSelection>,
+    ) -> Result<PagePassageProjection, ConvertError> {
+        let wants_passages = request.passages.is_some() || selection.is_some();
+        let needs_provenance = wants_passages || resolve.is_some();
+        if !needs_provenance {
+            return Ok(PagePassageProjection::default());
+        }
         let bytes = raw_bytes.ok_or_else(missing_pdf_source_evidence)?;
-        let canonical = parsed.canonical_extraction();
+        let canonical = self.canonical_extraction();
         let source_digest = source_sha256(bytes);
         let extraction = pdf_extraction_identity();
-        let resolved_out = match resolve {
+        let resolved = match resolve {
             Some(citation) => Some(
                 resolve_in_canonical(citation, &canonical, &source_digest, extraction.clone())
                     .map_err(ConvertError::PassageInvalid)?,
             ),
             None => None,
         };
-        let passages_out = wants_passages.then(|| {
+        let passages = wants_passages.then(|| {
             extract_passages_with_selection(&canonical, source_digest, extraction, selection)
         });
-        (passages_out, resolved_out)
-    } else {
-        (None, None)
-    };
-
-    let markdown = request.markdown.map(|format| {
-        if format.numbered_links() {
-            number_markdown_links(&parsed.combined_markdown)
-        } else {
-            parsed.combined_markdown.clone()
-        }
-    });
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown,
-        html: None,
-        text: request.text.map(|_| parsed.combined_text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: None,
-        metadata: request.metadata.map(|_| parsed.metadata.clone()),
-        contacts: None,
-        passages: passages_out,
-        resolved: resolved_out,
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown, include_layout)),
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
-    })
+        Ok(PagePassageProjection { passages, resolved })
+    }
 }
 
 /// Resolves `citation` against an authorized, already-parsed PDF and its

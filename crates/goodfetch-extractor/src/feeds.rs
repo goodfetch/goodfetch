@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertEncodingSource, ConvertFormats, ConvertInvalidReason, ConvertResult,
-    ConvertUnsupportedReason, DocumentOmission, DocumentTextStatus,
+    ConvertEncodingSource, ConvertInvalidReason, ConvertUnsupportedReason, DocumentOmission,
+    DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::page::{Metadata, Table};
 use serde_json::{Map, Value};
 
 use crate::bounded_io::{
@@ -32,10 +32,6 @@ use crate::bounded_io::{
     DEFAULT_MAX_TOTAL_BYTES, DecodedText, ExpansionBudget, ExpansionLimits,
 };
 use crate::convert_error::ConvertError;
-use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
-    validate_family_convert_formats, validate_family_page_formats,
-};
 
 /// Canonical MIME type essence for CSV feeds.
 pub const CSV_CONTENT_TYPE: &str = "text/csv";
@@ -514,114 +510,6 @@ pub fn parse_feed(
             parse_xml_feed(bytes, &xml_opts, budget, work)
         }
     }
-}
-
-const FEED_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "CSV and XML feed",
-    tables: true,
-    per_page_markdown: false,
-    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
-};
-
-/// Validates `document.convert` format compatibility for CSV/TSV and XML feeds
-/// BEFORE parsing so incompatible HTML/DOM or paginated representations fail
-/// at the earliest point (spec #4755).
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] with
-/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] when `ocr` is requested
-/// or [`ConvertUnsupportedReason::IncompatibleFormats`] when HTML-only,
-/// CSS `fields`, or paginated formats are requested.
-pub fn validate_feed_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &FEED_FORMAT_POLICY)
-}
-
-/// Projects a [`FeedDocument`] into an offline [`ConvertResult`] (zero Dataset
-/// created).
-///
-/// # Errors
-///
-/// Propagates [`ConvertError::Unsupported`] from
-/// [`validate_feed_convert_formats`] if incompatible or unavailable formats are
-/// requested.
-pub fn feed_convert_result(
-    parsed: &FeedDocument,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    validate_feed_convert_formats(&parsed.content_type, formats, fields)?;
-    let text_status = feed_text_status(parsed);
-    Ok(project_convert_result(
-        DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: Some(parsed.encoding.name.clone()),
-            encoding_source: Some(parsed.encoding.source),
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: Some(&parsed.tables),
-            text_status,
-            omissions: &parsed.omissions,
-        },
-        formats,
-        base_url,
-        raw_bytes_length,
-        || parsed.metadata(),
-        |_| None,
-    ))
-}
-
-/// Validates `page.formats` compatibility for an explicitly selected CSV/TSV
-/// or XML feed crawl response BEFORE parsing.
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] with
-/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] when `ocr` is requested
-/// or [`ConvertUnsupportedReason::IncompatibleFormats`] when HTML-only or
-/// paginated formats are requested.
-pub fn validate_feed_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &FEED_FORMAT_POLICY)
-}
-
-/// Projects a [`FeedDocument`] into a [`PageFormats`] answer for `page.formats`.
-///
-/// # Errors
-///
-/// Propagates [`ConvertError::Unsupported`] from [`validate_feed_page_formats`]
-/// if incompatible or unavailable formats are requested.
-pub fn feed_page_formats(
-    parsed: &FeedDocument,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_feed_page_formats(&parsed.content_type, request)?;
-    let text_status = feed_text_status(parsed);
-    Ok(project_page_formats(
-        &DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: Some(parsed.encoding.name.clone()),
-            encoding_source: Some(parsed.encoding.source),
-            markdown: &parsed.markdown,
-            text: &parsed.text,
-            tables: Some(&parsed.tables),
-            text_status,
-            omissions: &parsed.omissions,
-        },
-        request,
-        url,
-        || parsed.metadata(),
-        |_| None,
-    ))
 }
 
 pub(crate) fn feed_text_status(parsed: &FeedDocument) -> DocumentTextStatus {

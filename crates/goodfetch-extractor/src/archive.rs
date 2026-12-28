@@ -17,17 +17,15 @@ use std::fmt::Write as _;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_encoding::sniff;
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertInvalidReason, ConvertResult, DocumentOmission, DocumentOmissionReason,
-    DocumentTextStatus,
+    ConvertInvalidReason, DocumentOmission, DocumentOmissionReason, DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::page::{Metadata, Table};
 
 use crate::bounded_io::{ExpansionBudget, sanitize_archive_path, unreadable_document_error};
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
-    DispatchedContainer, FamilyFormatPolicy, any_nested_text, append_nested_omissions,
-    collect_nested_tables, project_dispatched_convert, project_dispatched_page,
-    validate_family_convert_formats, validate_family_page_formats,
+    ARCHIVE_FORMAT_POLICY, DispatchedContainer, FamilyFormatPolicy, any_nested_text,
+    append_nested_omissions, collect_nested_tables,
 };
 pub(crate) use crate::doc_formats::{DispatchedContent, NestedDispatchOutcome};
 
@@ -513,13 +511,6 @@ fn bound_raw_name(raw: &str) -> String {
     format!("{}...", &raw[..end])
 }
 
-const ARCHIVE_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "Archive",
-    tables: true,
-    per_page_markdown: false,
-    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
-};
-
 impl DispatchedContainer for DispatchedArchive<NestedDispatchOutcome> {
     fn content_type(&self) -> &'static str {
         self.archive.format.content_type()
@@ -616,44 +607,6 @@ impl DispatchedContainer for DispatchedArchive<NestedDispatchOutcome> {
             DocumentTextStatus::InsufficientText
         }
     }
-}
-
-/// Validates `document.convert` format compatibility for an archive BEFORE
-/// parsing.
-pub(crate) fn validate_archive_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &ARCHIVE_FORMAT_POLICY)
-}
-
-/// Projects a [`DispatchedArchive`] into a protocol [`ConvertResult`].
-pub(crate) fn archive_convert_result(
-    parsed: &DispatchedArchive<NestedDispatchOutcome>,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    project_dispatched_convert(parsed, formats, fields, base_url, raw_bytes_length)
-}
-
-/// Validates `page.formats` compatibility for an archive BEFORE parsing.
-pub(crate) fn validate_archive_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &ARCHIVE_FORMAT_POLICY)
-}
-
-/// Projects a [`DispatchedArchive`] into a protocol [`PageFormats`] answer.
-pub(crate) fn archive_page_formats(
-    parsed: &DispatchedArchive<NestedDispatchOutcome>,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    project_dispatched_page(parsed, request, url)
 }
 
 #[cfg(test)]

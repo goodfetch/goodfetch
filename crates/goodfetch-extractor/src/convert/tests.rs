@@ -492,7 +492,8 @@ fn convert_bytes_dispatches_all_five_new_families_with_single_document_parse() {
         text: Some(Asked),
         ..FormatsRequest::default()
     };
-    validate_document_page_formats("text/x-rust", &page_req).expect("valid page formats");
+    validate_document_page_formats("text/x-rust", &page_req, None, None)
+        .expect("valid page formats");
     let cached = parse_document(
         b"fn cached() {}\n",
         "text/x-rust",
@@ -673,4 +674,649 @@ fn unsupported_encrypted_and_malformed_inputs_fail_closed() {
             ..
         })
     ));
+}
+
+#[test]
+fn numbered_links_applies_uniformly_across_all_eight_builtin_families_with_single_parse() {
+    use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, RangeUnit};
+    use goodfetch_protocol::page::{MarkdownContent, MarkdownOptions};
+
+    struct FamilyLinkCase<'a> {
+        content_type: &'a str,
+        filename: Option<&'a str>,
+        bytes: &'a [u8],
+        expected_parses: u64,
+        supports_passages: bool,
+    }
+
+    let pdf_bytes = minimal_pdf("See [Docs](https://example.test/docs) now");
+    let rtf_bytes = br"{\rtf1\ansi See [Docs](https://example.test/docs) now}".to_vec();
+    let xlsx_bytes = build_zip(&[
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Links" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Ref</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>[Docs](https://example.test/docs)</t></is></c></row></sheetData></worksheet>"#,
+        ),
+    ]);
+    let fb2_bytes = br#"<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Guide</book-title></title-info></description><body><section><p>See [Docs](https://example.test/docs) now.</p></section></body></FictionBook>"#.to_vec();
+    let csv_bytes = b"label\n[Docs](https://example.test/docs)\n".to_vec();
+    let md_bytes = b"See [Docs](https://example.test/docs) now.\n".to_vec();
+    let zip_bytes = build_zip(&[("notes.md", &md_bytes)]);
+    let eml_bytes = b"From: Ada <ada@example.test>\r\nSubject: Links\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee [Docs](https://example.test/docs) now.\r\n".to_vec();
+
+    let cases = [
+        FamilyLinkCase {
+            content_type: "application/pdf",
+            filename: Some("doc.pdf"),
+            bytes: &pdf_bytes,
+            expected_parses: 1,
+            supports_passages: true,
+        },
+        FamilyLinkCase {
+            content_type: "application/rtf",
+            filename: Some("doc.rtf"),
+            bytes: &rtf_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename: Some("sheet.xlsx"),
+            bytes: &xlsx_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "application/x-fictionbook+xml",
+            filename: Some("book.fb2"),
+            bytes: &fb2_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "text/csv",
+            filename: Some("data.csv"),
+            bytes: &csv_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "application/zip",
+            filename: Some("pack.zip"),
+            bytes: &zip_bytes,
+            expected_parses: 2,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "message/rfc822",
+            filename: Some("note.eml"),
+            bytes: &eml_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+        FamilyLinkCase {
+            content_type: "text/markdown",
+            filename: Some("readme.md"),
+            bytes: &md_bytes,
+            expected_parses: 1,
+            supports_passages: false,
+        },
+    ];
+
+    let plain_req = FormatsRequest {
+        markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+            content: MarkdownContent::Main,
+            numbered_links: false,
+        })),
+        ..FormatsRequest::default()
+    };
+    let numbered_req = FormatsRequest {
+        markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+            content: MarkdownContent::Main,
+            numbered_links: true,
+        })),
+        ..FormatsRequest::default()
+    };
+    let dummy_resolve = PassageRef {
+        source_sha256: "0".repeat(64),
+        extraction: "pdf_reader:1".to_owned(),
+        unit: RangeUnit::Utf8Bytes,
+        start: 0,
+        end: 3,
+        page: Some(1),
+        excerpt: Some("See".to_owned()),
+    };
+    let dummy_selection = PassageSelection::default();
+
+    for FamilyLinkCase {
+        content_type,
+        filename,
+        bytes,
+        expected_parses,
+        supports_passages,
+    } in cases
+    {
+        let work = CountedWork::default();
+
+        // Non-PDF families must refuse resolve/selection before parsing.
+        let resolve_check =
+            validate_document_page_formats(content_type, &plain_req, Some(&dummy_resolve), None);
+        let selection_check =
+            validate_document_page_formats(content_type, &plain_req, None, Some(&dummy_selection));
+        if supports_passages {
+            resolve_check.expect("PDF allows resolve");
+            selection_check.expect("PDF allows selection");
+        } else {
+            assert!(
+                matches!(
+                    resolve_check,
+                    Err(ConvertError::Unsupported {
+                        reason: ConvertUnsupportedReason::IncompatibleFormats,
+                        ..
+                    })
+                ),
+                "{content_type} must refuse resolve before parsing"
+            );
+            assert!(
+                matches!(
+                    selection_check,
+                    Err(ConvertError::Unsupported {
+                        reason: ConvertUnsupportedReason::IncompatibleFormats,
+                        ..
+                    })
+                ),
+                "{content_type} must refuse selection before parsing"
+            );
+        }
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+
+        let parsed = parse_document(
+            bytes,
+            content_type,
+            &DocumentParseOptions {
+                filename,
+                ..DocumentParseOptions::default()
+            },
+            &work,
+        )
+        .unwrap_or_else(|err| panic!("parse {content_type}: {err}"));
+
+        let plain = parsed
+            .page_formats_with_options(
+                Some(bytes),
+                &plain_req,
+                None,
+                None,
+                "https://example.test/doc",
+            )
+            .unwrap_or_else(|err| panic!("plain page_formats for {content_type}: {err}"));
+        let plain_md = plain.markdown.as_deref().unwrap_or("");
+        assert!(
+            plain_md.contains("[Docs](https://example.test/docs)"),
+            "{content_type} plain markdown should preserve inline link: {plain_md:?}"
+        );
+        assert!(
+            !plain_md.contains("[1]: https://example.test/docs"),
+            "{content_type} plain markdown must not number links: {plain_md:?}"
+        );
+
+        let numbered = parsed
+            .page_formats_with_options(
+                Some(bytes),
+                &numbered_req,
+                None,
+                None,
+                "https://example.test/doc",
+            )
+            .unwrap_or_else(|err| panic!("numbered page_formats for {content_type}: {err}"));
+        let numbered_md = numbered.markdown.as_deref().unwrap_or("");
+        assert!(
+            numbered_md.contains("[Docs][1]")
+                && numbered_md.contains("[1]: https://example.test/docs"),
+            "{content_type} numbered markdown must rewrite inline link: {numbered_md:?}"
+        );
+
+        // Second plain projection reuses the cached parse without re-parsing.
+        let plain_again = parsed
+            .page_formats_with_options(
+                Some(bytes),
+                &plain_req,
+                None,
+                None,
+                "https://example.test/doc",
+            )
+            .expect("second plain projection");
+        assert_eq!(plain_again.markdown, plain.markdown);
+        assert_eq!(work.read(Row::PageDocumentParses), expected_parses);
+        assert_eq!(work.read(Row::PageParses), 0);
+        assert_eq!(work.read(Row::PageSelectorCompilations), 0);
+
+        // PDF preserves passages, layout, per_page_markdown, resolve, selection, and source_sha256.
+        if supports_passages {
+            let pdf_full_req = FormatsRequest {
+                markdown: Some(MarkdownFormat::Asked(Asked)),
+                passages: Some(Asked),
+                per_page_markdown: Some(Asked),
+                layout: Some(Asked),
+                ..FormatsRequest::default()
+            };
+            let with_passages = parsed
+                .page_formats_with_options(
+                    Some(bytes),
+                    &pdf_full_req,
+                    None,
+                    Some(&dummy_selection),
+                    "https://example.test/doc.pdf",
+                )
+                .expect("PDF passages/layout/per_page_markdown projection");
+            let passages = with_passages.passages.expect("PDF passages present");
+            assert_eq!(passages.source_sha256, crate::source_sha256(bytes));
+            let citation = &passages
+                .passages
+                .first()
+                .expect("PDF passage present")
+                .citation;
+            let resolved_pf = parsed
+                .page_formats_with_options(
+                    Some(bytes),
+                    &FormatsRequest::default(),
+                    Some(citation),
+                    None,
+                    "https://example.test/doc.pdf",
+                )
+                .expect("PDF resolve projection");
+            assert!(resolved_pf.resolved.is_some());
+            let pages = with_passages.pages.expect("PDF pages present");
+            assert!(pages[0].markdown.is_some());
+            assert!(pages[0].layout.is_some());
+            assert_eq!(work.read(Row::PageDocumentParses), expected_parses);
+        }
+    }
+}
+
+#[test]
+fn plugin_validation_and_projection_align_text_status_and_numbered_links() {
+    use goodfetch_protocol::page::passages::PassageSelection;
+    use goodfetch_protocol::page::{MarkdownContent, MarkdownOptions};
+    use goodfetch_protocol::plugin::extractor::ExtractContentResult;
+
+    // Default formats fall back to markdown: true and valid base_url normalizes.
+    let (base, eff) = crate::validate_plugin_convert_request(
+        "application/x-custom",
+        Some("https://example.test/doc"),
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("default plugin convert request valid");
+    assert_eq!(base.as_deref(), Some("https://example.test/doc"));
+    assert_eq!(eff.markdown, Some(true));
+
+    // Invalid base_url refused before plugin execution.
+    assert!(matches!(
+        crate::validate_plugin_convert_request(
+            "application/x-custom",
+            Some("not a url"),
+            None,
+            &BTreeMap::new(),
+        ),
+        Err(ConvertError::Unsupported {
+            content_type: Some(ref ct),
+            reason: ConvertUnsupportedReason::InvalidBaseUrl,
+            ..
+        }) if ct == "application/x-custom"
+    ));
+
+    // OCR refused with OcrAssetsUnavailable.
+    assert!(matches!(
+        crate::validate_plugin_convert_request(
+            "application/x-custom",
+            None,
+            Some(ConvertFormats {
+                ocr: Some(true),
+                ..ConvertFormats::default()
+            }),
+            &BTreeMap::new(),
+        ),
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+            ..
+        })
+    ));
+
+    // CSS fields, HTML-only, and paginated formats refused with IncompatibleFormats.
+    assert!(matches!(
+        crate::validate_plugin_convert_request(
+            "application/x-custom",
+            None,
+            None,
+            &BTreeMap::from([("title".to_owned(), "h1".to_owned())]),
+        ),
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::IncompatibleFormats,
+            ..
+        })
+    ));
+    assert!(matches!(
+        crate::validate_plugin_page_formats(
+            "application/x-custom",
+            &FormatsRequest::default(),
+            None,
+            Some(&PassageSelection::default()),
+        ),
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::IncompatibleFormats,
+            ..
+        })
+    ));
+    assert!(matches!(
+        crate::validate_plugin_page_formats(
+            "application/x-custom",
+            &FormatsRequest {
+                ocr: Some(Asked),
+                ..FormatsRequest::default()
+            },
+            None,
+            None,
+        ),
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+            ..
+        })
+    ));
+
+    let non_empty = ExtractContentResult {
+        title: Some("Custom".to_owned()),
+        text: "See Docs".to_owned(),
+        markdown: "See [Docs](https://example.test/docs).".to_owned(),
+        metadata: BTreeMap::from([("author".to_owned(), "Ada".to_owned())]),
+    };
+    let blank = ExtractContentResult {
+        title: None,
+        text: "   ".to_owned(),
+        markdown: "\n\t ".to_owned(),
+        metadata: BTreeMap::new(),
+    };
+    let convert_fmts = ConvertFormats {
+        markdown: Some(true),
+        text: Some(true),
+        metadata: Some(true),
+        ..ConvertFormats::default()
+    };
+    let numbered_req = FormatsRequest {
+        markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+            content: MarkdownContent::Main,
+            numbered_links: true,
+        })),
+        text: Some(Asked),
+        metadata: Some(Asked),
+        ..FormatsRequest::default()
+    };
+    let plain_req = FormatsRequest {
+        markdown: Some(MarkdownFormat::Asked(Asked)),
+        text: Some(Asked),
+        ..FormatsRequest::default()
+    };
+
+    // Non-HTML plugin: Present when non-empty, InsufficientText when blank.
+    let conv_present = crate::plugin_convert_result(
+        "application/x-custom",
+        convert_fmts,
+        &BTreeMap::new(),
+        None,
+        42,
+        &non_empty,
+    )
+    .expect("non-HTML convert present");
+    assert_eq!(conv_present.text_status, Some(DocumentTextStatus::Present));
+
+    let conv_blank = crate::plugin_convert_result(
+        "application/x-custom",
+        convert_fmts,
+        &BTreeMap::new(),
+        None,
+        42,
+        &blank,
+    )
+    .expect("non-HTML convert blank");
+    assert_eq!(
+        conv_blank.text_status,
+        Some(DocumentTextStatus::InsufficientText)
+    );
+
+    let pf_numbered = crate::plugin_page_formats(
+        "application/x-custom",
+        &numbered_req,
+        None,
+        None,
+        "https://example.test/custom",
+        &non_empty,
+    )
+    .expect("plugin page_formats numbered");
+    assert_eq!(pf_numbered.text_status, Some(DocumentTextStatus::Present));
+    let md = pf_numbered.markdown.as_deref().unwrap_or("");
+    assert!(md.contains("[Docs][1]") && md.contains("[1]: https://example.test/docs"));
+
+    let pf_plain = crate::plugin_page_formats(
+        "application/x-custom",
+        &plain_req,
+        None,
+        None,
+        "https://example.test/custom",
+        &non_empty,
+    )
+    .expect("plugin page_formats plain");
+    assert_eq!(
+        pf_plain.markdown.as_deref(),
+        Some("See [Docs](https://example.test/docs).")
+    );
+
+    let pf_blank = crate::plugin_page_formats(
+        "application/x-custom",
+        &plain_req,
+        None,
+        None,
+        "https://example.test/empty",
+        &blank,
+    )
+    .expect("plugin page_formats blank");
+    assert_eq!(
+        pf_blank.text_status,
+        Some(DocumentTextStatus::InsufficientText)
+    );
+
+    // HTML / XHTML plugin: text_status must be None across both document.convert and page.formats.
+    for html_ct in ["text/html", "application/xhtml+xml"] {
+        let html_conv = crate::plugin_convert_result(
+            html_ct,
+            convert_fmts,
+            &BTreeMap::new(),
+            None,
+            10,
+            &non_empty,
+        )
+        .expect("html plugin convert");
+        assert_eq!(html_conv.text_status, None, "{html_ct} convert text_status");
+
+        let html_pf = crate::plugin_page_formats(
+            html_ct,
+            &plain_req,
+            None,
+            None,
+            "https://example.test/page",
+            &non_empty,
+        )
+        .expect("html plugin page_formats");
+        assert_eq!(html_pf.text_status, None, "{html_ct} page text_status");
+    }
+}
+
+#[test]
+fn html_page_formats_validation_and_ocr_refusal_preserve_contract() {
+    let ocr_req = FormatsRequest {
+        ocr: Some(Asked),
+        ..FormatsRequest::default()
+    };
+    let ocr_err =
+        crate::validate_html_page_formats(&ocr_req).expect_err("HTML ocr must fail closed");
+    assert!(matches!(
+        ocr_err,
+        ConvertError::Unsupported {
+            content_type: None,
+            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+            ..
+        }
+    ));
+
+    for bad in [
+        FormatsRequest {
+            per_page_markdown: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        FormatsRequest {
+            layout: Some(Asked),
+            ..FormatsRequest::default()
+        },
+    ] {
+        let err =
+            crate::validate_html_page_formats(&bad).expect_err("HTML paginated view must fail");
+        assert!(matches!(
+            err,
+            ConvertError::Unsupported {
+                content_type: Some(ref ct),
+                reason: ConvertUnsupportedReason::IncompatibleFormats,
+                ..
+            } if ct == "text/html"
+        ));
+    }
+
+    let ok_req = FormatsRequest {
+        markdown: Some(MarkdownFormat::Asked(Asked)),
+        text: Some(Asked),
+        ..FormatsRequest::default()
+    };
+    crate::validate_html_page_formats(&ok_req).expect("standard HTML page formats allowed");
+
+    // OCR on non-HTML built-in fails with zero parses.
+    let work = CountedWork::default();
+    let fields = BTreeMap::new();
+    let mut input = default_input(b"a,b\n1,2\n", &fields);
+    input.content_type = Some("text/csv");
+    input.formats = Some(ConvertFormats {
+        ocr: Some(true),
+        ..ConvertFormats::default()
+    });
+    assert!(matches!(
+        convert_bytes(&input, &work),
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+            ..
+        })
+    ));
+    assert_eq!(work.read(Row::PageDocumentParses), 0);
+    assert_eq!(work.read(Row::PageParses), 0);
+}
+
+#[test]
+fn convert_error_into_error_object_maps_all_five_variants() {
+    use goodfetch_protocol::convert::{
+        CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
+    };
+    use goodfetch_protocol::page::PASSAGE_INVALID;
+    use goodfetch_protocol::page::passages::{PassageInvalidDetails, PassageRejectionReason};
+    use goodfetch_protocol::response_limits::RESPONSE_LIMIT_EXCEEDED;
+
+    let limit_obj = ConvertError::LimitExceeded {
+        actual: 2048,
+        limit: 1024,
+    }
+    .into_error_object(Some("https://example.test/big.pdf"));
+    assert_eq!(
+        limit_obj.code,
+        RESPONSE_LIMIT_EXCEEDED.group.json_rpc_class()
+    );
+    assert_eq!(limit_obj.data.code, RESPONSE_LIMIT_EXCEEDED.name);
+    assert_eq!(limit_obj.data.retryable, RESPONSE_LIMIT_EXCEEDED.retryable);
+    assert_eq!(
+        limit_obj.data.details.get("url"),
+        Some(&json!("https://example.test/big.pdf"))
+    );
+    assert_eq!(
+        limit_obj.data.details.get("setting"),
+        Some(&json!("network.max_body_size"))
+    );
+    assert_eq!(limit_obj.data.details.get("limit"), Some(&json!(1024)));
+
+    let enc_obj = ConvertError::EncodingUnresolved {
+        content_type: "text/csv".to_owned(),
+    }
+    .into_error_object(None);
+    assert_eq!(
+        enc_obj.code,
+        CONVERT_ENCODING_UNRESOLVED.group.json_rpc_class()
+    );
+    assert_eq!(enc_obj.data.code, CONVERT_ENCODING_UNRESOLVED.name);
+    assert_eq!(
+        enc_obj.data.retryable,
+        CONVERT_ENCODING_UNRESOLVED.retryable
+    );
+    assert_eq!(
+        enc_obj.data.details.get("content_type"),
+        Some(&json!("text/csv"))
+    );
+    assert!(enc_obj.data.details.get("fix").is_some());
+
+    let unsup_obj = ConvertError::Unsupported {
+        content_type: Some("application/pdf".to_owned()),
+        reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+        fix: "omit ocr".to_owned(),
+    }
+    .into_error_object(None);
+    assert_eq!(
+        unsup_obj.code,
+        CONVERT_FORMAT_UNSUPPORTED.group.json_rpc_class()
+    );
+    assert_eq!(unsup_obj.data.code, CONVERT_FORMAT_UNSUPPORTED.name);
+    assert_eq!(unsup_obj.message, "omit ocr");
+    assert_eq!(
+        unsup_obj.data.details.get("reason"),
+        Some(&json!("ocr_assets_unavailable"))
+    );
+    assert_eq!(
+        unsup_obj.data.details.get("content_type"),
+        Some(&json!("application/pdf"))
+    );
+
+    let inv_obj = ConvertError::Invalid {
+        reason: ConvertInvalidReason::UnreadableDocument,
+        detail: "corrupt pdf".to_owned(),
+        fix: "supply valid pdf".to_owned(),
+    }
+    .into_error_object(None);
+    assert_eq!(inv_obj.code, CONVERT_INPUT_INVALID.group.json_rpc_class());
+    assert_eq!(inv_obj.data.code, CONVERT_INPUT_INVALID.name);
+    assert_eq!(inv_obj.message, "corrupt pdf");
+    assert_eq!(
+        inv_obj.data.details.get("reason"),
+        Some(&json!("unreadable_document"))
+    );
+
+    let passage_obj = ConvertError::PassageInvalid(PassageInvalidDetails {
+        reason: PassageRejectionReason::UnavailableContent,
+        message: "digest mismatch".to_owned(),
+    })
+    .into_error_object(None);
+    assert_eq!(passage_obj.code, PASSAGE_INVALID.group.json_rpc_class());
+    assert_eq!(passage_obj.data.code, PASSAGE_INVALID.name);
+    assert_eq!(passage_obj.message, "digest mismatch");
+    assert_eq!(
+        passage_obj.data.details.get("reason"),
+        Some(&json!("unavailable_content"))
+    );
 }

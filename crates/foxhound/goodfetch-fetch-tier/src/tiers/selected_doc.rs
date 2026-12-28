@@ -196,7 +196,7 @@ impl SelectedParsedDoc {
             };
             return Err(map_convert_error(err, Some(&self.url)));
         }
-        if let Err(err) = validate_document_page_formats(&self.essence, &request) {
+        if let Err(err) = validate_document_page_formats(&self.essence, &request, None, None) {
             return Err(map_convert_error(err, Some(&self.url)));
         }
         if let Some(cached) = self.parsed.get() {

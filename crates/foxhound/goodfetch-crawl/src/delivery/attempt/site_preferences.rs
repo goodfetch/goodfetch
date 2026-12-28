@@ -14,8 +14,8 @@ use goodfetch_engine::politeness::Politeness;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    AfterRobotsTxt, NotAllowed, Reading, Refusal, RefusedBy, Request, RobotsTxtCopies, UseSignals,
-    skip_reason,
+    AfterRobotsTxt, HandOver, NotAllowed, Reading, Refusal, RefusedBy, Request, RobotsTxtCopies,
+    UseSignals, skip_reason,
 };
 use goodfetch_frontier::SharedRobotsTxt;
 use goodfetch_frontier::Url;
@@ -27,8 +27,20 @@ use goodfetch_protocol::foxhound::settings::{
 use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SitePreference};
 use serde_json::{Map, Value};
 
-use super::{Answer, On, failed};
+use super::{Answer, failed};
 use crate::crawl_run::CrawlRun;
+use crate::lease::WorkItemLease;
+use crate::work_items::Leased;
+
+/// Attempt fields needed to judge site preferences (`robots.txt` and AI-use
+/// signals) before sending a request or handling a document.
+#[derive(Clone, Copy)]
+pub(super) struct SitePrefTarget<'a> {
+    pub(super) run: &'a CrawlRun,
+    pub(super) leased: &'a Leased,
+    pub(super) lease: &'a WorkItemLease,
+    pub(super) hand_over: &'a Arc<HandOver>,
+}
 
 /// The Politeness the crawl's Run shares, under `settings`, once it
 /// opened: from then on the Run's `copies` read robots.txt from the copy
@@ -52,124 +64,126 @@ pub(super) async fn share_robots_txt(
     }
 }
 
-impl On<'_> {
-    /// What the site's preferences say of the attempt's `request` to
-    /// `url` before it is sent (`SitePreferences::judged`), its origin's
-    /// robots.txt read (`HandOver::site_file`) when something uses it, and robots.txt
-    /// itself whatever the crawl respects for a sitemap seed that is one.
-    /// While the crawl respects robots.txt, the Crawl-delay it asks for is
-    /// recorded for the request's domain key, for every run sharing the
-    /// domain, before the request is judged. A refused request is never
-    /// sent: its answer says why. One the crawl fetches although robots.txt
-    /// disallows it marks the Records it commits. A request let go then
-    /// waits for its start after the robots.txt it read
-    /// (`Reading::start_after`): `politeness.domain.delay`, or the
-    /// Crawl-delay when it is longer, after that robots.txt fetch's
-    /// response arrived, so the site never receives the document sooner
-    /// than that after the robots.txt request. The lease is held through
-    /// that wait, a permit's wait for the domain's delay: it counts against
-    /// no timeout and the Run's live status names it (ADR 0093). Answers
-    /// the robots.txt it read.
-    pub(super) async fn site_preferences_judged(
-        &self,
-        request: Request,
-        url: &Url,
-    ) -> Result<Option<Reading>, Answer> {
-        let (run, leased, of_run) = (self.run, self.leased, &self.hand_over.of_run);
-        let preferences = &of_run.site_preferences;
-        let key = &leased.waiting.key;
-        let reads = preferences.reads_robots_txt(request);
-        let robots_seed =
-            request == Request::Source && goodfetch_frontier::sitemap::is_robots_txt(url);
-        if robots_seed
-            && !reads
-            && !of_run.replaying()
-            && let Some(settings) = run.identity().settings()
+/// What the site's preferences say of the attempt's `request` to
+/// `url` before it is sent (`SitePreferences::judged`), its origin's
+/// robots.txt read (`HandOver::site_file`) when something uses it, and robots.txt
+/// itself whatever the crawl respects for a sitemap seed that is one.
+/// While the crawl respects robots.txt, the Crawl-delay it asks for is
+/// recorded for the request's domain key, for every run sharing the
+/// domain, before the request is judged. A refused request is never
+/// sent: its answer says why. One the crawl fetches although robots.txt
+/// disallows it marks the Records it commits. A request let go then
+/// waits for its start after the robots.txt it read
+/// (`Reading::start_after`): `politeness.domain.delay`, or the
+/// Crawl-delay when it is longer, after that robots.txt fetch's
+/// response arrived, so the site never receives the document sooner
+/// than that after the robots.txt request. The lease is held through
+/// that wait, a permit's wait for the domain's delay: it counts against
+/// no timeout and the Run's live status names it (ADR 0093). Answers
+/// the robots.txt it read.
+pub(super) async fn site_preferences_judged(
+    target: SitePrefTarget<'_>,
+    request: Request,
+    url: &Url,
+) -> Result<Option<Reading>, Answer> {
+    let (run, leased, of_run) = (target.run, target.leased, &target.hand_over.of_run);
+    let preferences = &of_run.site_preferences;
+    let key = &leased.waiting.key;
+    let reads = preferences.reads_robots_txt(request);
+    let robots_seed = request == Request::Source && goodfetch_frontier::sitemap::is_robots_txt(url);
+    if robots_seed
+        && !reads
+        && !of_run.replaying()
+        && let Some(settings) = run.identity().settings()
+    {
+        // A crawl that reads no robots.txt for its requests did not
+        // share the copy as it started (ADR 0086).
+        share_robots_txt(run, &of_run.robots_txt, settings.resolved()).await;
+    }
+    let reading = if reads || robots_seed {
+        preferences
+            .read_robots_txt(&of_run.robots_txt, run.trace(), url, |location| {
+                target.hand_over.site_file(location)
+            })
+            .await
+    } else {
+        None
+    };
+    of_run.record_crawl_delay(key, reading.as_ref()).await;
+    let allowed = preferences
+        .judged(request, url, reading.as_ref(), |location| {
+            target.hand_over.site_file(location)
+        })
+        .await
+        .map_err(|not_allowed| match not_allowed {
+            NotAllowed::Refused(refusal) => {
+                answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
+            }
+            NotAllowed::PastALimit(limit) => failed(&limit.error()),
+            NotAllowed::Withheld(error) => failed(&error.0),
+            NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
+        })?;
+    if allowed.ignored {
+        target.lease.robots_txt_ignored();
+    }
+    let spacing = of_run
+        .domain_delay
+        .max(allowed.crawl_delay.unwrap_or_default());
+    if !of_run.replaying()
+        && let Some(read) = &reading
+        && let AfterRobotsTxt::At(start) = read
+            .start_after(of_run.politeness.as_ref(), run.identity(), key, spacing)
+            .await
+        && let Ok(wait) = start.duration_since(run.identity().clock().wall())
+    {
+        let (reason, setting_key) = if allowed.crawl_delay.unwrap_or_default() > of_run.domain_delay
         {
-            // A crawl that reads no robots.txt for its requests did not
-            // share the copy as it started (ADR 0086).
-            share_robots_txt(run, &of_run.robots_txt, settings.resolved()).await;
-        }
-        let reading = if reads || robots_seed {
-            preferences
-                .read_robots_txt(&of_run.robots_txt, run.trace(), url, |location| {
-                    self.hand_over.site_file(location)
-                })
-                .await
+            (CRAWL_DELAY, Some(SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name))
         } else {
-            None
+            (DOMAIN_DELAY, Some(POLITENESS_DOMAIN_DELAY.name))
         };
-        of_run.record_crawl_delay(key, reading.as_ref()).await;
-        let allowed = preferences
-            .judged(request, url, reading.as_ref(), |location| {
-                self.hand_over.site_file(location)
-            })
-            .await
-            .map_err(|not_allowed| match not_allowed {
-                NotAllowed::Refused(refusal) => {
-                    answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
-                }
-                NotAllowed::PastALimit(limit) => failed(&limit.error()),
-                NotAllowed::Withheld(error) => failed(&error.0),
-                NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
-            })?;
-        if allowed.ignored {
-            self.lease.robots_txt_ignored();
-        }
-        let spacing = of_run
-            .domain_delay
-            .max(allowed.crawl_delay.unwrap_or_default());
-        if !of_run.replaying()
-            && let Some(read) = &reading
-            && let AfterRobotsTxt::At(start) = read
-                .start_after(of_run.politeness.as_ref(), run.identity(), key, spacing)
-                .await
-            && let Ok(wait) = start.duration_since(run.identity().clock().wall())
-        {
-            let (reason, setting_key) =
-                if allowed.crawl_delay.unwrap_or_default() > of_run.domain_delay {
-                    (CRAWL_DELAY, Some(SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name))
-                } else {
-                    (DOMAIN_DELAY, Some(POLITENESS_DOMAIN_DELAY.name))
-                };
-            let _waiting = self.hand_over.lease.permit_wait_for(
-                &leased.crawl_request.url,
-                reason,
-                setting_key,
-            );
-            run.identity().clock().sleep(wait).await;
-        }
-        Ok(reading)
+        let _waiting =
+            target
+                .hand_over
+                .lease
+                .permit_wait_for(&leased.crawl_request.url, reason, setting_key);
+        run.identity().clock().sleep(wait).await;
     }
+    Ok(reading)
+}
 
-    /// What the AI-use signals the response of the attempt's served page
-    /// carried, `signals`, in its headers and its document's markup, say of
-    /// it (`SitePreferences::document_judged`), the RSL license they name
-    /// read once for the Run (`HandOver::site_file`): nothing when none refuses the
-    /// Run's `site_preferences.purpose`, else the attempt's answer, its
-    /// handler never run.
-    pub(super) async fn document_refusal(&self, url: &str, signals: &UseSignals) -> Option<Answer> {
-        let (run, leased) = (self.run, self.leased);
-        self.hand_over
-            .of_run
-            .site_preferences
-            .document_judged(
-                url,
-                signals,
-                Some(&self.hand_over.of_run.robots_txt),
-                |location| self.hand_over.site_file(location),
-            )
-            .await
-            .err()
-            .map(|not_allowed| match not_allowed {
-                NotAllowed::Refused(refusal) => {
-                    answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
-                }
-                NotAllowed::PastALimit(limit) => failed(&limit.error()),
-                NotAllowed::Withheld(error) => failed(&error.0),
-                NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
-            })
-    }
+/// What the AI-use signals the response of the attempt's served page
+/// carried, `signals`, in its headers and its document's markup, say of
+/// it (`SitePreferences::document_judged`), the RSL license they name
+/// read once for the Run (`HandOver::site_file`): nothing when none refuses the
+/// Run's `site_preferences.purpose`, else the attempt's answer, its
+/// handler never run.
+pub(super) async fn document_refusal(
+    target: SitePrefTarget<'_>,
+    url: &str,
+    signals: &UseSignals,
+) -> Option<Answer> {
+    let (run, leased) = (target.run, target.leased);
+    target
+        .hand_over
+        .of_run
+        .site_preferences
+        .document_judged(
+            url,
+            signals,
+            Some(&target.hand_over.of_run.robots_txt),
+            |location| target.hand_over.site_file(location),
+        )
+        .await
+        .err()
+        .map(|not_allowed| match not_allowed {
+            NotAllowed::Refused(refusal) => {
+                answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
+            }
+            NotAllowed::PastALimit(limit) => failed(&limit.error()),
+            NotAllowed::Withheld(error) => failed(&error.0),
+            NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
+        })
 }
 
 /// The answer of an attempt whose request a site's preferences refused:

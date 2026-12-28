@@ -21,7 +21,7 @@ goodfetch-sync = 2
 [size_header_files]
 goodfetch-collie = 4
 goodfetch-confinement = 1
-goodfetch-crawl = 9
+goodfetch-crawl = 8
 goodfetch-engine = 34
 goodfetch-fetch-tier = 8
 goodfetch-filter-broker = 1

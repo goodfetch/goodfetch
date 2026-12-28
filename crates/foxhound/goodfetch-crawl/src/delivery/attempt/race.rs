@@ -28,331 +28,473 @@ use goodfetch_protocol::usage::REQUESTS;
 use goodfetch_session_pool::SendsFrom;
 use tokio::sync::oneshot;
 
-use super::{
-    Answer, AttemptFailure, BLOCKED, BROWSER, FETCHED, Found, On, PAGE_CHECK_FAILED,
-    RecordTierArgs, Served, Tiering, failed, judged, reached_through_trap, read_by_browser,
-    record_tier, refused_type,
+use super::hook_call::{self, BeforeRequestChanges};
+use super::tier_driver::{
+    AttemptCtx, BROWSER, FETCHED, Found, RecordTierArgs, RunSession, Served, StickyFlags,
+    TierOutcome, browser, document, escalated_call, found, judged, reached_through_trap,
+    read_by_browser, record_tier, refused_type, sent_from,
 };
+use super::{Answer, AttemptFailure, BLOCKED, PAGE_CHECK_FAILED, Tiering, Unserved, failed};
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
+use crate::run_state::Asking;
 use crate::tier_race::Raced;
 
-impl On<'_> {
-    /// A race of the attempt's tiers (`fetch.tier_race`, ADR 0040): its
-    /// first request at once and a navigation `raced`'s delay later, the
-    /// first page that can win handed to the handler, the other cancelled
-    /// (the module's doc). A handler that escalates the first request's
-    /// page runs again in the browser, in the attempt's Session, as on
-    /// `http`. Answers how it ended, `raced` with its first request's
-    /// latency once its document arrived, and whether the attempt's answer
-    /// is that of a first request sent from a Session's own transport.
-    pub(super) async fn race(
-        &self,
-        tiering: &Tiering,
-        http: &HttpTier,
-        raced: &Raced,
-    ) -> (Answer, (Option<(Raced, Duration)>, bool)) {
-        let (run, leased, lease) = (self.run, self.leased, self.lease);
-        // The race is one fetch of the request: its before-request Hooks run
-        // once, before either side leaves (ADR 0104).
-        let before = super::hook_call::StageContext::before_tier(&FetchTier::Http);
-        if let Some(answer) = self
-            .ended_in(&[CrawlHookStage::BeforeRequest], before)
-            .await
-        {
-            return (answer, (None, false));
+struct RaceAfter<'a> {
+    ctx: &'a AttemptCtx<'a>,
+    session: RunSession<'a>,
+    first: RunSession<'a>,
+    permit: &'a mut Option<Asking>,
+    before_request: Option<&'a BeforeRequestChanges>,
+}
+
+/// A race of the attempt's tiers (`fetch.tier_race`, ADR 0040): its
+/// first request at once and a navigation `raced`'s delay later, the
+/// first page that can win handed to the handler, the other cancelled
+/// (the module's doc). A handler that escalates the first request's
+/// page runs again in the browser, in the attempt's Session, as on
+/// `http`. Answers its [`TierOutcome`], `raced` with its first request's
+/// latency once its document arrived, and whether the attempt's answer
+/// is that of a first request sent from a Session's own transport.
+pub(super) async fn race(
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    tiering: &Tiering,
+    http: &HttpTier,
+    raced: &Raced,
+    permit: &mut Option<Asking>,
+) -> (TierOutcome, (Option<(Raced, Duration)>, bool)) {
+    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
+    let outcome = |answer, url| {
+        let mut out = TierOutcome::from_answer(answer);
+        out.rewritten_url = url;
+        (out, (None, false))
+    };
+    let before = hook_call::StageContext::before_tier(&FetchTier::Http);
+    let before_request = match ctx
+        .ended_in(&[CrawlHookStage::BeforeRequest], before, permit, None)
+        .await
+    {
+        Ok(before) => before,
+        Err((answer, rewritten_url)) => return outcome(answer, rewritten_url),
+    };
+    let rewritten_url = before_request.as_ref().and_then(|c| c.url.clone());
+    let tiers = &tiering.tiers;
+    let (first, http) = match sent_from(session, tiering, http) {
+        Ok(sent_from) => sent_from,
+        Err(answer) => return outcome(answer, rewritten_url),
+    };
+    let started = run.identity().clock().now();
+    let (request, _, hand_over) = ctx.effective_request(ctx.hand_over, before_request.as_ref());
+    let fetching = first.client(ctx, tiers, http);
+    // Provenance names the tier that sent the first request (#2421).
+    let sent_on = fetching.sent_on(FetchTier::Http);
+    let (cancel, cancelled) = oneshot::channel::<()>();
+    let (navigated, mut navigation) = oneshot::channel::<Navigated>();
+    let (sending, mut sent) = oneshot::channel::<()>();
+    let (nav_hand_over, nav_cancel) = hand_over.with_navigation_cancelled();
+    let decoy = reached_through_trap(leased);
+    if decoy.is_none() {
+        spawn_raced_navigation(
+            ctx,
+            session,
+            tiering,
+            nav_hand_over,
+            request.into_owned(),
+            started + raced.delay,
+            NavChannels {
+                cancelled,
+                sending,
+                navigated,
+            },
+        );
+    }
+    let document_future = Box::pin(race_document_side(FirstSide {
+        ctx,
+        first,
+        tiering,
+        fetching: &fetching,
+        hand_over: &hand_over,
+        before_request: before_request.as_ref(),
+        started,
+        agrees: raced.agrees,
+    }));
+    let ended = first_to_win(
+        document_future,
+        (&mut navigation, decoy.map(Lost::Decoy)),
+        lease,
+    )
+    .await;
+    cancel_losing_navigation(tiers, &ended.won, nav_cancel, cancel, navigation).await;
+    ctx.hand_over.attempt_bytes.release_unused_reservation();
+    record_race(
+        run.trace(),
+        &Race {
+            request_id: &leased.crawl_request.id,
+            label: &leased.crawl_request.label,
+            after: raced.delay,
+            first_sent_on: sent_on.clone(),
+            first: ended.first(),
+            navigation: ended.navigation(sent.try_recv().is_ok()),
+        },
+    )
+    .await;
+    let latency = ended.latency;
+    let first_sticky = ended.first_sticky;
+    let mut race_after = RaceAfter {
+        ctx,
+        session,
+        first,
+        permit,
+        before_request: before_request.as_ref(),
+    };
+    let (mut outcome, by_first) = Box::pin(after_race(
+        &mut race_after,
+        (tiers, sent_on, tiering.blocking_off),
+        ended,
+    ))
+    .await;
+    if outcome.rewritten_url.is_none() {
+        outcome.rewritten_url = rewritten_url;
+    }
+    outcome = outcome.with_sticky(first_sticky);
+    let from_transport = by_first && first.sends_from == SendsFrom::Transport;
+    let latency = latency.map(|latency| (raced.clone(), latency));
+    (outcome, (latency, from_transport))
+}
+
+async fn cancel_losing_navigation(
+    tiers: &FetchTiers,
+    won: &Won<'_>,
+    nav_cancel: goodfetch_fetch_tier::NavigationCancel,
+    cancel: oneshot::Sender<()>,
+    mut navigation: oneshot::Receiver<Navigated>,
+) {
+    if !matches!(won, Won::Navigation(..)) {
+        nav_cancel.cancel();
+    }
+    drop(cancel);
+    if !matches!(won, Won::Navigation(..)) {
+        navigation.close();
+        if let Ok(Navigated::Opened(page_id, _)) = navigation.try_recv() {
+            tiers.close_browser(&page_id).await;
         }
-        let tiers = &tiering.tiers;
-        let (first, http) = match self.sent_from(tiering, http) {
-            Ok(sent_from) => sent_from,
-            Err(answer) => return (answer, (None, false)),
-        };
-        let started = run.identity().clock().now();
-        let (request, _, hand_over) = self.effective_request(self.hand_over).await;
-        let fetching = first.client(tiers, http);
-        // Provenance names the tier that sent the first request (#2421).
-        let sent_on = fetching.sent_on(FetchTier::Http);
-        let (cancel, cancelled) = oneshot::channel::<()>();
-        let (navigated, mut navigation) = oneshot::channel::<Navigated>();
-        let (sending, mut sent) = oneshot::channel::<()>();
-        let (nav_hand_over, nav_cancel) = hand_over.with_navigation_cancelled();
-        // A request a hidden link reached is a decoy on any browser tier:
-        // its race opens no navigation, which loses as a browser run of it
-        // ends.
-        let decoy = reached_through_trap(leased);
-        if decoy.is_none() {
-            run.identity().spawn(
-                self.watch.over(
-                    Navigation {
-                        run: Arc::clone(run),
-                        tiers: tiers.clone(),
-                        hand_over: Arc::new(nav_hand_over),
-                        pooled: self.in_browser.clone(),
-                        crawl_request: request.into_owned(),
-                        context: self.context.clone(),
-                        second_copies: tiering.second_copies.clone(),
-                        domain_key: leased.waiting.key.clone(),
-                        at: started + raced.delay,
-                        blocking_off: tiering.blocking_off,
-                    }
-                    .run(cancelled, sending, navigated),
-                ),
-            );
+    }
+}
+
+struct FirstSide<'a> {
+    ctx: &'a AttemptCtx<'a>,
+    first: RunSession<'a>,
+    tiering: &'a Tiering,
+    fetching: &'a HttpTier,
+    hand_over: &'a Arc<HandOver>,
+    before_request: Option<&'a BeforeRequestChanges>,
+    started: tokio::time::Instant,
+    agrees: bool,
+}
+
+async fn race_document_side(
+    side: FirstSide<'_>,
+) -> Result<(Served<'_>, PageFacts, Duration, bool, StickyFlags), Unserved> {
+    let (served, facts) = document(
+        side.ctx,
+        side.first,
+        side.tiering,
+        side.fetching,
+        &FETCHED,
+        side.hand_over,
+        side.before_request,
+    )
+    .await?;
+    let latency = side
+        .ctx
+        .run
+        .identity()
+        .clock()
+        .now()
+        .duration_since(side.started);
+    let mut sticky = StickyFlags::default();
+    let passed = match found(side.tiering, served.page_id(), &facts).await {
+        Found::Unreadable(_) => false,
+        Found::Blocked(cause, _) => {
+            side.first
+                .on_block(&mut sticky, &cause, &FETCHED, Chosen::Raced);
+            false
         }
-        let document = Box::pin(async {
-            // A raced chain a hop ends `skipped` teaches nothing: the
-            // navigation may still serve the request.
-            let (served, facts) = first
-                .document(tiering, &fetching, &FETCHED, &hand_over)
-                .await
-                .map_err(|unserved| unserved.answer)?;
-            let latency = run.identity().clock().now().duration_since(started);
-            // The first request's page is checked as a run on `http`
-            // checks its own. A document only a guess could read never
-            // wins: the browser reads it (ADR 0119). Nor does a Challenge:
-            // the navigation meets it in the browser, and the domain
-            // learns the move (`escalation`).
-            let passed = match first.found(tiering, served.page_id(), &facts).await {
-                Found::Unreadable(_) => false,
-                Found::Blocked(cause, _) => {
-                    first.on_block(&cause, &FETCHED, Chosen::Raced);
-                    false
+        Found::Readable => matches!(
+            judged(side.ctx.run.identity(), side.tiering, served.page_id()).await,
+            Some(Judged::Passed) | None
+        ),
+    };
+    Ok((served, facts, latency, passed && side.agrees, sticky))
+}
+
+struct NavChannels {
+    cancelled: oneshot::Receiver<()>,
+    sending: oneshot::Sender<()>,
+    navigated: oneshot::Sender<Navigated>,
+}
+
+fn spawn_raced_navigation(
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    tiering: &Tiering,
+    nav_hand_over: HandOver,
+    crawl_request: CrawlRequest,
+    at: tokio::time::Instant,
+    channels: NavChannels,
+) {
+    ctx.run.identity().spawn(
+        ctx.watch.over(
+            Navigation {
+                run: Arc::clone(ctx.run),
+                tiers: tiering.tiers.clone(),
+                hand_over: Arc::new(nav_hand_over),
+                pooled: session.in_browser.clone(),
+                crawl_request,
+                context: ctx.context.clone(),
+                second_copies: tiering.second_copies.clone(),
+                domain_key: ctx.leased.waiting.key.clone(),
+                at,
+                blocking_off: tiering.blocking_off,
+            }
+            .run(channels.cancelled, channels.sending, channels.navigated),
+        ),
+    );
+}
+
+/// The attempt once its race ended as `ended` says: the winner's page
+/// handed to the handler, recorded as the race's, its first request
+/// as `race.first` sent it on `sent_on`, or how it ended. Answers its
+/// [`TierOutcome`] and whether its answer is the first request's own,
+/// neither the navigation's nor an escalation's.
+async fn after_race(
+    race: &mut RaceAfter<'_>,
+    (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
+    ended: RaceEnded<'_>,
+) -> (TierOutcome, bool) {
+    let (run, leased) = (race.ctx.run, race.ctx.leased);
+    match ended.won {
+        Won::Ended(unserved) => {
+            let mut outcome = TierOutcome::from_answer(unserved.answer);
+            outcome.sent_at = unserved.sent_at;
+            outcome.revisit_meta = unserved.revisit_meta;
+            (outcome, false)
+        }
+        Won::Neither => {
+            let (outcome, by_first) = match ended.navigation_lost {
+                Some(Lost::Failed(answer) | Lost::Decoy(answer)) => {
+                    (Some(TierOutcome::from_answer(answer)), false)
                 }
-                Found::Readable => matches!(
-                    judged(run.identity(), tiering, served.page_id()).await,
-                    Some(Judged::Passed) | None
+                _ => (
+                    ended.fetch_lost.map(|unserved| {
+                        let mut outcome = TierOutcome::from_answer(unserved.answer);
+                        outcome.sent_at = unserved.sent_at;
+                        outcome.revisit_meta = unserved.revisit_meta;
+                        outcome
+                    }),
+                    true,
                 ),
             };
-            Ok::<_, Answer>((served, facts, latency, passed && raced.agrees))
-        });
-        let ended = first_to_win(document, (&mut navigation, decoy.map(Lost::Decoy)), lease).await;
-        // The loser is cancelled: the first request's connection closed as
-        // its future dropped, and a navigation not yet sent is never sent.
-        // Mark the losing navigation branch cancelled before releasing its
-        // unused reservation so a late document callback cannot charge bytes.
-        if !matches!(ended.won, Won::Navigation(..)) {
-            nav_cancel.cancel();
+            (
+                outcome.expect("invariant: a race neither run won ended with a failure"),
+                by_first,
+            )
         }
-        drop(cancel);
-        if !matches!(ended.won, Won::Navigation(..)) {
-            navigation.close();
-            if let Ok(Navigated::Opened(page_id, _)) = navigation.try_recv() {
-                tiers.close_browser(&page_id).await;
+        Won::First(served, facts) => {
+            after_race_first(race, (tiers, sent_on, blocking_off), served, facts).await
+        }
+        Won::Navigation(page_id, response) => {
+            let mut outcome = TierOutcome::empty();
+            if let Some(refused) = refused_type(tiers, &page_id, run.identity(), leased).await {
+                outcome.answer = refused;
+                return (outcome, false);
             }
+            let encoding = read_by_browser(tiers, &page_id, response.as_ref());
+            let certificate_exception = match &response {
+                Some(response) => tiers.browser_exception(&page_id, &response.url).await,
+                None => None,
+            };
+            record_tier(RecordTierArgs {
+                trace: run.trace(),
+                leased,
+                lease: race.ctx.lease,
+                tier: tier_provenance(&BROWSER, Chosen::Raced),
+                no_wall_test: false,
+                encoding,
+                certificate_exception,
+                origin: None,
+            })
+            .await;
+            if let Some(ref resp) = response {
+                race.ctx.lease.set_final_url(&resp.url);
+            }
+            let forwarded = match &response {
+                Some(response) => tiers.browser_forwarded(&page_id, response).await,
+                None => false,
+            };
+            let answer = if let Some(ended) =
+                race.ctx
+                    .status_rejected(response.as_ref(), forwarded, &mut outcome)
+            {
+                ended
+            } else {
+                race.ctx
+                    .handle(
+                        race.session.session,
+                        &page_id,
+                        FetchTier::Browser,
+                        response,
+                        race.before_request,
+                        &mut outcome,
+                    )
+                    .await
+            };
+            tiers
+                .release_browser(
+                    run.identity(),
+                    &page_id,
+                    matches!(answer, Answer::Handled(_)),
+                )
+                .await;
+            outcome.answer = answer;
+            (outcome, false)
         }
-        self.hand_over.attempt_bytes.release_unused_reservation();
-        record_race(
-            run.trace(),
-            &Race {
-                request_id: &leased.crawl_request.id,
-                label: &leased.crawl_request.label,
-                after: raced.delay,
-                first_sent_on: sent_on.clone(),
-                first: ended.first(),
-                navigation: ended.navigation(sent.try_recv().is_ok()),
+    }
+}
+
+/// Handles the `Won::First` outcome of [`after_race`], committing
+/// cache/lesson state and escalating to the browser if the handler or
+/// Block classification moved the attempt.
+async fn after_race_first(
+    race: &mut RaceAfter<'_>,
+    (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
+    served: Served<'_>,
+    facts: Box<PageFacts>,
+) -> (TierOutcome, bool) {
+    let (run, leased) = (race.ctx.run, race.ctx.leased);
+    let mut outcome = TierOutcome::empty();
+    outcome.discovered_feeds = facts
+        .discovered_feeds
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let page_id = served.page_id();
+    if let Some(ended) =
+        race.ctx
+            .status_rejected(facts.response.as_ref(), facts.forwarded, &mut outcome)
+    {
+        let _ = served.close();
+        outcome.answer = ended;
+        return (outcome, true);
+    }
+    tiers.commit_cached(page_id).await;
+    if matches!(
+        facts.origin,
+        Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
+    ) {
+        let _ = run.charging().reclassify_request_as_cache_hit().await;
+    }
+    let lesson = if leased.is_revisit {
+        None
+    } else {
+        race.ctx
+            .lessons
+            .read(tiers, page_id, &leased.crawl_request)
+            .await
+    };
+    record_tier(RecordTierArgs {
+        trace: run.trace(),
+        leased,
+        lease: race.ctx.lease,
+        tier: tier_provenance(
+            &TierChoice {
+                tier: sent_on,
+                forced: None,
             },
+            Chosen::Raced,
+        ),
+        no_wall_test: false,
+        encoding: facts.encoding,
+        certificate_exception: facts.certificate_exception,
+        origin: facts.origin,
+    })
+    .await;
+    if let Some(ref resp) = facts.response {
+        race.ctx.lease.set_final_url(&resp.url);
+    }
+    let answer = race
+        .ctx
+        .handle(
+            race.first.session,
+            page_id,
+            FetchTier::Http,
+            facts.response,
+            race.before_request,
+            &mut outcome,
         )
         .await;
-        let latency = ended.latency;
-        let (answer, by_first) = self
-            .after_race(&first, (tiers, sent_on, tiering.blocking_off), ended)
-            .await;
-        let from_transport = by_first && first.sends_from == SendsFrom::Transport;
-        let latency = latency.map(|latency| (raced.clone(), latency));
-        (answer, (latency, from_transport))
+    outcome.answer = answer;
+    let escalated = escalated_call(&mut outcome, served.close());
+    match escalated {
+        Some(call) if !outcome.answer.unanswered() => (
+            escalate_race_first(race, tiers, call, blocking_off, outcome).await,
+            false,
+        ),
+        None if race.session.moves(&mut outcome, &FETCHED, Chosen::Raced) => (
+            escalate_race_first(race, tiers, BLOCKED, blocking_off, outcome).await,
+            false,
+        ),
+        _ => {
+            race.ctx
+                .lessons
+                .note_if(!outcome.answer.unanswered(), lesson);
+            (outcome, true)
+        }
     }
+}
 
-    /// The attempt once its race ended as `ended` says: the winner's page
-    /// handed to the handler, recorded as the race's, its first request
-    /// as `first` sent it on `sent_on`, or how it ended. Answers whether
-    /// its answer is the first request's own, neither the navigation's
-    /// nor an escalation's.
-    async fn after_race(
-        &self,
-        first: &On<'_>,
-        (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
-        ended: RaceEnded<'_>,
-    ) -> (Answer, bool) {
-        let (run, leased) = (self.run, self.leased);
-        match ended.won {
-            Won::Ended(answer) => (answer, false),
-            Won::Neither => {
-                let (answer, by_first) = match ended.navigation_lost {
-                    Some(Lost::Failed(answer) | Lost::Decoy(answer)) => (Some(answer), false),
-                    _ => (ended.fetch_lost, true),
-                };
-                (
-                    answer.expect("invariant: a race neither run won ended with a failure"),
-                    by_first,
-                )
-            }
-            Won::First(served, facts) => {
-                self.after_race_first(first, (tiers, sent_on, blocking_off), served, facts)
-                    .await
-            }
-            Won::Navigation(page_id, response) => {
-                if let Some(refused) = refused_type(tiers, &page_id, run.identity(), leased).await {
-                    return (refused, false);
-                }
-                let encoding = read_by_browser(tiers, &page_id, response.as_ref());
-                let certificate_exception = match &response {
-                    Some(response) => tiers.browser_exception(&page_id, &response.url).await,
-                    None => None,
-                };
-                record_tier(RecordTierArgs {
-                    trace: run.trace(),
-                    leased,
-                    lease: self.lease,
-                    tier: tier_provenance(&BROWSER, Chosen::Raced),
-                    no_wall_test: false,
-                    encoding,
-                    certificate_exception,
-                    origin: None,
-                })
-                .await;
-                if let Some(ref resp) = response {
-                    self.lease.set_final_url(&resp.url);
-                }
-                let forwarded = match &response {
-                    Some(response) => tiers.browser_forwarded(&page_id, response).await,
-                    None => false,
-                };
-                let answer =
-                    if let Some(ended) = self.status_rejected(response.as_ref(), forwarded).await {
-                        ended
-                    } else {
-                        self.handle(&page_id, FetchTier::Browser, response).await
-                    };
-                tiers
-                    .release_browser(
-                        run.identity(),
-                        &page_id,
-                        matches!(answer, Answer::Handled(_)),
-                    )
-                    .await;
-                (answer, false)
-            }
-        }
+async fn escalate_race_first(
+    race: &mut RaceAfter<'_>,
+    tiers: &FetchTiers,
+    call: &'static str,
+    blocking_off: bool,
+    prior: TierOutcome,
+) -> TierOutcome {
+    race.ctx.lease.renew(race.ctx.lease.length());
+    race.ctx.lease.restage();
+    if let Some(ended) = race.ctx.reserve_for_escalation().await {
+        return TierOutcome::from_answer(ended).merge_prior(&prior);
     }
-
-    /// Handles the `Won::First` outcome of [`Self::after_race`], committing
-    /// cache/lesson state and escalating to the browser if the handler or
-    /// Block classification moved the attempt.
-    async fn after_race_first(
-        &self,
-        first: &On<'_>,
-        (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
-        served: Served<'_>,
-        facts: Box<PageFacts>,
-    ) -> (Answer, bool) {
-        let (run, leased) = (self.run, self.leased);
-        // `served` is held until its handler answered, as `On::on_http` holds
-        // its own: an attempt abandoned while its handler runs, as an abort
-        // abandons it, closes its page as it drops, so the page never holds
-        // the Run's handles past the Run.
-        let page_id = served.page_id();
-        if let Some(ended) = first
-            .status_rejected(facts.response.as_ref(), facts.forwarded)
-            .await
-        {
-            let _ = served.close();
-            return (ended, true);
-        }
-        tiers.commit_cached(page_id).await;
-        if matches!(
-            facts.origin,
-            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
-        ) {
-            let _ = run.charging().reclassify_request_as_cache_hit().await;
-        }
-        let lesson = if leased.is_revisit {
-            None
-        } else {
-            self.lessons
-                .read(tiers, page_id, &leased.crawl_request)
-                .await
-        };
-        record_tier(RecordTierArgs {
-            trace: run.trace(),
-            leased,
-            lease: self.lease,
-            tier: tier_provenance(
-                &TierChoice {
-                    tier: sent_on,
-                    forced: None,
-                },
-                Chosen::Raced,
-            ),
-            no_wall_test: false,
-            encoding: facts.encoding,
-            certificate_exception: facts.certificate_exception,
-            origin: facts.origin,
-        })
-        .await;
-        if let Some(ref resp) = facts.response {
-            self.lease.set_final_url(&resp.url);
-        }
-        let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
-        let escalated = self.escalated(served.close());
-        // An escalation runs again in the browser, in the attempt's Session,
-        // whatever sent the first request.
-        match escalated {
-            Some(call) if !answer.unanswered() => {
-                // The browser's run takes a whole lease of its own, and
-                // stages anew: what the first run staged goes with it.
-                self.lease.renew(self.lease.length());
-                self.lease.restage();
-                if let Some(ended) = self.reserve_for_escalation().await {
-                    return (ended, false);
-                }
-                let answer = self
-                    .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
-                    .await;
-                (answer, false)
-            }
-            None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
-                self.lease.renew(self.lease.length());
-                self.lease.restage();
-                if let Some(ended) = self.reserve_for_escalation().await {
-                    return (ended, false);
-                }
-                let answer = self
-                    .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
-                    .await;
-                (answer, false)
-            }
-            _ => {
-                self.lessons.note_if(!answer.unanswered(), lesson);
-                (answer, true)
-            }
-        }
-    }
+    let esc = browser(
+        race.ctx,
+        race.session,
+        tiers,
+        &BROWSER,
+        Chosen::Escalated(call),
+        blocking_off,
+        race.permit,
+    )
+    .await;
+    esc.merge_prior(&prior)
 }
 
 /// How a tier race ended: which run won, and how each that lost did.
 struct RaceEnded<'t> {
     won: Won<'t>,
-    /// The first request's latency, once its document arrived.
     latency: Option<Duration>,
-    /// The first request's failure, once it lost.
-    fetch_lost: Option<Answer>,
-    /// How the navigation lost, once it did.
+    fetch_lost: Option<Unserved>,
     navigation_lost: Option<Lost>,
+    first_sticky: StickyFlags,
 }
 
-/// How a race's navigation lost.
 enum Lost {
-    /// With this failure.
     Failed(Answer),
-    /// Never sent.
     NotSent,
-    /// Never started: its request is a decoy on a browser tier, which ends
-    /// as this answer says.
     Decoy(Answer),
 }
 
 impl RaceEnded<'_> {
-    /// How the first request ended.
     fn first(&self) -> RaceEnd {
         match (&self.won, &self.fetch_lost) {
             (Won::First(..), _) => RaceEnd::Won,
@@ -361,7 +503,6 @@ impl RaceEnded<'_> {
         }
     }
 
-    /// How the navigation ended, `sent` or not.
     fn navigation(&self, sent: bool) -> RaceEnd {
         match (&self.won, &self.navigation_lost) {
             (Won::Navigation(..), _) => RaceEnd::Won,
@@ -373,15 +514,11 @@ impl RaceEnded<'_> {
     }
 }
 
-/// Waits for the first of a race's `document`, its first request's page
-/// with its latency and whether it can win, and `navigation` that can win,
-/// unless it lost before it started (`lost`), or for both to lose, or for
-/// `lease` to end; `document` is dropped, and so cancelled, before it
-/// answers, closing a page it served. A first request's page that cannot
-/// win is closed.
 async fn first_to_win<'t>(
     mut document: std::pin::Pin<
-        Box<impl Future<Output = Result<(Served<'t>, PageFacts, Duration, bool), Answer>>>,
+        Box<
+            impl Future<Output = Result<(Served<'t>, PageFacts, Duration, bool, StickyFlags), Unserved>>,
+        >,
     >,
     (navigation, lost): (&mut oneshot::Receiver<Navigated>, Option<Lost>),
     lease: &WorkItemLease,
@@ -391,27 +528,32 @@ async fn first_to_win<'t>(
         latency: None,
         fetch_lost: None,
         navigation_lost: lost,
+        first_sticky: StickyFlags::default(),
     };
     ended.won = loop {
         tokio::select! {
             biased;
-            _ = lease.ended() => break Won::Ended(Answer::LeaseEnded),
+            _ = lease.ended() => break Won::Ended(Answer::LeaseEnded.into()),
             fetched = &mut document, if ended.fetch_lost.is_none() => match fetched {
-                Ok((served, facts, took, true)) => {
+                Ok((served, facts, took, true, sticky)) => {
                     ended.latency = Some(took);
+                    ended.first_sticky.absorb(sticky);
                     break Won::First(served, Box::new(facts));
                 }
-                Ok((served, _, took, false)) => {
+                Ok((served, _, took, false, sticky)) => {
                     ended.latency = Some(took);
+                    ended.first_sticky.absorb(sticky);
                     drop(served);
                     ended.fetch_lost = Some(Answer::failed(AttemptFailure::named(
                         PAGE_CHECK_FAILED,
                         false,
                         "The page the race's first request served failed its expected page or its Label's comparison, and the race's navigation passed no page either.".to_owned(),
-                    )));
+                    )).into());
                 }
-                Err(answer @ Answer::Failed(_)) => ended.fetch_lost = Some(answer),
-                Err(answer) => break Won::Ended(answer),
+                Err(unserved) if matches!(unserved.answer, Answer::Failed(_)) => {
+                    ended.fetch_lost = Some(unserved);
+                }
+                Err(unserved) => break Won::Ended(unserved),
             },
             answered = &mut *navigation, if ended.navigation_lost.is_none() => match answered {
                 Ok(Navigated::Opened(page_id, response)) => break Won::Navigation(page_id, response),
@@ -426,60 +568,33 @@ async fn first_to_win<'t>(
     ended
 }
 
-/// Which run of a tier race won, if one did.
 enum Won<'t> {
-    /// The first request's page, served on `http` and held until its
-    /// handler answered, and what it held of its document as it was
-    /// served.
     First(Served<'t>, Box<PageFacts>),
-    /// The navigation's page, in the browser, and its document's
-    /// response.
     Navigation(PageId, Option<PageResponse>),
-    /// Neither: the attempt ends with the navigation's failure, else the
-    /// first request's.
     Neither,
-    /// The attempt ended before either won: its lease, its Connection, or
-    /// a refusal that holds for both, such as its robots.txt.
-    Ended(Answer),
+    Ended(Unserved),
 }
 
-/// What a race's navigation answered.
 enum Navigated {
-    /// Its page, navigated, passed the Page check, and its document's
-    /// response.
     Opened(PageId, Option<PageResponse>),
-    /// It failed, its Page check included.
     Failed(CallError),
-    /// It was never sent: Usage had none left.
     NotSent,
 }
 
-/// A race's navigation, run as a task of its own: cancelled, it is never
-/// sent, or its page closes, its load with it.
 struct Navigation {
     run: Arc<CrawlRun>,
     tiers: FetchTiers,
-    /// The attempt's hand-over, whose value its page takes.
     hand_over: Arc<HandOver>,
     pooled: PooledSession,
-    /// The crawl request it fetches, with its method and body.
     crawl_request: CrawlRequest,
     context: CallContext,
     second_copies: SecondCopies,
     domain_key: String,
-    /// When it starts: the race's delay after the first request started.
     at: tokio::time::Instant,
-    /// Whether the request's Label learned to keep Filter-list blocking off.
     blocking_off: bool,
 }
 
 impl Navigation {
-    /// Waits for its start, then for room beside the attempt's own as a
-    /// second copy, asking again as the navigation gate does
-    /// ([`room_taken`]), charges one request in Usage and navigates, unless
-    /// `cancelled` resolves first; tells `sending` once it is sent,
-    /// answers on `navigated`, and closes the page of a navigation no one
-    /// waits for any more.
     async fn run(
         self,
         mut cancelled: oneshot::Receiver<()>,
@@ -494,8 +609,6 @@ impl Navigation {
                 _ = &mut cancelled => return,
                 () = clock.sleep_until(until) => {}
             }
-            // Room frees as the domain's requests end; the race's end
-            // cancels the wait.
             let room = self.second_copies.take(&self.domain_key, clock.now()).await;
             match room_taken(room, clock.now()) {
                 Ok(copy) => break copy,
@@ -524,14 +637,10 @@ impl Navigation {
             let _ = navigated.send(Navigated::NotSent);
             return;
         }
-        // Past the last cancel check the navigation leaves on its first poll
-        // below before `cancelled` is polled, so `reservation` stays charged at
-        // its worst case of 1 without an extra settlement write.
         let _ = sending.send(());
         let opened = tokio::select! {
             biased;
             opened = self.tiers.browser_raced(&self.hand_over, &self.pooled, &self.crawl_request, &self.context, self.blocking_off) => Some(opened),
-            // Dropped, the navigation's page closes, its load with it.
             _ = &mut cancelled => None,
         };
         self.second_copies.give_back(copy).await;

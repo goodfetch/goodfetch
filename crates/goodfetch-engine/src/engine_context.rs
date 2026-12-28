@@ -507,6 +507,9 @@ pub(crate) struct ForwardedCall {
     pub(crate) behind_gateway: bool,
     /// Whether the Client's Connection answers as a person.
     pub(crate) answers_as_a_person: bool,
+    /// Whether this call acts for a model, either from its Connection surface
+    /// or per-call `_meta.acting_for_model` (ADR 0092).
+    pub(crate) acting_for_model: bool,
 }
 
 /// Executes a forwarded unary JSON-RPC call locally on the owning Group

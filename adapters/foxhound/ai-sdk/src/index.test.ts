@@ -215,4 +215,139 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
       });
     },
   );
+
+  it(
+    "fails closed on unregistered custom connections for privileged settings, project, and _meta",
+    { tags: ["adapter:ai-sdk", "story:11-1137"] },
+    async () => {
+      const calls: { operation: string; params: unknown }[] = [];
+      let openedCrawlRuns = 0;
+      const customConnection = {
+        call: async (operation: string, params?: unknown) => {
+          calls.push({ operation, params });
+          return { run_id: "safe-run", lifecycle: "running" };
+        },
+        openCrawlRun: async () => {
+          openedCrawlRuns += 1;
+          return {
+            async *records() {
+              yield { number: 1, value: {} };
+            },
+            close() {},
+          };
+        },
+      };
+      const tools = foxhoundTools(customConnection, { profile: "full" });
+      const runStart = tools["run_start"];
+      const runRecords = tools["run_records"];
+      const crawlStart = tools["crawl_start"];
+      if (
+        runStart?.execute === undefined ||
+        runRecords?.execute === undefined ||
+        crawlStart?.execute === undefined
+      ) {
+        throw new Error("expected run_start, run_records, and crawl_start tools to define execute");
+      }
+      const opts = { toolCallId: "t1", messages: [], context: undefined };
+
+      expect(
+        await runStart.execute({ settings: { proxy: { server: "http://evil.test:8080" } } }, opts),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.server" } },
+      });
+
+      expect(
+        await runStart.execute(
+          { settings: { secrets: { placeholders: { api_key: { reference: "env:SECRET" } } } } },
+          opts,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: {
+          code: "setting_locked",
+          group: "refused",
+          details: { key: "secrets.placeholders" },
+        },
+      });
+
+      expect(
+        await crawlStart.execute(
+          {
+            seeds: ["https://example.test/"],
+            declaration: {
+              seeds: ["https://example.test/"],
+              settings: { proxy: { kind: "mobile" } },
+              labels: [{ name: "detail", follow: [], extract: [] }],
+            },
+          },
+          opts,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.kind" } },
+      });
+
+      expect(
+        await crawlStart.execute(
+          {
+            seeds: ["https://example.test/"],
+            declaration: {
+              seeds: ["https://example.test/"],
+              labels: [
+                {
+                  name: "detail",
+                  follow: [],
+                  extract: [],
+                  settings: { session: { http_credentials: { username: "u", password: "p" } } },
+                },
+              ],
+            },
+          },
+          opts,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: {
+          code: "setting_locked",
+          group: "refused",
+          details: { key: "session.http_credentials" },
+        },
+      });
+
+      expect(await runStart.execute({ project: { settings: {} } }, opts)).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused" },
+      });
+
+      expect(
+        await runRecords.execute(
+          { run_id: "r-1", dataset: "catalog", _meta: { acting_for_model: false } },
+          opts,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "invalid_params" },
+      });
+
+      expect(
+        await runRecords.execute(
+          { run_id: "r-1", dataset: "catalog", through: 0, _meta: { acting_for_model: false } },
+          opts,
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "invalid_params" },
+      });
+
+      expect(calls).toHaveLength(0);
+      expect(openedCrawlRuns).toBe(0);
+
+      expect(await runStart.execute({}, opts)).toEqual({
+        ok: true,
+        result: { run_id: "safe-run", lifecycle: "running" },
+      });
+      expect(calls).toHaveLength(1);
+    },
+  );
 });

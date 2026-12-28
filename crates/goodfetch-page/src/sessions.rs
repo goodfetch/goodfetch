@@ -3526,7 +3526,7 @@ impl Sessions {
             return Err(failed.clone());
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
-        if context.surface().acts_for_model() || is_recipe_run {
+        if context.acts_for_model() || is_recipe_run {
             let domains: Vec<String> = open
                 .saved_state
                 .lock()
@@ -3902,7 +3902,7 @@ impl Sessions {
             &open.run,
             source,
             layer,
-            context.surface().acts_for_model(),
+            context.acts_for_model(),
             &self.pins,
             context,
         )
@@ -6303,7 +6303,7 @@ fn read_scope_settings(
         }
         values
     };
-    if context.surface().acts_for_model() {
+    if context.acts_for_model() {
         values = values.from_model();
     }
     Ok(values)
@@ -6346,6 +6346,12 @@ fn own_settings(
         ));
     }
     let values = not_locked(values, run, "Session", context)?;
+    if let Some(run_settings) = run.identity.settings() {
+        run_settings
+            .resolved()
+            .check_beneath(&values)
+            .map_err(|error| settings_error(&error, context))?;
+    }
     Ok(values)
 }
 
@@ -7586,7 +7592,7 @@ fn named_source(
     source_origin: Option<crate::page_value::PooledSourceOrigin>,
     context: &CallContext,
 ) -> Option<NamedSource> {
-    let opener_for_model = context.surface().acts_for_model();
+    let opener_for_model = context.acts_for_model();
     match own {
         Some(own) => {
             let (layer, for_model) = source_origin.map_or((SettingsLayer::Run, false), |origin| {

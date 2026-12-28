@@ -1,7 +1,7 @@
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{Message, RequestId};
+use super::{Message, RequestId, RequestMeta};
 
 #[rstest]
 #[case::request(json!({"jsonrpc": "2.0", "id": 1, "method": "engine.info", "params": {}}), "request")]
@@ -90,4 +90,25 @@ fn explicit_null_params_on_request_or_notification_deserialize_as_none() {
 
     assert!(matches!(request, Message::Request(r) if r.params.is_none()));
     assert!(matches!(notification, Message::Notification(n) if n.params.is_none()));
+}
+
+#[test]
+fn request_meta_round_trips_acting_for_model_and_omits_false() {
+    let default_meta = RequestMeta::default();
+    let encoded_default = serde_json::to_value(&default_meta).unwrap();
+    assert_eq!(encoded_default, json!({}));
+
+    let model_meta = RequestMeta {
+        raw: true,
+        form: Some(crate::catalog::Form::Tool),
+        acting_for_model: true,
+        ..RequestMeta::default()
+    };
+    let encoded = serde_json::to_value(&model_meta).unwrap();
+    assert_eq!(
+        encoded,
+        json!({ "raw": true, "form": "tool", "acting_for_model": true })
+    );
+    let decoded: RequestMeta = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, model_meta);
 }

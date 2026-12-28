@@ -96,7 +96,7 @@ where
         return Err(cancelled(operation));
     }
     let cdp = CdpPage::of(&page.driver);
-    let for_model = context.surface().acts_for_model();
+    let for_model = context.acts_for_model();
     let document = page
         .life
         .call(

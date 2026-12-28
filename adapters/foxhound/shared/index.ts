@@ -5,10 +5,27 @@
 //
 // Zero runtime package imports so it resolves cleanly from every adapter
 // package's own `node_modules`.
-import { toJsonValue, type ReadonlyJsonValue } from "../../shared/index.ts";
+import {
+  assertUnregisteredModelCallSafe,
+  toJsonValue,
+  type ModelCallHook,
+  type ReadonlyJsonValue,
+} from "../../shared/index.ts";
 
 /** Maximum committed Records returned by one `run_records` tool call, matching `goodfetch-mcp` (`MAX_RECORDS_PER_CALL`). */
 const MAX_RECORDS_PER_CALL = 10_000;
+
+/** Optional SDK runtime hook that opens a model-acting `CrawlRunView`. */
+export type ModelCrawlRunOpener = (
+  connection: object,
+  runId: string,
+) => Promise<unknown> | undefined;
+
+/** Optional trusted SDK runtime hooks passed by Foxhound adapters. */
+export interface FoxhoundModelHooks {
+  readonly invokeAsModel?: ModelCallHook | undefined;
+  readonly openModelCrawlRun?: ModelCrawlRunOpener | undefined;
+}
 
 /** Minimal structural shape of a `CrawlRunView` returned by `Foxhound.openCrawlRun`. */
 export interface FoxhoundRunViewLike {
@@ -40,21 +57,38 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isRunViewLike(value: unknown): value is FoxhoundRunViewLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, "records") === "function" &&
+    typeof Reflect.get(value, "close") === "function"
+  );
+}
+
 /** Read the last committed Record number once for a finite Dataset read. */
 export async function readCommittedCeiling(
   connection: Partial<Pick<FoxhoundToolConnection, "call">>,
   runId: string,
   dataset: string,
   options: Parameters<FoxhoundToolConnection["call"]>[2],
+  invokeAsModel?: ModelCallHook,
 ): Promise<number | undefined> {
+  const ceilingParams: Readonly<Record<string, ReadonlyJsonValue>> = {
+    run_id: runId,
+    dataset,
+    columns: [],
+    limit: 1,
+  };
+  const modelPage = invokeAsModel?.(connection, "dataset.page", ceilingParams, options ?? {});
+  if (modelPage !== undefined) {
+    const page = await modelPage;
+    return isPlainObject(page) && typeof page["through"] === "number" ? page["through"] : undefined;
+  }
   if (typeof connection.call !== "function") {
     return undefined;
   }
-  const page = await connection.call(
-    "dataset.page",
-    { run_id: runId, dataset, columns: [], limit: 1 },
-    options,
-  );
+  const page = await connection.call("dataset.page", ceilingParams, options);
   return isPlainObject(page) && typeof page["through"] === "number" ? page["through"] : undefined;
 }
 
@@ -66,19 +100,25 @@ export function recordsExhausted(after: number | undefined, through: number | un
 /**
  * Invokes one Foxhound MCP operation over `connection`.
  *
- * For `run.records` (a credit-gated streaming RPC), forwards `after`, `through`,
- * and `wall` through `openCrawlRun().records()` when the connection supports it,
- * bounding omitted `through` by `dataset.page`'s committed ceiling so live Runs
- * never stall waiting for completion, and collecting up to
- * {@link MAX_RECORDS_PER_CALL} Records into `{ count, records, truncated? }`.
+ * When `connection` is a registered Goodfetch SDK Connection, dispatches through
+ * the SDK's trusted model-acting seam (`acting_for_model: true`) for both unary
+ * calls and `run.records` streams. For custom/unregistered connections, enforces
+ * fail-closed local refusal for privileged operations, `project`, and restricted
+ * settings before delegating to `connection.call`.
  */
 export async function callFoxhoundOperation(
   connection: FoxhoundToolConnection,
   operation: string,
   params: Readonly<Record<string, ReadonlyJsonValue>>,
   options: { readonly signal?: AbortSignal | undefined; readonly form?: "tool" | undefined } = {},
+  hooks?: FoxhoundModelHooks,
 ): Promise<ReadonlyJsonValue> {
   if (operation === "run.records" && typeof connection.openCrawlRun === "function") {
+    // `run.records` never takes `_meta`, `project`, `accept_plugin_change`, or
+    // restricted `settings`; fail closed before calling `dataset.page` or
+    // `openCrawlRun` so custom connections cannot be reached with forged params.
+    assertUnregisteredModelCallSafe(operation, params);
+
     const runId = typeof params["run_id"] === "string" ? params["run_id"] : "";
     const datasetName = typeof params["dataset"] === "string" ? params["dataset"] : "";
     const after = typeof params["after"] === "number" ? params["after"] : undefined;
@@ -86,12 +126,23 @@ export async function callFoxhoundOperation(
     const wall = typeof params["wall"] === "boolean" ? params["wall"] : undefined;
 
     const effectiveThrough =
-      explicitThrough ?? (await readCommittedCeiling(connection, runId, datasetName, options));
+      explicitThrough ??
+      (await readCommittedCeiling(connection, runId, datasetName, options, hooks?.invokeAsModel));
     if (recordsExhausted(after, effectiveThrough)) {
       return { count: 0, records: [] };
     }
 
-    const view = await connection.openCrawlRun(runId);
+    const openedModel = hooks?.openModelCrawlRun?.(connection, runId);
+    let view: FoxhoundRunViewLike;
+    if (openedModel !== undefined) {
+      const resolved = await openedModel;
+      if (!isRunViewLike(resolved)) {
+        throw new TypeError("openModelCrawlRun returned an invalid CrawlRunView");
+      }
+      view = resolved;
+    } else {
+      view = await connection.openCrawlRun(runId);
+    }
     try {
       const records: ReadonlyJsonValue[] = [];
       let truncated = false;
@@ -135,5 +186,10 @@ export async function callFoxhoundOperation(
       await view.close();
     }
   }
+  const modelCall = hooks?.invokeAsModel?.(connection, operation, params, options);
+  if (modelCall !== undefined) {
+    return modelCall;
+  }
+  assertUnregisteredModelCallSafe(operation, params);
   return connection.call(operation, params, options);
 }

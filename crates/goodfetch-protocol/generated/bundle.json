@@ -34814,6 +34814,11 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "acting_for_model": {
+          "arrived_in": "0.1",
+          "description": "Whether this invocation acts for a model on a shared SDK Connection\n(ADR 0092): a Framework adapter's runtime sets this per call so the\nengine enforces model permissions for this invocation alone without\nchanging the Connection's own role. Strictly monotonic: `false` never\nrelaxes a restricted surface (`mcp`, `worker`, `http_listener`).",
+          "type": "boolean"
+        },
         "form": {
           "anyOf": [
             {
@@ -34824,7 +34829,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form. Strictly cosmetic:\nnaming form confers no authority."
         },
         "raw": {
           "arrived_in": "0.1",
@@ -52072,7 +52077,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
                   }
                 },
                 "type": "object"
@@ -58109,7 +58114,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`)."
+                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`."
                   },
                   "kind": {
                     "anyOf": [
@@ -58254,7 +58259,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
                   },
                   "username": {
                     "anyOf": [
@@ -66288,7 +66293,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`)."
+                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`."
                   },
                   "kind": {
                     "anyOf": [
@@ -66433,7 +66438,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
                   },
                   "username": {
                     "anyOf": [
@@ -75480,7 +75485,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`)."
+                    "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`."
                   },
                   "kind": {
                     "anyOf": [
@@ -75625,7 +75630,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                    "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
                   },
                   "username": {
                     "anyOf": [

@@ -84,8 +84,8 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    Opening, Resolved, ResumeSettings, RunRecipe, RunSettings, SettingsError, beneath_connection,
-    beneath_connection_for_run, beneath_connection_for_staging, check_scope,
+    Opening, Resolved, ResumeSettings, RunRecipe, RunSettings, SettingsError, check_scope,
+    split_connection_for_run, split_connection_for_staging,
 };
 use crate::settings_error::{run_origin, settings_error, settings_error_for_recipe};
 
@@ -301,25 +301,23 @@ fn draining(run_id: Option<RunId>) -> CallError {
     )
 }
 
-/// The run layer of a Run that `context`'s Connection starts or resumes,
-/// from `own`, the settings its call gives: refused when one sets a key
-/// the Run scope does not take, such as `timeout.run`, which only the
-/// Connection sets; otherwise `own` over the Connection's own settings, key
-/// by key (ADR 0083).
+/// Validates `own`, a Run's own `settings` at the Run scope, and returns
+/// `(connection_settings, own_settings)` so [`Opening`] resolves trusted
+/// Connection settings beneath per-call restrictions (ADR 0092).
 ///
 /// # Errors
 ///
 /// `setting_not_applicable` for a key outside the Run scope, and
 /// `setting_unknown`, `setting_invalid` or `not_in_product` as reading
 /// `own` refuses it.
-pub fn run_layer(
+pub fn run_opening_layers(
     own: &Map<String, Value>,
     context: &CallContext,
-) -> Result<Map<String, Value>, CallError> {
+) -> Result<crate::settings::SplitSettings, CallError> {
     let engine = context.identity().product;
     let refused = |error: SettingsError| settings_error(&error, context);
     check_scope(own, SettingScope::Run, engine).map_err(refused)?;
-    beneath_connection(context.connection_settings(), own, engine).map_err(refused)
+    Ok((context.connection_settings().clone(), own.clone()))
 }
 
 /// Opens a Run's settings without a Recipe, with the supplied run layer
@@ -338,6 +336,7 @@ pub async fn open_run_settings(
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
     context: &CallContext,
 ) -> Result<RunSettings, CallError> {
+    let (connection_settings, run_settings) = run_opening_layers(settings, context)?;
     let (opened, _) = context
         .engine()
         .settings()
@@ -345,10 +344,12 @@ pub async fn open_run_settings(
             run: Some(product),
             project,
             recipe: None,
-            settings: run_layer(settings, context)?,
+            connection_settings,
+            connection_acting_for_model: context.connection_acts_for_model(),
+            settings: run_settings,
             origin: Some(RunOrigin::Settings),
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await
@@ -998,7 +999,7 @@ fn check_accept_plugin_change_surface(
     accept_plugin_change: &[String],
     context: &CallContext,
 ) -> Result<(), CallError> {
-    if !accept_plugin_change.is_empty() && context.surface().acts_for_model() {
+    if !accept_plugin_change.is_empty() && context.acts_for_model() {
         let executable = context.identity().product.executable_name();
         return Err(CallError::new(
             &PERSON_REQUIRED,
@@ -1030,7 +1031,7 @@ async fn open_collie_run_settings(
     let refused =
         |error: SettingsError| settings_error_for_recipe(&error, run_recipe.as_ref(), context);
     check_scope(raw_settings, SettingScope::Run, engine).map_err(refused)?;
-    let (collie_settings, inherited_unapplied) = beneath_connection_for_run(
+    let (connection_settings, collie_settings, inherited_unapplied) = split_connection_for_run(
         context.connection_settings(),
         raw_settings,
         engine,
@@ -1044,10 +1045,12 @@ async fn open_collie_run_settings(
             run: Some(run_product),
             project,
             recipe: recipe.clone(),
+            connection_settings,
+            connection_acting_for_model: context.connection_acts_for_model(),
             settings: collie_settings,
             origin: Some(run_origin(context.surface())),
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await
@@ -1874,8 +1877,8 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
     }
     let staged_checkpoint = match params.checkpoint.as_deref() {
         Some(raw) if crate::runs::is_remote_checkpoint(raw) => {
-            let staging_layer =
-                beneath_connection_for_staging(context.connection_settings(), &params.settings)
+            let (connection_staging, own_staging) =
+                split_connection_for_staging(context.connection_settings(), &params.settings)
                     .map_err(|error| settings_error(&error, &context))?;
             let (staging_settings, _) = context
                 .engine()
@@ -1884,10 +1887,12 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
                     run: Some(Product::Collie),
                     project: params.project.clone(),
                     recipe: None,
-                    settings: staging_layer,
+                    connection_settings: connection_staging,
+                    connection_acting_for_model: context.connection_acts_for_model(),
+                    settings: own_staging,
                     origin: Some(run_origin(context.surface())),
                     registered: Map::new(),
-                    acting_for_model: context.surface().acts_for_model(),
+                    acting_for_model: context.acts_for_model(),
                     exposed: context.exposed(),
                 })
                 .await
@@ -1994,10 +1999,10 @@ pub async fn prepare_resume(
     let recorded_recipe = resume_settings.recipe.as_ref();
     let refused =
         |error: SettingsError| settings_error_for_recipe(&error, recorded_recipe, context);
-    let (run_settings_map, inherited_unapplied) = match recorded_recipe {
+    let (connection_settings, run_settings_map, inherited_unapplied) = match recorded_recipe {
         Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
             check_scope(requested, SettingScope::Run, engine).map_err(refused)?;
-            beneath_connection_for_run(
+            split_connection_for_run(
                 context.connection_settings(),
                 requested,
                 engine,
@@ -2005,7 +2010,10 @@ pub async fn prepare_resume(
             )
             .map_err(refused)?
         }
-        _ => (run_layer(requested, context)?, Vec::new()),
+        _ => {
+            let (connection_settings, run_settings) = run_opening_layers(requested, context)?;
+            (connection_settings, run_settings, Vec::new())
+        }
     };
     let (settings, required) = context
         .engine()
@@ -2015,10 +2023,12 @@ pub async fn prepare_resume(
                 run: recorded_recipe.map(|recipe| recipe.product),
                 project,
                 recipe: None,
+                connection_settings,
+                connection_acting_for_model: context.connection_acts_for_model(),
                 settings: run_settings_map,
                 origin: Some(origin),
                 registered: context.registered_settings().clone(),
-                acting_for_model: context.surface().acts_for_model(),
+                acting_for_model: context.acts_for_model(),
                 exposed: context.exposed(),
             },
             resume_settings,

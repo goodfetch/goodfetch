@@ -44,9 +44,11 @@ fn the_gateways_hello_for_a_client_names_the_clients_surface() {
         surface: Surface::Mcp,
         form: None,
         log_level: None,
+        settings: serde_json::Map::new(),
+        handlers: std::collections::BTreeMap::new(),
     };
 
-    let sent = hello(Product::Collie, None, Some(relayed));
+    let sent = hello(Product::Collie, None, Some(&relayed));
 
     assert_eq!(
         (sent.surface, sent.client_surface),

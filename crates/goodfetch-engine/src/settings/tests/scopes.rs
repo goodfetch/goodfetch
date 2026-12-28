@@ -6,9 +6,7 @@ use goodfetch_protocol::catalog::{Product, SettingScope};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::super::{
-    SettingsError, beneath_connection, beneath_connection_for_staging, check_scope,
-};
+use super::super::{SettingsError, beneath_connection, check_scope, split_connection_for_staging};
 
 fn map(value: Value) -> Map<String, Value> {
     match value {
@@ -210,22 +208,27 @@ fn staging_layer_validates_all_collie_keys_and_retains_only_download_keys() {
         "crawl": { "max_requests": 10 },
     }));
 
-    let layer = beneath_connection_for_staging(&connection, &run).unwrap();
+    let (kept_connection, kept_run) = split_connection_for_staging(&connection, &run).unwrap();
     assert_eq!(
-        Value::Object(layer),
+        Value::Object(kept_connection),
         json!({
             "egress.private_ranges": ["127.0.0.1/32"],
             "timeout.secret": 5_000,
+        })
+    );
+    assert_eq!(
+        Value::Object(kept_run),
+        json!({
             "checkpoint.object_storage.s3.endpoint": "http://127.0.0.1:9000",
             "secrets.resolve_each_use": ["env:S3_KEY"],
         })
     );
 
-    let unknown = beneath_connection_for_staging(&Map::new(), &map(json!({ "no.such.key": 1 })))
+    let unknown = split_connection_for_staging(&Map::new(), &map(json!({ "no.such.key": 1 })))
         .expect_err("unknown key must fail immediately");
     assert_eq!(unknown.code(), "setting_unknown");
 
-    let invalid = beneath_connection_for_staging(&Map::new(), &map(json!({ "hooks": "bad" })))
+    let invalid = split_connection_for_staging(&Map::new(), &map(json!({ "hooks": "bad" })))
         .expect_err("malformed Collie value must fail immediately");
     assert_eq!(invalid.code(), "setting_invalid");
 }

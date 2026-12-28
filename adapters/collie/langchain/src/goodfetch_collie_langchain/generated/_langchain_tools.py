@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from collections.abc import Mapping
 from functools import cache
 from typing import (
     TYPE_CHECKING,
@@ -23,13 +24,24 @@ from typing import (
 )
 
 import anyio.to_thread
+from goodfetch_collie_client._internal import (
+    async_model_caller_of,
+    sync_model_caller_of,
+)
 from goodfetch_collie_client.generated.mcp_tools import McpToolSpec
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
 
+from ._model_guard import (
+    UNREGISTERED_PRIVILEGED_OP_PREFIXES,
+    UNREGISTERED_PRIVILEGED_OPS,
+    UNREGISTERED_RESTRICTED_NAMESPACES,
+    UNREGISTERED_RESTRICTED_SETTING_KEYS,
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
     from goodfetch_collie_client.generated.models import Form
     from langchain_core.callbacks import (
@@ -143,6 +155,263 @@ def _input_model_for(tool_name: str, schema_json: str) -> type[BaseModel]:
     )
 
 
+class UnregisteredModelCallError(Exception):
+    """Fail-closed refusal when a custom connection lacks per-call model tagging."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(str(payload.get("message", "")))
+        self.payload = payload
+
+
+def _matched_restricted_setting_key(key: str) -> str | None:
+    if key in UNREGISTERED_RESTRICTED_SETTING_KEYS:
+        return key
+    dot = key.find(".")
+    while dot != -1:
+        prefix = key[:dot]
+        if prefix in UNREGISTERED_RESTRICTED_SETTING_KEYS:
+            return prefix
+        dot = key.find(".", dot + 1)
+    return None
+
+
+def _find_restricted_setting(value: object, prefix: str = "") -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    mapping = cast("Mapping[object, object]", value)
+    for raw_key, nested in mapping.items():
+        if not isinstance(raw_key, str):
+            continue
+        full = raw_key if not prefix else f"{prefix}.{raw_key}"
+        matched = _matched_restricted_setting_key(full)
+        if matched is not None:
+            return matched
+        if isinstance(nested, Mapping):
+            found = _find_restricted_setting(
+                cast("Mapping[object, object]", nested), full
+            )
+            if found is not None:
+                return found
+        elif full in UNREGISTERED_RESTRICTED_NAMESPACES:
+            return full
+    return None
+
+
+def _find_restricted_setting_in_labels(labels: object) -> str | None:
+    if isinstance(labels, list):
+        for entry in cast("list[object]", labels):
+            if isinstance(entry, Mapping):
+                found = _find_restricted_setting(
+                    cast("Mapping[object, object]", entry).get("settings")
+                )
+                if found is not None:
+                    return found
+        return None
+    if isinstance(labels, Mapping):
+        for entry in cast("Mapping[object, object]", labels).values():
+            if isinstance(entry, Mapping):
+                found = _find_restricted_setting(
+                    cast("Mapping[object, object]", entry).get("settings")
+                )
+                if found is not None:
+                    return found
+    return None
+
+
+def _find_restricted_setting_in_params(params: Mapping[object, object]) -> str | None:
+    direct = _find_restricted_setting(params.get("settings"))
+    if direct is not None:
+        return direct
+    recipe = params.get("recipe")
+    if isinstance(recipe, Mapping):
+        from_recipe = _find_restricted_setting(
+            cast("Mapping[object, object]", recipe).get("settings")
+        )
+        if from_recipe is not None:
+            return from_recipe
+    declaration = params.get("declaration")
+    if isinstance(declaration, Mapping):
+        decl_map = cast("Mapping[object, object]", declaration)
+        from_decl = _find_restricted_setting(decl_map.get("settings"))
+        if from_decl is not None:
+            return from_decl
+        from_decl_labels = _find_restricted_setting_in_labels(decl_map.get("labels"))
+        if from_decl_labels is not None:
+            return from_decl_labels
+    from_labels = _find_restricted_setting_in_labels(params.get("labels"))
+    if from_labels is not None:
+        return from_labels
+    definition = params.get("definition")
+    if isinstance(definition, Mapping):
+        def_map = cast("Mapping[object, object]", definition)
+        from_def = _find_restricted_setting(def_map.get("settings"))
+        if from_def is not None:
+            return from_def
+        target = def_map.get("target")
+        if isinstance(target, Mapping):
+            target_map = cast("Mapping[object, object]", target)
+            from_target = _find_restricted_setting(target_map.get("settings"))
+            if from_target is not None:
+                return from_target
+            run_params = target_map.get("run")
+            if isinstance(run_params, Mapping):
+                return _find_restricted_setting_in_params(
+                    cast("Mapping[object, object]", run_params)
+                )
+    return None
+
+
+def _nested_scheduled_run_params(
+    params: Mapping[object, object],
+) -> Mapping[object, object] | None:
+    definition = params.get("definition")
+    if not isinstance(definition, Mapping):
+        return None
+    target = cast("Mapping[object, object]", definition).get("target")
+    if not isinstance(target, Mapping):
+        return None
+    run_params = cast("Mapping[object, object]", target).get("run")
+    if isinstance(run_params, Mapping):
+        return cast("Mapping[object, object]", run_params)
+    return None
+
+
+def assert_unregistered_model_call_safe(
+    operation: str, params: Mapping[str, JsonValue]
+) -> None:
+    """Refuses privileged ops, `project`, or restricted settings on custom links."""
+    if "_meta" in params:
+        raise UnregisteredModelCallError(
+            {
+                "code": "invalid_params",
+                "group": "program",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: `_meta` is the call's envelope, which the SDK writes"
+                ),
+                "fix": "Leave `_meta` out of its params.",
+            }
+        )
+    if operation in UNREGISTERED_PRIVILEGED_OPS or operation.startswith(
+        UNREGISTERED_PRIVILEGED_OP_PREFIXES
+    ):
+        raise UnregisteredModelCallError(
+            {
+                "code": "person_required",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: requires a person and cannot run through a model "
+                    "adapter on an unverified custom Connection"
+                ),
+                "fix": (
+                    "Use a Goodfetch SDK Connection or run this operation directly "
+                    "as a person."
+                ),
+            }
+        )
+    params_obj = cast("Mapping[object, object]", params)
+    scheduled_run = _nested_scheduled_run_params(params_obj)
+    if params.get("project") is not None or (
+        scheduled_run is not None and scheduled_run.get("project") is not None
+    ):
+        raise UnregisteredModelCallError(
+            {
+                "code": "setting_locked",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: a model call on a custom Connection without "
+                    "per-call caller separation cannot pass `project` configuration"
+                ),
+                "fix": (
+                    "Pass a Goodfetch SDK Connection (`Collie`, `AsyncCollie`, "
+                    "`Foxhound`, or `AsyncFoxhound`) or configure project settings "
+                    "outside model tool arguments."
+                ),
+            }
+        )
+    if params.get("accept_plugin_change") is not None or (
+        scheduled_run is not None
+        and scheduled_run.get("accept_plugin_change") is not None
+    ):
+        raise UnregisteredModelCallError(
+            {
+                "code": "person_required",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: a model call cannot grant `accept_plugin_change`"
+                ),
+                "fix": (
+                    "Approve plugin changes directly from trusted program code or as a "
+                    "person."
+                ),
+            }
+        )
+    if operation == "run.new_session" and params.get("source") is not None:
+        raise UnregisteredModelCallError(
+            {
+                "code": "person_required",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: a model call on a custom Connection without "
+                    "per-call caller separation cannot open a Session with `source`"
+                ),
+                "fix": (
+                    "Use a Goodfetch SDK Connection (`Collie`, `AsyncCollie`, "
+                    "`Foxhound`, or `AsyncFoxhound`) so login-source approval is "
+                    "enforced, or configure the Session source in trusted program code."
+                ),
+            }
+        )
+    if params.get("force") is True:
+        raise UnregisteredModelCallError(
+            {
+                "code": "setting_locked",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: a model call on a custom Connection without "
+                    "per-call caller separation cannot set `force: true`"
+                ),
+                "fix": (
+                    "Use a Goodfetch SDK Connection (`Collie`, `AsyncCollie`, "
+                    "`Foxhound`, or `AsyncFoxhound`), or leave `force` out of the "
+                    "call unless trusted layers enable `action.force`."
+                ),
+                "details": {"key": "action.force"},
+            }
+        )
+    restricted = _find_restricted_setting_in_params(params_obj)
+    if restricted is not None:
+        raise UnregisteredModelCallError(
+            {
+                "code": "setting_locked",
+                "group": "refused",
+                "retryable": False,
+                "operation": operation,
+                "message": (
+                    f"{operation}: a model call on a custom Connection without "
+                    f"per-call caller separation cannot set `{restricted}`"
+                ),
+                "fix": (
+                    "Use a Goodfetch SDK Connection (`Collie`, `AsyncCollie`, "
+                    "`Foxhound`, or `AsyncFoxhound`) and configure privileged settings "
+                    "on the trusted Connection or in configuration."
+                ),
+                "details": {"key": restricted},
+            }
+        )
+
+
 def format_error(error: GoodfetchError, fallback_operation: str) -> str:
     """Formats a `GoodfetchError` onto the canonical JSON tool-error envelope."""
     payload: dict[str, Any] = {
@@ -245,9 +514,22 @@ class GoodfetchLangChainTool(BaseTool):
         return args, {key: value for key, value in kwargs.items() if key in tool_input}
 
     def _invoke_sync(self, params: Mapping[str, JsonValue]) -> object:
+        caller = sync_model_caller_of(self._connection)
+        if caller is not None:
+            return caller(self.operation, params, "tool")
+        assert_unregistered_model_call_safe(self.operation, params)
         return self._connection.call(self.operation, params, form="tool")
 
     async def _invoke_async(self, params: Mapping[str, JsonValue]) -> object:
+        async_caller = async_model_caller_of(self._connection)
+        if async_caller is not None:
+            return await async_caller(self.operation, params, "tool")
+        sync_caller = sync_model_caller_of(self._connection)
+        if sync_caller is not None:
+            return await anyio.to_thread.run_sync(
+                lambda: sync_caller(self.operation, params, "tool")
+            )
+        assert_unregistered_model_call_safe(self.operation, params)
         call_fn = self._connection.call
         if inspect.iscoroutinefunction(call_fn):
             return await call_fn(self.operation, params, form="tool")
@@ -272,6 +554,8 @@ class GoodfetchLangChainTool(BaseTool):
             raise TypeError(msg)
         try:
             result = self._invoke_sync(params)
+        except UnregisteredModelCallError as error:
+            return json.dumps({"ok": False, "error": error.payload})
         except GoodfetchError as error:
             return format_error(error, self.operation)
         return json.dumps({"ok": True, "result": result})
@@ -285,6 +569,8 @@ class GoodfetchLangChainTool(BaseTool):
         del args, run_manager
         try:
             result = await self._invoke_async(params)
+        except UnregisteredModelCallError as error:
+            return json.dumps({"ok": False, "error": error.payload})
         except GoodfetchError as error:
             return format_error(error, self.operation)
         return json.dumps({"ok": True, "result": result})

@@ -28,8 +28,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-use goodfetch_protocol::catalog::{Operation, Setting, SharedTypeValue};
-use goodfetch_protocol::connection::{Form, Surface};
+use goodfetch_protocol::catalog::{Operation, Product, Reach, Setting, SharedTypeValue};
+use goodfetch_protocol::connection::{Form, PERSON_REQUIRED, PersonRequiredDetails, Surface};
 use goodfetch_protocol::daemon::{DaemonHealth, DaemonSetupResult, DaemonState, DaemonStopping};
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use serde::Serialize;
@@ -84,6 +84,8 @@ pub struct CallContext {
     id: RequestId,
     token: CancellationToken,
     channels: Option<Arc<CallChannels>>,
+    acting_for_model: bool,
+    call_form: Option<Form>,
 }
 
 /// What only a streaming handler's or an input-taking handler's calls
@@ -312,13 +314,31 @@ impl CallContext {
         token: CancellationToken,
         channels: Option<CallChannels>,
     ) -> Self {
+        let acting_for_model = connection
+            .surface
+            .get()
+            .is_some_and(|surface| surface.acts_for_model());
         Self {
             connection,
             operation,
             id,
             token,
             channels: channels.map(Arc::new),
+            acting_for_model,
+            call_form: None,
         }
+    }
+
+    /// Applies per-call metadata (`_meta.acting_for_model`, `_meta.form`)
+    /// monotonically: `acting_for_model = false` never relaxes a restricted
+    /// Connection or forwarded caller (ADR 0092).
+    #[must_use]
+    pub(crate) fn with_call_meta(mut self, acting_for_model: bool, form: Option<Form>) -> Self {
+        self.acting_for_model |= acting_for_model;
+        if form.is_some() {
+            self.call_form = form;
+        }
+        self
     }
 
     /// The operation called, which an error of the call names.
@@ -387,10 +407,25 @@ impl CallContext {
             .expect("invariant: a call runs only on a Connection whose `hello` was answered")
     }
 
-    /// Whether the call's Connection answers as a person: names the person
-    /// it acts for in what it does (ADR 0149).
+    /// Whether this invocation acts for a model: true when the Connection's
+    /// surface acts for a model (`mcp`, `worker`, `http_listener`) or when the
+    /// call carries `_meta.acting_for_model: true` (ADR 0092).
+    pub fn acts_for_model(&self) -> bool {
+        self.acting_for_model || self.surface().acts_for_model()
+    }
+
+    /// Whether the Connection itself (from `hello.surface`) acts for a model,
+    /// independent of per-call `_meta.acting_for_model`. Used to preserve
+    /// trusted Connection settings beneath per-call model restrictions.
+    pub fn connection_acts_for_model(&self) -> bool {
+        self.surface().acts_for_model()
+    }
+
+    /// Whether this invocation answers as a person: names the person it acts
+    /// for in what it does (ADR 0149). A per-call model invocation on a local
+    /// person Connection never answers as a person (ADR 0092).
     pub(crate) fn answers_as_a_person(&self) -> bool {
-        self.connection.answers_as_a_person()
+        self.connection.answers_as_a_person() && !self.acts_for_model()
     }
 
     /// The resolved principal of the call's Connection, once `hello` succeeded.
@@ -432,15 +467,17 @@ impl CallContext {
         self.connection.check_authority(self.operation)
     }
 
-    /// The form the Connection's Client writes names in, which the engine
-    /// spells an operation's name in at the head of its errors (ADRs 0079
-    /// and 0099).
+    /// The form this call's Client writes names in, honoring per-call
+    /// `_meta.form` when present, which the engine spells an operation's name
+    /// in at the head of its errors (ADRs 0079 and 0099).
     pub fn form(&self) -> Form {
-        self.connection
-            .form
-            .get()
-            .copied()
-            .expect("invariant: a call runs only on a Connection whose `hello` was answered")
+        self.call_form.unwrap_or_else(|| {
+            self.connection
+                .form
+                .get()
+                .copied()
+                .expect("invariant: a call runs only on a Connection whose `hello` was answered")
+        })
     }
 
     /// The Connection's own settings, nested by key, as its `hello` gave
@@ -569,7 +606,7 @@ impl CallContext {
     /// 0149).
     pub fn navigator(&self, run: &RunIdentity) -> egress::Navigator {
         egress::Navigator {
-            acting_for_model: self.surface().acts_for_model(),
+            acting_for_model: self.acts_for_model(),
             recipe_run: run.is_recipe_run(),
             accounts: self.is_shared_host(),
         }
@@ -885,7 +922,15 @@ impl Handler {
             // nothing, so the order of refusals stays: a `_meta` dispatch
             // refuses, then a guard's answer, then params that are no `P`.
             let read = params.read::<P>();
-            params.taken()?;
+            let meta = params.check_meta()?;
+            let context = context.with_call_meta(meta.acting_for_model, meta.form);
+            if operation.reach == Reach::PersonOnly && !context.answers_as_a_person() {
+                let error = person_required(operation.name, context.identity().product);
+                return Ok(StartedCall {
+                    answer: Box::pin(std::future::ready(Err(error))),
+                    settles_cancellation: false,
+                });
+            }
             let typed = ReadParams(read.as_ref().ok().map(|params| params as &dyn Any));
             for entry in guards.iter().rev() {
                 if let Some(answer) = (entry.guard)(operation, params, typed, &context) {
@@ -1054,6 +1099,8 @@ impl PreparedHandler<'_> {
             self.refusal,
             handler.settles_cancellation,
         )?;
+        let meta = params.call_meta();
+        let enclosed = enclosed.with_call_meta(meta.acting_for_model, meta.form);
         let answer = handler
             .encloses
             .iter()
@@ -1855,4 +1902,23 @@ impl Composition {
         }
         Ok(handlers)
     }
+}
+
+/// `person_required`: `method` is a person's answer, which only the Kennel
+/// and the CLI's interactive prompt ask for, at the engine's machine (ADRs
+/// 0011, 0041, 0141 and 0149); its `fix` names the terminal command that
+/// takes a person through what waits for them.
+pub(crate) fn person_required(method: &str, product: Product) -> CallError {
+    let executable = product.executable_name();
+    CallError::new(
+        &PERSON_REQUIRED,
+        format!(
+            "`{method}` is a person's answer: give it in the Kennel, or in the CLI's interactive prompt"
+        ),
+        &PersonRequiredDetails {
+            fix: format!(
+                "Give it as a person, at the engine's machine: in a terminal, `{executable} needs-you answer` takes you through what waits for you, and the Operation's own command prompts where it has one; or in the Kennel there."
+            ),
+        },
+    )
 }

@@ -9,6 +9,7 @@ import {
   collieOperationClasses,
   collieOperationNames,
 } from "./generated/index.ts";
+import { resumable } from "./resumed-stream.ts";
 import type { Transport } from "./rpc.ts";
 
 /** An in-memory transport whose engine side accepts writes and never answers. */
@@ -394,4 +395,116 @@ describe("ClientConnection reconnect caps and rawCall deadlines", () => {
     expect(third.written.some((message) => message["method"] === "run.new_page")).toBe(false);
     third.end();
   });
+
+  test(
+    "openModelStream preserves _meta.acting_for_model and _meta.form across resumable reconnect",
+    { tags: ["story:4-15"] },
+    async () => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const links = [second];
+      const opening = ClientConnection.open({
+        transport: first.transport,
+        needs: "collie",
+        errorClasses: collieErrorClasses,
+        operationNames: collieOperationNames,
+        reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+        reconnect: {
+          operationClasses: { ...collieOperationClasses, "run.records": "read" },
+          reopen: () => {
+            const next = links.shift();
+            return next === undefined
+              ? Promise.reject(new Error("no link"))
+              : Promise.resolve(next.transport);
+          },
+        },
+      });
+      await answerGreeting(first);
+      const connection = await opening;
+      onTestFinished(async () => {
+        first.end();
+        second.end();
+        await connection.close().catch(() => undefined);
+      });
+
+      const received: number[] = [];
+      const sending = { run_id: "r-1", dataset: "catalog", fresh: true };
+      const stream = resumable<number>(
+        (sent) => connection.openModelStream("run.records", sending, sent),
+        {
+          notified: (method, noteParams) => {
+            if (
+              method === "$/record" &&
+              isRecord(noteParams) &&
+              isRecord(noteParams["record"]) &&
+              typeof noteParams["record"]["number"] === "number"
+            ) {
+              received.push(noteParams["record"]["number"]);
+            }
+          },
+        },
+        {
+          read: (method, noteParams) => {
+            if (
+              method === "$/record" &&
+              isRecord(noteParams) &&
+              isRecord(noteParams["record"]) &&
+              typeof noteParams["record"]["number"] === "number"
+            ) {
+              return { count: 1, last: noteParams["record"]["number"] };
+            }
+            return undefined;
+          },
+          params: (last) => {
+            if (last === undefined) {
+              return sending;
+            }
+            const { fresh: _fresh, ...continuing } = sending;
+            return { ...continuing, after: last };
+          },
+        },
+      );
+      stream.grant(4);
+
+      const initialRequest = await first.next();
+      expect(initialRequest["method"]).toBe("run.records");
+      expect(paramsOf(initialRequest)).toMatchObject({
+        run_id: "r-1",
+        dataset: "catalog",
+        fresh: true,
+        _meta: { form: "tool", acting_for_model: true },
+      });
+
+      // Deliver one record on link 1, then drop the link so Channel invokes `resume()`.
+      first.send({
+        method: "$/record",
+        params: { id: initialRequest["id"], record: { number: 1, value: { title: "a" } } },
+      });
+      await settled();
+      expect(received).toEqual([1]);
+
+      first.end();
+      await vi.advanceTimersByTimeAsync(250);
+      await answerGreeting(second);
+      await settled();
+
+      const resumedRequest = second.written.find((message) => message["method"] === "run.records");
+      expect(resumedRequest).toBeDefined();
+      expect(paramsOf(resumedRequest ?? {})).toMatchObject({
+        run_id: "r-1",
+        dataset: "catalog",
+        after: 1,
+        _meta: { form: "tool", acting_for_model: true },
+      });
+      expect(paramsOf(resumedRequest ?? {})["fresh"]).toBeUndefined();
+
+      const regranted = second.written.find((message) => message["method"] === "$/credit");
+      expect(paramsOf(regranted ?? {})).toMatchObject({
+        id: resumedRequest?.["id"],
+        credits: 3,
+      });
+
+      second.send({ id: resumedRequest?.["id"], result: { done: true } });
+      await expect(stream.result).resolves.toEqual({ done: true });
+    },
+  );
 });

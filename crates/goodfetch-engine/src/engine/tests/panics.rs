@@ -943,14 +943,9 @@ async fn start_or_resume_panicking_crawl(
         .engine()
         .settings()
         .open(crate::settings::Opening {
-            run: None,
-            project: None,
-            recipe: None,
-            settings: serde_json::Map::new(),
-            origin: None,
-            registered: serde_json::Map::new(),
             acting_for_model: false,
             exposed: false,
+            ..crate::settings::Opening::default()
         })
         .await
         .unwrap();

@@ -150,6 +150,7 @@ export async function rawCall(
   params: RawParams,
   options: RawCallOptions,
   value?: RawValue,
+  actingForModel = false,
 ): Promise<JSONValue> {
   refuseMeta(operation, params);
   const sent: Record<string, unknown> = { ...params };
@@ -182,8 +183,16 @@ export async function rawCall(
     sent["timeout"] = options.timeout;
   }
   // The envelope's raw mark, `RequestMeta`'s `raw` (ADR 0099, ADR 0132),
-  // plus any per-call naming form override (e.g. `"tool"` for Framework adapters).
-  sent[META] = options.form === undefined ? { raw: true } : { raw: true, form: options.form };
+  // plus any per-call naming form override and trusted model-caller flag
+  // (ADR 0092) written only by the SDK's internal adapter seam.
+  const envelope: { raw: true; form?: Form; acting_for_model?: true } = { raw: true };
+  if (options.form !== undefined) {
+    envelope.form = options.form;
+  }
+  if (actingForModel) {
+    envelope.acting_for_model = true;
+  }
+  sent[META] = envelope;
   const explicitTimeout = options.timeout !== undefined ? options.timeout : params["timeout"];
   const result = await send(operation, sent, {
     signal: options.signal,

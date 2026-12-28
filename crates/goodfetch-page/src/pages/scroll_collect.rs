@@ -287,7 +287,7 @@ impl Pages {
                 world,
             )?,
             form,
-            for_model: context.surface().acts_for_model(),
+            for_model: context.acts_for_model(),
         };
         let kept = Mutex::new(Kept::default());
         deadline

@@ -51,7 +51,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = requesting.clone();
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -70,7 +70,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_RESPONSE,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let owner = pages.sessions.page_owner(&params.page_id);
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
@@ -94,7 +94,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_URL,
             move |params: WaitForUrlParams, context: CallContext| {
                 let pages = locating.clone();
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = pattern_of(&params.url)?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -121,7 +121,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_LOAD_STATE,
             move |params: WaitForLoadStateParams, context: CallContext| {
                 let pages = loading.clone();
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let deadline = events.wait_deadline(params.timeout)?;
                     Ok(events.wait_for_load_state_for(
@@ -305,7 +305,7 @@ impl Pages {
         }
         let page = self.opened(page_id, Some(context)).await?;
         page.life
-            .call(PageEvent::read(context.surface().acts_for_model()), armed)
+            .call(PageEvent::read(context.acts_for_model()), armed)
             .await
     }
 
@@ -353,7 +353,7 @@ impl Pages {
                 .await;
         }
         page.life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
+            .call(PageEvent::read(context.acts_for_model()), async {
                 let cdp = CdpPage::of(&page.driver);
                 let reads = page.owner.reads(cdp.clone()).await?;
                 let frame_locator = wait.locator.filter(|locator| !locator.frames.is_empty());
@@ -422,7 +422,7 @@ impl Pages {
         };
         page.life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 Box::pin(guard::wait(&page.driver, wait, &page.clock)),
             )
             .await

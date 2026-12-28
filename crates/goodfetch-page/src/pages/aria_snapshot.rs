@@ -87,7 +87,7 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let read_event = PageEvent::read(context.surface().acts_for_model());
+        let read_event = PageEvent::read(context.acts_for_model());
         let reading = page
             .life
             .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
@@ -147,7 +147,7 @@ impl Pages {
         let deadline = page.driver.action_deadline().clone();
         let remaining = deadline.duration().saturating_sub(spent);
         let form = context.form();
-        let read_event = PageEvent::read(context.surface().acts_for_model());
+        let read_event = PageEvent::read(context.acts_for_model());
         let cdp = CdpPage::of(&page.driver);
         let reading = page.life.call(read_event, page.owner.reads(cdp)).await?;
         let argument = aria_snapshot::locator_argument(

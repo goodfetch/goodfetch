@@ -625,6 +625,7 @@ fn attach_trace_meta(mut arguments: Map<String, Value>, trace: TraceContext) -> 
             tracestate: trace.tracestate,
             raw: false,
             form: None,
+            acting_for_model: false,
         };
         if let Ok(value) = serde_json::to_value(meta) {
             arguments.insert(META.to_owned(), value);

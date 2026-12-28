@@ -2,9 +2,11 @@
 // projects Collie's MCP tool profiles onto Vercel AI SDK `tool()` objects.
 // Loads no AI provider or Playwright on import (ADR 0071).
 import { isGoodfetchError, type Connection, type RawParams } from "@goodfetch/collie";
+import { invokeAsModel } from "@goodfetch/collie-client/runtime";
 import {
   errorToJsonObject,
   executeToolCall,
+  invokeModelToolConnection,
   toJsonValue,
   toolMetadataOf,
   type ToolError as CollieToolError,
@@ -39,7 +41,8 @@ function createCollieTool(
     metadata: toolMetadataOf(spec),
     execute: (input, options): Promise<CollieToolOutput> =>
       executeToolCall(
-        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        (operation, params, callOptions) =>
+          invokeModelToolConnection(connection, invokeAsModel, operation, params, callOptions),
         spec.operation,
         input,
         isGoodfetchError,

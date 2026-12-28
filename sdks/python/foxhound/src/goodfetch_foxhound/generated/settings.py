@@ -2214,7 +2214,7 @@ class ConnectionProxySettings(TypedDict):
     """
 
     country: NotRequired[str | None]
-    """The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`).
+    """The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`.
 
     `proxy.country`.
     """
@@ -2244,7 +2244,7 @@ class ConnectionProxySettings(TypedDict):
     """
 
     sticky_lifetime: NotRequired[timedelta | None]
-    """How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes.
+    """How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`.
 
     `proxy.sticky_lifetime`.
     """
@@ -5274,7 +5274,7 @@ class RunProxySettings(TypedDict):
     """
 
     country: NotRequired[str | None]
-    """The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`).
+    """The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`.
 
     `proxy.country`.
     """
@@ -5304,7 +5304,7 @@ class RunProxySettings(TypedDict):
     """
 
     sticky_lifetime: NotRequired[timedelta | None]
-    """How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes.
+    """How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`.
 
     `proxy.sticky_lifetime`.
     """

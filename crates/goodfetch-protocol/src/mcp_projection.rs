@@ -773,4 +773,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn no_person_only_operation_is_mcp_eligible_or_projected() {
+        for op in operations_of(Product::Foxhound) {
+            if op.reach == Reach::PersonOnly {
+                assert!(
+                    !is_mcp_eligible(op),
+                    "Reach::PersonOnly operation `{}` must never be MCP/adapter-eligible",
+                    op.name
+                );
+            }
+        }
+        for profile in ProfileName::ALL {
+            for op in profile_operations(Product::Collie, profile) {
+                assert_ne!(
+                    op.reach,
+                    Reach::PersonOnly,
+                    "Collie MCP profile `{profile:?}` must not include person-only operation `{}`",
+                    op.name
+                );
+            }
+        }
+        for profile in ProfileName::FOXHOUND_ALL {
+            for op in profile_operations(Product::Foxhound, profile) {
+                assert_ne!(
+                    op.reach,
+                    Reach::PersonOnly,
+                    "Foxhound MCP profile `{profile:?}` must not include person-only operation `{}`",
+                    op.name
+                );
+            }
+        }
+    }
 }

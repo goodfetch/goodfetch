@@ -645,7 +645,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             Handler::new(
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
-                    let for_model = context.surface().acts_for_model();
+                    let for_model = context.acts_for_model();
                     let needs_fetch = matches!(
                         params.event,
                         goodfetch_protocol::page::events::PageEventName::Response
@@ -672,7 +672,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         .with_handler(Handler::new(
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let owner = waiting.page_owner(&params.page_id);
                 let armed = waiting.page_events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
@@ -705,7 +705,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     Ok((events, deadline))
                 });
                 let (form, pages) = (context.form(), reading_pages.clone());
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 // A body the engine kept reads from the Run's folder, even on
                 // a crashed page (ADR 0085); any other read is a call on the
                 // page, as its waits are: a page that ends under it raises
@@ -3163,7 +3163,7 @@ impl Pages {
         let value = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 guard::ask(
                     &page.driver,
                     &page.owner,
@@ -3194,7 +3194,7 @@ impl Pages {
         let count = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 guard::count(
                     &page.driver,
                     &page.owner,
@@ -3440,7 +3440,7 @@ impl Pages {
             observer: observer.as_ref(),
         };
         page.sending(PAGE_REQUEST.name).await?;
-        if context.surface().acts_for_model() {
+        if context.acts_for_model() {
             page.life
                 .call(PageEvent::ModelRead, async { Ok(()) })
                 .await?;
@@ -3569,7 +3569,7 @@ impl Pages {
         let returns = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 Box::pin(evaluate_locator_in_frames(
                     &page,
                     locator_ref,
@@ -3618,7 +3618,7 @@ impl Pages {
         page.sending(operation).await?;
         let returns = page
             .life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
+            .call(PageEvent::read(context.acts_for_model()), async {
                 page.owner
                     .reads(CdpPage::of(&page.driver))
                     .await?
@@ -3657,10 +3657,7 @@ impl Pages {
         let registering = scripts.register(source, pending, &params.page_id);
         let registered = page
             .life
-            .call(
-                PageEvent::read(context.surface().acts_for_model()),
-                registering,
-            )
+            .call(PageEvent::read(context.acts_for_model()), registering)
             .await?;
         page.injections
             .mark(
@@ -4243,7 +4240,7 @@ impl Pages {
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
-        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let for_model = context.is_some_and(CallContext::acts_for_model);
         let document = page
             .life
             .call(
@@ -4281,7 +4278,7 @@ impl Pages {
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         validate_html_page_formats(&params.formats)?;
         let cdp = CdpPage::of(&page.driver);
-        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let for_model = context.is_some_and(CallContext::acts_for_model);
         let document = page
             .life
             .call(
@@ -4512,7 +4509,7 @@ impl Pages {
             })?;
         }
         let declared = goodfetch_extractor::fields::Fields::of(&params.fields, work);
-        let read_event = PageEvent::read(context.surface().acts_for_model());
+        let read_event = PageEvent::read(context.acts_for_model());
         let reading = page
             .life
             .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
@@ -4994,7 +4991,7 @@ fn resolve_call_force(
         effective,
         page.action_force,
         force,
-        context.surface().acts_for_model(),
+        context.acts_for_model(),
     )
     .map_err(|error| settings_error(&error, context))
 }

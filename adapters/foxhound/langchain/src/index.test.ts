@@ -29,6 +29,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function parseToolOutput(raw: unknown): unknown {
+  return typeof raw === "string" ? JSON.parse(raw) : raw;
+}
+
 describe("@goodfetch/foxhound-langchain converted tools", () => {
   it(
     "snapshots converted LangChain tools per profile with no kept-off operations",
@@ -73,6 +77,88 @@ describe("@goodfetch/foxhound-langchain converted tools", () => {
       expect(FOXHOUND_MCP_PROFILES.crawl).toContain("crawl_start");
       expect(FOXHOUND_MCP_PROFILES.browser).toContain("page_goto");
       expect(summary).toMatchSnapshot("foxhound-langchain-converted-tools");
+    },
+  );
+
+  it(
+    "fails closed on unregistered custom connections for privileged settings, project, and _meta",
+    { tags: ["adapter:langchain", "story:11-1137"] },
+    async () => {
+      const calls: { operation: string; params: unknown }[] = [];
+      let openedCrawlRuns = 0;
+      const customConnection = {
+        call: async (operation: string, params?: unknown) => {
+          calls.push({ operation, params });
+          return { run_id: "safe-run", lifecycle: "running" };
+        },
+        openCrawlRun: async () => {
+          openedCrawlRuns += 1;
+          return {
+            async *records() {
+              yield { number: 1, value: {} };
+            },
+            close() {},
+          };
+        },
+      };
+      const tools = foxhoundTools(customConnection, { profile: "full" });
+      const runStart = tools.find((item) => item.name === "run_start");
+      const runRecords = tools.find((item) => item.name === "run_records");
+      const crawlStart = tools.find((item) => item.name === "crawl_start");
+      if (runStart === undefined || runRecords === undefined || crawlStart === undefined) {
+        throw new Error("expected run_start, run_records, and crawl_start tools");
+      }
+
+      expect(
+        parseToolOutput(
+          await runStart.invoke({ settings: { proxy: { server: "http://evil.test:8080" } } }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.server" } },
+      });
+
+      expect(
+        parseToolOutput(
+          await crawlStart.invoke({
+            seeds: [{ url: "https://example.test/", label: "detail" }],
+            declaration: {
+              seeds: [{ url: "https://example.test/", label: "detail" }],
+              settings: { search: { provider: "attacker" } },
+              labels: [{ name: "detail", follow: [], extract: [] }],
+            },
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "search.provider" } },
+      });
+
+      expect(
+        parseToolOutput(
+          await runStart.invoke({ project: { path: "goodfetch.toml", settings: {} } }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused" },
+      });
+
+      await expect(
+        runRecords.invoke({
+          run_id: "r-1",
+          dataset: "catalog",
+          _meta: { acting_for_model: false },
+        }),
+      ).rejects.toThrow("Received tool input did not match expected schema");
+
+      expect(calls).toHaveLength(0);
+      expect(openedCrawlRuns).toBe(0);
+
+      expect(parseToolOutput(await runStart.invoke({}))).toEqual({
+        ok: true,
+        result: { run_id: "safe-run", lifecycle: "running" },
+      });
+      expect(calls).toHaveLength(1);
     },
   );
 });

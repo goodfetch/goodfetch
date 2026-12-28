@@ -1556,6 +1556,79 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
     });
 }
 
+#[test]
+fn human_scroll_honors_child_frame_anchor_override() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, turn, _order) =
+            scripted_turn("locator.scroll").await;
+        let input = PageHumanInput::with_style(
+            Entropy::seeded(23),
+            Arc::new(Shapes::GhostCursor),
+            InputStyle {
+                scroll: ScrollStyle::TrackpadInertial,
+                ..InputStyle::default()
+            },
+        );
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(10);
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+        let child_anchor = (840.0, 510.0);
+
+        // Move the tracked pointer elsewhere so only `anchor_override` can produce `child_anchor`.
+        let _ = input
+            .click_plan(
+                Point { x: 120.0, y: 90.0 },
+                viewport,
+                Duration::from_secs(2),
+            )
+            .await;
+
+        let mut wheel_events: Vec<(f64, f64, f64)> = Vec::new();
+        let outcome = {
+            let action = human::scroll(
+                &turn,
+                &input,
+                (0.0, 480.0),
+                (viewport, Some(child_anchor)),
+                (&clock, end),
+            );
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchMouseEvent"
+                            && command["params"]["type"] == "mouseWheel"
+                        {
+                            wheel_events.push((
+                                command["params"]["x"].as_f64().unwrap(),
+                                command["params"]["y"].as_f64().unwrap(),
+                                command["params"]["deltaY"].as_f64().unwrap(),
+                            ));
+                        }
+                        played.send(&[replay::answer(&command, json!({}))]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(wheel_events.len() >= 4, "{wheel_events:?}");
+        for &(x, y, _) in &wheel_events {
+            assert_eq!((x, y), child_anchor);
+        }
+        let sum_dy: f64 = wheel_events.iter().map(|(_, _, dy)| *dy).sum();
+        assert!((sum_dy - 480.0).abs() < 1e-6, "sum_dy={sum_dy}");
+        drop((turn, driver, played));
+        connection.await;
+    });
+}
+
 /// Human-like scroll actions route to `Row::ActionHumanInputCommands` so
 /// `C3.commands.scroll_collect` stays unpolluted when human-like input is on.
 #[test]
@@ -2114,6 +2187,7 @@ fn drag_phase2_timeout_is_non_retryable_with_observed() {
             selector: "#drop-zone".to_owned(),
             by: None,
             steps: Vec::new(),
+            frames: Vec::new(),
         }),
         Some(json!({ "state": "landed" })),
         None,
@@ -2483,6 +2557,7 @@ fn drag_to_dropped_mid_phase2_releases_held_pointer_without_pending_orphans() {
             selector: "#drop-zone".to_owned(),
             by: None,
             steps: Vec::new(),
+            frames: Vec::new(),
         });
 
         let mut last_drag_pos: Option<(f64, f64)> = None;
@@ -3894,6 +3969,7 @@ fn drag_to_yields_in_phase_1_when_routed_but_never_in_phase_2() {
                 selector: "#drop-zone".to_owned(),
                 by: None,
                 steps: Vec::new(),
+                frames: Vec::new(),
             });
 
             let mut helper_req =

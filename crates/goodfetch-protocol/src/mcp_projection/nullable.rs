@@ -1,11 +1,13 @@
-//! Lossless Draft 2020-12 nullable `anyOf` compaction for MCP `inputSchema`s.
+//! Lossless Draft 2020-12 union and nullable compaction for MCP
+//! `inputSchema`s.
 //!
 //! Collapses `"anyOf": [T, {"type": "null"}]` into `"type": [T, "null"]` when
 //! `T` carries only type-scoped validation keywords (plus optional `"enum"` or
-//! `"const"`, folding into `"enum": [..., null]`), or appends
-//! `{"type": "null"}` to `oneOf` branches that exclude `null`, both for inline
-//! schemas and for `$defs` entries used exclusively in nullable `anyOf`
-//! positions.
+//! `"const"`, folding into `"enum": [..., null]`), appends `{"type": "null"}`
+//! to `oneOf` branches that exclude `null` (both inline and for `$defs` used
+//! exclusively in nullable `anyOf` positions), flattens pure nested `anyOf`
+//! unions, and hoists a shared `"type": "object"` out of pure-object `oneOf` /
+//! `anyOf` unions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -383,4 +385,78 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
     });
 
     true
+}
+
+/// Flattens pure nested `"anyOf": [{"anyOf": [...]}, ...]` branches into the
+/// enclosing `"anyOf"` array without dropping sibling assertions or
+/// annotations.
+pub(super) fn flatten_nested_any_of(map: &mut Map<String, Value>) {
+    let Some(Value::Array(branches)) = map.get_mut("anyOf") else {
+        return;
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut flat = Vec::with_capacity(branches.len());
+        for branch in std::mem::take(branches) {
+            match branch {
+                Value::Object(mut obj)
+                    if obj.len() == 1 && obj.get("anyOf").is_some_and(Value::is_array) =>
+                {
+                    if let Some(Value::Array(inner)) = obj.remove("anyOf") {
+                        flat.extend(inner);
+                        changed = true;
+                    }
+                }
+                other => flat.push(other),
+            }
+        }
+        *branches = flat;
+    }
+}
+
+/// Hoists a shared `"type": "object"` out of pure-object `oneOf` / `anyOf`
+/// unions (`>= 2` branches) onto the enclosing schema object when every branch
+/// stays constrained by at least one non-annotation keyword and carries no
+/// embedded `$id`, `const`, or `enum`.
+pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
+    if map
+        .get("type")
+        .is_some_and(|ty| ty.as_str() != Some("object"))
+    {
+        return;
+    }
+    let mut hoisted = false;
+    for key in ["oneOf", "anyOf"] {
+        let Some(Value::Array(branches)) = map.get_mut(key) else {
+            continue;
+        };
+        if branches.len() < 2 {
+            continue;
+        }
+        let all_hoistable_objects = branches.iter().all(|branch| {
+            let Some(obj) = branch.as_object() else {
+                return false;
+            };
+            obj.get("type").and_then(Value::as_str) == Some("object")
+                && !obj.contains_key("$id")
+                && !obj.contains_key("const")
+                && !obj.contains_key("enum")
+                && obj
+                    .keys()
+                    .any(|k| k != "type" && !is_annotation_only_key(k))
+        });
+        if all_hoistable_objects {
+            for branch in branches.iter_mut() {
+                if let Some(obj) = branch.as_object_mut() {
+                    obj.remove("type");
+                }
+            }
+            hoisted = true;
+        }
+    }
+    if hoisted {
+        map.entry("type".to_owned())
+            .or_insert_with(|| Value::String("object".to_owned()));
+    }
 }

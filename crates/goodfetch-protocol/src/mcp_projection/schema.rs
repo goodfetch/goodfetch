@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 
 use super::nullable::{
     NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
-    def_has_forbidden_single_use_keyword, is_annotation_only_key,
+    def_has_forbidden_single_use_keyword, flatten_nested_any_of, hoist_common_object_type,
+    is_annotation_only_key,
 };
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
@@ -550,8 +551,10 @@ fn replace_back_edge(map: &mut Map<String, Value>, target_is_object: bool) {
 /// property descriptions, collapses pure string-`const` `oneOf` unions to
 /// `enum`, merges structurally identical tagged-object `oneOf` branches,
 /// collapses nullable `anyOf` unions (including `const` branches and
-/// exclusively-nullable multi-use `oneOf` `$defs`), prunes unreachable `$defs`,
-/// and inlines byte-shrinking leaf `$defs` and single-use non-cyclic `$defs`.
+/// exclusively-nullable multi-use `oneOf` `$defs`), flattens pure nested
+/// `anyOf` unions, hoists shared `"type": "object"` out of pure-object
+/// `oneOf`/`anyOf` unions, prunes unreachable `$defs`, and inlines
+/// byte-shrinking leaf `$defs` and single-use non-cyclic `$defs`.
 fn compact_schema(schema: &mut Map<String, Value>) {
     normalize_schema_map(schema, SchemaScope::Root);
     prune_unreachable_defs(schema);
@@ -559,6 +562,8 @@ fn compact_schema(schema: &mut Map<String, Value>) {
     walk_subschemas_mut(schema, true, &mut collapse_nullable_any_of);
     collapse_nullable_ref_any_of(schema);
     prune_unreachable_defs(schema);
+    walk_subschemas_mut(schema, true, &mut flatten_nested_any_of);
+    walk_subschemas_mut(schema, true, &mut hoist_common_object_type);
 }
 
 fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
@@ -2789,6 +2794,118 @@ mod tests {
             &def_embedded,
             &[json!({ "ext": { "val": 7 }, "root_item": "ok" })],
             &[json!({ "ext": { "val": "ok" }, "root_item": "ok" })],
+        );
+    }
+
+    #[test]
+    fn hoists_common_object_type_and_flattens_pure_nested_any_of_losslessly() {
+        let mut union_schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "hop": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "selector"],
+                            "properties": {
+                                "kind": { "type": "string", "const": "owner" },
+                                "selector": { "type": "string" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": { "type": "string", "const": "any" }
+                            }
+                        }
+                    ]
+                },
+                "opt": {
+                    "anyOf": [
+                        {
+                            "anyOf": [
+                                { "const": true },
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": { "mode": { "type": "string" } }
+                                }
+                            ]
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "guarded_inner": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "anyOf": [
+                                { "required": ["a"], "properties": { "a": { "type": "string" } } },
+                                { "required": ["b"], "properties": { "b": { "type": "integer" } } }
+                            ]
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "bare_branch": {
+                    "oneOf": [
+                        { "type": "object" },
+                        { "type": "object", "required": ["x"] }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before = union_schema.clone();
+        compact_schema(&mut union_schema);
+
+        let hop = union_schema["properties"]["hop"].as_object().unwrap();
+        assert_eq!(hop.get("type"), Some(&json!("object")));
+        let hop_branches = hop["oneOf"].as_array().unwrap();
+        assert_eq!(hop_branches.len(), 2);
+        assert!(hop_branches.iter().all(|b| b.get("type").is_none()));
+
+        let opt_branches = union_schema["properties"]["opt"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(opt_branches.len(), 3);
+
+        // Inner `anyOf` with sibling `"type": "object"` must NOT flatten into nullable outer `anyOf`.
+        let guarded_branches = union_schema["properties"]["guarded_inner"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(guarded_branches.len(), 2);
+
+        // Bare `{"type": "object"}` branch must NOT have `"type"` stripped into untyped `{}`.
+        assert!(
+            union_schema["properties"]["bare_branch"]
+                .get("type")
+                .is_none()
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &union_schema,
+            &[
+                json!({ "hop": { "kind": "any" }, "opt": null, "guarded_inner": null }),
+                json!({
+                    "hop": { "kind": "owner", "selector": "#f" },
+                    "opt": true,
+                    "guarded_inner": { "a": "ok" }
+                }),
+                json!({ "opt": { "mode": "full" }, "guarded_inner": { "b": 1 } }),
+            ],
+            &[
+                json!({ "hop": null }),
+                json!({ "hop": "any" }),
+                json!({ "hop": { "kind": "any", "extra": 1 } }),
+                json!({ "hop": { "kind": "owner" } }),
+                json!({ "opt": false }),
+                json!({ "guarded_inner": "not-an-object" }),
+            ],
         );
     }
 }

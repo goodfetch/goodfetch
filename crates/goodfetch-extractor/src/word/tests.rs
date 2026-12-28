@@ -622,12 +622,10 @@ fn word_format_matches_the_declared_mime_type(
 #[test]
 fn word_format_validation_and_projections_reject_incompatible_formats() {
     let rtf = br"{\rtf1\ansi\pard Hello\par\trowd\intbl A\cell B\cell\row}";
-    let parsed = parse_word_document(
+    let parsed = crate::parse_document(
         rtf,
-        WordFormat::Rtf,
-        ExpansionLimits::default(),
-        None,
-        None,
+        RTF_CONTENT_TYPE,
+        &crate::DocumentParseOptions::default(),
         &CountedWork::default(),
     )
     .expect("parse rtf");
@@ -640,7 +638,7 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
         metadata: Some(true),
         ..ConvertFormats::default()
     };
-    let result = word_convert_result(
+    let result = crate::document_convert_result(
         &parsed,
         ok_formats,
         &empty_fields,
@@ -659,7 +657,7 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
         html: Some(HtmlKind::Raw),
         ..ConvertFormats::default()
     };
-    let err = validate_word_convert_formats(DOCX_CONTENT_TYPE, bad_html, &empty_fields)
+    let err = crate::validate_document_convert_formats(DOCX_CONTENT_TYPE, bad_html, &empty_fields)
         .expect_err("html must be refused");
     assert!(matches!(
         err,
@@ -673,7 +671,7 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
         ocr: Some(true),
         ..ConvertFormats::default()
     };
-    let err = validate_word_convert_formats(DOCX_CONTENT_TYPE, bad_ocr, &empty_fields)
+    let err = crate::validate_document_convert_formats(DOCX_CONTENT_TYPE, bad_ocr, &empty_fields)
         .expect_err("ocr must be refused");
     assert!(matches!(
         err,
@@ -689,7 +687,8 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
         ..FormatsRequest::default()
     };
     let page_formats =
-        word_page_formats(&parsed, &page_req, "https://example.com/report.rtf").expect("page");
+        crate::document_page_formats(&parsed, &page_req, "https://example.com/report.rtf")
+            .expect("page");
     assert!(page_formats.markdown.is_some());
     assert_eq!(page_formats.tables.as_ref().map(Vec::len), Some(1));
 }

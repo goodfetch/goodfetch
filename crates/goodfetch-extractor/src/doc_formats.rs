@@ -1,6 +1,7 @@
 //! Shared format-compatibility validation and `ConvertResult` / `PageFormats`
-//! projection helpers for built-in non-HTML document parsers (`word`,
-//! `spreadsheet`, `feeds`, `archive`, `mail`, `ebook`, `source`; spec #4755).
+//! projection helpers for all eight built-in non-HTML document families
+//! (`pdf`, `word`, `spreadsheet`, `ebook`, `feeds`, `archive`, `mail`,
+//! `source`) and confined process Extractor Plugins (specs #4755, #5152).
 
 pub(crate) mod code;
 
@@ -10,10 +11,14 @@ use goodfetch_protocol::convert::{
     ConvertEncodingSource, ConvertFormats, ConvertResult, ConvertUnsupportedReason,
     DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentTextStatus,
 };
+use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, Passages, ResolvedPassage};
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use serde_json::Map;
+use url::Url;
 
 use crate::convert_error::ConvertError;
+use crate::passages::links::number_markdown_links;
 use crate::whitespace::collapsed;
 
 /// Whether [`render_table_markdown`] and [`render_table_text`] prepend
@@ -222,8 +227,12 @@ pub(crate) fn any_nested_text(outcomes: &[NestedDispatchOutcome]) -> bool {
 }
 
 /// Declared `document.convert` and `page.formats` capabilities for one
-/// non-HTML document family.
-#[derive(Clone, Copy, Debug)]
+/// non-HTML document family or confined process Extractor Plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four orthogonal format-capability flags shared across all non-HTML families and Plugins"
+)]
 pub(crate) struct FamilyFormatPolicy {
     /// Human-readable family label used in actionable fix messages.
     pub(crate) family: &'static str,
@@ -231,8 +240,114 @@ pub(crate) struct FamilyFormatPolicy {
     pub(crate) tables: bool,
     /// Whether `per_page_markdown` is supported.
     pub(crate) per_page_markdown: bool,
-    /// Comma-separated list of supported format names for fix messages.
-    pub(crate) supported_list: &'static str,
+    /// Whether positioned reading-order `layout` blocks are supported.
+    pub(crate) layout: bool,
+    /// Whether `passages`, citation `resolve`, and `selection` are supported.
+    pub(crate) passages: bool,
+}
+
+impl FamilyFormatPolicy {
+    fn supported_list(self, include_passages: bool) -> String {
+        let mut names = vec!["`markdown`", "`text`"];
+        if self.tables {
+            names.push("`tables`");
+        }
+        if self.per_page_markdown {
+            names.push("`per_page_markdown`");
+        }
+        if self.layout {
+            names.push("`layout`");
+        }
+        names.push("`metadata`");
+        if include_passages && self.passages {
+            names.push("`passages`");
+        }
+        match names.as_slice() {
+            [only] => (*only).to_owned(),
+            [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+            [] => String::new(),
+        }
+    }
+}
+
+pub(crate) const PDF_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "PDF",
+    tables: false,
+    per_page_markdown: true,
+    layout: true,
+    passages: true,
+};
+
+pub(crate) const WORD_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Word-processing",
+    tables: true,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const SPREADSHEET_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Workbooks and presentations",
+    tables: true,
+    per_page_markdown: true,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const EBOOK_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "E-book",
+    tables: false,
+    per_page_markdown: true,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const FEED_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "CSV and XML feed",
+    tables: true,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const ARCHIVE_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Archive",
+    tables: true,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const MAIL_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Email",
+    tables: true,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const SOURCE_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Source and Markdown",
+    tables: false,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+pub(crate) const PLUGIN_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Extractor Plugin",
+    tables: false,
+    per_page_markdown: false,
+    layout: false,
+    passages: false,
+};
+
+/// Optional passage extraction and citation resolution outputs attached to
+/// [`PageFormats`] for passage-capable families (PDF).
+#[derive(Default)]
+pub(crate) struct PagePassageProjection {
+    pub(crate) passages: Option<Passages>,
+    pub(crate) resolved: Option<ResolvedPassage>,
 }
 
 /// Extracted document fields projected into [`ConvertResult`] or [`PageFormats`].
@@ -249,14 +364,32 @@ pub(crate) struct DocumentOutput<'a> {
     pub(crate) text: &'a str,
     /// Extracted structured tables when supported by the family.
     pub(crate) tables: Option<&'a [Table]>,
-    /// Overall selectable-text status.
-    pub(crate) text_status: DocumentTextStatus,
+    /// Overall selectable-text status (`None` only for HTML/XHTML Extractor Plugins).
+    pub(crate) text_status: Option<DocumentTextStatus>,
     /// Explicit omissions recorded during parsing.
     pub(crate) omissions: &'a [DocumentOmission],
 }
 
+/// Resolves the effective `document.convert` formats: explicit non-empty
+/// formats win, non-empty CSS `fields` keeps empty formats, otherwise defaults
+/// to `markdown: true`.
+pub(crate) fn effective_convert_formats(
+    requested: Option<ConvertFormats>,
+    fields: &BTreeMap<String, String>,
+) -> ConvertFormats {
+    match requested {
+        Some(formats) if !formats.is_empty() => formats,
+        _ if !fields.is_empty() => ConvertFormats::default(),
+        _ => ConvertFormats {
+            markdown: Some(true),
+            ..ConvertFormats::default()
+        },
+    }
+}
+
 /// Validates requested `document.convert` formats and CSS `fields` against
-/// `policy` BEFORE parsing so incompatible requests fail immediately.
+/// `policy` BEFORE parsing or Plugin launch so incompatible requests fail
+/// immediately.
 pub(crate) fn validate_family_convert_formats(
     content_type: &str,
     formats: ConvertFormats,
@@ -271,26 +404,30 @@ pub(crate) fn validate_family_convert_formats(
         || formats.links == Some(true)
         || formats.images == Some(true)
         || formats.contacts == Some(true)
-        || formats.layout == Some(true)
         || (!policy.tables && formats.tables == Some(true))
         || (!policy.per_page_markdown && formats.per_page_markdown == Some(true))
+        || (!policy.layout && formats.layout == Some(true))
     {
         return Err(ConvertError::Unsupported {
             content_type: Some(content_type.to_owned()),
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             fix: format!(
-                "{} conversion supports {}; omit unsupported HTML, CSS `fields`, or layout formats.",
-                policy.family, policy.supported_list
+                "{} conversion supports {}; omit unsupported HTML, CSS `fields`, or paginated/layout formats.",
+                policy.family,
+                policy.supported_list(false)
             ),
         });
     }
     Ok(())
 }
 
-/// Validates requested `page.formats` options against `policy` BEFORE parsing.
+/// Validates requested `page.formats` options, `resolve`, and `selection`
+/// against `policy` BEFORE parsing or Plugin launch.
 pub(crate) fn validate_family_page_formats(
     content_type: &str,
     request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     policy: &FamilyFormatPolicy,
 ) -> Result<(), ConvertError> {
     if request.ocr.is_some() {
@@ -301,17 +438,19 @@ pub(crate) fn validate_family_page_formats(
         || request.images.is_some()
         || request.media.is_some()
         || request.contacts.is_some()
-        || request.passages.is_some()
-        || request.layout.is_some()
         || (!policy.tables && request.tables.is_some())
         || (!policy.per_page_markdown && request.per_page_markdown.is_some())
+        || (!policy.layout && request.layout.is_some())
+        || (!policy.passages
+            && (request.passages.is_some() || resolve.is_some() || selection.is_some()))
     {
         return Err(ConvertError::Unsupported {
             content_type: Some(content_type.to_owned()),
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             fix: format!(
-                "{} `page.formats` supports {}; omit unsupported HTML, passage, or layout formats.",
-                policy.family, policy.supported_list
+                "{} `page.formats` supports {}; omit unsupported HTML, passage, or paginated/layout formats.",
+                policy.family,
+                policy.supported_list(true)
             ),
         });
     }
@@ -325,7 +464,7 @@ pub(crate) fn project_convert_result(
     base_url: Option<String>,
     raw_bytes_length: u64,
     metadata: impl FnOnce() -> Metadata,
-    pages: impl FnOnce(bool) -> Option<Vec<DocumentPage>>,
+    pages: impl FnOnce(bool, bool) -> Option<Vec<DocumentPage>>,
 ) -> ConvertResult {
     ConvertResult {
         content_type: output.content_type.to_owned(),
@@ -344,26 +483,39 @@ pub(crate) fn project_convert_result(
         metadata: (formats.metadata == Some(true)).then(metadata),
         contacts: None,
         fields: Map::new(),
-        text_status: Some(output.text_status),
-        pages: pages(formats.per_page_markdown == Some(true)),
+        text_status: output.text_status,
+        pages: pages(
+            formats.per_page_markdown == Some(true),
+            formats.layout == Some(true),
+        ),
         omissions: output.omissions.to_vec(),
         raw_bytes_length,
     }
 }
 
-/// Projects extracted document data into a [`PageFormats`] answer.
+/// Projects extracted document data into a [`PageFormats`] answer, applying
+/// [`number_markdown_links`] uniformly whenever `request.markdown` enables
+/// `numbered_links: true` and skipping it completely otherwise.
 pub(crate) fn project_page_formats(
     output: &DocumentOutput<'_>,
     request: &FormatsRequest,
     url: &str,
+    passages: PagePassageProjection,
     metadata: impl FnOnce() -> Metadata,
-    pages: impl FnOnce(bool) -> Option<Vec<DocumentPage>>,
+    pages: impl FnOnce(bool, bool) -> Option<Vec<DocumentPage>>,
 ) -> PageFormats {
+    let markdown = request.markdown.map(|format| {
+        if format.numbered_links() {
+            number_markdown_links(output.markdown)
+        } else {
+            output.markdown.to_owned()
+        }
+    });
     PageFormats {
         url: url.to_owned(),
         base_url: url.to_owned(),
         main_content: None,
-        markdown: request.markdown.map(|_| output.markdown.to_owned()),
+        markdown,
         html: None,
         text: request.text.map(|_| output.text.to_owned()),
         links: None,
@@ -374,10 +526,13 @@ pub(crate) fn project_page_formats(
             .and_then(|_| output.tables.map(<[Table]>::to_vec)),
         metadata: request.metadata.map(|_| metadata()),
         contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(output.text_status),
-        pages: pages(request.per_page_markdown.is_some()),
+        passages: passages.passages,
+        resolved: passages.resolved,
+        text_status: output.text_status,
+        pages: pages(
+            request.per_page_markdown.is_some(),
+            request.layout.is_some(),
+        ),
         omissions: (!output.omissions.is_empty()).then(|| output.omissions.to_vec()),
     }
 }
@@ -416,14 +571,14 @@ pub(crate) fn project_dispatched_convert(
             markdown: md.as_deref().unwrap_or(""),
             text: txt.as_deref().unwrap_or(""),
             tables: tbls.as_deref(),
-            text_status: parsed.text_status(),
+            text_status: Some(parsed.text_status()),
             omissions: &omissions,
         },
         formats,
         base_url,
         raw_bytes_length,
         || parsed.metadata(),
-        |_| None,
+        |_, _| None,
     ))
 }
 
@@ -431,10 +586,12 @@ pub(crate) fn project_dispatched_convert(
 pub(crate) fn project_dispatched_page(
     parsed: &impl DispatchedContainer,
     request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     let content_type = parsed.content_type();
-    validate_family_page_formats(content_type, request, parsed.policy())?;
+    validate_family_page_formats(content_type, request, resolve, selection, parsed.policy())?;
     let md = request.markdown.map(|_| parsed.render_markdown());
     let txt = request.text.map(|_| parsed.render_text());
     let tbls = request.tables.map(|_| parsed.tables());
@@ -447,14 +604,228 @@ pub(crate) fn project_dispatched_page(
             markdown: md.as_deref().unwrap_or(""),
             text: txt.as_deref().unwrap_or(""),
             tables: tbls.as_deref(),
-            text_status: parsed.text_status(),
+            text_status: Some(parsed.text_status()),
             omissions: &omissions,
         },
         request,
         url,
+        PagePassageProjection::default(),
         || parsed.metadata(),
-        |_| None,
+        |_, _| None,
     ))
+}
+
+/// Validates HTML `page.formats` options (`ocr`, `per_page_markdown`,
+/// `layout`) that apply only to non-HTML or paginated documents.
+///
+/// Preserves `content_type: None` for
+/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] and
+/// `content_type: Some("text/html")` for
+/// [`ConvertUnsupportedReason::IncompatibleFormats`].
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] when `ocr`, `per_page_markdown`, or
+/// `layout` is requested on an HTML page.
+pub fn validate_html_page_formats(request: &FormatsRequest) -> Result<(), ConvertError> {
+    if request.ocr.is_some() {
+        return Err(ConvertError::Unsupported {
+            content_type: None,
+            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
+            fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
+        });
+    }
+    if request.per_page_markdown.is_some() || request.layout.is_some() {
+        return Err(ConvertError::Unsupported {
+            content_type: Some("text/html".to_owned()),
+            reason: ConvertUnsupportedReason::IncompatibleFormats,
+            fix: "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown` or `text` for HTML.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates `document.convert` formats and CSS `fields` for a confined
+/// process Extractor Plugin BEFORE launching any Plugin process.
+///
+/// Permits `markdown`, `text`, and `metadata` only; refuses `ocr` with
+/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] and HTML-only/paginated
+/// formats or `fields` with [`ConvertUnsupportedReason::IncompatibleFormats`].
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] when `ocr`, CSS `fields`, or
+/// incompatible formats are requested.
+pub fn validate_plugin_convert_formats(
+    content_type: &str,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), ConvertError> {
+    validate_family_convert_formats(content_type, formats, fields, &PLUGIN_FORMAT_POLICY)
+}
+
+/// Validates `base_url`, resolves effective default formats (`markdown: true`
+/// when `formats` and `fields` are both empty), and validates format
+/// compatibility for offline `document.convert` via an Extractor Plugin BEFORE
+/// launching any Plugin process.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] with
+/// [`ConvertUnsupportedReason::InvalidBaseUrl`] for an invalid `base_url`,
+/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] when `ocr` is enabled, or
+/// [`ConvertUnsupportedReason::IncompatibleFormats`] for unsupported formats or
+/// CSS `fields`.
+pub fn validate_plugin_convert_request(
+    content_type: &str,
+    base_url: Option<&str>,
+    formats: Option<ConvertFormats>,
+    fields: &BTreeMap<String, String>,
+) -> Result<(Option<String>, ConvertFormats), ConvertError> {
+    let parsed_base_url = match base_url {
+        Some(raw) => {
+            let parsed = Url::parse(raw).map_err(|err| ConvertError::Unsupported {
+                content_type: Some(content_type.to_owned()),
+                reason: ConvertUnsupportedReason::InvalidBaseUrl,
+                fix: format!(
+                    "`{raw}` is not a valid absolute URL ({err}); pass an absolute URL such as `https://example.com/page` or omit `base_url`."
+                ),
+            })?;
+            Some(String::from(parsed))
+        }
+        None => None,
+    };
+    let effective = effective_convert_formats(formats, fields);
+    validate_plugin_convert_formats(content_type, effective, fields)?;
+    Ok((parsed_base_url, effective))
+}
+
+/// Validates `page.formats` options, `resolve`, and `selection` for a confined
+/// process Extractor Plugin BEFORE launching any Plugin process.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] when `ocr` or incompatible formats,
+/// `passages`, `resolve`, or `selection` are requested.
+pub fn validate_plugin_page_formats(
+    content_type: &str,
+    request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+) -> Result<(), ConvertError> {
+    validate_family_page_formats(
+        content_type,
+        request,
+        resolve,
+        selection,
+        &PLUGIN_FORMAT_POLICY,
+    )
+}
+
+/// Projects a confined process Extractor Plugin's [`ExtractContentResult`] into
+/// a [`ConvertResult`].
+///
+/// Sets `text_status` to `None` only for HTML/XHTML (`text/html`,
+/// `application/xhtml+xml`) and to `Some(Present | InsufficientText)` for every
+/// non-HTML content type.
+///
+/// # Errors
+///
+/// Propagates [`ConvertError::Unsupported`] from
+/// [`validate_plugin_convert_formats`].
+pub fn plugin_convert_result(
+    content_type: &str,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+    base_url: Option<String>,
+    raw_bytes_length: u64,
+    result: &ExtractContentResult,
+) -> Result<ConvertResult, ConvertError> {
+    validate_plugin_convert_formats(content_type, formats, fields)?;
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &result.markdown,
+            text: &result.text,
+            tables: None,
+            text_status: plugin_text_status(content_type, result),
+            omissions: &[],
+        },
+        formats,
+        base_url,
+        raw_bytes_length,
+        || plugin_metadata(result),
+        |_, _| None,
+    ))
+}
+
+/// Projects a confined process Extractor Plugin's [`ExtractContentResult`] into
+/// a [`PageFormats`] answer, honoring `MarkdownFormat::numbered_links()`.
+///
+/// Sets `text_status` to `None` only for HTML/XHTML (`text/html`,
+/// `application/xhtml+xml`) and to `Some(Present | InsufficientText)` for every
+/// non-HTML content type.
+///
+/// # Errors
+///
+/// Propagates [`ConvertError::Unsupported`] from
+/// [`validate_plugin_page_formats`].
+pub fn plugin_page_formats(
+    content_type: &str,
+    request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+    url: &str,
+    result: &ExtractContentResult,
+) -> Result<PageFormats, ConvertError> {
+    validate_plugin_page_formats(content_type, request, resolve, selection)?;
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &result.markdown,
+            text: &result.text,
+            tables: None,
+            text_status: plugin_text_status(content_type, result),
+            omissions: &[],
+        },
+        request,
+        url,
+        PagePassageProjection::default(),
+        || plugin_metadata(result),
+        |_, _| None,
+    ))
+}
+
+fn plugin_metadata(result: &ExtractContentResult) -> Metadata {
+    Metadata {
+        title: result.title.clone(),
+        meta: result.metadata.clone(),
+        ..Metadata::default()
+    }
+}
+
+fn is_html_essence(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+fn plugin_text_status(
+    content_type: &str,
+    result: &ExtractContentResult,
+) -> Option<DocumentTextStatus> {
+    if is_html_essence(content_type) {
+        return None;
+    }
+    if result.text.trim().is_empty() && result.markdown.trim().is_empty() {
+        Some(DocumentTextStatus::InsufficientText)
+    } else {
+        Some(DocumentTextStatus::Present)
+    }
 }
 
 fn ocr_unavailable(content_type: &str, family: &str) -> ConvertError {

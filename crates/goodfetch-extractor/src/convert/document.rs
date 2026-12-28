@@ -8,51 +8,42 @@ use std::collections::BTreeMap;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertInvalidReason, ConvertResult, ConvertUnsupportedReason,
+    ConvertFormats, ConvertInvalidReason, ConvertResult, ConvertUnsupportedReason, DocumentPage,
     DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, PageFormats};
+use goodfetch_protocol::page::passages::{PassageRef, PassageSelection};
+use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
 
 use super::classify::classify_convert_content_type;
 use crate::archive::{
     ArchiveFormat, DispatchedArchive, DispatchedContent, NestedDispatchOutcome,
-    archive_convert_result, archive_page_formats, parse_archive_with_dispatch,
-    validate_archive_convert_formats, validate_archive_page_formats,
+    parse_archive_with_dispatch,
 };
 use crate::bounded_io::{ExpansionBudget, ExpansionLimits, decode_text_bytes_for};
 use crate::convert_error::ConvertError;
-use crate::doc_formats::DispatchedContainer;
+use crate::doc_formats::{
+    ARCHIVE_FORMAT_POLICY, DispatchedContainer, DocumentOutput, EBOOK_FORMAT_POLICY,
+    FEED_FORMAT_POLICY, FamilyFormatPolicy, MAIL_FORMAT_POLICY, PDF_FORMAT_POLICY,
+    PagePassageProjection, SOURCE_FORMAT_POLICY, SPREADSHEET_FORMAT_POLICY, WORD_FORMAT_POLICY,
+    project_convert_result, project_dispatched_convert, project_dispatched_page,
+    project_page_formats, validate_family_convert_formats, validate_family_page_formats,
+};
 use crate::ebook::{
-    ParsedEbook, ebook_convert_result, ebook_page_formats, is_supported_ebook_content_type,
-    parse_ebook_document_with_budget, validate_ebook_convert_formats, validate_ebook_page_formats,
+    ParsedEbook, is_supported_ebook_content_type, parse_ebook_document_with_budget,
 };
 use crate::feeds::{
-    FeedDocument, FeedKind, FeedParseOptions, default_feed_limits, feed_convert_result,
-    feed_page_formats, feed_text_status, parse_feed, validate_feed_convert_formats,
-    validate_feed_page_formats,
+    FeedDocument, FeedKind, FeedParseOptions, default_feed_limits, feed_text_status, parse_feed,
 };
-use crate::mail::{
-    DispatchedMailbox, MailFormat, mail_convert_result, mail_page_formats,
-    parse_mail_with_dispatch, validate_mail_convert_formats, validate_mail_page_formats,
-};
-use crate::pdf::{
-    PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_convert_result, pdf_page_formats,
-    validate_pdf_convert_formats, validate_pdf_page_formats,
-};
+use crate::mail::{DispatchedMailbox, MailFormat, parse_mail_with_dispatch};
+use crate::pdf::{PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document};
 use crate::source::{
     ParsedSource, SourceInput, is_supported_source_content_type, parse_source_document_with_budget,
-    source_convert_result, source_page_formats, source_text_status,
-    validate_source_convert_formats, validate_source_page_formats,
+    source_text_status,
 };
 use crate::spreadsheet::{
     ParsedSpreadsheet, SheetLimits, SpreadsheetFormat, parse_spreadsheet_document_with_budget,
-    spreadsheet_convert_result, spreadsheet_page_formats, validate_spreadsheet_convert_formats,
-    validate_spreadsheet_page_formats,
 };
-use crate::word::{
-    ParsedWordDocument, WordFormat, parse_word_document_with_budget, validate_word_convert_formats,
-    validate_word_page_formats, word_convert_result, word_page_formats,
-};
+use crate::word::{ParsedWordDocument, WordFormat, parse_word_document_with_budget};
 
 /// Optional hints and bounds for [`parse_document`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,6 +106,178 @@ impl ParsedDocument {
             ParsedDocumentInner::Archive(doc) => doc.text_status(),
             ParsedDocumentInner::Mail(doc) => doc.text_status(),
             ParsedDocumentInner::Source(doc) => source_text_status(doc),
+        }
+    }
+
+    const fn policy(&self) -> &'static FamilyFormatPolicy {
+        match &self.inner {
+            ParsedDocumentInner::Pdf(_) => &PDF_FORMAT_POLICY,
+            ParsedDocumentInner::Word(_) => &WORD_FORMAT_POLICY,
+            ParsedDocumentInner::Spreadsheet(_) => &SPREADSHEET_FORMAT_POLICY,
+            ParsedDocumentInner::Ebook(_) => &EBOOK_FORMAT_POLICY,
+            ParsedDocumentInner::Feed(_) => &FEED_FORMAT_POLICY,
+            ParsedDocumentInner::Archive(_) => &ARCHIVE_FORMAT_POLICY,
+            ParsedDocumentInner::Mail(_) => &MAIL_FORMAT_POLICY,
+            ParsedDocumentInner::Source(_) => &SOURCE_FORMAT_POLICY,
+        }
+    }
+
+    fn direct_output(&self) -> Option<DocumentOutput<'_>> {
+        match &self.inner {
+            ParsedDocumentInner::Pdf(doc) => Some(DocumentOutput {
+                content_type: PDF_CONTENT_TYPE,
+                encoding: None,
+                encoding_source: None,
+                markdown: &doc.combined_markdown,
+                text: &doc.combined_text,
+                tables: None,
+                text_status: Some(doc.text_status),
+                omissions: &doc.omissions,
+            }),
+            ParsedDocumentInner::Word(doc) => Some(DocumentOutput {
+                content_type: doc.content_type,
+                encoding: doc.encoding.clone(),
+                encoding_source: doc.encoding_source,
+                markdown: &doc.markdown,
+                text: &doc.text,
+                tables: Some(&doc.tables),
+                text_status: Some(doc.text_status),
+                omissions: &doc.omissions,
+            }),
+            ParsedDocumentInner::Spreadsheet(doc) => Some(DocumentOutput {
+                content_type: doc.content_type(),
+                encoding: None,
+                encoding_source: None,
+                markdown: doc.combined_markdown(),
+                text: doc.combined_text(),
+                tables: Some(doc.tables()),
+                text_status: Some(doc.text_status()),
+                omissions: doc.omissions(),
+            }),
+            ParsedDocumentInner::Ebook(doc) => Some(DocumentOutput {
+                content_type: &doc.content_type,
+                encoding: None,
+                encoding_source: None,
+                markdown: &doc.combined_markdown,
+                text: &doc.combined_text,
+                tables: None,
+                text_status: Some(doc.text_status),
+                omissions: &doc.omissions,
+            }),
+            ParsedDocumentInner::Feed(doc) => Some(DocumentOutput {
+                content_type: &doc.content_type,
+                encoding: Some(doc.encoding.name.clone()),
+                encoding_source: Some(doc.encoding.source),
+                markdown: &doc.markdown,
+                text: &doc.text,
+                tables: Some(&doc.tables),
+                text_status: Some(feed_text_status(doc)),
+                omissions: &doc.omissions,
+            }),
+            ParsedDocumentInner::Source(doc) => Some(DocumentOutput {
+                content_type: &doc.content_type,
+                encoding: Some(doc.encoding.clone()),
+                encoding_source: Some(doc.encoding_source),
+                markdown: &doc.markdown,
+                text: &doc.text,
+                tables: None,
+                text_status: Some(source_text_status(doc)),
+                omissions: &[],
+            }),
+            ParsedDocumentInner::Archive(_) | ParsedDocumentInner::Mail(_) => None,
+        }
+    }
+
+    fn metadata(&self) -> Metadata {
+        match &self.inner {
+            ParsedDocumentInner::Pdf(doc) => doc.metadata().clone(),
+            ParsedDocumentInner::Word(doc) => doc.metadata.clone(),
+            ParsedDocumentInner::Spreadsheet(doc) => doc.metadata().clone(),
+            ParsedDocumentInner::Ebook(doc) => doc.metadata.clone(),
+            ParsedDocumentInner::Feed(doc) => doc.metadata(),
+            ParsedDocumentInner::Archive(doc) => doc.metadata(),
+            ParsedDocumentInner::Mail(doc) => doc.metadata(),
+            ParsedDocumentInner::Source(doc) => doc.metadata.clone(),
+        }
+    }
+
+    fn project_pages(
+        &self,
+        include_per_page_markdown: bool,
+        include_layout: bool,
+    ) -> Option<Vec<DocumentPage>> {
+        match &self.inner {
+            ParsedDocumentInner::Pdf(doc) => {
+                Some(doc.project_pages(include_per_page_markdown, include_layout))
+            }
+            ParsedDocumentInner::Spreadsheet(doc) => {
+                Some(doc.project_pages(include_per_page_markdown))
+            }
+            ParsedDocumentInner::Ebook(doc) => Some(doc.project_pages(include_per_page_markdown)),
+            ParsedDocumentInner::Word(_)
+            | ParsedDocumentInner::Feed(_)
+            | ParsedDocumentInner::Archive(_)
+            | ParsedDocumentInner::Mail(_)
+            | ParsedDocumentInner::Source(_) => None,
+        }
+    }
+
+    /// Projects this cached parsed document into a [`PageFormats`] answer for
+    /// `page.formats` with optional passage provenance, citation resolution,
+    /// and local selection / token budgeting, without re-parsing.
+    ///
+    /// For PDF documents, computes `source_sha256` on demand from `raw_bytes`
+    /// ONLY when `passages`, `selection`, or `resolve` are requested, without
+    /// cloning raw bytes. For non-PDF families, refuses `passages`, `resolve`,
+    /// or `selection` with [`ConvertUnsupportedReason::IncompatibleFormats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConvertError::Unsupported`] when `request`, `resolve`, or
+    /// `selection` are incompatible with this document's family or when OCR is
+    /// requested, or [`ConvertError::PassageInvalid`] when PDF source evidence
+    /// is missing or `resolve` fails verification.
+    pub fn page_formats_with_options(
+        &self,
+        raw_bytes: Option<&[u8]>,
+        request: &FormatsRequest,
+        resolve: Option<&PassageRef>,
+        selection: Option<&PassageSelection>,
+        url: &str,
+    ) -> Result<PageFormats, ConvertError> {
+        match &self.inner {
+            ParsedDocumentInner::Archive(doc) => {
+                project_dispatched_page(doc.as_ref(), request, resolve, selection, url)
+            }
+            ParsedDocumentInner::Mail(doc) => {
+                project_dispatched_page(doc.as_ref(), request, resolve, selection, url)
+            }
+            _ => {
+                let output = self
+                    .direct_output()
+                    .expect("invariant: non-container parsed document always yields output");
+                validate_family_page_formats(
+                    output.content_type,
+                    request,
+                    resolve,
+                    selection,
+                    self.policy(),
+                )?;
+                let passages = match &self.inner {
+                    ParsedDocumentInner::Pdf(doc) => {
+                        doc.project_passages(raw_bytes, request, resolve, selection)?
+                    }
+                    _ => PagePassageProjection::default(),
+                };
+                Ok(project_page_formats(
+                    &output,
+                    request,
+                    url,
+                    passages,
+                    || self.metadata(),
+                    |include_md, include_layout| self.project_pages(include_md, include_layout),
+                ))
+            }
         }
     }
 
@@ -192,6 +355,21 @@ enum DocumentFamily {
     Source,
 }
 
+impl DocumentFamily {
+    const fn policy(self) -> &'static FamilyFormatPolicy {
+        match self {
+            Self::Pdf => &PDF_FORMAT_POLICY,
+            Self::Word(_) => &WORD_FORMAT_POLICY,
+            Self::Spreadsheet => &SPREADSHEET_FORMAT_POLICY,
+            Self::Ebook => &EBOOK_FORMAT_POLICY,
+            Self::Feed => &FEED_FORMAT_POLICY,
+            Self::Archive(_) => &ARCHIVE_FORMAT_POLICY,
+            Self::Mail(_) => &MAIL_FORMAT_POLICY,
+            Self::Source => &SOURCE_FORMAT_POLICY,
+        }
+    }
+}
+
 fn resolve_document_family(essence: &str) -> Option<DocumentFamily> {
     let lower = essence.trim().to_ascii_lowercase();
     let s = lower.as_str();
@@ -247,46 +425,27 @@ pub fn validate_document_convert_formats(
     let Some(family) = resolve_document_family(content_type) else {
         return Err(unsupported_content_type_error(content_type));
     };
-    match family {
-        DocumentFamily::Pdf => validate_pdf_convert_formats(formats, fields),
-        DocumentFamily::Word(_) => validate_word_convert_formats(content_type, formats, fields),
-        DocumentFamily::Spreadsheet => {
-            validate_spreadsheet_convert_formats(content_type, formats, fields)
-        }
-        DocumentFamily::Ebook => validate_ebook_convert_formats(content_type, formats, fields),
-        DocumentFamily::Feed => validate_feed_convert_formats(content_type, formats, fields),
-        DocumentFamily::Archive(_) => {
-            validate_archive_convert_formats(content_type, formats, fields)
-        }
-        DocumentFamily::Mail(_) => validate_mail_convert_formats(content_type, formats, fields),
-        DocumentFamily::Source => validate_source_convert_formats(content_type, formats, fields),
-    }
+    validate_family_convert_formats(content_type, formats, fields, family.policy())
 }
 
-/// Validates `page.formats` compatibility for a built-in non-HTML document
-/// BEFORE parsing.
+/// Validates `page.formats` compatibility (including optional `resolve` and
+/// `selection`) for a built-in non-HTML document BEFORE parsing.
 ///
 /// # Errors
 ///
 /// Returns [`ConvertError::Unsupported`] for unknown content types, unavailable
-/// OCR, or incompatible format combinations.
+/// OCR, or incompatible format combinations (including `resolve` or `selection`
+/// on non-PDF families).
 pub fn validate_document_page_formats(
     content_type: &str,
     request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
 ) -> Result<(), ConvertError> {
     let Some(family) = resolve_document_family(content_type) else {
         return Err(unsupported_content_type_error(content_type));
     };
-    match family {
-        DocumentFamily::Pdf => validate_pdf_page_formats(request),
-        DocumentFamily::Word(_) => validate_word_page_formats(content_type, request),
-        DocumentFamily::Spreadsheet => validate_spreadsheet_page_formats(content_type, request),
-        DocumentFamily::Ebook => validate_ebook_page_formats(content_type, request),
-        DocumentFamily::Feed => validate_feed_page_formats(content_type, request),
-        DocumentFamily::Archive(_) => validate_archive_page_formats(content_type, request),
-        DocumentFamily::Mail(_) => validate_mail_page_formats(content_type, request),
-        DocumentFamily::Source => validate_source_page_formats(content_type, request),
-    }
+    validate_family_page_formats(content_type, request, resolve, selection, family.policy())
 }
 
 /// Parses a built-in non-HTML document once, counting one
@@ -585,29 +744,25 @@ pub fn document_convert_result(
     raw_bytes_length: u64,
 ) -> Result<ConvertResult, ConvertError> {
     match &parsed.inner {
-        ParsedDocumentInner::Pdf(doc) => {
-            pdf_convert_result(doc, formats, fields, base_url, raw_bytes_length)
-        }
-        ParsedDocumentInner::Word(doc) => {
-            word_convert_result(doc, formats, fields, base_url, raw_bytes_length)
-        }
-        ParsedDocumentInner::Spreadsheet(doc) => {
-            spreadsheet_convert_result(doc, formats, fields, base_url, raw_bytes_length)
-        }
-        ParsedDocumentInner::Ebook(doc) => {
-            ebook_convert_result(doc, formats, fields, base_url, raw_bytes_length)
-        }
-        ParsedDocumentInner::Feed(doc) => {
-            feed_convert_result(doc, formats, fields, base_url, raw_bytes_length)
-        }
         ParsedDocumentInner::Archive(doc) => {
-            archive_convert_result(doc, formats, fields, base_url, raw_bytes_length)
+            project_dispatched_convert(doc.as_ref(), formats, fields, base_url, raw_bytes_length)
         }
         ParsedDocumentInner::Mail(doc) => {
-            mail_convert_result(doc, formats, fields, base_url, raw_bytes_length)
+            project_dispatched_convert(doc.as_ref(), formats, fields, base_url, raw_bytes_length)
         }
-        ParsedDocumentInner::Source(doc) => {
-            source_convert_result(doc, formats, fields, base_url, raw_bytes_length)
+        _ => {
+            let output = parsed
+                .direct_output()
+                .expect("invariant: non-container parsed document always yields output");
+            validate_family_convert_formats(output.content_type, formats, fields, parsed.policy())?;
+            Ok(project_convert_result(
+                output,
+                formats,
+                base_url,
+                raw_bytes_length,
+                || parsed.metadata(),
+                |include_md, include_layout| parsed.project_pages(include_md, include_layout),
+            ))
         }
     }
 }
@@ -618,20 +773,12 @@ pub fn document_convert_result(
 /// # Errors
 ///
 /// Propagates [`ConvertError::Unsupported`] when `request` names incompatible
-/// formats or unavailable OCR.
+/// formats or unavailable OCR, or [`ConvertError::PassageInvalid`] when PDF
+/// passages are requested without raw source bytes.
 pub fn document_page_formats(
     parsed: &ParsedDocument,
     request: &FormatsRequest,
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
-    match &parsed.inner {
-        ParsedDocumentInner::Pdf(doc) => pdf_page_formats(doc, request, url),
-        ParsedDocumentInner::Word(doc) => word_page_formats(doc, request, url),
-        ParsedDocumentInner::Spreadsheet(doc) => spreadsheet_page_formats(doc, request, url),
-        ParsedDocumentInner::Ebook(doc) => ebook_page_formats(doc, request, url),
-        ParsedDocumentInner::Feed(doc) => feed_page_formats(doc, request, url),
-        ParsedDocumentInner::Archive(doc) => archive_page_formats(doc, request, url),
-        ParsedDocumentInner::Mail(doc) => mail_page_formats(doc, request, url),
-        ParsedDocumentInner::Source(doc) => source_page_formats(doc, request, url),
-    }
+    parsed.page_formats_with_options(None, request, None, None, url)
 }

@@ -8,7 +8,7 @@ use goodfetch_page::Launcher;
 use goodfetch_page::page_value::{HandlerPages, ProgramPages};
 
 use crate::block_detection::Detector;
-use crate::{pins, sample};
+use crate::{convert, pins, sample};
 
 /// What Collie's engine is composed of: the engine's own operations, then
 /// the contribution of each Collie crate.
@@ -33,6 +33,7 @@ pub fn composition_with(handler_pages: impl HandlerPages + 'static) -> Compositi
         .with(goodfetch_engine::group::contribution())
         .with(goodfetch_notification::contribution())
         .with(sample::contribution())
+        .with(convert::contribution())
         .with(goodfetch_secret_providers::contribution())
         .with(goodfetch_schedule::contribution())
         .with(goodfetch_page::contribution_with(

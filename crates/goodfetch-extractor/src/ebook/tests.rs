@@ -230,10 +230,17 @@ fn epub3_multi_chapter_strict_spine_order_headings_code_and_sanitization() {
     );
 
     // Verify protocol projections and format refusals.
-    assert_epub_projections_and_refusals(&parsed, bytes.len());
+    assert_epub_projections_and_refusals(&bytes);
 }
 
-fn assert_epub_projections_and_refusals(parsed: &ParsedEbook, raw_len: usize) {
+fn assert_epub_projections_and_refusals(bytes: &[u8]) {
+    let parsed = crate::parse_document(
+        bytes,
+        EPUB_CONTENT_TYPE,
+        &crate::DocumentParseOptions::default(),
+        &CountedWork::default(),
+    )
+    .expect("parse epub via ParsedDocument");
     let formats = ConvertFormats {
         markdown: Some(true),
         text: Some(true),
@@ -241,12 +248,12 @@ fn assert_epub_projections_and_refusals(parsed: &ParsedEbook, raw_len: usize) {
         metadata: Some(true),
         ..ConvertFormats::default()
     };
-    let result = ebook_convert_result(
-        parsed,
+    let result = crate::document_convert_result(
+        &parsed,
         formats,
         &BTreeMap::new(),
         None,
-        u64::try_from(raw_len).expect("len"),
+        u64::try_from(bytes.len()).expect("len"),
     )
     .expect("project ConvertResult");
     assert_eq!(result.content_type, EPUB_CONTENT_TYPE);
@@ -260,12 +267,12 @@ fn assert_epub_projections_and_refusals(parsed: &ParsedEbook, raw_len: usize) {
         metadata: Some(Asked),
         ..FormatsRequest::default()
     };
-    let pf = ebook_page_formats(parsed, &page_req, "https://example.test/book.epub")
+    let pf = crate::document_page_formats(&parsed, &page_req, "https://example.test/book.epub")
         .expect("project PageFormats");
     assert_eq!(pf.pages.as_ref().map(Vec::len), Some(3));
 
     // Incompatible formats refused explicitly.
-    let html_err = validate_ebook_convert_formats(
+    let html_err = crate::validate_document_convert_formats(
         EPUB_CONTENT_TYPE,
         ConvertFormats {
             html: Some(HtmlKind::Raw),
@@ -282,7 +289,7 @@ fn assert_epub_projections_and_refusals(parsed: &ParsedEbook, raw_len: usize) {
         }
     ));
 
-    let pf_html_err = validate_ebook_page_formats(
+    let pf_html_err = crate::validate_document_page_formats(
         EPUB_CONTENT_TYPE,
         &FormatsRequest {
             html: Some(HtmlFormat::Options(HtmlOptions {
@@ -290,6 +297,8 @@ fn assert_epub_projections_and_refusals(parsed: &ParsedEbook, raw_len: usize) {
             })),
             ..FormatsRequest::default()
         },
+        None,
+        None,
     )
     .expect_err("page_formats html refused");
     assert!(matches!(

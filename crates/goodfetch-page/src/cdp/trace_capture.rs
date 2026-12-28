@@ -15,7 +15,9 @@ use goodfetch_cdp::generated::{console, dom_snapshot, page};
 use goodfetch_engine::CapturedTracePage;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_trace::{RunTrace, StoredArtifact, TimelineRecord};
-use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::connection::{CALL_CANCELLED, DEADLINE_EXCEEDED};
+use goodfetch_protocol::effect::EFFECT_UNCERTAIN;
+use goodfetch_protocol::page::{PAGE_CRASHED, PageId};
 use goodfetch_protocol::run_trace::TimelineKind;
 use tokio::time::Instant;
 
@@ -128,6 +130,38 @@ impl LatestFrame {
     }
 }
 
+/// Whether post-action Timeline recording may issue fresh CDP capture commands
+/// (`Page.captureScreenshot`, `DOMSnapshot.captureSnapshot`) or must return
+/// immediately without blocking on the renderer (ADR 0080).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionCapture {
+    /// Capture a fresh visual frame (reusing a fresh Live view frame when
+    /// available) and DOM snapshot over CDP.
+    WithCdp,
+    /// Skip blocking CDP capture commands and append the Timeline action step
+    /// immediately (reusing any already-cached Live view frame only), so a
+    /// timed-out, cancelled, or crashed action returns at its deadline instead
+    /// of stalling an extra [`CAPTURE_TIMEOUT`] on an unresponsive page.
+    SkipCdp,
+}
+
+impl ActionCapture {
+    /// Chooses whether a failed action with protocol error `code` may issue
+    /// post-action CDP capture commands.
+    #[must_use]
+    pub(crate) fn for_error_code(code: &str) -> Self {
+        if code == DEADLINE_EXCEEDED.name
+            || code == EFFECT_UNCERTAIN.name
+            || code == CALL_CANCELLED.name
+            || code == PAGE_CRASHED.name
+        {
+            Self::SkipCdp
+        } else {
+            Self::WithCdp
+        }
+    }
+}
+
 /// Metadata for one completed page action recorded in the Run trace Timeline.
 pub(crate) struct ActionTrace<'a> {
     /// Page ID the action ran on.
@@ -140,6 +174,8 @@ pub(crate) struct ActionTrace<'a> {
     pub(crate) duration_ms: u64,
     /// Outcome label (`"ok"` or error code).
     pub(crate) outcome: Option<String>,
+    /// Whether post-action CDP screenshot/DOM capture may run.
+    pub(crate) capture: ActionCapture,
 }
 
 /// Captured visual frame and DOM snapshot for one Timeline step.
@@ -219,7 +255,15 @@ impl TraceCaptureStage {
         if !self.trace.is_timeline_active() {
             return;
         }
-        let captured = self.capture_step(driver, latest, not_before).await;
+        let captured = match action.capture {
+            ActionCapture::WithCdp => self.capture_step(driver, latest, not_before).await,
+            ActionCapture::SkipCdp => CapturedStep {
+                frame: latest
+                    .recent(ACTION_FRAME_REUSE_AGE, Some(not_before))
+                    .and_then(|b64| StoredArtifact::from_base64("image/jpeg", b64.to_string())),
+                dom_snapshot: None,
+            },
+        };
         if let Err(error) = self
             .trace
             .timeline_append(TimelineRecord {
@@ -385,7 +429,31 @@ mod tests {
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_test_support::TestEnv;
 
-    use super::LatestFrame;
+    use super::{ActionCapture, LatestFrame};
+
+    #[test]
+    fn action_capture_skips_cdp_for_expired_or_gone_error_codes() {
+        assert_eq!(
+            ActionCapture::for_error_code(goodfetch_protocol::connection::DEADLINE_EXCEEDED.name),
+            ActionCapture::SkipCdp
+        );
+        assert_eq!(
+            ActionCapture::for_error_code(goodfetch_protocol::effect::EFFECT_UNCERTAIN.name),
+            ActionCapture::SkipCdp
+        );
+        assert_eq!(
+            ActionCapture::for_error_code(goodfetch_protocol::connection::CALL_CANCELLED.name),
+            ActionCapture::SkipCdp
+        );
+        assert_eq!(
+            ActionCapture::for_error_code(goodfetch_protocol::page::PAGE_CRASHED.name),
+            ActionCapture::SkipCdp
+        );
+        assert_eq!(
+            ActionCapture::for_error_code(goodfetch_protocol::page::TARGET_NOT_UNIQUE.name),
+            ActionCapture::WithCdp
+        );
+    }
 
     #[test]
     fn latest_frame_disabled_ignores_records_and_returns_none() {

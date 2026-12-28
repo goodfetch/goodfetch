@@ -1078,16 +1078,53 @@ pub(crate) async fn act(
     }
     .await;
     if let Some(trace) = trace {
-        let completed_at = clock.now();
-        let duration_ms = started.map_or(0, |t| {
-            u64::try_from(completed_at.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
-        });
-        let outcome_label = match &outcome {
-            Ok(_) => Some("ok".to_owned()),
-            Err(error) => Some(error.code().to_owned()),
-        };
-        Box::pin(trace.stage.record_action(
+        Box::pin(record_action_trace(
+            trace,
             &counted_page,
+            owner,
+            clock,
+            started,
+            operation,
+            &outcome,
+        ))
+        .await;
+    }
+    outcome
+}
+
+/// Records the outcome of a guarded action into the Run trace Timeline,
+/// skipping blocking post-action CDP capture on expired/cancelled/crashed
+/// outcomes so the caller gets its error at the deadline (ADR 0080).
+async fn record_action_trace(
+    trace: TraceAction<'_>,
+    counted_page: &PageDriver,
+    owner: &PageOwner,
+    clock: &Clock,
+    started: Option<Instant>,
+    operation: &str,
+    outcome: &Result<Acted, CallError>,
+) {
+    let completed_at = clock.now();
+    let duration_ms = started.map_or(0, |t| {
+        u64::try_from(completed_at.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
+    });
+    let (outcome_label, capture) = match outcome {
+        Ok(_) => (
+            Some("ok".to_owned()),
+            crate::cdp::trace_capture::ActionCapture::WithCdp,
+        ),
+        Err(error) => {
+            let code = error.code();
+            (
+                Some(code.to_owned()),
+                crate::cdp::trace_capture::ActionCapture::for_error_code(code),
+            )
+        }
+    };
+    trace
+        .stage
+        .record_action(
+            counted_page,
             trace.latest_frame,
             completed_at,
             crate::cdp::trace_capture::ActionTrace {
@@ -1096,11 +1133,10 @@ pub(crate) async fn act(
                 url: owner.events().current_url(),
                 duration_ms,
                 outcome: outcome_label,
+                capture,
             },
-        ))
+        )
         .await;
-    }
-    outcome
 }
 
 /// Performs `request` on `page` through the guard, as [`act`] does, until

@@ -820,6 +820,7 @@ async fn record_navigation_timeline(
                 url,
                 duration_ms,
                 outcome: Some("ok".to_owned()),
+                capture: crate::cdp::trace_capture::ActionCapture::WithCdp,
             },
         )
         .await;

@@ -5258,3 +5258,495 @@ fn person_consent_answer_marks_scope_unconfirmed_when_before_snapshot_missing() 
         h.finish().await;
     });
 }
+
+/// Regression for R3 Disp B1: when a person takes Live view control while
+/// `begin()` is awaiting `Runtime.addBinding`, `apply_control_change(true)`
+/// captures the clean pre-accept baseline for that `loader` and sends
+/// `SET_CONTROL(held: true)`; once `Runtime.addBinding` returns, `begin()`
+/// MUST NOT re-snapshot or overwrite the active snapshot for the same `loader`,
+/// so a `person_answer` queued before `START` diffs against the clean baseline
+/// instead of silently collapsing to an empty diff.
+#[test]
+fn person_consent_answer_keeps_apply_control_baseline_when_control_taken_during_begin_bind() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Navigate main frame while control is not yet held; pause `begin()`
+        //    at `Runtime.addBinding` after `frames.document(...)` has registered
+        //    the main-frame guard world context 91 for `loader-race`.
+        h.played
+            .send(&[frame_navigated("loader-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+
+        // 2. Person takes Live view control while `begin()` is suspended on
+        //    `Runtime.addBinding`: `apply_control_change(true)` captures the
+        //    clean pre-accept baseline (`session_auth` + `auth_token`) and
+        //    sends `SET_CONTROL(held: true)` to context 91.
+        control_tx.send_replace(Some("alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 91);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // 3. `Runtime.addBinding` completes: `begin()` must see the active
+        //    `ControlSnapshot` for `loader-race`, emit NO redundant snapshot
+        //    command, and proceed straight to `START(control_held: true)`.
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            start_cmd["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin() must not re-snapshot when apply_control_change(true) already captured an active baseline for loader-race: {start_cmd}"
+        );
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. `START` flushes the person's queued `person_answer`; post-accept
+        //    storage includes both pre-existing auth state and newly written
+        //    consent items.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "must diff against apply_control_change's clean baseline: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "must diff against apply_control_change's clean baseline: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R3 Disp B2: when accepting a consent wall immediately
+/// triggers a main-frame navigation (`binding_called(person_answer)` followed
+/// immediately by `Page.frameNavigated`), `called()` captures `(person, before)`
+/// inline before `react_navigated` clears `control_snapshot`, so the exact
+/// consent diff is recorded as verified instead of marking scope unconfirmed.
+#[test]
+fn person_consent_answer_captures_baseline_inline_before_immediate_navigation() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-wall",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // Deliver `person_answer` and the accept-triggered main-frame
+        // navigation back-to-back in one batch.
+        h.played
+            .send(&[
+                binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                    }),
+                ),
+                frame_navigated("loader-article", "https://consent.test/article"),
+            ])
+            .await;
+
+        // Both the spawned `record_person_consent_answer` post-snapshot and
+        // `begin("loader-article")` run concurrently; answer CDP commands as
+        // they arrive until the Audit entry is recorded.
+        let mut get_cookies_count = 0usize;
+        for _ in 0..200 {
+            let has_audit = h
+                .live
+                .run
+                .engine
+                .audit()
+                .export()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                });
+            if has_audit {
+                break;
+            }
+            tokio::select! {
+                biased;
+                cmd = h.played.command() => {
+                    match cmd["method"].as_str().unwrap_or("") {
+                        "Storage.getCookies" => {
+                            get_cookies_count += 1;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({
+                                        "cookies": [
+                                            consent_cookie("session_auth", "consent.test"),
+                                            consent_cookie("person_consent_ok", "consent.test"),
+                                        ]
+                                    }),
+                                )])
+                                .await;
+                        }
+                        "Page.createIsolatedWorld" => {
+                            h.played
+                                .send(&[replay::answer(&cmd, json!({ "executionContextId": 92 }))])
+                                .await;
+                        }
+                        "Runtime.addBinding" => {
+                            h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                            let answer = if decl.starts_with("function start(") {
+                                json!({ "result": { "type": "string", "value": "started" } })
+                            } else {
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                                )
+                            };
+                            h.played.send(&[replay::answer(&cmd, answer)]).await;
+                        }
+                        other => panic!("unexpected CDP command during accept+navigation: {other} ({cmd})"),
+                    }
+                }
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+
+        assert!(
+            get_cookies_count >= 1,
+            "expected post-answer Storage.getCookies to run using inline-captured baseline"
+        );
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "inline baseline capture must prevent accept-triggered navigation from marking scope unconfirmed"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R3 Disp B2: when a person clicks Accept and immediately hands
+/// back Live view control (`control_tx.send_replace(None)`),
+/// `apply_control_change(false)` marks `control_snapshot.active = false`
+/// instead of discarding `state`/`holder`, so the in-flight `person_answer`
+/// still records the exact verified diff AND attributes the Audit entry to
+/// `Actor::Person` (with `grant_id`) instead of `Actor::Engine`.
+#[test]
+fn person_consent_answer_preserves_person_and_baseline_on_immediate_control_release() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(Some("grant:g-42".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-release",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // Person clicks Accept and immediately releases Live view control.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        control_tx.send_replace(None);
+
+        let mut saw_set_control_false = false;
+        let mut saw_post_cookies = false;
+        for _ in 0..200 {
+            let has_audit = h
+                .live
+                .run
+                .engine
+                .audit()
+                .export()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                });
+            if has_audit && saw_set_control_false {
+                break;
+            }
+            tokio::select! {
+                biased;
+                cmd = h.played.command() => {
+                    match cmd["method"].as_str().unwrap_or("") {
+                        "Storage.getCookies" => {
+                            saw_post_cookies = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({
+                                        "cookies": [
+                                            consent_cookie("session_auth", "consent.test"),
+                                            consent_cookie("person_consent_ok", "consent.test"),
+                                        ]
+                                    }),
+                                )])
+                                .await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                            let answer = if decl.starts_with("function setControl(") {
+                                assert_eq!(
+                                    cmd["params"]["arguments"][0]["value"]["held"],
+                                    json!(false)
+                                );
+                                saw_set_control_false = true;
+                                json!({ "result": { "type": "string", "value": "resumed" } })
+                            } else {
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                                )
+                            };
+                            h.played.send(&[replay::answer(&cmd, answer)]).await;
+                        }
+                        other => panic!("unexpected CDP command during accept+release: {other} ({cmd})"),
+                    }
+                }
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+
+        assert!(saw_set_control_false, "expected SET_CONTROL(held: false)");
+        assert!(
+            saw_post_cookies,
+            "expected post-answer Storage.getCookies to run after immediate control release"
+        );
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "immediate control release must not drop baseline or mark scope unconfirmed"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-42".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+                    && entry.entry.details["grant_id"] == json!("g-42")
+            }),
+            "expected Actor::Person with grant_id on consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        // Retaking control on the same document after release (`!snap.active`)
+        // must refresh the baseline snapshot before `SET_CONTROL(held: true)`.
+        control_tx.send_replace(Some("bob".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+        let retake = h.next_command().await;
+        assert_eq!(retake["method"], "Runtime.callFunctionOn");
+        assert_eq!(retake["params"]["arguments"][0]["value"]["held"], json!(true));
+        h.played
+            .send(&[replay::answer(
+                &retake,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        h.finish().await;
+    });
+}

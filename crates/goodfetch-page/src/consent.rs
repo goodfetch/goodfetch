@@ -188,6 +188,23 @@ pub(crate) struct RunPowers {
     pub(crate) control_holder: watch::Receiver<Option<String>>,
 }
 
+/// Baseline cookies and `localStorage` captured for one main-frame document
+/// while a person holds Live view control (ADR 0048).
+///
+/// Keyed by `loader` and paired with `holder` and `active` so:
+/// - [`begin`] never overwrites an active snapshot for the same `loader`;
+/// - [`apply_control_change`] on release marks `active = false` instead of
+///   wiping `state` and `holder`, preserving the baseline and `Actor::Person`
+///   attribution for an in-flight `person_answer` arriving right after release;
+/// - a subsequent control takeover refreshes an inactive snapshot;
+/// - [`react_navigated`] clears it on the next main-frame load.
+struct ControlSnapshot {
+    loader: String,
+    holder: String,
+    state: crate::cdp::carried::Carried,
+    active: bool,
+}
+
 /// Captures the page's current cookies and main-frame `localStorage` so a
 /// consent-wall acceptance can diff and record only the items it set
 /// (ADR 0048; ticket #2380).
@@ -196,6 +213,26 @@ pub(crate) async fn snapshot_consent_state(
 ) -> Option<crate::cdp::carried::Carried> {
     let mut storage = std::collections::BTreeMap::new();
     driver.capture_page_state(&mut storage).await.ok()
+}
+
+/// Captures the page's current cookies and main-frame `localStorage` bounded
+/// by [`SNAPSHOT_TIMEOUT`] so a stalled storage read never stalls
+/// `SET_CONTROL(true)` or holds [`StartedGuard`] for the full navigation
+/// timeout (ADR 0048).
+async fn bounded_snapshot_consent_state(
+    driver: &PageDriver,
+) -> Option<crate::cdp::carried::Carried> {
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(driver))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether `control_snapshot` needs a fresh baseline capture for `loader`:
+/// true when missing, inactive (control was released since capture), or pinned
+/// to a different main-frame document load.
+fn needs_control_snapshot(snapshot: Option<&ControlSnapshot>, loader: &str) -> bool {
+    snapshot.is_none_or(|snap| !snap.active || snap.loader != loader)
 }
 
 impl Consent {
@@ -388,11 +425,13 @@ struct Shared {
     /// Verified top-document consent-wall context for child frames that passed
     /// top-document obstruction or visible-payment checks (#4925).
     top_frame_walls: Mutex<BTreeMap<(TargetSession, FrameId, ExecutionContextId), TopFrameWall>>,
-    /// Cookies and `localStorage` snapshot captured for the current main-frame
+    /// Cookies and `localStorage` baseline captured for the current main-frame
     /// document when a person takes Live view control (or navigates while
-    /// holding control), diffed if they accept a consent prompt during control
-    /// so only consent-set items stay scoped to this Session (ADR 0048).
-    control_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
+    /// holding control), keyed by loader and paired with the holder so
+    /// concurrent `begin()` cannot overwrite it and an in-flight
+    /// `person_answer` after release still resolves its diff and
+    /// `Actor::Person` (ADR 0048).
+    control_snapshot: Mutex<Option<ControlSnapshot>>,
     /// Current Live view control holder for this Session (`Some(person)` while
     /// held, `None` otherwise; ADR 0048).
     control_holder: watch::Receiver<Option<String>>,
@@ -558,29 +597,49 @@ async fn drive_control_watch<F, Fut>(
 /// (`held == false`) to every frame of this page without polling (ADR 0048).
 async fn apply_control_change(shared: &Shared, held: bool) {
     if held {
-        let (has_contexts, main_loader) = {
+        let main_loader = {
             let frames = shared.frames.lock().await;
-            (
-                !frames.all_contexts().is_empty(),
-                frames.main_frame_document().map(|(_, _, _, loader)| loader),
-            )
+            match frames.main_frame_document() {
+                Some((_, _, Some(_), loader)) => Some(loader),
+                _ => None,
+            }
         };
-        if has_contexts && shared.control_snapshot.lock().await.is_none() {
-            let before = snapshot_consent_state(&shared.driver).await;
-            let mut guard = shared.control_snapshot.lock().await;
-            let same_document = shared
-                .frames
-                .lock()
-                .await
-                .main_frame_document()
-                .map(|(_, _, _, loader)| loader)
-                == main_loader;
-            if guard.is_none() && shared.control_holder.borrow().is_some() && same_document {
-                *guard = before;
+        if let Some(main_loader) = main_loader {
+            let should_capture = {
+                let mut guard = shared.control_snapshot.lock().await;
+                if needs_control_snapshot(guard.as_ref(), &main_loader) {
+                    shared.control_holder.borrow().is_some()
+                } else {
+                    if let (Some(snap), Some(holder)) =
+                        (guard.as_mut(), shared.control_holder.borrow().clone())
+                    {
+                        snap.holder = holder;
+                    }
+                    false
+                }
+            };
+            if should_capture {
+                let before = bounded_snapshot_consent_state(&shared.driver).await;
+                let mut guard = shared.control_snapshot.lock().await;
+                let same_document = matches!(
+                    shared.frames.lock().await.main_frame_document(),
+                    Some((_, _, Some(_), ref loader)) if loader == &main_loader
+                );
+                if same_document
+                    && let Some(holder) = shared.control_holder.borrow().clone()
+                    && needs_control_snapshot(guard.as_ref(), &main_loader)
+                {
+                    *guard = before.map(|state| ControlSnapshot {
+                        loader: main_loader,
+                        holder,
+                        state,
+                        active: true,
+                    });
+                }
             }
         }
-    } else {
-        *shared.control_snapshot.lock().await = None;
+    } else if let Some(snap) = shared.control_snapshot.lock().await.as_mut() {
+        snap.active = false;
     }
     let contexts = shared.frames.lock().await.all_contexts();
     for (target_session, context) in contexts {
@@ -912,6 +971,43 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
             recorded(shared, &frame, &outcome, top_wall.as_ref()).await;
         }
+        Message::PersonAnswer { url, answer, rule } => {
+            // The person answered the prompt directly: clear any pending
+            // consent wall on this document inline before a subsequent
+            // `Navigated` event can commit a wall for the next document, and
+            // capture `(person, before)` inline before navigation or control
+            // release can drop them (ADR 0048).
+            let _ = shared.walls.take();
+            let _ = shared.walls.take_ask();
+            let (person, before) = {
+                let holder = shared.control_holder.borrow().clone();
+                let snapshot = shared.control_snapshot.lock().await;
+                let matching = snapshot
+                    .as_ref()
+                    .filter(|snap| snap.loader == frame.navigation.loader_id);
+                let person = holder.or_else(|| matching.map(|snap| snap.holder.clone()));
+                let before = (answer == PersonConsentAnswer::Accepted)
+                    .then(|| matching.map(|snap| snap.state.clone()))
+                    .flatten();
+                (person, before)
+            };
+            let shared = Arc::clone(shared);
+            let stopping = shared.identity.owner().child_token();
+            shared.identity.clone().spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = record_person_consent_answer(
+                        &shared,
+                        &url,
+                        answer,
+                        &rule,
+                        person,
+                        before,
+                    ) => {}
+                }
+            });
+        }
         message => {
             let is_sheet = matches!(message, Message::Sheet { .. });
             let (guard, sheet_order) = begin_in_flight(shared, &frame, is_sheet);
@@ -985,18 +1081,31 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
         return;
     }
     if shared.control_holder.borrow().is_some() && shared.driver.is_main_frame(session, frame) {
-        let before = snapshot_consent_state(&shared.driver).await;
-        let mut guard = shared.control_snapshot.lock().await;
-        let current = shared
-            .frames
-            .lock()
-            .await
-            .is_current(session, frame, context, loader);
-        if !current {
-            return;
-        }
-        if shared.control_holder.borrow().is_some() {
-            *guard = before;
+        let should_capture = {
+            let guard = shared.control_snapshot.lock().await;
+            needs_control_snapshot(guard.as_ref(), loader)
+        };
+        if should_capture {
+            let before = bounded_snapshot_consent_state(&shared.driver).await;
+            let mut guard = shared.control_snapshot.lock().await;
+            let current = shared
+                .frames
+                .lock()
+                .await
+                .is_current(session, frame, context, loader);
+            if !current {
+                return;
+            }
+            if let Some(holder) = shared.control_holder.borrow().clone()
+                && needs_control_snapshot(guard.as_ref(), loader)
+            {
+                *guard = before.map(|state| ControlSnapshot {
+                    loader: loader.to_owned(),
+                    holder,
+                    state,
+                    active: true,
+                });
+            }
         }
     }
     let options = json!({
@@ -1120,11 +1229,10 @@ async fn answer(
             let reply = frame_prompt_answer(shared, frame, pays).await;
             (id, json!(reply))
         }
-        Message::PersonAnswer { url, answer, rule } => {
-            record_person_consent_answer(shared, &url, answer, &rule).await;
-            return;
-        }
-        Message::Outcome(_) | Message::Detected | Message::Settled => return,
+        Message::Outcome(_)
+        | Message::PersonAnswer { .. }
+        | Message::Detected
+        | Message::Settled => return,
     };
     // Witness recording for this message is complete; release the barrier
     // before sending the JS reply so a queued `Message::Outcome` proceeds
@@ -1855,12 +1963,9 @@ async fn record_person_consent_answer(
     url: &str,
     answer: PersonConsentAnswer,
     rule: &str,
+    person: Option<String>,
+    before: Option<crate::cdp::carried::Carried>,
 ) {
-    // The person answered the prompt directly: clear any pending consent wall
-    // on this document so automation does not raise `consent_required`.
-    let _ = shared.walls.take();
-    let _ = shared.walls.take_ask();
-    let person = shared.control_holder.borrow().clone();
     let grant_id = person
         .as_deref()
         .and_then(|who| who.strip_prefix("grant:"))
@@ -1873,7 +1978,6 @@ async fn record_person_consent_answer(
     if answer == PersonConsentAnswer::Accepted
         && let Some(domain_name) = domain.as_deref()
     {
-        let before = shared.control_snapshot.lock().await.clone();
         record_consent_diff_from(shared, domain_name, before).await;
         if let Some(persist) = &shared.on_source_changed {
             persist().await;

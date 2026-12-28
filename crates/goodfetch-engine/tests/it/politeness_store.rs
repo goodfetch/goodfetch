@@ -4367,7 +4367,9 @@ fn unreachable_release_delegation_keeps_live_delegation_intact_while_entering_de
             "addressing": { "kind": "server", "url": format!("redis://{proxy}") },
         }))
         .unwrap();
+        let work = CountedWork::default();
         let options = PolitenessOptions {
+            work: work.clone(),
             store_delegation_ttl: Duration::from_secs(5),
             store_permit_lease: Duration::from_secs(5),
             store_heartbeat_ttl: Duration::from_secs(4),
@@ -4406,14 +4408,27 @@ fn unreachable_release_delegation_keeps_live_delegation_intact_while_entering_de
             .give_back(p1, rule.clone(), Ending::Done, now)
             .await
             .unwrap();
+        assert_eq!(work.read(Row::PolitenessRunTransactions), 0);
 
-        // Cut off Valkey before the heartbeat tick fires, then call
-        // `stop_waiting` so `release_delegation` hits `StoreError::Unreachable`.
-        toxiproxy.cut("release-unreachable-proxy").unwrap();
+        // Partition Valkey without closing existing TCP sockets so pub/sub does
+        // not synchronously EOF into degraded mode before `stop_waiting` drives
+        // `release_delegation` into `StoreError::Unreachable`.
+        toxiproxy.partition("release-unreachable-proxy").unwrap();
         politeness.stop_waiting(&holder, now).await.unwrap();
+        assert_eq!(
+            work.read(Row::PolitenessRunTransactions),
+            1,
+            "stop_waiting must execute release_delegation rather than skipping while already degraded"
+        );
+        let degraded = politeness.store_degraded().borrow().clone();
         assert!(
-            politeness.store_degraded().borrow().degraded,
+            degraded.degraded,
             "unreachable release_delegation must transition actor into degraded mode"
+        );
+        assert_eq!(
+            degraded.reason.as_deref(),
+            Some("the Politeness store is unreachable"),
+            "degradation must come from release_delegation's StoreError::Unreachable, not a pub/sub drop"
         );
 
         // The live Delegation must still be intact and serve immediately rather

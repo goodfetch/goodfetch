@@ -6,7 +6,7 @@ use std::alloc::System;
 
 use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::heap;
-use goodfetch_frontier::SharedBudget;
+use goodfetch_frontier::{BudgetHolder, SharedBudget};
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use rstest::rstest;
@@ -63,8 +63,8 @@ fn leased(n: u64, domains: u64) -> Leased {
 }
 
 /// What a crawl keeps as it opens on an empty run file, within `budget`
-/// bytes, every pending work item in memory.
-fn kept(budget: u64) -> Kept {
+/// bytes, every pending work item in memory, alongside its shared budget.
+fn kept_with_budget(budget: u64) -> (Kept, SharedBudget) {
     #[expect(
         clippy::disallowed_methods,
         reason = "test opens SQLite directly to seed or inspect fixture database"
@@ -73,10 +73,10 @@ fn kept(budget: u64) -> Kept {
     for statement in work_items::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
+    let shared = SharedBudget::new(budget);
     let whole = Whole::read(
         &connection,
-        SharedBudget::new(budget),
-        0,
+        &shared,
         &goodfetch_counted_work::CountedWork::default(),
         false,
     )
@@ -85,7 +85,21 @@ fn kept(budget: u64) -> Kept {
         whole.is_some(),
         "an empty run file's pending work items fit"
     );
-    Kept::new(whole)
+    (Kept::new(whole), shared)
+}
+
+/// What a crawl keeps as it opens on an empty run file, within `budget`
+/// bytes, every pending work item in memory.
+fn kept(budget: u64) -> Kept {
+    kept_with_budget(budget).0
+}
+
+/// Combined bytes held by `kept`'s resident cache and uncommitted overlay.
+fn kept_bytes(kept: &Kept) -> u64 {
+    kept.whole
+        .as_ref()
+        .map_or(0, Whole::bytes)
+        .saturating_add(kept.overlay_bytes())
 }
 
 /// Pending work items added until they spill hold at most the budget,
@@ -102,11 +116,11 @@ fn pending_work_items_kept_up_to_the_budget_hold_the_heap_it_names(#[case] domai
     let mut held = 0;
 
     for n in 0.. {
-        kept.added(leased(n, domains), 0, || 0);
+        kept.added(leased(n, domains), 0);
         // A read that starts past the first commit sees the write: only
         // the pending work items kept whole stay.
         kept.seen(1);
-        if kept.whole(|| 0).is_none() {
+        if kept.whole().is_none() {
             break;
         }
         held = held.max(heap::live().unwrap().saturating_sub(before));
@@ -128,18 +142,18 @@ fn pending_work_items_kept_up_to_the_budget_hold_the_heap_it_names(#[case] domai
 fn rekeying_the_first_request_keeps_both_domain_queues_charged() {
     let mut kept = kept(BUDGET);
     for n in 1..=12 {
-        kept.added(leased(n, 1), 0, || 0);
+        kept.added(leased(n, 1), 0);
     }
     kept.seen(1);
     let before = heap::live().unwrap();
-    let charged = kept.bytes();
+    let charged = kept_bytes(&kept);
 
     // The change is already committed, so only the queues change size.
-    kept.added(leased(1, 2), 0, || 0);
+    kept.added(leased(1, 2), 0);
 
     let growth = heap::live().unwrap().saturating_sub(before);
-    let increase = kept.bytes().saturating_sub(charged);
-    let whole = kept.whole(|| 0).unwrap();
+    let increase = kept_bytes(&kept).saturating_sub(charged);
+    let whole = kept.whole().unwrap();
     assert_eq!(whole.waiting(Some("site-1.test"), 1)[0].order, 1);
     assert_eq!(whole.waiting(Some("site-0.test"), 1)[0].order, 2);
     assert!(
@@ -148,15 +162,14 @@ fn rekeying_the_first_request_keeps_both_domain_queues_charged() {
     );
 }
 
-/// Adds `leased` pending, beside Frontier's visits holding `beside` bytes.
-fn add(kept: &mut Kept, leased: Leased, beside: u64) {
-    kept.added(leased, 0, || beside);
+/// Adds `leased` pending.
+fn add(kept: &mut Kept, leased: Leased) {
+    kept.added(leased, 0);
 }
 
-/// Settles the attempt of `leased` for a retry, beside Frontier's visits
-/// holding `beside` bytes.
-fn retry(kept: &mut Kept, leased: Leased, beside: u64) {
-    kept.settled(leased, Again::Retried, 0, || beside);
+/// Settles the attempt of `leased` for a retry.
+fn retry(kept: &mut Kept, leased: Leased) {
+    kept.settled(leased, Again::Retried, 0);
 }
 
 /// A work item made pending while the Frontier's visits hold all of the
@@ -167,18 +180,25 @@ fn retry(kept: &mut Kept, leased: Leased, beside: u64) {
 #[case::added(add)]
 #[case::retried(retry)]
 fn a_work_item_made_pending_past_the_budget_beside_the_frontiers_visits_spills(
-    #[case] pend: fn(&mut Kept, Leased, u64),
+    #[case] pend: fn(&mut Kept, Leased),
 ) {
-    let mut kept = kept(BUDGET);
+    let (mut kept, budget) = kept_with_budget(BUDGET);
+    let mut frontier = budget.holder(BudgetHolder::FrontierVisits);
+    frontier.set(BUDGET - 1);
 
-    pend(&mut kept, leased(0, 1), BUDGET - 1);
+    pend(&mut kept, leased(0, 1));
     // Past the first commit, only the pending work items kept whole say
     // where it waits.
     kept.seen(1);
 
     assert!(
-        kept.whole(|| 0).is_none(),
+        kept.whole().is_none(),
         "the pending work items stayed in memory past the budget beside the Frontier's visits"
+    );
+    assert_eq!(
+        budget.held(BudgetHolder::PendingWorkItems),
+        0,
+        "spilling Whole must zero its SharedBudget holder via RAII drop"
     );
 }
 
@@ -197,7 +217,7 @@ fn pending_work_items_added_across_advancing_commits_hold_bounded_heap_after_spi
     for commit in 1..=COMMITS {
         let base = (commit - 1) * BATCH;
         for offset in 0..BATCH {
-            kept.added(leased(base + offset, 1), commit, || 0);
+            kept.added(leased(base + offset, 1), commit);
         }
     }
 
@@ -205,7 +225,7 @@ fn pending_work_items_added_across_advancing_commits_hold_bounded_heap_after_spi
     let pending = kept.pending(None).count();
 
     assert!(
-        kept.whole(|| 0).is_none(),
+        kept.whole().is_none(),
         "the pending work items did not spill past the budget"
     );
     assert!(
@@ -229,7 +249,7 @@ fn an_oversized_commit_batch_releases_its_heap_once_commits_advance() {
     let before = heap::live().unwrap();
 
     for n in 0..OVERSIZED {
-        kept.added(leased(n, 1), 1, || 0);
+        kept.added(leased(n, 1), 1);
     }
     let peak = heap::live().unwrap().saturating_sub(before);
 
@@ -260,7 +280,7 @@ fn stale_commit_settle_clears_in_flight_and_updates_whole(
     let item = leased(0, 1);
     let id = item.crawl_request.id.clone();
 
-    kept.added(item.clone(), 1, || 0);
+    kept.added(item.clone(), 1);
     kept.claimed(id.clone());
     assert!(kept.holds(&id));
 
@@ -270,7 +290,7 @@ fn stale_commit_settle_clears_in_flight_and_updates_whole(
 
     // Outcome answered at an older commit must clear InFlight without
     // leaving a stale Pending/Gone overlay entry behind.
-    kept.settled(item, again, 3, || 0);
+    kept.settled(item, again, 3);
 
     assert!(
         !kept.holds(&id),
@@ -280,7 +300,7 @@ fn stale_commit_settle_clears_in_flight_and_updates_whole(
     assert_eq!(kept.pending(None).count(), 0);
     assert!(matches!(kept.leasing(&id), Leasing::Unknown));
     let in_whole = kept
-        .whole(|| 0)
+        .whole()
         .is_some_and(|whole| whole.pending(10).iter().any(|pending| pending == &id));
     assert_eq!(in_whole, kept_in_whole);
 }
@@ -292,14 +312,14 @@ fn stale_commit_gone_updates_whole_without_polluting_known() {
     let mut kept = kept(BUDGET);
     let item = leased(0, 1);
     let id = item.crawl_request.id.clone();
-    kept.added(item, 1, || 0);
+    kept.added(item, 1);
     kept.seen(5);
 
     kept.gone(id.clone(), 2);
 
     assert!(!kept.holds(&id));
     assert!(
-        kept.whole(|| 0)
+        kept.whole()
             .is_some_and(|whole| whole.pending(10).is_empty()),
         "stale gone must still remove the item from Whole"
     );
@@ -313,11 +333,11 @@ fn stale_commit_added_updates_whole_without_polluting_known() {
     let id = item.crawl_request.id.clone();
     kept.seen(5);
 
-    kept.added(item, 3, || 0);
+    kept.added(item, 3);
 
     assert_eq!(kept.pending(None).count(), 0);
     assert!(
-        kept.whole(|| 0)
+        kept.whole()
             .is_some_and(|whole| whole.pending(10) == vec![id]),
         "stale added must still insert into Whole"
     );
@@ -332,7 +352,7 @@ fn stale_commit_gone_clears_newer_pending_without_polluting_known() {
     let mut kept = kept(BUDGET);
     let item = leased(0, 1);
     let id = item.crawl_request.id.clone();
-    kept.added(item, 6, || 0);
+    kept.added(item, 6);
 
     kept.gone(id.clone(), 5);
 
@@ -340,7 +360,7 @@ fn stale_commit_gone_clears_newer_pending_without_polluting_known() {
     assert_eq!(kept.pending(None).count(), 0);
     assert!(matches!(kept.leasing(&id), Leasing::Unknown));
     assert!(
-        kept.whole(|| 0)
+        kept.whole()
             .is_some_and(|whole| whole.pending(10).is_empty()),
         "stale gone must also remove the item from Whole"
     );
@@ -353,7 +373,7 @@ fn stale_commit_gone_preserves_in_flight_claim() {
     let mut kept = kept(BUDGET);
     let item = leased(0, 1);
     let id = item.crawl_request.id.clone();
-    kept.added(item, 6, || 0);
+    kept.added(item, 6);
     kept.claimed(id.clone());
 
     kept.gone(id.clone(), 5);
@@ -370,9 +390,9 @@ fn stale_commit_settled_preserves_newer_pending_entry() {
     let mut kept = kept(BUDGET);
     let item = leased(0, 1);
     let id = item.crawl_request.id.clone();
-    kept.added(item.clone(), 6, || 0);
+    kept.added(item.clone(), 6);
 
-    kept.settled(item, Again::Not, 5, || 0);
+    kept.settled(item, Again::Not, 5);
 
     assert_eq!(kept.pending(None).count(), 1);
     assert!(matches!(kept.leasing(&id), Leasing::Kept(_)));

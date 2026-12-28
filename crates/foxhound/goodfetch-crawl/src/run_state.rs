@@ -83,7 +83,7 @@ use crate::work_items::{
 };
 use goodfetch_frontier::queue_position::PendingBound;
 use goodfetch_frontier::revisit::RevisitRow;
-use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
+use goodfetch_frontier::{LANE_SOURCE, Place};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -91,6 +91,7 @@ pub(crate) mod admission;
 mod asks;
 mod budget;
 mod kept;
+mod overlay;
 mod revisits;
 mod stored;
 mod tally;
@@ -418,43 +419,6 @@ fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool
 /// Deletions can reduce usable capacity without freeing any buckets.
 /// Measure the allocation while retaining the standard randomized hasher.
 type ResidentMap<K, V> = hashbrown::HashMap<K, V, RandomState>;
-
-/// One complete collection's share of the work held beside Frontier
-/// visits. The opening reader and then the Run's actor are the sole
-/// writer of the combined amount. The Frontier only reads it.
-struct ResidentBytes {
-    budget: SharedBudget,
-    bytes: u64,
-}
-
-impl ResidentBytes {
-    fn new(budget: SharedBudget) -> Self {
-        Self { budget, bytes: 0 }
-    }
-
-    fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    fn set(&mut self, bytes: u64) {
-        let other = self.budget.pending().saturating_sub(self.bytes);
-        self.budget.pending_hold(other.saturating_add(bytes));
-        self.bytes = bytes;
-    }
-
-    fn fits(&self, frontier: u64) -> bool {
-        let cap = self.budget.bytes();
-        cap > 0
-            && !self.budget.under_pressure()
-            && self.budget.pending().saturating_add(frontier) <= cap
-    }
-}
-
-impl Drop for ResidentBytes {
-    fn drop(&mut self) {
-        self.set(0);
-    }
-}
 
 /// Estimated storage for a B-tree of sets or maps, excluding the heap
 /// data owned by each entry. A leaf has room for eleven entries. After
@@ -986,7 +950,7 @@ impl RunState {
         // A queue's entire prefix could be held by the current batch.
         let read = bound.saturating_add(self.kept.held());
         let continuous = self.revisits.enabled;
-        let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
+        let mut waiting = if let Some(whole) = self.kept.whole() {
             whole.waiting(key, read)
         } else {
             self.stored
@@ -1038,7 +1002,7 @@ impl RunState {
             return Ok(true);
         }
         let read = self.kept.held().saturating_add(1);
-        let pending = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
+        let pending = if let Some(whole) = self.kept.whole() {
             whole.pending(read)
         } else {
             self.stored.pending(read).await?
@@ -1133,6 +1097,21 @@ impl RunState {
         Ok(())
     }
 
+    /// Unified retained-memory total across resident caches (Frontier visits,
+    /// pending work items, scheduled revisits), uncommitted overlays
+    /// (excluding allocations shared with resident caches), and open-batch
+    /// rows.
+    pub(super) fn retained_bytes(&self) -> u64 {
+        let resident = self
+            .stored
+            .shared_budget()
+            .map_or(0, |budget| budget.total());
+        resident
+            .saturating_add(self.kept.overlay_bytes())
+            .saturating_add(self.revisits.overlay_bytes())
+            .saturating_add(self.stored.open_batch_bytes())
+    }
+
     /// Enforces `run_state.memory.budget` on the batched path when all batch
     /// thresholds are `none` (ADR 0142, #4780): after an atomic group has been
     /// allowed to cross the budget, seals pending state before evicting
@@ -1150,15 +1129,18 @@ impl RunState {
         {
             return Ok(());
         }
-        let retained = self
-            .stored
-            .frontier_bytes()
-            .saturating_add(self.kept.bytes())
-            .saturating_add(self.revisits.bytes())
-            .saturating_add(self.stored.open_batch_bytes());
         let under_pressure = self.stored.under_memory_pressure();
-        if !under_pressure && retained <= self.stored.memory_budget() {
+        let budget = self.stored.memory_budget();
+        if !under_pressure && self.retained_bytes() <= budget {
             return Ok(());
+        }
+        if !under_pressure {
+            // Reclaim acknowledged batches and evictable Frontier visits once
+            // before forcing a seal in no-threshold mode.
+            self.stored.prune_frontier();
+            if self.retained_bytes() <= budget {
+                return Ok(());
+            }
         }
         self.seal().await?;
         if under_pressure {
@@ -1167,9 +1149,8 @@ impl RunState {
             self.stored.evict_committed();
         } else {
             self.stored.prune_frontier();
-            let _ = self.kept.whole(|| self.stored.frontier_bytes());
-            self.revisits
-                .spill_if_over_budget(|| self.stored.frontier_bytes());
+            let _ = self.kept.whole();
+            self.revisits.spill_if_over_budget();
         }
         Ok(())
     }
@@ -1193,8 +1174,7 @@ impl RunState {
         if again == Again::Not && leased.is_revisit_attempt() {
             self.revisits.settled(&leased.crawl_request.id);
         }
-        self.kept
-            .settled(leased, again, committed, || self.stored.frontier_bytes());
+        self.kept.settled(leased, again, committed);
     }
 
     /// Takes `added`, the work items a job of the writer that ran once
@@ -1210,8 +1190,7 @@ impl RunState {
                     self.revisits
                         .forget(std::slice::from_ref(&leased.crawl_request.id));
                 }
-                self.kept
-                    .added(leased, committed, || self.stored.frontier_bytes())
+                self.kept.added(leased, committed)
             })
             .collect()
     }
@@ -1571,7 +1550,7 @@ impl RunState {
         }
         let mut read: HashMap<String, Leased> = if unread.is_empty() {
             HashMap::new()
-        } else if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
+        } else if let Some(whole) = self.kept.whole() {
             whole.leasable(&unread)
         } else {
             self.stored

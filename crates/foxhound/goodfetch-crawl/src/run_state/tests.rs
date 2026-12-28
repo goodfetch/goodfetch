@@ -286,10 +286,10 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
             }
 
             let mut state = RunState::owned(pool, choices, opening, stored, owner.state_owner());
-            let was_whole = state.kept.whole(|| 0).is_some();
+            let was_whole = state.kept.whole().is_some();
 
             state.spill();
-            let is_whole_after_spill = state.kept.whole(|| 0).is_some();
+            let is_whole_after_spill = state.kept.whole().is_some();
 
             let reads_before = work.read(Row::WriterReads);
             let served_after_spill = tier(&mut state.learned, 4);

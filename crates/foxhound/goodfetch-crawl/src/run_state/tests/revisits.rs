@@ -625,3 +625,62 @@ fn a_hint_in_the_open_batch_gets_the_same_first_turn_after_spill(#[case] budget:
         assert_eq!(gate.admit(clock.now()).unwrap().id, "page-146");
     });
 }
+
+#[rstest]
+#[case::resident(1_000_000, true)]
+#[case::spilled(0, false)]
+fn revisit_overlay_rejects_stale_commits_and_clears_on_advance_and_seal(
+    #[case] budget: u64,
+    #[case] expect_resident: bool,
+) {
+    with_gate(budget, burst, async |state, writer, _gate, _clock| {
+        let mut first = writer
+            .read(|db| revisit::get(db, "page-146"))
+            .await
+            .unwrap()
+            .unwrap();
+        first.row.next_visit_at = Some(NOW - 3);
+        let base = state.stored.commits();
+        // Advance watermark to base + 5, then record a stale update at base + 2.
+        state.revisits.seen(base + 5);
+        state.bring_revisit_forward(first.clone(), base + 2);
+        // Stale update must still update the resident cache when resident,
+        // without polluting the uncommitted overlay.
+        assert_eq!(
+            state
+                .revisit_row("page-146")
+                .and_then(|row| row.next_visit_at),
+            expect_resident.then_some(NOW - 3)
+        );
+        assert_eq!(state.revisits.overlay_bytes(), 0);
+
+        // Current-watermark update enters the overlay and survives seen(base + 5),
+        // then clears on advancing commit and seal.
+        first.row.next_visit_at = Some(NOW - 1);
+        state.bring_revisit_forward(first.clone(), base + 5);
+        state.revisits.seen(base + 5);
+        assert_eq!(
+            state
+                .revisit_row("page-146")
+                .and_then(|row| row.next_visit_at),
+            Some(NOW - 1)
+        );
+        state.revisits.seen(base + 6);
+        assert_eq!(
+            state
+                .revisit_row("page-146")
+                .and_then(|row| row.next_visit_at),
+            expect_resident.then_some(NOW - 1)
+        );
+
+        first.row.next_visit_at = Some(NOW - 2);
+        state.bring_revisit_forward(first, base + 6);
+        state.revisits.sealed();
+        assert_eq!(
+            state
+                .revisit_row("page-146")
+                .and_then(|row| row.next_visit_at),
+            expect_resident.then_some(NOW - 2)
+        );
+    });
+}

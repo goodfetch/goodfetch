@@ -68,7 +68,7 @@ use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_protocol::ops::{RUN_STATE_MEMORY, RUN_STATE_SPILLED_LOOKUPS};
 use rusqlite::Connection;
 
-pub use self::budget::SharedBudget;
+pub use self::budget::{BudgetGuard, BudgetHolder, SharedBudget};
 pub(crate) use self::counts::Counts;
 use self::counts::CountsBefore;
 use self::entries::{Before, Entries, Id, JournalEntry, State, push_journal_entry};
@@ -90,8 +90,13 @@ mod rules;
 /// memory keeps within its budget, and how many commits the writer
 /// acknowledged, which says which of them it holds by now.
 pub struct UnwrittenVisits {
-    committed: Box<dyn Fn() -> u64 + Send + Sync>,
+    committed: Arc<dyn Fn() -> u64 + Send + Sync>,
     held: Arc<Mutex<Held>>,
+    budget: SharedBudget,
+    /// Keeps the slow-path Frontier pruner registered on [`SharedBudget`] alive
+    /// for the lifetime of this [`UnwrittenVisits`] without creating a strong
+    /// reference cycle.
+    _pruner: Arc<dyn Fn() + Send + Sync>,
     /// Each lookup that read the file because memory does not hold every
     /// visit (`goodfetch.run_state.spilled_lookups`).
     spilled_lookups: Occurrences,
@@ -135,8 +140,11 @@ struct Held {
     /// work fails.
     journal: Journal,
     /// The most bytes kept of what the file holds, less what the Run
-    /// state's pending work items hold.
+    /// state's pending work items and scheduled revisits hold.
     budget: SharedBudget,
+    /// RAII handle publishing Frontier's held bytes into `budget` and zeroing
+    /// them on drop.
+    resident: BudgetGuard,
     /// The budget room observed on the last [`Held::fit`] check, so shrinking
     /// re-runs when pending holds tighten room without thrashing mid-batch at
     /// zero budget (#3488).
@@ -515,10 +523,13 @@ impl Held {
         Ok((read, true))
     }
 
-    /// Counts the bytes held in `goodfetch.run_state.memory`.
+    /// Publishes the held bytes into both [`SharedBudget`] and
+    /// `goodfetch.run_state.memory`.
     fn report(&mut self) {
+        let bytes = self.bytes();
+        self.resident.set(bytes);
         self.reported
-            .set(usize::try_from(self.bytes()).unwrap_or(usize::MAX));
+            .set(usize::try_from(bytes).unwrap_or(usize::MAX));
     }
 }
 
@@ -723,14 +734,17 @@ impl UnwrittenVisits {
         owner: goodfetch_engine::sync::StateOwner,
         entropy: Entropy,
     ) -> Self {
+        let committed: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(committed);
         let last_room = budget.room();
+        let resident = budget.holder(BudgetHolder::FrontierVisits);
         let state = Held {
             entries: Entries::new(entropy),
             counts: None,
             rules: None,
             rules_changed: rules::unchanged(),
             journal: Journal::default(),
-            budget,
+            budget: budget.clone(),
+            resident,
             last_room,
             widened: None,
             every_visit: Whole::default(),
@@ -741,9 +755,23 @@ impl UnwrittenVisits {
             lookups: Lookups::default(),
             reported: metrics.level(&RUN_STATE_MEMORY),
         };
+        let held = Arc::new(Mutex::owned(state, owner));
+        let prune_held = Arc::downgrade(&held);
+        let prune_committed = Arc::clone(&committed);
+        let pruner: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(held_mutex) = prune_held.upgrade() {
+                let acknowledged = prune_committed();
+                let mut guard = held_mutex.lock();
+                guard.prune(acknowledged);
+                guard.report();
+            }
+        });
+        budget.register_frontier_pruner(Arc::downgrade(&pruner));
         Self {
-            committed: Box::new(committed),
-            held: Arc::new(Mutex::owned(state, owner)),
+            committed,
+            held,
+            budget,
+            _pruner: pruner,
             spilled_lookups: metrics.occurrences(&RUN_STATE_SPILLED_LOOKUPS),
             work: metrics.counted_work().clone(),
         }
@@ -827,10 +855,10 @@ impl UnwrittenVisits {
     }
 
     /// The memory budget these share with the Run state's pending work
-    /// items.
+    /// items and scheduled revisits.
     #[must_use]
     pub fn budget(&self) -> SharedBudget {
-        self.lock().held.budget.clone()
+        self.budget.clone()
     }
 
     /// Evicts every entry the run file already holds (committed `Resident`
@@ -939,6 +967,7 @@ impl Watch {
         let mut held = held.lock();
         held.journal.clear();
         held.entries.reuse();
+        held.report();
     }
 
     fn failed_on(held: &Mutex<Held>) {

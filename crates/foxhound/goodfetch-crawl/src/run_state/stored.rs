@@ -874,10 +874,10 @@ impl Stored {
     }
 
     /// What the crawl's Run state starts from as it opens: fills Frontier
-    /// memory first so `frontier_bytes()` reflects the memory budget share,
-    /// then reads the Session pool, the requests by state, the pending work
-    /// items whole when they fit within the Run's memory budget (#2169), and
-    /// the Continuous crawl revisit schedule.
+    /// memory first so [`SharedBudget`] reflects Frontier's share, then reads
+    /// the Session pool, the requests by state, the pending work items whole
+    /// when they fit within the Run's memory budget (#2169), and the
+    /// Continuous crawl revisit schedule.
     ///
     /// # Errors
     ///
@@ -889,19 +889,18 @@ impl Stored {
     ) -> Result<(SessionPool, Opening), StateError> {
         self.fill_memory().await?;
         let budget = self.shared_budget();
-        let beside = self.frontier_bytes();
         let batch_enabled = Arc::clone(&self.batch_enabled);
         let work = self.work.clone();
         Ok(self
             .writer
             .read(move |connection| {
                 batch_enabled.store(batch::is_batch_run(connection)?, Ordering::Relaxed);
-                let whole = match budget.clone() {
-                    Some(budget) => Whole::read(connection, budget, beside, &work, continuous)?,
+                let whole = match budget.as_ref() {
+                    Some(budget) => Whole::read(connection, budget, &work, continuous)?,
                     None => None,
                 };
                 let revisits = if continuous {
-                    OpenedRevisits::read(connection, budget, beside)?
+                    OpenedRevisits::read(connection, budget.as_ref())?
                 } else {
                     OpenedRevisits::disabled()
                 };
@@ -914,21 +913,13 @@ impl Stored {
     }
 
     /// The Run's memory budget, which the Frontier's visits share with the
-    /// pending work items, at a level that batches attempts.
-    fn shared_budget(&self) -> Option<SharedBudget> {
+    /// pending work items and scheduled revisits, at a level that batches
+    /// attempts.
+    pub(super) fn shared_budget(&self) -> Option<SharedBudget> {
         self.invariants
             .frontier()
             .unwritten()
             .map(goodfetch_frontier::UnwrittenVisits::budget)
-    }
-
-    /// The bytes the Frontier holds of the visits not in the run file yet,
-    /// which share the Run's memory budget with the pending work items.
-    pub(super) fn frontier_bytes(&self) -> u64 {
-        self.invariants
-            .frontier()
-            .unwritten()
-            .map_or(0, goodfetch_frontier::UnwrittenVisits::bytes)
     }
 
     /// Whether each attempt commits in a batch of its own (`per_attempt`).

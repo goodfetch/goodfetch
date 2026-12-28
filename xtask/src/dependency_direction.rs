@@ -87,6 +87,7 @@ const CONFINEMENT: &str = "goodfetch-confinement";
 const SANDBOX_HELPER: &str = "goodfetch-sandbox";
 const FILTER_BROKER: &str = "goodfetch-filter-broker";
 const PROTOCOL: &str = "goodfetch-protocol";
+const RPC_CLIENT: &str = "goodfetch-rpc-client";
 const WORKSPACE_HACK: &str = "goodfetch-workspace-hack";
 const DEV_WORKSPACE_HACK: &str = "goodfetch-dev-workspace-hack";
 const MCP_FIXTURE_SERVER: &str = "goodfetch-mcp-fixture-server";
@@ -124,6 +125,7 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
         }
         check_test_lazyfs(package, &mut members(), &mut findings);
         check_test_client(package, &mut members(), &mut findings);
+        check_rpc_client(package, &mut members(), &mut findings);
         if is_proving_ground(package, &root)
             && let Some(dependency) = members().find(|d| d.name != TEST_SUPPORT)
         {
@@ -240,6 +242,32 @@ fn check_test_client<'a>(
             "test-client-not-dev-only",
             &package.name,
             format!("it takes `{TEST_CLIENT}` outside `[dev-dependencies]`"),
+        ));
+    }
+}
+
+/// Enforces ADR 0038 and ADR 0055 isolation for `goodfetch-rpc-client`:
+/// depends on no counted Goodfetch crate besides `goodfetch-protocol` (with
+/// `goodfetch-test-support` permitted in `[dev-dependencies]` only;
+/// `goodfetch-sync`, `goodfetch-runtime`, and workspace-hack crates are
+/// uncounted).
+fn check_rpc_client<'a>(
+    package: &Package,
+    members: &mut impl Iterator<Item = &'a Dependency>,
+    findings: &mut Vec<Finding>,
+) {
+    if package.name == RPC_CLIENT
+        && let Some(dependency) = members.find(|d| {
+            d.name != PROTOCOL && !(d.kind.as_deref() == Some("dev") && d.name == TEST_SUPPORT)
+        })
+    {
+        findings.push(Finding::new(
+            "rpc-client-depends-on-more-than-protocol",
+            &package.name,
+            format!(
+                "it depends on `{}`; `{RPC_CLIENT}` takes no counted Goodfetch crate besides `{PROTOCOL}` (and `{TEST_SUPPORT}` in `[dev-dependencies]`)",
+                dependency.name
+            ),
         ));
     }
 }

@@ -13,10 +13,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{
-    DeadlineExceededDetails, NotInProductDetails, ProtocolVersionUnsupportedDetails, WaitedFor,
-};
-use goodfetch_protocol::settings::TIMEOUT_CONNECT;
+use goodfetch_protocol::connection::{NotInProductDetails, ProtocolVersionUnsupportedDetails};
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -94,22 +91,6 @@ pub(super) async fn pick_of(
             tokio::time::sleep(HANDOVER_POLL)
         };
         poll.await;
-    }
-}
-
-/// `error`, unless it is the `deadline_exceeded` of what was left of
-/// `connect`, the program's `timeout.connect`: then `connect`'s own, as
-/// the program set it.
-pub(super) fn past_deadline(connect: ConnectTimeout, error: Error) -> Error {
-    let of_connect = error.code() == ErrorCode::DEADLINE_EXCEEDED
-        && error
-            .details::<DeadlineExceededDetails>()
-            .is_some_and(|details| {
-                details.waited_for == WaitedFor::HELLO && details.limit.key == TIMEOUT_CONNECT.name
-            });
-    match connect.exceeded() {
-        Some(exceeded) if of_connect => exceeded,
-        _ => error,
     }
 }
 

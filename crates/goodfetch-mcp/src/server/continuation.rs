@@ -16,7 +16,7 @@ use crate::continuation::{
     HttpCallerAuth, InitialWaitOutcome, OAuthPrincipal, continuation_disabled_error,
     policy_for_operation,
 };
-use crate::engine::{CallMeta, ProgressUpdate};
+use crate::engine::{CallMeta, ExpiryBudget, ProgressUpdate};
 use crate::profiles::{CONTINUATION_CANCEL_OPERATION, CONTINUATION_READ_OPERATION};
 use crate::projection::{ProjectedTool, error_tool_result};
 
@@ -194,7 +194,13 @@ impl McpServer {
             Some(eng_progress_tx),
             meta,
         ) {
-            Ok(call) => call,
+            Ok(call) => {
+                let clock = store.clock().clone();
+                call.with_expiry(ExpiryBudget::from_clock_ms(
+                    move || clock.now_ms(),
+                    admitted.expires_at_ms,
+                ))
+            }
             Err(error) => {
                 store.release_undispatched(&admitted.continuation_id);
                 return Ok(error_tool_result(&error, Some(projected.operation)));

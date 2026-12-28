@@ -37,6 +37,8 @@ from typing import (
 
 import anyio
 import anyio.to_thread
+from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._relink import ReadItems, ResumedStream
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.errors import (
@@ -539,7 +541,9 @@ class AsyncCrawlRun(AsyncRun):
             record = record_of(method, notified)
             return None if record is None else read_record(dataset, record)
 
-        return self._read("run.records", params, item_of)
+        return self._read(
+            "run.records", params, item_of, resume=resumed_records(params)
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -2877,6 +2881,40 @@ def record_of(method: str, params: object) -> DatasetRecord[Any] | None:
         return None
     record = cast("dict[str, object]", params).get("record")
     return None if record is None else result_of(DatasetRecord[Any], record)
+
+
+def _record_number_of(params: object) -> int | None:
+    """The Record number a `$/record` notification carries, if present."""
+    members = object_members(params)
+    record = None if members is None else object_members(members.get("record"))
+    number = None if record is None else record.get("number")
+    return number if isinstance(number, int) and not isinstance(number, bool) else None
+
+
+def resumed_records(params: Mapping[str, object]) -> ResumedStream[int]:
+    """Resumes `run.records` after the last received `$/record` number (spec 606).
+
+    Before any Record arrives, resends the original parameters unchanged
+    (preserving `fresh: true` if given). Once at least one Record has arrived,
+    drops `fresh` and sets `after` to the last read Record number while
+    preserving `run_id`, `dataset`, `through`, and `wall`.
+    """
+    initial = dict(params)
+
+    def read(method: str, notification: object) -> ReadItems[int] | None:
+        if method != RECORD:
+            return None
+        number = _record_number_of(notification)
+        return None if number is None else ReadItems(count=1, last=number)
+
+    def resend_params(last: int | None) -> Mapping[str, object]:
+        if last is None:
+            return dict(initial)
+        continuing = {key: value for key, value in initial.items() if key != "fresh"}
+        continuing["after"] = last
+        return continuing
+
+    return ResumedStream(read=read, params=resend_params)
 
 
 def _crawl_shape(

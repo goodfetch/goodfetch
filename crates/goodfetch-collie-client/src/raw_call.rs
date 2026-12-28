@@ -14,7 +14,7 @@ use std::time::Duration;
 use goodfetch_protocol::jsonrpc::{META, RequestMeta};
 use serde_json::{Map, Value};
 
-use crate::call::{Call, Note, Reply, Timeout, WIRE_TIMEOUT, wire_millis};
+use crate::call::{After, Call, Note, Reply, Timeout, WIRE_TIMEOUT, wire_millis};
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
 use crate::rpc::Sender;
@@ -54,6 +54,8 @@ pub(crate) struct RawValue {
     pub(crate) closed: Closed,
     /// What its handle notes of the reply, if anything.
     pub(crate) note: Option<Note>,
+    /// What runs after the call settles (reply or error), if anything.
+    pub(crate) on_settled: Option<After>,
 }
 
 /// A raw call of an operation, its params and its result the wire's JSON
@@ -176,12 +178,14 @@ impl RawCall {
             ));
         }
         let mut note = None;
+        let mut on_settled = None;
         if let Some(value) = value {
             if (value.closed)() {
                 return Err(Error::closed().in_call(&operation));
             }
             params.insert(value.param.to_owned(), value.id?);
             note = value.note;
+            on_settled = value.on_settled;
         }
         let opener = is_run_lifetime_opener(&operation);
         let raw_param_timeout = if !opener && timeout == Timeout::Default {
@@ -218,8 +222,12 @@ impl RawCall {
                 Timeout::After(after) => call.timeout(after).wire_timeout(WIRE_TIMEOUT),
             }
         };
-        Ok(match note {
+        let call = match note {
             Some(note) => call.note(note),
+            None => call,
+        };
+        Ok(match on_settled {
+            Some(after) => call.on_settled(after),
             None => call,
         })
     }

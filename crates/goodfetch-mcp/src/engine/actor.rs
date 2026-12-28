@@ -7,36 +7,35 @@ use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::{Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor};
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
+};
 use goodfetch_protocol::events::{EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams};
-use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
+use goodfetch_rpc_client::deadline::{ActiveDeadline, Deadlines, now};
+use goodfetch_rpc_client::in_flight::InFlightCap;
+use goodfetch_rpc_client::redirect::HELLO_ID;
+use goodfetch_rpc_client::wire::encode_request_line;
+use goodfetch_rpc_client::write_queue::{QueuedLines, WriteQueue, run_writer};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tokio_util::time::{DelayQueue, delay_queue};
+use tokio_util::time::delay_queue;
 
 use super::admission::{
-    ActiveDeadline, ActorEvent, Admission, CancelReply, InFlightCap, PendingCall, Permit,
-    connection_closed_error, deadline_exceeded_error, now,
+    ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, connection_closed_error,
 };
-use super::write_queue::{self, WriteQueue, encode_request};
+use super::sequence::{CallOutcome, SequenceAction, SequenceCollector};
 use super::{
-    CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
-    HelloOutcome, ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap,
-    build_clean_link, format_human_pause,
+    CHUNK_NOTIFICATION, EVENT_CREDITS, EngineLinkConfig, EngineLinkError, HelloOutcome,
+    ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap, build_clean_link,
+    format_human_pause,
 };
-
-struct SequenceState {
-    item_method: &'static str,
-    max_items: usize,
-    items: Vec<Value>,
-    truncated: bool,
-}
 
 struct QueuedCall {
     call: PendingCall,
@@ -46,22 +45,44 @@ struct QueuedCall {
 }
 
 impl QueuedCall {
-    fn disarm_timer(&mut self, deadlines: &mut DelayQueue<i64>) {
-        if let Some(key) = self.delay_key.take() {
-            let _ = deadlines.try_remove(&key);
-        }
+    fn disarm_timer(&mut self, deadlines: &mut Deadlines<i64>) {
+        deadlines.stop(self.delay_key.take());
     }
 }
 
 struct ActiveCall {
-    reply: oneshot::Sender<Result<CallOutcome, goodfetch_protocol::jsonrpc::ErrorObject>>,
+    reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
-    sequence: Option<SequenceState>,
+    sequence: Option<SequenceCollector>,
     seq: u64,
     cancellable: bool,
     cancel_sent: bool,
+    caller_cancelled: bool,
     permit: Permit,
+}
+
+/// Builds the canonical `Surface::Mcp` `hello` params shared between primary
+/// connections and single-hop `run_moved` redirected connections (ADR 0055).
+pub(super) fn build_hello_params(config: &EngineLinkConfig) -> HelloParams {
+    HelloParams {
+        form: Some(Form::Tool),
+        token: config.token.clone(),
+        needs: Some(config.product),
+        log_level: Some(LogLevel::Warn),
+        ..HelloParams::new(Surface::Mcp, config.product_version.clone())
+    }
+}
+
+/// Indexes `hello.timeouts` by setting key for O(log n) lookup.
+pub(super) fn hello_timeout_map(hello: &HelloResult) -> TimeoutMap {
+    Arc::new(
+        hello
+            .timeouts
+            .iter()
+            .map(|limit| (limit.key.clone(), limit.clone()))
+            .collect(),
+    )
 }
 
 pub(super) struct Actor {
@@ -71,9 +92,8 @@ pub(super) struct Actor {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     in_flight: InFlightCap,
-    timeouts: TimeoutMap,
     queued: BTreeMap<i64, QueuedCall>,
-    deadlines: DelayQueue<i64>,
+    deadlines: Deadlines<i64>,
     active: BTreeMap<i64, ActiveCall>,
     subscription_id: Option<i64>,
     subscription_attempted: bool,
@@ -95,9 +115,8 @@ impl Actor {
             tasks,
             shutdown,
             in_flight: InFlightCap::Uncapped,
-            timeouts: Arc::default(),
             queued: BTreeMap::new(),
-            deadlines: DelayQueue::new(),
+            deadlines: Deadlines::new(),
             active: BTreeMap::new(),
             subscription_id: None,
             subscription_attempted: false,
@@ -109,6 +128,8 @@ impl Actor {
         mut self,
         read_half: R,
         mut write_half: W,
+        writes: WriteQueue,
+        writer_rx: QueuedLines,
         hello_tx: oneshot::Sender<HelloOutcome>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
@@ -116,24 +137,17 @@ impl Actor {
     {
         let mut lines = BufReader::new(read_half).lines();
 
-        let hello_params = HelloParams {
-            form: Some(Form::Tool),
-            token: self.config.token.clone(),
-            needs: Some(self.config.product),
-            log_level: Some(LogLevel::Warn),
-            ..HelloParams::new(Surface::Mcp, self.config.product_version.clone())
-        };
-        let hello_id = 1;
+        let hello_params = build_hello_params(&self.config);
         let hello_value =
             serde_json::to_value(&hello_params).expect("invariant: HelloParams serializes");
-        if let Err(err) = write_request_direct(&mut write_half, hello_id, HELLO, hello_value).await
+        if let Err(err) = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value).await
         {
             let _ = self.admission.mark_closed_and_drain();
             let _ = hello_tx.send(Err(EngineLinkError::Transport(err)));
             return;
         }
 
-        let hello_outcome = await_hello(&mut lines, hello_id).await;
+        let hello_outcome = await_hello(&mut lines, HELLO_ID).await;
         let hello = match hello_outcome {
             Ok(result) => result,
             Err(err) => {
@@ -144,24 +158,51 @@ impl Actor {
             }
         };
 
-        self.in_flight = InFlightCap::from_hello(hello.max_calls_in_flight);
-        let timeouts: TimeoutMap = Arc::new(
-            hello
-                .timeouts
-                .iter()
-                .map(|limit| (limit.key.clone(), limit.clone()))
-                .collect(),
-        );
-        self.timeouts = Arc::clone(&timeouts);
+        let timeouts = self.configure_from_hello(&hello);
+        let _ = hello_tx.send(Ok((hello, timeouts)));
 
-        let (writes, writer_rx) = write_queue::channel();
-        self.tasks.spawn(write_queue::run_writer(
+        self.run_loop(lines, write_half, writes, writer_rx).await;
+    }
+
+    /// Runs the correlation actor on a stream whose `hello` (`id = 1`) has
+    /// already been completed by `RedirectOrchestrator::open_greeted`.
+    pub(super) async fn run_greeted<R, W>(
+        mut self,
+        read_half: R,
+        write_half: W,
+        hello: HelloResult,
+        writes: WriteQueue,
+        writer_rx: QueuedLines,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let _timeouts = self.configure_from_hello(&hello);
+        let lines = BufReader::new(read_half).lines();
+        self.run_loop(lines, write_half, writes, writer_rx).await;
+    }
+
+    fn configure_from_hello(&mut self, hello: &HelloResult) -> TimeoutMap {
+        self.in_flight = InFlightCap::on_link(hello.max_calls_in_flight);
+        self.deadlines.set_timeouts(hello.timeouts.clone());
+        hello_timeout_map(hello)
+    }
+
+    async fn run_loop<R, W>(
+        mut self,
+        mut lines: tokio::io::Lines<BufReader<R>>,
+        write_half: W,
+        writes: WriteQueue,
+        writer_rx: QueuedLines,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.tasks.spawn(run_writer(
             writer_rx,
             write_half,
-            self.shutdown.clone(),
+            Some(self.shutdown.clone()),
         ));
-
-        let _ = hello_tx.send(Ok((hello, timeouts)));
 
         let mut inbox_batch = VecDeque::new();
         loop {
@@ -176,9 +217,9 @@ impl Actor {
                         None => break,
                     }
                 }
-                expired = std::future::poll_fn(|cx| self.deadlines.poll_expired(cx)), if !self.deadlines.is_empty() => {
-                    if let Some(item) = expired {
-                        self.expire_queued(item.into_inner());
+                expired = self.deadlines.next_expired(), if !self.deadlines.is_empty() => {
+                    if let Some(id) = expired {
+                        self.expire_queued(id);
                     }
                 }
                 line = lines.next_line() => {
@@ -223,12 +264,9 @@ impl Actor {
             match event {
                 ActorEvent::Submit(submit) => {
                     let id = submit.id;
-                    let deadline = ActiveDeadline::resolve(
-                        submit.meta,
-                        submit.explicit_timeout,
-                        &self.timeouts,
-                        now(),
-                    );
+                    let deadline = submit
+                        .deadline
+                        .and_then(|deadline| self.deadlines.resolve(deadline, now()));
                     self.queued.insert(
                         id,
                         QueuedCall {
@@ -246,11 +284,7 @@ impl Actor {
                         && queued.delay_key.is_none()
                         && let Some(active_deadline) = queued.deadline.as_ref()
                     {
-                        if self.deadlines.is_empty() {
-                            self.deadlines = DelayQueue::new();
-                        }
-                        let key = self.deadlines.insert_at(id, active_deadline.expires_at);
-                        queued.delay_key = Some(key);
+                        queued.delay_key = self.deadlines.arm_resolved(id, active_deadline);
                     }
                 }
                 ActorEvent::Cancel { id, reply } => self.handle_cancel(id, reply, writes),
@@ -270,6 +304,13 @@ impl Actor {
             return;
         };
         let active = entry.get_mut();
+        if active
+            .sequence
+            .as_ref()
+            .is_none_or(|sequence| !sequence.locally_cancelled())
+        {
+            active.caller_cancelled = true;
+        }
         if active.cancellable && !active.cancel_sent {
             active.cancel_sent = true;
             writes.send_cancel(id);
@@ -288,8 +329,9 @@ impl Actor {
         let Some(deadline) = queued.deadline else {
             return;
         };
-        let elapsed = deadline.elapsed_ms(now());
-        let err = deadline_exceeded_error(deadline.limit, elapsed, WaitedFor::CALLS_IN_FLIGHT);
+        let err = deadline
+            .expired_error(now(), WaitedFor::CALLS_IN_FLIGHT)
+            .to_error_object();
         queued.call.fail(err);
     }
 
@@ -307,19 +349,19 @@ impl Actor {
                 continue;
             }
             let current = now();
-            let expired_limit = front
+            let expired_err = front
                 .deadline
                 .as_ref()
-                .filter(|deadline| current >= deadline.expires_at)
-                .map(|deadline| (deadline.limit.clone(), deadline.elapsed_ms(current)));
-            if let Some((limit, elapsed)) = expired_limit {
+                .filter(|deadline| deadline.is_expired(current))
+                .map(|deadline| {
+                    deadline
+                        .expired_error(current, WaitedFor::CALLS_IN_FLIGHT)
+                        .to_error_object()
+                });
+            if let Some(err) = expired_err {
                 if let Some(mut expired) = self.queued.remove(&id) {
                     expired.disarm_timer(&mut self.deadlines);
-                    expired.call.fail(deadline_exceeded_error(
-                        limit,
-                        elapsed,
-                        WaitedFor::CALLS_IN_FLIGHT,
-                    ));
+                    expired.call.fail(err);
                 }
                 continue;
             }
@@ -358,11 +400,16 @@ impl Actor {
     ) -> bool {
         let mut call = queued.call;
         if let Some(deadline) = queued.deadline.as_ref()
-            && let Err(err) = deadline.prepare_first_dispatch(&mut call.frame, current)
+            && let Err(err) = deadline.prepare_first_dispatch(
+                &mut call.frame,
+                current,
+                WaitedFor::CALLS_IN_FLIGHT,
+            )
         {
-            call.fail(err);
+            call.fail(err.to_error_object());
             return true;
         }
+        self.admission.dispatch_frame(&mut call.frame);
         if let Err(frame) = writes.send_frame(call.frame) {
             call.frame = frame;
             call.fail(connection_closed_error(
@@ -370,28 +417,22 @@ impl Actor {
             ));
             return false;
         }
-        self.in_flight.occupy(id);
-        let sequence_state = if let Some(spec) = call.sequence {
+        self.in_flight.sent(id);
+        let sequence = call.sequence.map(|spec| {
             writes.grant_credit(id, SEQUENCE_CREDITS);
-            Some(SequenceState {
-                item_method: spec.item_method,
-                max_items: spec.max_items,
-                items: Vec::new(),
-                truncated: false,
-            })
-        } else {
-            None
-        };
+            SequenceCollector::new(spec)
+        });
         self.active.insert(
             id,
             ActiveCall {
                 reply: call.reply,
                 run_id: call.run_id,
                 progress: call.progress,
-                sequence: sequence_state,
+                sequence,
                 seq: 0,
                 cancellable: queued.cancellable,
                 cancel_sent: false,
+                caller_cancelled: false,
                 permit: call.permit,
             },
         );
@@ -405,13 +446,13 @@ impl Actor {
             .unwrap_or_else(|| self.admission.alloc_id());
         let sub_params = serde_json::to_value(EventsSubscribeParams::default())
             .expect("invariant: EventsSubscribeParams serializes");
-        let Ok(req_line) = encode_request(sub_id, EVENTS_SUBSCRIBE.name, sub_params) else {
+        let Ok(req_line) = encode_request_line(sub_id, EVENTS_SUBSCRIBE.name, &sub_params) else {
             return true;
         };
-        if !writes.send_control(req_line) {
+        if writes.send_control(req_line).is_err() {
             return false;
         }
-        self.in_flight.occupy(sub_id);
+        self.in_flight.sent(sub_id);
         self.subscription_id = Some(sub_id);
         writes.grant_credit(sub_id, EVENT_CREDITS);
         true
@@ -420,10 +461,17 @@ impl Actor {
     fn fail_all_remaining(&mut self, message: &str) {
         self.deadlines.clear();
         for (_, active) in std::mem::take(&mut self.active) {
+            let sequence_items_received = active
+                .sequence
+                .as_ref()
+                .is_some_and(SequenceCollector::received_any);
             let reply = active.reply;
             drop(active.permit);
             drop(active.progress);
-            let _ = reply.send(Err(connection_closed_error(message)));
+            let _ = reply.send(Err(CallFailure {
+                error: connection_closed_error(message),
+                sequence_items_received,
+            }));
         }
         for (_, queued) in std::mem::take(&mut self.queued) {
             queued.call.fail(connection_closed_error(message));
@@ -439,23 +487,27 @@ impl Actor {
                 if let RequestId::Number(id) = response.id {
                     if self.subscription_id == Some(id) {
                         self.subscription_id = None;
-                        self.in_flight.release(id);
+                        self.in_flight.answered(id);
                         return self.drain_queue(writes);
                     }
-                    let released = self.in_flight.release(id);
+                    let released = self.in_flight.answered(id);
                     if let Some(active) = self.active.remove(&id) {
-                        let (items, truncated) = match active.sequence {
-                            Some(state) => (state.items, state.truncated),
-                            None => (Vec::new(), false),
+                        let settled = match active.sequence {
+                            Some(collector) => {
+                                let received_any = collector.received_any();
+                                collector.finish_response(response.result).map_err(|error| {
+                                    CallFailure {
+                                        error,
+                                        sequence_items_received: received_any,
+                                    }
+                                })
+                            }
+                            None => Ok(CallOutcome::Unary(response.result)),
                         };
                         let reply = active.reply;
                         drop(active.permit);
                         drop(active.progress);
-                        let _ = reply.send(Ok(CallOutcome {
-                            result: response.result,
-                            items,
-                            truncated,
-                        }));
+                        let _ = reply.send(settled);
                     }
                     if released || !self.queued.is_empty() {
                         return self.drain_queue(writes);
@@ -466,16 +518,18 @@ impl Actor {
                 if let Some(RequestId::Number(id)) = failure.id {
                     if self.subscription_id == Some(id) {
                         self.subscription_id = None;
-                        self.in_flight.release(id);
+                        self.in_flight.answered(id);
                         tracing::debug!(code = %failure.error.data.code, "events.subscribe ended");
                         return self.drain_queue(writes);
                     }
-                    let released = self.in_flight.release(id);
+                    let released = self.in_flight.answered(id);
                     if let Some(active) = self.active.remove(&id) {
+                        let settled =
+                            settle_error(active.sequence, active.caller_cancelled, failure.error);
                         let reply = active.reply;
                         drop(active.permit);
                         drop(active.progress);
-                        let _ = reply.send(Err(failure.error));
+                        let _ = reply.send(settled);
                     }
                     if released || !self.queued.is_empty() {
                         return self.drain_queue(writes);
@@ -500,14 +554,18 @@ impl Actor {
             if let Some(id) = params.get("id").and_then(Value::as_i64)
                 && let Some(active) = self.active.get_mut(&id)
                 && let Some(sequence) = active.sequence.as_mut()
-                && sequence.item_method == notification.method
             {
-                if sequence.items.len() < sequence.max_items {
-                    sequence.items.push(params);
-                    writes.grant_credit(id, 1);
-                } else if !sequence.truncated {
-                    sequence.truncated = true;
-                    writes.send_cancel(id);
+                match sequence.ingest(&notification.method, params) {
+                    SequenceAction::Ignore => {}
+                    SequenceAction::GrantCredit => {
+                        writes.grant_credit(id, 1);
+                    }
+                    SequenceAction::Cancel => {
+                        if !active.cancel_sent {
+                            active.cancel_sent = true;
+                            writes.send_cancel(id);
+                        }
+                    }
                 }
             }
             return;
@@ -628,6 +686,33 @@ impl Actor {
     }
 }
 
+/// Settles an inbound `Message::Error`, applying the sequence collector's
+/// local outcome only when the engine answered `call_cancelled` after
+/// collector-initiated cancellation (and not an earlier caller cancellation).
+fn settle_error(
+    sequence: Option<SequenceCollector>,
+    caller_cancelled: bool,
+    error: ErrorObject,
+) -> Result<CallOutcome, CallFailure> {
+    let Some(collector) = sequence else {
+        return Err(CallFailure::new(error));
+    };
+    let sequence_items_received = collector.received_any();
+    if error.data.code == CALL_CANCELLED.name
+        && !caller_cancelled
+        && let Some(settled) = collector.finish_cancelled()
+    {
+        return settled.map_err(|err| CallFailure {
+            error: err,
+            sequence_items_received,
+        });
+    }
+    Err(CallFailure {
+        error,
+        sequence_items_received,
+    })
+}
+
 fn deliver_progress(active: &mut ActiveCall, position: Option<u64>, message: &str) {
     if let Some(sink) = &active.progress {
         active.seq += 1;
@@ -681,9 +766,9 @@ async fn write_request_direct<W: AsyncWrite + Unpin>(
     writer: &mut W,
     id: i64,
     method: &str,
-    params: Value,
+    params: &Value,
 ) -> Result<(), String> {
-    let bytes = encode_request(id, method, params)?;
+    let bytes = encode_request_line(id, method, params).map_err(|err| err.to_string())?;
     writer
         .write_all(&bytes)
         .await
@@ -710,4 +795,204 @@ fn format_run_progress(progress: &RunProgress) -> String {
         );
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+    use goodfetch_protocol::jsonrpc::TraceContext;
+    use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
+    use serde_json::{Map, json};
+
+    use super::*;
+    use crate::engine::admission::{CallMeta, EngineLinkBounds, validate_bounds};
+    use crate::engine::sequence::SequenceSpec;
+
+    type EngLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+    type EngWrite = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+    async fn read_msg(lines: &mut EngLines) -> Message {
+        let line = lines
+            .next_line()
+            .await
+            .expect("read ok")
+            .expect("stream open");
+        serde_json::from_str(&line).expect("valid JSON-RPC")
+    }
+
+    async fn send_msg(writer: &mut EngWrite, value: &Value) {
+        let mut bytes = serde_json::to_vec(value).expect("serializes");
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.expect("write ok");
+        writer.flush().await.expect("flush ok");
+    }
+
+    async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, EngLines, EngWrite) {
+        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+        let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
+        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
+        let mut eng_lines = BufReader::new(eng_r).lines();
+
+        let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
+        let (writes, writer_rx) = write_queue();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(bounds, Unwritten::new(), writes.unwritten(), wake_tx, 3);
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let config = EngineLinkConfig {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
+        };
+        let actor = Actor::new(
+            config,
+            Arc::clone(&admission),
+            wake_rx,
+            tasks.clone(),
+            CancellationToken::new(),
+        );
+        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
+
+        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
+            panic!("expected hello");
+        };
+        send_msg(
+            &mut eng_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello.id,
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "foxhound",
+                    "product_version": "0.1.0",
+                    "engine_instance": "01actortest00000000000",
+                    "max_calls_in_flight": 4
+                }
+            }),
+        )
+        .await;
+        let _ = hello_rx.await.unwrap().expect("hello ok");
+        (admission, eng_lines, eng_w)
+    }
+
+    async fn submit_records_cap_one(
+        admission: &Arc<Admission>,
+        eng_lines: &mut EngLines,
+        eng_w: &mut EngWrite,
+    ) -> (i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>) {
+        let (id, rx) = admission
+            .submit(
+                "run.records",
+                Map::new(),
+                TraceContext::default(),
+                CallMeta {
+                    cancellable: true,
+                    timeout_setting: None,
+                },
+                None,
+                Some(SequenceSpec::Records { max_records: 1 }),
+            )
+            .expect("submit");
+        let Message::Request(req) = read_msg(eng_lines).await else {
+            panic!("expected run.records request");
+        };
+        assert_eq!(req.id, RequestId::Number(id));
+        let _ = read_msg(eng_lines).await; // initial $/credit
+        send_msg(
+            eng_w,
+            &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id, "record": { "number": 1 } } }),
+        )
+        .await;
+        let _ = read_msg(eng_lines).await; // replenish $/credit
+        (id, rx)
+    }
+
+    #[test]
+    fn await_terminal_cancel_distinguishes_caller_cancel_before_and_after_local_truncation() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime builds");
+        rt.block_on(async {
+            let tasks = TaskTracker::new();
+            let (admission, mut eng_lines, mut eng_w) = start_actor(&tasks).await;
+
+            // Case 1: Caller cancels (AwaitTerminal) BEFORE local cap; a subsequent buffered
+            // record crosses the cap without emitting a second $/cancel, and call_cancelled propagates.
+            let (id1, rx1) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
+            admission.cancel(id1, CancelReply::AwaitTerminal);
+            let Message::Notification(cancel1) = read_msg(&mut eng_lines).await else {
+                panic!("expected $/cancel for id1");
+            };
+            assert_eq!(cancel1.method, "$/cancel");
+            assert_eq!(cancel1.params.unwrap()["id"], id1);
+
+            send_msg(
+                &mut eng_w,
+                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id1, "record": { "number": 2 } } }),
+            )
+            .await;
+            send_msg(
+                &mut eng_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id1,
+                    "error": cancelled_call(CancelledBy::Client, "caller won")
+                }),
+            )
+            .await;
+            let err1 = rx1
+                .await
+                .unwrap()
+                .expect_err("caller cancel before cap must propagate call_cancelled");
+            assert_eq!(err1.error.data.code, "call_cancelled");
+            assert!(err1.sequence_items_received);
+
+            // Case 2: Local truncation fires FIRST, then concurrent AwaitTerminal caller cancel
+            // arrives -> no duplicate $/cancel, and call_cancelled settles with truncated records.
+            let (id2, rx2) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
+            send_msg(
+                &mut eng_w,
+                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id2, "record": { "number": 2 } } }),
+            )
+            .await;
+            let Message::Notification(cancel2) = read_msg(&mut eng_lines).await else {
+                panic!("expected local $/cancel for id2");
+            };
+            assert_eq!(cancel2.method, "$/cancel");
+            assert_eq!(cancel2.params.unwrap()["id"], id2);
+
+            admission.cancel(id2, CancelReply::AwaitTerminal);
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            send_msg(
+                &mut eng_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id2,
+                    "error": cancelled_call(CancelledBy::Client, "local truncation abort")
+                }),
+            )
+            .await;
+
+            let outcome2 = rx2
+                .await
+                .unwrap()
+                .expect("local truncation must settle ok even with concurrent AwaitTerminal cancel")
+                .into_value()
+                .expect("records value");
+            assert_eq!(outcome2["count"], 1);
+            assert_eq!(outcome2["last"], 1);
+            assert_eq!(outcome2["truncated"], true);
+
+            admission.close();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
 }

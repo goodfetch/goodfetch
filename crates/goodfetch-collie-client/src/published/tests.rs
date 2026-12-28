@@ -12,13 +12,13 @@ use std::time::Duration;
 use goodfetch_protocol::connection::{CallCancelledDetails, CancelledBy, ClosedValue};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::events::EVENTS;
+use goodfetch_rpc_client::call_bounds::CallBounds;
 use serde_json::{Map, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, duplex};
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
 
 use super::{Interest, Membership, Published, Received, Taken, copied};
-use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
 use crate::listener_queue::ListenerQueue;
@@ -87,7 +87,7 @@ fn subscription_end_during_drain_delivers_held_events_then_lost_once() {
             &handle,
             &tasks,
             Streams::new(None, BTreeMap::new()),
-            CallBounds::of(&Map::new()).expect("the default bounds"),
+            CallBounds::from_settings_map(&Map::new()).expect("the default bounds"),
             None,
         );
         let published = Published::new(
@@ -190,7 +190,7 @@ fn published_over(io: tokio::io::DuplexStream) -> Published {
         &handle,
         &tasks,
         Streams::new(None, BTreeMap::new()),
-        CallBounds::of(&Map::new()).expect("the default bounds"),
+        CallBounds::from_settings_map(&Map::new()).expect("the default bounds"),
         None,
     );
     Published::new(sender, handle, tasks, ListenerQueue::DEFAULT)

@@ -7,8 +7,11 @@
 //! carries only the single `{ address, token }` startup record printed by the
 //! CLI's writer; logs always go to stderr through `tracing`.
 
+mod connector;
 mod docs;
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -16,6 +19,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use connector::{
+    DaemonConnector, InMemoryConnector, daemon_link_config, in_memory_link_config,
+    resolve_connect_timeout,
+};
 use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::{Refusals, Termination};
@@ -23,12 +30,10 @@ use goodfetch_engine::ops::Ops;
 use goodfetch_engine::settings::{Resolved, SettingsError, get_or_default};
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::tls::ServingCertificate;
-use goodfetch_engine::transport::{self, InMemoryDialer, Network};
+use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_mcp::continuation::{ContinuationClock, ContinuationConfig, ContinuationLimits};
-use goodfetch_mcp::engine::{
-    EngineConnector, EngineLink, EngineLinkConfig, EngineLinkError, SharedEngineConnector,
-};
+use goodfetch_mcp::engine::{EngineConnector, SharedEngineConnector};
 use goodfetch_mcp::oauth::{
     EpochSecondsClock, OAuthConfig, OAuthResourceServer, SharedOAuthMetadataFetcher,
 };
@@ -240,53 +245,6 @@ fn parse_http_bind(raw: &str) -> Result<SocketAddr, String> {
     ))
 }
 
-struct DaemonConnector {
-    target: super::daemon::DaemonTarget,
-    config: EngineLinkConfig,
-}
-
-impl EngineConnector for DaemonConnector {
-    fn connect(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
-        Box::pin(async move {
-            let connection = super::daemon::connect_target(&self.target)
-                .await
-                .map_err(|err| {
-                    EngineLinkError::Transport(format!(
-                        "the Daemon at {} does not answer: {err}",
-                        self.target
-                    ))
-                })?;
-            let (read, write) = connection.split();
-            let (link, _hello) =
-                EngineLink::connect_split(read, write, self.config.clone()).await?;
-            Ok(link)
-        })
-    }
-}
-
-struct InMemoryConnector {
-    dialer: InMemoryDialer,
-    config: EngineLinkConfig,
-}
-
-impl EngineConnector for InMemoryConnector {
-    fn connect(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
-        Box::pin(async move {
-            let connection = self.dialer.connect().await.map_err(|err| {
-                EngineLinkError::Transport(format!("in-process engine took no connection: {err}"))
-            })?;
-            let (read, write) = connection.split();
-            let (link, _hello) =
-                EngineLink::connect_split(read, write, self.config.clone()).await?;
-            Ok(link)
-        })
-    }
-}
-
 struct AuditRefusalRecorder {
     refusals: Refusals,
 }
@@ -443,6 +401,9 @@ pub(super) fn run(
         Choice::Auto => machine.daemon_for_mcp(false).ok().flatten(),
     };
 
+    let cwd = std::env::current_dir().ok();
+    let connect_timeout = resolve_connect_timeout(settings, cwd.as_deref());
+
     if let Some(raw_bind) = arguments.http.as_deref() {
         return run_http(
             raw_bind,
@@ -454,6 +415,7 @@ pub(super) fn run(
             machine,
             product,
             product_version,
+            connect_timeout,
         );
     }
 
@@ -464,8 +426,10 @@ pub(super) fn run(
         engine,
         dependencies,
         settings,
+        machine.environment,
         product,
         product_version,
+        connect_timeout,
     )
 }
 
@@ -480,21 +444,26 @@ fn run_stdio(
     engine: &Engine,
     dependencies: Dependencies,
     settings: Option<&goodfetch_engine::settings::Resolved>,
+    environment: &BTreeMap<OsString, OsString>,
     product: Product,
     product_version: ProductVersion,
+    connect_timeout: Duration,
 ) -> ExitCode {
     let rt = runtime::multi_thread(Threads::of(settings));
 
     let served = rt.block_on(async {
         if let Some((target, token)) = daemon {
+            let config = daemon_link_config(
+                product,
+                product_version.clone(),
+                &token,
+                &target,
+                environment,
+                connect_timeout,
+            );
             let connector = DaemonConnector {
                 target: target.clone(),
-                config: EngineLinkConfig {
-                    product,
-                    product_version: product_version.clone(),
-                    token: Some(token.expose().to_owned()),
-                    live_view_base_url: None,
-                },
+                config,
             };
             match connector.connect().await {
                 Ok(link) => {
@@ -515,12 +484,7 @@ fn run_stdio(
         let (network, dialer) = transport::in_memory();
         let connector = InMemoryConnector {
             dialer,
-            config: EngineLinkConfig {
-                product,
-                product_version,
-                token: None,
-                live_view_base_url: None,
-            },
+            config: in_memory_link_config(product, product_version, None),
         };
         let serve_task = async {
             let link = connector.connect().await.map_err(|err| err.to_string())?;
@@ -654,6 +618,7 @@ fn run_http(
     machine: &Machine<'_>,
     product: Product,
     product_version: ProductVersion,
+    connect_timeout: Duration,
 ) -> ExitCode {
     let bind = match parse_http_bind(raw_bind) {
         Ok(addr) => addr,
@@ -716,6 +681,8 @@ fn run_http(
                 startup_token,
                 endpoint,
                 token,
+                machine.environment,
+                connect_timeout,
                 server_options,
                 product,
                 product_version,
@@ -766,21 +733,23 @@ async fn serve_http_on_daemon(
     startup_token: Option<String>,
     target: super::daemon::DaemonTarget,
     daemon_token: DaemonToken,
+    environment: &BTreeMap<OsString, OsString>,
+    connect_timeout: Duration,
     server_options: ServerOptions,
     product: Product,
     product_version: ProductVersion,
     refusal_recorder: SharedRefusalRecorder,
     shutdown: CancellationToken,
 ) -> Result<(), String> {
-    let connector = SharedEngineConnector::new(DaemonConnector {
-        target,
-        config: EngineLinkConfig {
-            product,
-            product_version,
-            token: Some(daemon_token.expose().to_owned()),
-            live_view_base_url: None,
-        },
-    });
+    let config = daemon_link_config(
+        product,
+        product_version,
+        &daemon_token,
+        &target,
+        environment,
+        connect_timeout,
+    );
+    let connector = SharedEngineConnector::new(DaemonConnector { target, config });
     let bound = BoundHttpServer::bind(
         HttpServerConfig {
             bind,
@@ -827,12 +796,7 @@ async fn serve_http_in_process(
         .map_err(|err| format!("in-process engine listener failed: {err}"))?;
     let connector = SharedEngineConnector::new(InMemoryConnector {
         dialer,
-        config: EngineLinkConfig {
-            product,
-            product_version,
-            token: Some(internal_token.clone()),
-            live_view_base_url: None,
-        },
+        config: in_memory_link_config(product, product_version, Some(internal_token.clone())),
     });
     let bound = BoundHttpServer::bind(
         HttpServerConfig {

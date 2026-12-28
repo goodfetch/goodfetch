@@ -48,7 +48,7 @@ use goodfetch_protocol::page::browser_host::{BROWSER_HOST, BrowserHostSetting};
 use goodfetch_protocol::page::cdp_session::PAGE_NEW_CDP_SESSION;
 use goodfetch_protocol::page::lend::{AttachCutReason, CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE};
-use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageAttempt, RUN_NEW_PAGE};
+use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageAttempt, RUN_NEW_PAGE, SessionId};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
@@ -192,63 +192,63 @@ impl RemoteSessions {
         if operation.name == SESSION_CLOSE.name
             && let RouteKey::Session(ref sid) = key
         {
-            {
-                let mut state = self.lock_state();
-                let state = &mut *state;
-                state.sessions.remove(sid);
-                state
-                    .closed_sessions
-                    .insert(sid.clone(), link.run_id.clone());
-                if let Some(links) = state.run_links.get_mut(&link.run_id) {
-                    links.retain(|l| !Arc::ptr_eq(l, &link));
-                }
-                state.pages.retain(|pid, (l, _)| {
-                    if Arc::ptr_eq(l, &link) {
-                        state.closed_pages.insert(pid.clone(), link.run_id.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                state
-                    .page_leases
-                    .retain(|pid, _| state.pages.contains_key(pid));
-                state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state
-                    .cdp_sessions
-                    .retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                if let Some(DefaultSession::Open(default_link)) =
-                    state.default_sessions.get(&link.run_id)
-                    && Arc::ptr_eq(default_link, &link)
-                {
-                    state
-                        .default_sessions
-                        .insert(link.run_id.clone(), DefaultSession::Closed(sid.clone()));
-                }
-            }
-            if let Some(position) = session_position(sid)
-                && let Err(error) = link
-                    .run_state
-                    .write(move |connection| {
-                        crate::sessions::mark_session_closed(connection, position)
-                    })
-                    .await
-            {
-                tracing::warn!(
-                    run_id = %link.run_id,
-                    session_id = %sid.0,
-                    %error,
-                    "remote Session close could not be persisted to run state"
-                );
-            }
-            link.finish_and_close().await;
-            self.lock_state()
-                .prune_remote_maps(&BTreeSet::from([link.link_id]));
+            self.finish_session_close(&link, sid).await;
         }
 
         Answered::encode(&context, &result)
+    }
+
+    async fn finish_session_close(&self, link: &Arc<BrowserHostLink>, sid: &SessionId) {
+        {
+            let mut state = self.lock_state();
+            let state = &mut *state;
+            state.sessions.remove(sid);
+            state
+                .closed_sessions
+                .insert(sid.clone(), link.run_id.clone());
+            if let Some(links) = state.run_links.get_mut(&link.run_id) {
+                links.retain(|l| !Arc::ptr_eq(l, link));
+            }
+            state.pages.retain(|pid, (l, _)| {
+                if Arc::ptr_eq(l, link) {
+                    state.closed_pages.insert(pid.clone(), link.run_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            state
+                .page_leases
+                .retain(|pid, _| state.pages.contains_key(pid));
+            state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.cdp_sessions.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            if let Some(DefaultSession::Open(default_link)) =
+                state.default_sessions.get(&link.run_id)
+                && Arc::ptr_eq(default_link, link)
+            {
+                state
+                    .default_sessions
+                    .insert(link.run_id.clone(), DefaultSession::Closed(sid.clone()));
+            }
+        }
+        if let Some(position) = session_position(sid)
+            && let Err(error) = link
+                .run_state
+                .write(move |connection| crate::sessions::mark_session_closed(connection, position))
+                .await
+        {
+            tracing::warn!(
+                run_id = %link.run_id,
+                session_id = %sid.0,
+                %error,
+                "remote Session close could not be persisted to run state"
+            );
+        }
+        link.finish_and_close().await;
+        self.lock_state()
+            .prune_remote_maps(&BTreeSet::from([link.link_id]));
     }
 }
 

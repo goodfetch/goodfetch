@@ -285,18 +285,8 @@ impl LinkReader {
                 .await;
         } else if method == RUN_WARNING_NOTIFICATION
             && let Some(raw) = notification.params()
-            && let Ok(entry) = serde_json::from_str::<Value>(raw)
-            && let Some(warning_val) = entry.get("warning")
-            && let Ok(mut warning) = serde_json::from_value::<RunWarning>(warning_val.clone())
         {
-            let once = entry.get("once").and_then(Value::as_bool).unwrap_or(false);
-            self.remote
-                .translate_run_warning(self.link_id, &mut warning);
-            if once {
-                let _ = self.warnings.warn_once(warning).await;
-            } else {
-                let _ = self.warnings.warn(warning).await;
-            }
+            self.handle_run_warning_notification(raw).await;
         } else if method == HUMAN_PAUSE_STARTED_NOTIFICATION
             && let Some(raw) = notification.params()
             && let Ok(entry) = serde_json::from_str::<Value>(raw)
@@ -345,6 +335,22 @@ impl LinkReader {
             && let Some(raw) = notification.params()
         {
             self.handle_attach_cut_notification(raw).await;
+        }
+    }
+
+    async fn handle_run_warning_notification(&self, raw: &str) {
+        if let Ok(entry) = serde_json::from_str::<Value>(raw)
+            && let Some(warning_val) = entry.get("warning")
+            && let Ok(mut warning) = serde_json::from_value::<RunWarning>(warning_val.clone())
+        {
+            let once = entry.get("once").and_then(Value::as_bool).unwrap_or(false);
+            self.remote
+                .translate_run_warning(self.link_id, &mut warning);
+            if once {
+                let _ = self.warnings.warn_once(warning).await;
+            } else {
+                let _ = self.warnings.warn(warning).await;
+            }
         }
     }
 

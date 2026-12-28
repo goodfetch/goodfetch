@@ -2,6 +2,7 @@
 //! and graceful Lead Daemon demotion (`group demote`, ADR 0055, issue 246).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Actor, GROUP_LEAD_PROMOTED};
@@ -107,7 +108,33 @@ pub(in crate::group) async fn promote_from_backup(
     .await
     .map_err(|error| store_failed(&error))?;
 
-    // Stop the old member peer listener and restart as promoted Lead Daemon.
+    let peering =
+        restart_as_promoted_lead(engine, &identity, &store, &new_identity, &backup, new_epoch)
+            .await?;
+    finish_promoted_lead(
+        engine,
+        &store,
+        &peering,
+        new_identity,
+        &identity,
+        backup,
+        new_epoch,
+        params.confirm,
+        clock,
+    )
+    .await
+}
+
+/// Stops the old member peer listener and restarts it as the promoted Lead
+/// Daemon at `new_epoch`.
+async fn restart_as_promoted_lead(
+    engine: &EngineContext,
+    identity: &Identity,
+    store: &UserStore,
+    new_identity: &KeptIdentity,
+    backup: &GroupBackupDocument,
+    new_epoch: LeadEpoch,
+) -> Result<Arc<Peering>, CallError> {
     super::stop(engine).await;
     let listener = listen_peer(&new_identity.peer_address)
         .await
@@ -125,7 +152,7 @@ pub(in crate::group) async fn promote_from_backup(
         identity.clone(),
         store.clone(),
         listener,
-        &new_identity,
+        new_identity,
         new_epoch,
         previous_members,
         true,
@@ -135,20 +162,8 @@ pub(in crate::group) async fn promote_from_backup(
     .map_err(|error| internal(&error))?;
     engine.settings().refresh().await;
 
-    let peering = super::running(engine)
-        .ok_or_else(|| internal(&"promoted Lead Daemon peer listener did not start"))?;
-    finish_promoted_lead(
-        engine,
-        &store,
-        &peering,
-        new_identity,
-        &identity,
-        backup,
-        new_epoch,
-        params.confirm,
-        clock,
-    )
-    .await
+    super::running(engine)
+        .ok_or_else(|| internal(&"promoted Lead Daemon peer listener did not start"))
 }
 
 #[expect(

@@ -974,24 +974,18 @@ where
                                 {
                                     obj.insert("browserContextId".to_owned(), Value::String(ctx_id.clone()));
                                 }
-                                let forwarded = tokio::select! {
-                                    biased;
-                                    reason = lease_guard.ended() => {
-                                        let _ = send_attach_ended_error(
-                                            &mut ws_tx,
-                                            &id,
-                                            session_id,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
-                                        )
-                                        .await;
-                                        let _ = send_ws_close(&mut ws_tx, reason).await;
-                                        break AttachCutReason::from(reason);
-                                    }
-                                    res = forward_raw(driver, &mut ws_tx, &id, session_id, method, rescoped) => res,
-                                };
-                                if forwarded.is_err() {
-                                    break AttachCutReason::ClientDisconnected;
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    rescoped,
+                                )
+                                .await
+                                {
+                                    break cut;
                                 }
                             }
                             CommandDecision::HandleTargets => {
@@ -1064,24 +1058,18 @@ where
                                     }
                                     continue;
                                 }
-                                let forwarded = tokio::select! {
-                                    biased;
-                                    reason = lease_guard.ended() => {
-                                        let _ = send_attach_ended_error(
-                                            &mut ws_tx,
-                                            &id,
-                                            session_id,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
-                                        )
-                                        .await;
-                                        let _ = send_ws_close(&mut ws_tx, reason).await;
-                                        break AttachCutReason::from(reason);
-                                    }
-                                    res = forward_raw(driver, &mut ws_tx, &id, session_id, method, params) => res,
-                                };
-                                if forwarded.is_err() {
-                                    break AttachCutReason::ClientDisconnected;
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    params,
+                                )
+                                .await
+                                {
+                                    break cut;
                                 }
                             }
                             CommandDecision::Pass => {
@@ -1092,24 +1080,18 @@ where
                                         runtime_enabled.remove(sid);
                                     }
                                 }
-                                let forwarded = tokio::select! {
-                                    biased;
-                                    reason = lease_guard.ended() => {
-                                        let _ = send_attach_ended_error(
-                                            &mut ws_tx,
-                                            &id,
-                                            session_id,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
-                                        )
-                                        .await;
-                                        let _ = send_ws_close(&mut ws_tx, reason).await;
-                                        break AttachCutReason::from(reason);
-                                    }
-                                    res = forward_raw(driver, &mut ws_tx, &id, session_id, method, params) => res,
-                                };
-                                if forwarded.is_err() {
-                                    break AttachCutReason::ClientDisconnected;
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    params,
+                                )
+                                .await
+                                {
+                                    break cut;
                                 }
                             }
                         }
@@ -2541,6 +2523,38 @@ fn spawn_session_forwarder(
             }
         }
     });
+}
+
+async fn forward_raw_while_leased<S>(
+    driver: &PageDriver,
+    ws_tx: &mut S,
+    lease_guard: &mut LeaseGuard,
+    id: &Value,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<(), AttachCutReason>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        reason = lease_guard.ended() => {
+            let _ = send_attach_ended_error(
+                ws_tx,
+                id,
+                session_id,
+                reason,
+                lease_guard.work_item_id.as_deref(),
+            )
+            .await;
+            let _ = send_ws_close(ws_tx, reason).await;
+            Err(AttachCutReason::from(reason))
+        }
+        res = forward_raw(driver, ws_tx, id, session_id, method, params) => {
+            res.map_err(|()| AttachCutReason::ClientDisconnected)
+        }
+    }
 }
 
 async fn forward_raw<S>(

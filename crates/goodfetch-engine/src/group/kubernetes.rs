@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_protocol::connection::TIMEOUT_HELLO;
 use goodfetch_protocol::group::{
     GROUP_KUBERNETES_API_URL, GROUP_KUBERNETES_CA_PATH, GROUP_KUBERNETES_JOIN_TOKEN_PATH,
     GROUP_KUBERNETES_LEASE_PERIOD, GROUP_KUBERNETES_NAMESPACE, GROUP_KUBERNETES_POD_NAME,
@@ -48,8 +49,6 @@ use crate::transport::connect_peer;
 
 /// Standard Kubernetes in-cluster `ServiceAccount` namespace file.
 const DEFAULT_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
-/// Per-request timeout when talking to the Kubernetes API server.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum Kubernetes API response body size read into memory (1 MiB).
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -76,6 +75,9 @@ pub struct KubernetesConfig {
     /// Lease period within which the Lead Daemon must re-read its `StatefulSet`
     /// or stop acting as Lead Daemon (`30s` by default).
     pub lease_period: Duration,
+    /// Per-request timeout when talking to the Kubernetes API server, derived
+    /// from `timeout.hello` (`5s` by default; ADR 0059).
+    pub request_timeout: Duration,
 }
 
 impl KubernetesConfig {
@@ -123,6 +125,10 @@ impl KubernetesConfig {
         let join_token_path =
             get_or_default::<&str>(Some(resolved), &GROUP_KUBERNETES_JOIN_TOKEN_PATH);
         let lease_period: Duration = get_or_default(Some(resolved), &GROUP_KUBERNETES_LEASE_PERIOD);
+        let request_timeout = crate::waits::at_least_one_ms(get_or_default::<Duration>(
+            Some(resolved),
+            &TIMEOUT_HELLO,
+        ));
 
         Some(Self {
             api_url,
@@ -133,6 +139,7 @@ impl KubernetesConfig {
             ca_path: PathBuf::from(ca_path),
             join_token_path: PathBuf::from(join_token_path),
             lease_period,
+            request_timeout,
         })
     }
 }
@@ -642,7 +649,7 @@ impl KubernetesClient {
 
         tokio::select! {
             result = send => result,
-            () = self.clock.sleep(REQUEST_TIMEOUT) => Err(KubernetesError::Transport {
+            () = self.clock.sleep(self.config.request_timeout) => Err(KubernetesError::Transport {
                 path: path.to_owned(),
                 message: "Kubernetes API request timed out".to_owned(),
             }),
@@ -1082,6 +1089,7 @@ mod tests {
             ca_path: PathBuf::from("/nonexistent/ca.crt"),
             join_token_path: PathBuf::from("/nonexistent/join-token"),
             lease_period,
+            request_timeout: Duration::from_secs(5),
         }
     }
 

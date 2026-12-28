@@ -1276,11 +1276,11 @@ fn unreachable_group_member_rpc_forward_emits_group_member_unreachable() {
 /// in the Audit log and blocks membership changes until a majority of the
 /// previous membership has recorded its lead epoch (ADR 0055, issue 246).
 ///
-/// Covers: story:3-113, command:group.backup, operation:group.backup,
-/// command:group.demote, operation:group.demote, command:group.promote,
-/// operation:group.promote, error:former_lead_running,
-/// error:membership_change_blocked, format:group-backup,
-/// setting:group.backup.destination, setting:group.backup.interval
+/// Covers: `story:3-113`, `command:group.backup`, `operation:group.backup`,
+/// `command:group.demote`, `operation:group.demote`, `command:group.promote`,
+/// `operation:group.promote`, `error:former_lead_running`,
+/// `error:membership_change_blocked`, `format:group-backup`,
+/// `setting:group.backup.destination`, `setting:group.backup.interval`
 #[test]
 #[expect(
     clippy::too_many_lines,

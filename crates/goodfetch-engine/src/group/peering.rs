@@ -454,16 +454,6 @@ pub(super) async fn start_with_mode(
     };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
-    if kept.is_lead() {
-        group.spawn(control_state::replicate_control_state(
-            Arc::clone(&peering),
-            group.part("control state replication"),
-        ));
-        group.spawn(erasure::retry_pending_erasures(
-            Arc::clone(&peering),
-            group.part("group erasure retries"),
-        ));
-    }
     group.spawn(Arc::clone(&peering).serve(listener, group.part("peer link")));
     if let Some(redirect) = local_redirect {
         group.spawn(limits::serve_local_redirect(

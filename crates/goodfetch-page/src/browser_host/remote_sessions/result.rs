@@ -121,6 +121,6 @@ fn intern_lent_result(
     };
     let remote_eid = id.clone();
     let local_eid = state.intern_lend(link, &remote_eid);
-    *id = local_eid.clone();
+    id.clone_from(&local_eid);
     Some((local_eid, remote_eid))
 }

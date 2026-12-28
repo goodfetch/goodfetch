@@ -268,7 +268,7 @@ impl WsClient {
     }
 }
 
-/// Covers: story:3-44, story:3-45, operation:page.lend, error:session_reserved, error:attach_ended, operation:audit.export, operation:audit.verify
+/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `error:session_reserved`, `error:attach_ended`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -481,7 +481,7 @@ fn raw_cdp_attach_reserves_session_waits_refuses_second_cuts_on_release_and_reti
     engine.finish();
 }
 
-/// Covers: story:3-44, story:3-45, operation:page.lend, error:attach_ended, operation:audit.export, operation:audit.verify
+/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `error:attach_ended`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -654,7 +654,7 @@ fn raw_cdp_attach_fails_with_attach_ended_if_lease_expires_while_waiting_and_cut
     engine.finish();
 }
 
-/// Covers: story:3-44, story:3-45, operation:page.lend, operation:run.progress, operation:run.abort, operation:audit.export, operation:audit.verify
+/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `operation:run.progress`, `operation:run.abort`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -895,7 +895,7 @@ impl Drop for BrowserHostGuard {
 /// `unconfirmed` in Run state and the Audit log if the Browser host link drops
 /// while an attach is open.
 ///
-/// Covers: story:3-44, story:5-109, operation:page.lend, operation:audit.export, operation:audit.verify
+/// Covers: `story:3-44`, `story:5-109`, `operation:page.lend`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,

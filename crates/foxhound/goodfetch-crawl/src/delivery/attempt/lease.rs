@@ -77,7 +77,7 @@ impl std::fmt::Debug for HandlerLease {
             .field("request_id", &self.request_id)
             .field("in_flight", &self.in_flight)
             .field("paused", &self.paused)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

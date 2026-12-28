@@ -38,7 +38,7 @@ use goodfetch_protocol::page::pause::{
     PauseResolvedBy, PauseUntil,
 };
 use goodfetch_protocol::page::waits::{ElementState, LoadState};
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::{LocatorQuery, PageId, SessionId};
 use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin};
 use goodfetch_protocol::schedule::{SCHEDULE_PAUSE_TIMEOUT, SchedulePauseTimeout};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
@@ -313,14 +313,19 @@ pub(super) fn with_pause_handlers(contribution: Contribution, pages: &Pages) -> 
 
 /// Compiled `until` condition for a Human pause.
 enum CompiledUntil {
-    Visible { selector: String },
+    Visible { locator: Box<LocatorQuery> },
     Url { pattern: UrlPattern, text: String },
 }
 
 impl CompiledUntil {
     fn compile(until: PauseUntil) -> Result<Self, CallError> {
         match until {
-            PauseUntil::Visible { selector } => Ok(Self::Visible { selector }),
+            PauseUntil::Visible { locator } => {
+                crate::locator::validate(crate::locator::LocatorRef::of_query(&locator))?;
+                Ok(Self::Visible {
+                    locator: Box::new(locator),
+                })
+            }
             PauseUntil::Url { url } => {
                 let text = format!("{url:?}");
                 let pattern = pattern_of(&url)?;
@@ -329,9 +334,12 @@ impl CompiledUntil {
         }
     }
 
-    fn description(&self) -> String {
+    fn description(&self, form: Form) -> String {
         match self {
-            Self::Visible { selector } => format!("visible: {selector}"),
+            Self::Visible { locator } => format!(
+                "visible: {}",
+                crate::locator::render(form, crate::locator::LocatorRef::of_query(locator), None)
+            ),
             Self::Url { text, .. } => format!("url: {text}"),
         }
     }
@@ -339,10 +347,10 @@ impl CompiledUntil {
     /// Returns whether this condition currently holds on `page` right now.
     async fn holds_now(&self, page: &OpenPage, form: Form) -> bool {
         match self {
-            Self::Visible { selector } => {
+            Self::Visible { locator } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    locator: crate::locator::LocatorRef::plain(selector),
+                    locator: crate::locator::LocatorRef::of_query(locator),
                     awaited: Awaited::State(ElementState::Visible),
                     window: Some(Window {
                         limit: page.action_timeout.0.clone(),
@@ -377,10 +385,10 @@ impl CompiledUntil {
     /// does or `Err(CallError)` if the wait cannot continue.
     async fn wait(&self, page: &OpenPage, form: Form) -> Result<(), CallError> {
         match self {
-            Self::Visible { selector } => {
+            Self::Visible { locator } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    locator: crate::locator::LocatorRef::plain(selector),
+                    locator: crate::locator::LocatorRef::of_query(locator),
                     awaited: Awaited::State(ElementState::Visible),
                     window: None,
                     form,
@@ -532,8 +540,7 @@ impl Pages {
         form: Form,
         raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
-        self.pause_inner(params, form, raised_by, PauseJudge::AfterPause)
-            .await
+        Box::pin(self.pause_inner(params, form, raised_by, PauseJudge::AfterPause)).await
     }
 
     /// Waits for a person on `params.page_id` without running
@@ -545,8 +552,7 @@ impl Pages {
         form: Form,
         raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
-        self.pause_inner(params, form, raised_by, PauseJudge::CallerJudges)
-            .await
+        Box::pin(self.pause_inner(params, form, raised_by, PauseJudge::CallerJudges)).await
     }
 
     async fn pause_inner(
@@ -560,7 +566,7 @@ impl Pages {
         let page = self.sessions.page(&params.page_id).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = pause_deadline(&page, params.timeout)?;
-        let until_text = compiled_until.as_ref().map(CompiledUntil::description);
+        let until_text = compiled_until.as_ref().map(|until| until.description(form));
 
         if let Some(reason) = &params.reason {
             tracing::info!(
@@ -703,7 +709,7 @@ impl Pages {
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
-                    waited,
+                    waited: Duration::from_millis(waited),
                 })
             }
             Ok(PauseOutcome::Person {
@@ -731,7 +737,7 @@ impl Pages {
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
-                    waited,
+                    waited: Duration::from_millis(waited),
                 })
             }
             Ok(PauseOutcome::Declined {
@@ -1237,7 +1243,46 @@ fn millis(elapsed: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_protocol::page::{AriaRole, LocatorBy, LocatorStep, LocatorText};
+
     use super::*;
+
+    #[test]
+    fn compiled_until_accepts_semantic_and_chained_locators_and_refuses_invalid_selectors() {
+        let mut semantic = LocatorQuery::by(LocatorBy::Role {
+            role: AriaRole::Button,
+            name: Some(LocatorText::Text("Continue".to_owned())),
+            exact: None,
+            checked: None,
+            disabled: None,
+            expanded: None,
+            include_hidden: None,
+            level: None,
+            pressed: None,
+            selected: None,
+        });
+        semantic.steps.push(LocatorStep::First);
+
+        let compiled = CompiledUntil::compile(PauseUntil::Visible { locator: semantic }).unwrap();
+        assert_eq!(
+            compiled.description(Form::Typescript),
+            "visible: page.getByRole('button', { name: 'Continue' }).first()"
+        );
+        assert_eq!(
+            compiled.description(Form::Python),
+            "visible: page.get_by_role(\"button\", name=\"Continue\").first"
+        );
+
+        let empty = CompiledUntil::compile(PauseUntil::Visible {
+            locator: LocatorQuery::new("   "),
+        });
+        assert_eq!(empty.err().unwrap().code(), "selector_invalid");
+
+        let playwright_engine = CompiledUntil::compile(PauseUntil::Visible {
+            locator: LocatorQuery::new("text=Continue"),
+        });
+        assert_eq!(playwright_engine.err().unwrap().code(), "selector_invalid");
+    }
 
     #[test]
     fn pause_slot_drop_does_not_abort_when_unwinding_with_poisoned_state_mutex() {

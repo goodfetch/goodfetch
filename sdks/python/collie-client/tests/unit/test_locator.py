@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 import pytest
 from goodfetch_collie_client.generated import models
+from goodfetch_collie_client.generated.errors import PatternUnsupportedError
 from goodfetch_collie_client.generated.handles import (
     AsyncLocator,
     AsyncPage,
@@ -15,6 +16,7 @@ from goodfetch_collie_client.generated.handles import (
     Page,
     Session,
 )
+from goodfetch_collie_client.locator import pause_until_on_wire
 from goodfetch_collie_client.raw_call import carried_id
 
 if TYPE_CHECKING:
@@ -43,6 +45,8 @@ class _FakeAsyncHost(Generic[_Id]):
         self._calls.append((operation, params))
         if operation == "locator.count":
             return {"count": self._count}
+        if operation == "page.pause":
+            return {"resolved_by": "condition", "waited": 0}
         return {}
 
 
@@ -64,6 +68,8 @@ class _FakeSyncHost(Generic[_Id]):
         self._calls.append((operation, params))
         if operation == "locator.count":
             return {"count": self._count}
+        if operation == "page.pause":
+            return {"resolved_by": "condition", "waited": 0}
         return {}
 
 
@@ -309,4 +315,193 @@ async def test_async_all_and_combinators() -> None:
                 {"kind": "nth", "index": 1},
             ],
         },
+    ]
+
+
+def _dump_pause_until(value: models.PauseUntil | None) -> dict[str, object] | None:
+    if value is None:
+        return None
+    return value.model_dump(mode="json", exclude_none=True)
+
+
+def test_pause_until_on_wire_and_sync_page_pause_cover_all_input_forms() -> None:
+    """`pause_until_on_wire` and sync `page.pause(until=...)` convert every form."""
+    calls: list[tuple[str, object]] = []
+    page = _sync_page(calls)
+    plain = page.locator("#dashboard-ready")
+    semantic = page.get_by_role("button", name="Continue").first
+    glob_matcher = models.UrlMatcher.model_validate(
+        {"kind": "glob", "pattern": "**/account"}
+    )
+    regex_matcher = models.UrlMatcher.model_validate(
+        {"kind": "regex", "pattern": r"/account$"}
+    )
+    wire_visible = models.PauseUntil.model_validate(
+        {"kind": "visible", "locator": {"selector": ".done"}}
+    )
+    wire_url = models.PauseUntil.model_validate(
+        {"kind": "url", "url": {"kind": "glob", "pattern": "**/done"}}
+    )
+
+    assert pause_until_on_wire(None) is None
+    assert _dump_pause_until(pause_until_on_wire("**/dashboard**")) == {
+        "kind": "url",
+        "url": {"kind": "glob", "pattern": "**/dashboard**"},
+    }
+    assert _dump_pause_until(
+        pause_until_on_wire(re.compile(r"/dashboard$", re.IGNORECASE))
+    ) == {
+        "kind": "url",
+        "url": {"kind": "regex", "pattern": r"(?i:/dashboard$)"},
+    }
+    assert _dump_pause_until(pause_until_on_wire(glob_matcher)) == {
+        "kind": "url",
+        "url": {"kind": "glob", "pattern": "**/account"},
+    }
+    assert _dump_pause_until(pause_until_on_wire(regex_matcher)) == {
+        "kind": "url",
+        "url": {"kind": "regex", "pattern": r"/account$"},
+    }
+    assert _dump_pause_until(pause_until_on_wire(plain)) == {
+        "kind": "visible",
+        "locator": {"selector": "#dashboard-ready"},
+    }
+    assert _dump_pause_until(pause_until_on_wire(semantic)) == {
+        "kind": "visible",
+        "locator": {
+            "by": {"kind": "role", "role": "button", "name": "Continue"},
+            "steps": [{"kind": "first"}],
+        },
+    }
+    assert pause_until_on_wire(wire_visible) is wire_visible
+    assert pause_until_on_wire(wire_url) is wire_url
+
+    with pytest.raises(PatternUnsupportedError):
+        pause_until_on_wire(re.compile(r"(?=lookahead)"))
+    with pytest.raises(TypeError, match="until must be"):
+        pause_until_on_wire(cast("str", 123))
+
+    page.pause(until="**/dashboard**")
+    page.pause(until=re.compile(r"/dashboard$", re.IGNORECASE))
+    page.pause(until=regex_matcher)
+    page.pause(until=semantic)
+    page.pause(until=wire_visible)
+    page.pause(until=None)
+
+    assert [
+        (
+            op,
+            cast("models.PagePauseParams", params).model_dump(
+                mode="json", exclude_none=True
+            ),
+        )
+        for op, params in calls
+    ] == [
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "url",
+                    "url": {"kind": "glob", "pattern": "**/dashboard**"},
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "url",
+                    "url": {"kind": "regex", "pattern": r"(?i:/dashboard$)"},
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "url",
+                    "url": {"kind": "regex", "pattern": r"/account$"},
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "visible",
+                    "locator": {
+                        "by": {"kind": "role", "role": "button", "name": "Continue"},
+                        "steps": [{"kind": "first"}],
+                    },
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {"kind": "visible", "locator": {"selector": ".done"}},
+            },
+        ),
+        ("page.pause", {"page_id": "page-1"}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_async_page_pause_until_converts_locator_and_patterns() -> None:
+    """Async `page.pause(until=...)` converts AsyncLocator, glob, and regex."""
+    calls: list[tuple[str, object]] = []
+    page = _async_page(calls)
+    semantic = page.get_by_role("button", name="Continue").first
+
+    await page.pause(until="**/dashboard**")
+    await page.pause(until=re.compile(r"/dashboard$"))
+    await page.pause(until=semantic)
+
+    assert [
+        (
+            op,
+            cast("models.PagePauseParams", params).model_dump(
+                mode="json", exclude_none=True
+            ),
+        )
+        for op, params in calls
+    ] == [
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "url",
+                    "url": {"kind": "glob", "pattern": "**/dashboard**"},
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "url",
+                    "url": {"kind": "regex", "pattern": r"/dashboard$"},
+                },
+            },
+        ),
+        (
+            "page.pause",
+            {
+                "page_id": "page-1",
+                "until": {
+                    "kind": "visible",
+                    "locator": {
+                        "by": {"kind": "role", "role": "button", "name": "Continue"},
+                        "steps": [{"kind": "first"}],
+                    },
+                },
+            },
+        ),
     ]

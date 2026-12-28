@@ -1,6 +1,7 @@
 //! Blocking twins of the hand-written locator constructors and combinators
 //! on [`Page`] and [`Locator`] (ADRs 0081 and 0085).
 
+use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorQueryParams};
 
 use super::{Locator, Page, Query};
@@ -15,6 +16,22 @@ impl From<&Locator> for LocatorQuery {
 impl From<Locator> for LocatorQuery {
     fn from(locator: Locator) -> Self {
         locator.id().query()
+    }
+}
+
+impl From<&Locator> for PauseUntil {
+    /// Converts any blocking [`Locator`] into a [`PauseUntil::Visible`]
+    /// condition (ADRs 0085, 0092, and 0099).
+    fn from(locator: &Locator) -> Self {
+        Self::from(&locator.inner)
+    }
+}
+
+impl From<Locator> for PauseUntil {
+    /// Converts any blocking [`Locator`] into a [`PauseUntil::Visible`]
+    /// condition (ADRs 0085, 0092, and 0099).
+    fn from(locator: Locator) -> Self {
+        Self::from(&locator.inner)
     }
 }
 

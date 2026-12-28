@@ -3927,6 +3927,21 @@ class LocatorBool(BaseModel):
     """The boolean answer."""
 
 
+class LocatorFrame2(BaseModel):
+    """
+    Selector-less `frameLocator()` / `frame_locator(None)`: searches every
+    descendant frame (same-origin and out-of-process) of the enclosing
+    frame (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["any"]
+
+
 class LocatorRegex(BaseModel):
     """
     A regular expression used in a locator text filter (ADR 0085).
@@ -5474,21 +5489,6 @@ class PauseResolvedBy(StrEnum):
     """Its `until` condition held."""
     person = "person"
     """A person answered "Done" or "Hand back"."""
-
-
-class PauseUntil1(BaseModel):
-    """
-    A locator on the page becomes visible.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    kind: Literal["visible"]
-    selector: str
-    """The locator's selector."""
 
 
 class PaymentMark(BaseModel):
@@ -12678,13 +12678,17 @@ class HumanPauseResult(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     person: str | None = None
     """Who answered, when a person ended it; absent when `until` ended it."""
     resolved_by: PauseResolvedBy
     """Whether the `until` condition or a person's answer ended the pause."""
-    waited: Annotated[int, Field(ge=0)]
-    """How long the pause waited, in milliseconds."""
+    waited: Duration
+    """
+    How long the pause waited, in milliseconds on the wire (`Duration` in
+    Rust, `timedelta` in Python, `number` in TypeScript; ADRs 0080 and 0092).
+    """
 
 
 class IdentityList(BaseModel):
@@ -14303,23 +14307,11 @@ class PauseUntil2(BaseModel):
     """
 
     model_config = ConfigDict(
-        extra="allow",
+        extra="forbid",
     )
     kind: Literal["url"]
     url: UrlMatcher
     """The URL matcher, as `page.wait_for_url` takes it."""
-
-
-class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
-    """Experimental: outside semver until it is promoted (ADR 0030)."""
-
-    root: PauseUntil1 | PauseUntil2
-    """
-    The condition that ends a Human pause by itself (ADR 0092): a locator
-    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
 
 
 class Period(BaseModel):
@@ -17481,35 +17473,6 @@ class PageField(RootModel[ValueField | ListField | RowsField]):
     """
 
 
-class PagePauseParams(BaseModel):
-    """
-    What `page.pause` takes: the page, why it waits, the optional `until`
-    condition, and its optional `timeout`.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    page_id: PageId
-    """The page."""
-    reason: str | None = None
-    """Why the program paused, shown to the person."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the pause may wait, in milliseconds, at least 1: absent for
-    `timeout.human_pause`, `null` for no limit (ADR 0080).
-    """
-    until: PauseUntil | None = None
-    """
-    The condition that ends the pause by itself; a person's "Done" or
-    "Hand back" is accepted only while it holds.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-
 class PageRead(BaseModel):
     """
     What `page.read` answers: each field's value by its name, each Value
@@ -18733,6 +18696,11 @@ class Locator(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    frames: list[LocatorFrame] | None = None
+    """
+    Ordered frame hops crossed before matching this locator (ADR 0085).
+    Empty for a main-frame locator.
+    """
     page_id: PageId
     """The page it looks on."""
     selector: str
@@ -18815,6 +18783,25 @@ class LocatorEvaluateAllParams(BaseModel):
     Where it runs; the main world when absent.
 
     Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class LocatorFrame1(BaseModel):
+    """
+    Enters the content frame of the `<iframe>` / `<frame>` matched by
+    `locator` in the enclosing frame.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["owner"]
+    locator: LocatorQuery
+    """
+    Locator query matching the frame owner element (`<iframe>` or
+    `<frame>`) in the enclosing frame.
     """
 
 
@@ -19187,6 +19174,51 @@ class PageFormats(BaseModel):
     """The document's URL, after redirects."""
 
 
+class PagePauseParams(BaseModel):
+    """
+    What `page.pause` takes: the page, why it waits, the optional `until`
+    condition, and its optional `timeout`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    reason: str | None = None
+    """Why the program paused, shown to the person."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the pause may wait, in milliseconds, at least 1: absent for
+    `timeout.human_pause`, `null` for no limit (ADR 0080).
+    """
+    until: PauseUntil | None = None
+    """
+    The condition that ends the pause by itself; a person's "Done" or
+    "Hand back" is accepted only while it holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class PauseUntil1(BaseModel):
+    """
+    A locator on the page becomes visible (supports plain CSS/XPath,
+    semantic `getBy*`, and composed locator chains; ADRs 0085 and 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["visible"]
+    locator: LocatorQuery
+    """The page-independent locator query evaluated on the paused page."""
+
+
 class PressParams(BaseModel):
     """
     What `locator.press` takes: the locator whose element gets the key,
@@ -19349,6 +19381,20 @@ class WaitForCountParams(BaseModel):
     """
 
 
+class LocatorFrame(RootModel[LocatorFrame1 | LocatorFrame2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: LocatorFrame1 | LocatorFrame2
+    """
+    One frame boundary crossed before resolving a locator (ADR 0085):
+    `frameLocator(selector)`, `locator.contentFrame()`, or the selector-less
+    `frameLocator()` / `frame_locator(None)` that searches every descendant
+    frame (same-origin and out-of-process alike).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class LocatorStep(
     RootModel[
         LocatorStep1
@@ -19389,6 +19435,18 @@ class MicrodataValue(RootModel[str | MicrodataItem]):
     """
 
 
+class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: PauseUntil1 | PauseUntil2
+    """
+    The condition that ends a Human pause by itself (ADR 0092): a locator
+    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 ClickParams.model_rebuild()
 ConvertResult.model_rebuild()
 DblclickParams.model_rebuild()
@@ -19396,6 +19454,8 @@ DragToParams.model_rebuild()
 FillParams.model_rebuild()
 ForceLocatorParams.model_rebuild()
 Locator.model_rebuild()
+LocatorFrame1.model_rebuild()
 LocatorQuery.model_rebuild()
 Metadata.model_rebuild()
 MicrodataItem.model_rebuild()
+PagePauseParams.model_rebuild()

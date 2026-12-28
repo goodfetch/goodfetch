@@ -105,6 +105,21 @@ enum Collected {
     },
 }
 
+/// Validates `locator` for discovery clicks, refusing frame-scoped locators
+/// instead of silently dropping `locator.frames` and clicking the main frame.
+pub(crate) fn validate_discovery_locator(locator: LocatorRef<'_>) -> Result<(), CallError> {
+    locator::validate(locator)?;
+    if !locator.frames.is_empty() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "`{OPERATION}` does not support frame locators; target elements in the page's main document",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs discovery clicks for `locator` on its open browser page.
 pub(super) async fn run(
     sessions: &Sessions,
@@ -112,7 +127,7 @@ pub(super) async fn run(
     locator: &Locator,
     context: &CallContext,
 ) -> Result<DiscoveredByClicking, CallError> {
-    locator::validate(LocatorRef::of(locator))?;
+    validate_discovery_locator(LocatorRef::of(locator))?;
     let collected = collect(page, locator).await?;
     let (handles, original_href, base_url) = match collected {
         Collected::Ok {
@@ -365,4 +380,33 @@ async fn clear_handles(page: &OpenPage, handles: &[u64]) {
                 .await
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::page::{FrameLocator, Locator, PageId};
+
+    use super::validate_discovery_locator;
+    use crate::locator::LocatorRef;
+
+    #[test]
+    fn discovery_refuses_frame_locators_instead_of_falling_back_to_main_frame() {
+        let page_id = PageId("page-1".to_owned());
+        let plain = Locator::new(page_id.clone(), "a.card");
+        assert!(validate_discovery_locator(LocatorRef::of(&plain)).is_ok());
+
+        for frame_locator in [
+            FrameLocator::new(page_id.clone(), Some("#frame")).locator("a.card"),
+            FrameLocator::new(page_id, None).locator("a.card"),
+        ] {
+            let err = validate_discovery_locator(LocatorRef::of(&frame_locator))
+                .expect_err("frame locator must be refused by discovery clicks");
+            assert_eq!(err.code(), "invalid_params");
+            assert!(
+                err.message().contains("does not support frame locators"),
+                "unexpected message: {}",
+                err.message()
+            );
+        }
+    }
 }

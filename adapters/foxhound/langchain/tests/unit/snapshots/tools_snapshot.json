@@ -4229,7 +4229,9 @@
             "type": "string"
           },
           "seed": {
-            "description": "The seed."
+            "additionalProperties": true,
+            "description": "The seed.",
+            "type": "object"
           }
         },
         "required": ["run_id", "seed"],
@@ -5562,7 +5564,9 @@
             "description": "The Run's opaque tags."
           },
           "target": {
-            "description": "What the Run does."
+            "additionalProperties": true,
+            "description": "What the Run does.",
+            "type": "object"
           },
           "timeout": {
             "default": null,
@@ -6359,7 +6363,9 @@
             "description": "Optional proxy server (`scheme://host:port`, without credentials) bound to this imported identity (ADR 0056)."
           },
           "source": {
-            "description": "The Session source to import (`state_file`, `cookie_header`, etc.)."
+            "additionalProperties": true,
+            "description": "The Session source to import (`state_file`, `cookie_header`, etc.).",
+            "type": "object"
           },
           "timezone_id": {
             "default": null,
@@ -7895,7 +7901,9 @@
             "type": "string"
           },
           "seed": {
-            "description": "The seed."
+            "additionalProperties": true,
+            "description": "The seed.",
+            "type": "object"
           }
         },
         "required": ["run_id", "seed"],
@@ -8803,7 +8811,9 @@
             "description": "How long the call may take, in milliseconds, at least 1: absent for `timeout.wait`, `null` for none (ADR 0080)."
           },
           "trigger": {
-            "description": "The trigger to preview."
+            "additionalProperties": true,
+            "description": "The trigger to preview.",
+            "type": "object"
           }
         },
         "required": ["trigger"],
@@ -8944,7 +8954,9 @@
       "parameters": {
         "properties": {
           "action": {
-            "description": "Which delivery operation to run (`redeliver`, `recover`, `replay` or `backfill`)."
+            "additionalProperties": true,
+            "description": "Which delivery operation to run (`redeliver`, `recover`, `replay` or `backfill`).",
+            "type": "object"
           },
           "project": {
             "default": null,
@@ -9168,7 +9180,9 @@
             "description": "The Run's opaque tags."
           },
           "target": {
-            "description": "What the Run does."
+            "additionalProperties": true,
+            "description": "What the Run does.",
+            "type": "object"
           },
           "timeout": {
             "default": null,
@@ -9806,7 +9820,9 @@
             "description": "How long the call may take, in milliseconds, at least 1: absent for `timeout.wait`, `null` for none (ADR 0080)."
           },
           "trigger": {
-            "description": "The trigger to preview."
+            "additionalProperties": true,
+            "description": "The trigger to preview.",
+            "type": "object"
           }
         },
         "required": ["trigger"],

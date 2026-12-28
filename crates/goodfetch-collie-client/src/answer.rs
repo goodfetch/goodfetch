@@ -72,3 +72,45 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Answer<T> {
         Ok(Self { typed, raw })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use goodfetch_protocol::page::pause::{HumanPauseResult, PauseResolvedBy};
+    use serde_json::json;
+
+    use super::Answer;
+
+    #[test]
+    fn human_pause_result_waited_is_duration_and_keeps_unknown_fields() {
+        let answer: Answer<HumanPauseResult> = serde_json::from_str(
+            r#"{"resolved_by":"person","person":"alice","waited":5000,"extra":true}"#,
+        )
+        .unwrap();
+
+        assert_eq!(answer.resolved_by, PauseResolvedBy::Person);
+        assert_eq!(answer.person.as_deref(), Some("alice"));
+        assert_eq!(answer.waited, Duration::from_millis(5000));
+        assert_eq!(answer.raw()["extra"], json!(true));
+        assert_eq!(answer.into_inner().waited, Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn human_pause_result_reads_condition_resolution_without_person() {
+        let answer: Answer<HumanPauseResult> =
+            serde_json::from_str(r#"{"resolved_by":"condition","waited":1200}"#).unwrap();
+
+        assert_eq!(answer.resolved_by, PauseResolvedBy::Condition);
+        assert_eq!(answer.person, None);
+        assert_eq!(answer.waited, Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn human_pause_result_handles_zero_milliseconds() {
+        let answer: Answer<HumanPauseResult> =
+            serde_json::from_str(r#"{"resolved_by":"person","person":"bob","waited":0}"#).unwrap();
+
+        assert_eq!(answer.waited, Duration::ZERO);
+    }
+}

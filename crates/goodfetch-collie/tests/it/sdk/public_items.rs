@@ -102,3 +102,26 @@ fn no_public_type_of_the_sdk_has_a_lifetime_parameter() {
         ["DeclareEffect".to_owned(), "DeclareEffect".to_owned()]
     );
 }
+
+#[test]
+fn the_sdk_re_exports_human_pause_and_ending_types() {
+    use goodfetch_collie::{
+        CallCancelledDetails, CancelledBy, ClosedValue, DeadlineExceededDetails, HumanPause,
+        HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil, UrlMatcher,
+        WaitedFor,
+    };
+
+    fn assert_exported<T>() {}
+
+    assert_exported::<CallCancelledDetails>();
+    assert_exported::<CancelledBy>();
+    assert_exported::<ClosedValue>();
+    assert_exported::<DeadlineExceededDetails>();
+    assert_exported::<HumanPause>();
+    assert_exported::<HumanPauseDeclinedDetails>();
+    assert_exported::<HumanPauseResult>();
+    assert_exported::<PauseResolvedBy>();
+    assert_exported::<PauseUntil>();
+    assert_exported::<UrlMatcher>();
+    assert_exported::<WaitedFor>();
+}

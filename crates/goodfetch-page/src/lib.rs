@@ -88,7 +88,7 @@ pub use clean_up_versions::manifest_file;
 pub use convert::map_convert_error;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
 pub use goodfetch_engine::url_pattern;
-pub use human_input::{CURSORY_NAME, cursory_pin};
+pub use human_input::{BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin};
 pub use pages::{browser_host_contribution, contribution, contribution_with};
 pub use placeholders::HeaderPlaceholders;
 /// The proxy-or-site rule (spec #577): who answered a request sent through
@@ -114,10 +114,12 @@ pub use proxy::accepting as relay_accepting;
 /// (ADR 0042), for `pin-chrome-for-testing alps`.
 pub use egress_relay::capture::capture_application_settings;
 
-/// The egress relay's and state-file parsers' fuzz targets (ADR 0067), whose
-/// seeds and past crashers `fuzz_replay!` replays on every OS.
+/// The egress relay's, state-file parsers', and human-input trajectory
+/// parser's fuzz targets (ADR 0067), whose seeds and past crashers
+/// `fuzz_replay!` replays on every OS.
 pub use egress_relay::{
     fuzz_client_hello as fuzz_relay_client_hello, fuzz_request_head as fuzz_relay_request_head,
 };
+pub use human_input::fuzz_bogazici_csv;
 pub use lending::fuzz_lent_cdp_frame;
 pub use state_import::{fuzz_cookies_txt, fuzz_storage_state};

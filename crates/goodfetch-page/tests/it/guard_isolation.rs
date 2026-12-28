@@ -3,6 +3,8 @@
 //! and cross-origin out-of-process iframes (OOPIFs) against the local Proving
 //! ground (`#4227` / `#726`).
 
+mod frame_locators;
+
 use goodfetch_recording_gate::RecordingGate;
 use serde_json::{Map, json};
 

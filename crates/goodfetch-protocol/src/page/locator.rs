@@ -1,9 +1,10 @@
 //! Composed locator wire types (ADR 0085): a locator carries either a root
 //! CSS/XPath selector or a Playwright semantic constructor (`getByRole`,
 //! `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
-//! `getByTitle`, `getByTestId`) and an ordered chain of composition steps
-//! (`filter`, `and`, `or`, `first`, `last`, `nth`, and nested `locator`
-//! steps) resolved by the engine in one page evaluation.
+//! `getByTitle`, `getByTestId`), an optional chain of frame hops
+//! (`frameLocator(selector?)`, `contentFrame()`, `owner()`), and an ordered
+//! chain of composition steps (`filter`, `and`, `or`, `first`, `last`, `nth`,
+//! and nested `locator` steps) resolved by the engine.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -310,6 +311,143 @@ pub enum LocatorBy {
     },
 }
 
+/// One frame boundary crossed before resolving a locator (ADR 0085):
+/// `frameLocator(selector)`, `locator.contentFrame()`, or the selector-less
+/// `frameLocator()` / `frame_locator(None)` that searches every descendant
+/// frame (same-origin and out-of-process alike).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocatorFrame {
+    /// Enters the content frame of the `<iframe>` / `<frame>` matched by
+    /// `locator` in the enclosing frame.
+    Owner {
+        /// Locator query matching the frame owner element (`<iframe>` or
+        /// `<frame>`) in the enclosing frame.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        locator: LocatorQuery,
+    },
+    /// Selector-less `frameLocator()` / `frame_locator(None)`: searches every
+    /// descendant frame (same-origin and out-of-process) of the enclosing
+    /// frame (ADR 0085).
+    Any,
+}
+
+impl LocatorFrame {
+    /// Enters the content frame of the element matched by `locator`.
+    #[must_use]
+    pub const fn owner(locator: LocatorQuery) -> Self {
+        Self::Owner { locator }
+    }
+
+    /// Enters the content frame of the element matched by CSS or XPath
+    /// `selector`.
+    #[must_use]
+    pub fn selector(selector: impl Into<String>) -> Self {
+        Self::Owner {
+            locator: LocatorQuery::new(selector),
+        }
+    }
+}
+
+/// A lazy frame locator wire builder (ADR 0085): crosses same-origin and
+/// out-of-process frames without eager `Frame` handles, constructing
+/// [`Locator`] values scoped to the matched frame(s) and round-tripping with
+/// [`Locator::content_frame`] and [`Self::owner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameLocator {
+    /// The page this frame locator searches on.
+    pub page_id: PageId,
+    /// Ordered frame hops crossed to reach the target frame(s).
+    pub frames: Vec<LocatorFrame>,
+}
+
+impl FrameLocator {
+    /// Builds a frame locator on `page_id`, targeting the frame matched by
+    /// `selector` or every descendant frame when `None` (ADR 0085).
+    #[must_use]
+    pub fn new<'a>(page_id: PageId, selector: impl Into<Option<&'a str>>) -> Self {
+        let hop = match selector.into() {
+            Some(selector) => LocatorFrame::selector(selector),
+            None => LocatorFrame::Any,
+        };
+        Self {
+            page_id,
+            frames: vec![hop],
+        }
+    }
+
+    /// Builds a frame locator on `page_id` from an existing sequence of frame
+    /// hops.
+    #[must_use]
+    pub const fn from_frames(page_id: PageId, frames: Vec<LocatorFrame>) -> Self {
+        Self { page_id, frames }
+    }
+
+    /// Enters a nested frame inside this frame locator, matching `selector` or
+    /// every descendant frame when `None` (ADR 0085).
+    #[must_use]
+    pub fn frame_locator<'a>(&self, selector: impl Into<Option<&'a str>>) -> Self {
+        let mut frames = self.frames.clone();
+        frames.push(match selector.into() {
+            Some(selector) => LocatorFrame::selector(selector),
+            None => LocatorFrame::Any,
+        });
+        Self {
+            page_id: self.page_id.clone(),
+            frames,
+        }
+    }
+
+    /// Returns a [`Locator`] matching `selector` inside this frame locator.
+    #[must_use]
+    pub fn locator(&self, selector: impl Into<String>) -> Locator {
+        Locator {
+            page_id: self.page_id.clone(),
+            selector: selector.into(),
+            by: None,
+            steps: Vec::new(),
+            frames: self.frames.clone(),
+        }
+    }
+
+    /// Returns a [`Locator`] matching semantic constructor `by` inside this
+    /// frame locator.
+    #[must_use]
+    pub fn by(&self, by: LocatorBy) -> Locator {
+        Locator {
+            page_id: self.page_id.clone(),
+            selector: String::new(),
+            by: Some(by),
+            steps: Vec::new(),
+            frames: self.frames.clone(),
+        }
+    }
+
+    /// Returns a [`Locator`] pointing to the `<iframe>` / `<frame>` element
+    /// owning this frame in its enclosing frame, round-tripping with
+    /// [`Locator::content_frame`] (ADR 0085).
+    #[must_use]
+    pub fn owner(&self) -> Locator {
+        let mut frames = self.frames.clone();
+        match frames.pop() {
+            Some(LocatorFrame::Owner { locator }) => Locator {
+                page_id: self.page_id.clone(),
+                selector: locator.selector,
+                by: locator.by,
+                steps: locator.steps,
+                frames,
+            },
+            Some(LocatorFrame::Any) | None => Locator {
+                page_id: self.page_id.clone(),
+                selector: "iframe, frame".to_owned(),
+                by: None,
+                steps: Vec::new(),
+                frames,
+            },
+        }
+    }
+}
+
 /// A locator (ADR 0085): what an action looks for on a page, resolved
 /// again at each use, never a handle on an element. Carries either a root CSS
 /// selector (piercing open shadow roots), an XPath expression (`//`, `..` or
@@ -341,6 +479,11 @@ pub struct Locator {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
     pub steps: Vec<LocatorStep>,
+    /// Ordered frame hops crossed before matching this locator (ADR 0085).
+    /// Empty for a main-frame locator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
+    pub frames: Vec<LocatorFrame>,
 }
 
 impl Locator {
@@ -352,6 +495,7 @@ impl Locator {
             selector: selector.into(),
             by: None,
             steps: Vec::new(),
+            frames: Vec::new(),
         }
     }
 
@@ -363,7 +507,44 @@ impl Locator {
             selector: String::new(),
             by: Some(by),
             steps: Vec::new(),
+            frames: Vec::new(),
         }
+    }
+
+    /// Builds a locator on `page_id` scoped inside `frames` with `query`.
+    #[must_use]
+    pub fn in_frames(page_id: PageId, frames: Vec<LocatorFrame>, query: LocatorQuery) -> Self {
+        Self {
+            page_id,
+            selector: query.selector,
+            by: query.by,
+            steps: query.steps,
+            frames,
+        }
+    }
+
+    /// Enters the content frame of the `<iframe>` / `<frame>` matched by this
+    /// locator, round-tripping with [`FrameLocator::owner`] (ADR 0085).
+    #[must_use]
+    pub fn content_frame(&self) -> FrameLocator {
+        let mut frames = self.frames.clone();
+        frames.push(LocatorFrame::owner(self.query()));
+        FrameLocator {
+            page_id: self.page_id.clone(),
+            frames,
+        }
+    }
+
+    /// Enters a frame matched inside this locator by `selector`, or any
+    /// `<iframe>` / `<frame>` descendant when `None` (ADR 0085).
+    #[must_use]
+    pub fn frame_locator<'a>(&self, selector: impl Into<Option<&'a str>>) -> FrameLocator {
+        let mut scoped = self.clone();
+        let inner = selector.into().unwrap_or("iframe, frame");
+        scoped.steps.push(LocatorStep::Locator {
+            locator: Box::new(LocatorQuery::new(inner)),
+        });
+        scoped.content_frame()
     }
 
     /// This locator's page-independent query (its root and composed steps).
@@ -509,7 +690,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText,
+        AriaRole, FrameLocator, Locator, LocatorBy, LocatorFrame, LocatorQuery, LocatorRegex,
+        LocatorStep, LocatorText,
     };
     use crate::page::{LOCATOR_CLICK, PageId};
 
@@ -531,6 +713,7 @@ mod tests {
             page_id: PageId("page-1".to_owned()),
             selector: "ul".to_owned(),
             by: None,
+            frames: Vec::new(),
             steps: vec![
                 LocatorStep::Locator {
                     locator: Box::new(LocatorQuery::new("li")),
@@ -635,5 +818,69 @@ mod tests {
         assert!(minors.contains_key("locator.by"));
         assert!(minors.contains_key("locator.steps"));
         assert!(minors.contains_key("locator.steps.*.has_text"));
+        assert!(minors.contains_key("locator.frames"));
+    }
+
+    #[test]
+    fn frame_locator_wire_variants_and_content_frame_owner_round_trip() {
+        let page = PageId("page-1".to_owned());
+        let iframe_locator = Locator::new(page.clone(), "#frame");
+        let frame = iframe_locator.content_frame();
+        assert_eq!(frame.owner(), iframe_locator);
+        assert_eq!(frame.owner().content_frame(), frame);
+
+        let nested = FrameLocator::new(page.clone(), "#outer")
+            .frame_locator("#inner")
+            .locator("#confirm");
+        assert_eq!(
+            nested.frames,
+            vec![
+                LocatorFrame::selector("#outer"),
+                LocatorFrame::selector("#inner"),
+            ]
+        );
+        let nested_encoded = serde_json::to_value(&nested).unwrap();
+        let nested_decoded: Locator = serde_json::from_value(nested_encoded).unwrap();
+        assert_eq!(nested_decoded, nested);
+
+        let inner_owner = FrameLocator::new(page.clone(), "#outer")
+            .frame_locator("#inner")
+            .owner();
+        assert_eq!(
+            inner_owner,
+            FrameLocator::new(page.clone(), "#outer").locator("#inner")
+        );
+        assert_eq!(
+            inner_owner.content_frame(),
+            FrameLocator::new(page.clone(), "#outer").frame_locator("#inner")
+        );
+
+        let any = FrameLocator::new(page.clone(), None).locator("#confirm");
+        assert_eq!(any.frames, vec![LocatorFrame::Any]);
+        let any_encoded = serde_json::to_value(&any).unwrap();
+        assert_eq!(
+            any_encoded,
+            json!({
+                "page_id": "page-1",
+                "selector": "#confirm",
+                "frames": [{ "kind": "any" }]
+            })
+        );
+        let any_decoded: Locator = serde_json::from_value(any_encoded).unwrap();
+        assert_eq!(any_decoded, any);
+        assert_eq!(
+            FrameLocator::new(page, None).owner(),
+            Locator::new(PageId("page-1".to_owned()), "iframe, frame")
+        );
+    }
+
+    #[test]
+    fn unknown_frame_kind_is_rejected() {
+        let bad = json!({
+            "page_id": "page-1",
+            "selector": "#confirm",
+            "frames": [{ "kind": "unknown" }]
+        });
+        assert!(serde_json::from_value::<Locator>(bad).is_err());
     }
 }

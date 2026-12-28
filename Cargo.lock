@@ -3084,7 +3084,6 @@ dependencies = [
  "goodfetch-collie-client",
  "goodfetch-conformance",
  "goodfetch-dev-workspace-hack",
- "goodfetch-encoding",
  "goodfetch-engine",
  "goodfetch-protocol",
  "goodfetch-rpc-client",

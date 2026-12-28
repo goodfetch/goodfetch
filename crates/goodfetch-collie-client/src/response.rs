@@ -103,6 +103,31 @@ impl Response {
         &self.response.redirect_chain
     }
 
+    /// Sends one `response.body` call (with `timeout.wait`) and reads its body
+    /// file once, returning the raw bytes alongside the Engine-resolved
+    /// canonical WHATWG Encoding name on `BodyHandle.encoding` (ADR 0119).
+    fn body_with_encoding(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(Vec<u8>, String), crate::error::Error>> + Send + 'static
+    {
+        let host = self.host.clone();
+        let call: Call<BodyHandle, ResponseBodyParams> = self.host.call(
+            RESPONSE_BODY.name,
+            ResponseBodyParams {
+                page_id: self.host.id().clone(),
+                request_id: self.response.request_id.clone(),
+                timeout: None,
+            },
+        );
+        let call = call.wire_timeout(TIMEOUT_WAIT.name);
+        async move {
+            let handle = call.await?;
+            let encoding = handle.encoding.clone();
+            let bytes = host.read_body(handle).await?;
+            Ok((bytes, encoding))
+        }
+    }
+
     /// Reads the body of the response a page's request got, once the
     /// request finished, as a page body's handle: kept already for a
     /// response `page.wait_for_request_finished` answered, and otherwise
@@ -130,33 +155,25 @@ impl Response {
     /// which its fix names. `body_unavailable` when the file the
     /// engine keeps it in cannot be read, and the errors of any call.
     pub fn body(&self) -> Reply<Vec<u8>> {
-        let host = self.host.clone();
-        let call: Call<BodyHandle, ResponseBodyParams> = self.host.call(
-            RESPONSE_BODY.name,
-            ResponseBodyParams {
-                page_id: self.host.id().clone(),
-                request_id: self.response.request_id.clone(),
-                timeout: None,
-            },
-        );
-        let call = call.wire_timeout(TIMEOUT_WAIT.name);
+        let read = self.body_with_encoding();
         Box::pin(async move {
-            let handle = call.await?;
-            host.read_body(handle).await
+            let (bytes, _) = read.await?;
+            Ok(bytes)
         })
     }
 
-    /// Its body as text, decoded with the response's own encoding (ADR
-    /// 0119): a navigation's document with the one the browser decoded it
-    /// with, [`Self::encoding`]; any other response with its BOM, then its
-    /// `Content-Type` charset, then for HTML a `<meta>` as Chrome's
-    /// prescan reads it (its first 1,024 bytes always, then on while only
-    /// tags allowed in the head appear) or an XML declaration at its very
-    /// start, for an XML type that declaration, and UTF-8 last. A legacy charset such as `Shift_JIS` is honoured; a
-    /// BOM is left out, and a byte that does not decode becomes U+FFFD.
-    /// Unlike Playwright's `text()`, which decodes every body as UTF-8, it
-    /// honours the response's encoding, so a page that declares another
-    /// one reads as `page.content()` does, not as mojibake.
+    /// Its body as text, decoded with the canonical WHATWG Encoding name the
+    /// engine resolved on the body handle (ADR 0119): a navigation's document
+    /// with the one the browser decoded it with, [`Self::encoding`]; any other
+    /// response with its BOM, then its `Content-Type` charset, then for HTML a
+    /// `<meta>` as Chrome's prescan reads it (its first 1,024 bytes always,
+    /// then on while only tags allowed in the head appear) or an XML
+    /// declaration at its very start, for an XML type that declaration, and
+    /// UTF-8 last. A legacy charset such as `Shift_JIS` is honoured; a
+    /// matching BOM is left out, and a byte that does not decode becomes
+    /// U+FFFD. Unlike Playwright's `text()`, which decodes every body as
+    /// UTF-8, it honours the response's encoding, so a page that declares
+    /// another one reads as `page.content()` does, not as mojibake.
     ///
     /// # Errors
     ///
@@ -164,16 +181,10 @@ impl Response {
     /// off, never decoded as whole, and `body_unavailable` for one the
     /// browser no longer holds.
     pub fn text(&self) -> Reply<String> {
-        let body = self.body();
-        let document = self.response.encoding.clone();
-        let content_type = self.response.headers.get("content-type").cloned();
+        let read = self.body_with_encoding();
         Box::pin(async move {
-            let body = body.await?;
-            Ok(decoding::text(
-                &body,
-                document.as_deref(),
-                content_type.as_deref(),
-            ))
+            let (bytes, encoding) = read.await?;
+            Ok(decoding::decode(&bytes, &encoding))
         })
     }
 

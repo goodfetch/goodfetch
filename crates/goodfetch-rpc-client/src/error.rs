@@ -3,9 +3,10 @@
 //! (ADRs 0038, 0055, and 0080).
 
 use goodfetch_protocol::connection::{
-    CONNECTION_OVERLOADED, ConnectionOverloadedDetails, DEADLINE_EXCEEDED, DeadlineExceededDetails,
-    OverloadedBound, WaitedFor,
+    CONNECTION_LOST, CONNECTION_OVERLOADED, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
+    DeadlineExceededDetails, OverloadedBound, WaitedFor,
 };
+use goodfetch_protocol::daemon::DAEMON_UNREACHABLE;
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{
     SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
@@ -195,4 +196,52 @@ pub enum RedirectError {
     /// Serializing `hello` or deserializing `HelloResult` failed.
     #[error("invalid redirect hello payload: {0}")]
     InvalidHello(String),
+}
+
+impl RedirectError {
+    /// Converts a redirect failure into a JSON-RPC [`ErrorObject`], preserving
+    /// `original` (`run_moved`) unchanged when `advertise_url` was absent or
+    /// rejected by the dialer.
+    #[must_use]
+    pub fn into_error_object(self, original: ErrorObject) -> ErrorObject {
+        match self {
+            Self::InvalidAdvertiseUrl => original,
+            Self::HelloRefused(error) => *error,
+            Self::Unreachable {
+                advertise_url,
+                reason,
+            } => ErrorObject::from_definition(
+                &DAEMON_UNREACHABLE,
+                format!("No Group member at {advertise_url} opened a connection: {reason}"),
+                fix_details(
+                    "Check that the target Group member is running and reachable at its advertise_url.",
+                ),
+            ),
+            Self::TimedOut => ErrorObject::from_definition(
+                &DEADLINE_EXCEEDED,
+                "The redirect handshake timed out before the target Group member answered `hello`."
+                    .to_owned(),
+                fix_details(
+                    "Check network latency to the target Group member, or raise `timeout.connect`.",
+                ),
+            ),
+            Self::Closed => ErrorObject::from_definition(
+                &CONNECTION_LOST,
+                "The redirected Group member connection closed before `hello` completed."
+                    .to_owned(),
+                fix_details("Retry the call or inspect the target Group member."),
+            ),
+            Self::InvalidHello(reason) => ErrorObject::from_definition(
+                &CONNECTION_LOST,
+                format!("Invalid `hello` response from redirected Group member: {reason}"),
+                fix_details("Check that every Group member runs a compatible Goodfetch version."),
+            ),
+        }
+    }
+}
+
+fn fix_details(fix: &str) -> Map<String, Value> {
+    let mut details = Map::new();
+    details.insert("fix".to_owned(), Value::String(fix.to_owned()));
+    details
 }

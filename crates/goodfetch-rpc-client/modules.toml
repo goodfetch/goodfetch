@@ -1,4 +1,10 @@
 # Which of goodfetch-rpc-client's top-level modules may import which (ADR 0126).
 [modules]
 call_bounds = ["error"]
+deadline = ["error", "wire", "write_queue"]
 error = []
+in_flight = []
+redirect = ["deadline", "error", "wire"]
+sync = []
+wire = ["error"]
+write_queue = ["sync", "wire"]

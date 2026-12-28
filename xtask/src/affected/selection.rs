@@ -187,6 +187,7 @@ fn is_mcp_conformance_trigger(path: &RepoPath) -> bool {
     let raw = path.as_str();
     path.is_in("conformance/mcp")
         || path.is_in("crates/goodfetch-mcp")
+        || path.is_in("crates/goodfetch-rpc-client")
         || path.is_in("sdks/typescript")
         || path.is_in("sdks/python")
         || path.is_in("crates/goodfetch-protocol")

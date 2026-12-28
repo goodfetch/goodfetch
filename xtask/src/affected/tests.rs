@@ -1894,6 +1894,14 @@ fn vitest_t2_tiers_follow_path_and_executable_closure_triggers(
     false,
     false
 )]
+#[case::goodfetch_rpc_client_crate_triggers_mcp_conformance(
+    &["crates/goodfetch-rpc-client/src/lib.rs"],
+    false,
+    false,
+    true,
+    false,
+    false
+)]
 #[case::sink_crate_triggers_docker_sinks(
     &["crates/foxhound/sinks/goodfetch-sink-kafka/src/lib.rs"],
     false,
@@ -1931,6 +1939,7 @@ fn t2_path_gating_predicates_match_expected_surfaces(
         ("goodfetch-page", "crates/goodfetch-page"),
         ("goodfetch-cdp", "crates/goodfetch-cdp"),
         ("goodfetch-mcp", "crates/goodfetch-mcp"),
+        ("goodfetch-rpc-client", "crates/goodfetch-rpc-client"),
         ("goodfetch-sink", "crates/foxhound/goodfetch-sink"),
     ] {
         ws.crates.push(Crate {

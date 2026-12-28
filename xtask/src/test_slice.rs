@@ -447,6 +447,7 @@ fn nextest_packages_and_surface_filters(
                     }
                 }
                 SliceSurface::SdkRust => {
+                    packages.insert("goodfetch-rpc-client".to_owned());
                     if wants_collie {
                         packages.insert("goodfetch-collie-client".to_owned());
                         packages.insert("goodfetch-collie".to_owned());
@@ -457,13 +458,17 @@ fn nextest_packages_and_surface_filters(
                 }
                 SliceSurface::Mcp => {
                     packages.insert("goodfetch-mcp".to_owned());
+                    packages.insert("goodfetch-rpc-client".to_owned());
                     if wants_collie {
                         packages.insert("goodfetch-collie".to_owned());
                     }
                     if wants_foxhound {
                         packages.insert("goodfetch-foxhound".to_owned());
                     }
-                    name_filters.push("test(/mcp/)".to_owned());
+                    name_filters.push(
+                        "(package(goodfetch-mcp) | package(goodfetch-rpc-client) | test(/mcp/))"
+                            .to_owned(),
+                    );
                 }
                 SliceSurface::SdkTs | SliceSurface::SdkPy | SliceSurface::Website => {}
             }
@@ -885,6 +890,7 @@ mod tests {
                 "goodfetch-conformance".to_owned(),
                 "goodfetch-engine".to_owned(),
                 "goodfetch-mcp".to_owned(),
+                "goodfetch-rpc-client".to_owned(),
             ]),
             foxhound_crates: BTreeSet::from([
                 "goodfetch-foxhound".to_owned(),
@@ -1255,5 +1261,56 @@ mod tests {
         .unwrap();
         assert_eq!(vt.len(), 1);
         assert!(vt[0].render().contains("\\(fast\\)"), "{}", vt[0].render());
+    }
+
+    #[test]
+    fn surface_sdk_rust_and_mcp_include_rpc_client_without_filtering_it_out() {
+        let sdk_args = Arguments {
+            products: vec![Product::Collie],
+            surfaces: vec![SliceSurface::SdkRust],
+            ..Arguments::default()
+        };
+        let sdk_invs = plan(&sdk_args, &sample_context()).unwrap();
+        let sdk_nextest = sdk_invs
+            .iter()
+            .find(|i| i.runner == Runner::Nextest)
+            .unwrap();
+        assert!(
+            sdk_nextest
+                .args
+                .contains(&"goodfetch-rpc-client".to_owned()),
+            "sdk-rust slice must include goodfetch-rpc-client: {}",
+            sdk_nextest.render()
+        );
+        assert!(
+            sdk_nextest
+                .args
+                .contains(&"goodfetch-collie-client".to_owned())
+        );
+
+        let mcp_args = Arguments {
+            products: vec![Product::Collie],
+            surfaces: vec![SliceSurface::Mcp],
+            ..Arguments::default()
+        };
+        let mcp_invs = plan(&mcp_args, &sample_context()).unwrap();
+        let mcp_nextest = mcp_invs
+            .iter()
+            .find(|i| i.runner == Runner::Nextest)
+            .unwrap();
+        assert!(
+            mcp_nextest
+                .args
+                .contains(&"goodfetch-rpc-client".to_owned()),
+            "mcp slice must include goodfetch-rpc-client: {}",
+            mcp_nextest.render()
+        );
+        assert!(
+            mcp_nextest
+                .render()
+                .contains("package(goodfetch-rpc-client)"),
+            "mcp slice filter must keep goodfetch-rpc-client tests selected: {}",
+            mcp_nextest.render()
+        );
     }
 }

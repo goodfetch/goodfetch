@@ -223,6 +223,7 @@ impl StoreBackend {
             key,
             reads,
             change: Some(change),
+            result: None,
             answer: Some(answer),
         });
         self.mailbox
@@ -286,6 +287,7 @@ trait ErasedStoreChange: Send {
         bytes: Option<&[u8]>,
         tables: &mut memory::MemoryTables,
     ) -> Option<Vec<u8>>;
+    fn finish(&mut self);
     fn fail(&mut self, error: PolitenessError);
 }
 
@@ -293,6 +295,7 @@ struct TypedChange<S: KeyState, K, T, F> {
     key: K,
     reads: S::Reads,
     change: Option<F>,
+    result: Option<T>,
     answer: Option<oneshot::Sender<Result<T, PolitenessError>>>,
 }
 
@@ -330,9 +333,7 @@ where
                 let persist = asked.and_then(|(state, _)| {
                     S::encode_store_from(coordinator.tables(), key).or_else(|| state.encode_store())
                 });
-                if let Some(tx) = self.answer.take() {
-                    let _ = tx.send(Ok(answer));
-                }
+                self.result = Some(answer);
                 DelegatedChangeOutcome::Applied(persist)
             }
             ChangeDecision::BackingStore(change) => {
@@ -350,9 +351,7 @@ where
         let mut state = S::load_from(tables, key, self.reads);
         let (result, writes) = change(&mut state);
         state.save_to(tables, key, &writes);
-        if let Some(answer) = self.answer.take() {
-            let _ = answer.send(Ok(result));
-        }
+        self.result = Some(result);
     }
 
     fn apply_with_store_bytes(
@@ -367,10 +366,14 @@ where
         let (result, writes) = change(&mut state);
         state.save_to(tables, key, &writes);
         let encoded = S::encode_store_from(tables, key).or_else(|| state.encode_store());
-        if let Some(answer) = self.answer.take() {
+        self.result = Some(result);
+        encoded
+    }
+
+    fn finish(&mut self) {
+        if let (Some(answer), Some(result)) = (self.answer.take(), self.result.take()) {
             let _ = answer.send(Ok(result));
         }
-        encoded
     }
 
     fn fail(&mut self, error: PolitenessError) {
@@ -1371,6 +1374,7 @@ impl StoreActor {
                 if given.alone {
                     self.coordinator.mark_unshared(&permit.key);
                 }
+                self.leave_if_idle(&permit.key).await;
                 Ok(ready_at)
             }
             Err(error) if matches!(error, StoreError::Unreachable(_)) => {
@@ -1452,14 +1456,14 @@ impl StoreActor {
                     let _ = self.wakes.send(turn.wake);
                     return Ok(ready_at);
                 }
-                if idle
-                    && !self.is_degraded()
-                    && let Err(error) = self.release_delegation_key(&permit.key, false).await
-                {
-                    if self.is_degraded() {
-                        return Ok(ready_at);
+                if idle && !self.is_degraded() {
+                    if let Err(error) = self.release_delegation_key(&permit.key, false).await {
+                        if self.is_degraded() {
+                            return Ok(ready_at);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    self.leave_if_idle(&permit.key).await;
                 }
                 Ok(ready_at)
             }
@@ -1551,21 +1555,37 @@ impl StoreActor {
                 let _ = self.release_delegation_key(&key, false).await;
             }
             for key in idle_hb_keys {
-                let has_waiters = self
-                    .waiters
-                    .get(&key)
-                    .is_some_and(|waiters| !waiters.is_empty());
-                if self.local_in_flight_count(&key) == 0
-                    && !has_waiters
-                    && !self.coordinator.contains_delegation(&key)
-                {
-                    let _ = self.store.leave_engine(&key, &self.engine).await;
-                    self.heartbeats.remove(&key);
-                    self.coordinator.mark_unshared(&key);
-                }
+                self.leave_if_idle(&key).await;
             }
         }
         Ok(())
+    }
+
+    /// Removes this engine from `key`'s `:engines` heartbeat hash once no
+    /// active Run, in-flight Permit, local waiter, or Delegation remains on
+    /// this engine, allowing another engine to delegate immediately (ADRs
+    /// 0053 and 0142).
+    async fn leave_if_idle(&mut self, key: &str) {
+        if self.is_degraded() {
+            return;
+        }
+        let no_runs = self
+            .heartbeats
+            .get(key)
+            .is_some_and(|hb| hb.run_ids.is_empty());
+        let has_waiters = self
+            .waiters
+            .get(key)
+            .is_some_and(|waiters| !waiters.is_empty());
+        if no_runs
+            && self.local_in_flight_count(key) == 0
+            && !has_waiters
+            && !self.coordinator.contains_delegation(key)
+        {
+            let _ = self.store.leave_engine(key, &self.engine).await;
+            self.heartbeats.remove(key);
+            self.coordinator.mark_unshared(key);
+        }
     }
 
     async fn handle_change(&mut self, mut change: Box<dyn ErasedStoreChange>) {
@@ -1589,14 +1609,17 @@ impl StoreActor {
                     }
                 }
             }
+            change.finish();
             return;
         }
         let Some((store_key, part)) = change.store_target() else {
             change.apply_in_memory(self.coordinator.tables_mut());
+            change.finish();
             return;
         };
         if self.is_degraded() {
             change.apply_in_memory(self.coordinator.tables_mut());
+            change.finish();
             return;
         }
         let loaded = match self.store.load_state(&store_key, part).await {
@@ -1604,6 +1627,7 @@ impl StoreActor {
             Err(error) if matches!(error, StoreError::Unreachable(_)) => {
                 self.enter_degraded(error.to_string());
                 change.apply_in_memory(self.coordinator.tables_mut());
+                change.finish();
                 return;
             }
             Err(error) => {
@@ -1624,6 +1648,7 @@ impl StoreActor {
                 tracing::warn!(%error, key = %store_key, "could not save shared Politeness state");
             }
         }
+        change.finish();
     }
 
     async fn handle_wake_event(&mut self, channel: &str, event: WakeEvent) {

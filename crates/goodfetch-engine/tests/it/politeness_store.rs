@@ -4434,3 +4434,969 @@ fn unreachable_release_delegation_keeps_live_delegation_intact_while_entering_de
         owner.wait().await;
     });
 }
+
+/// Cross-adapter Delegation parity suite (Spec #5108 / #5111, ADR 0129):
+/// exercises the shared `DelegationCoordinator` invariants identically through
+/// the public `Politeness` interface on both the SQLite file adapter
+/// (`Politeness::open`) and the Valkey/Redis store adapter
+/// (`Politeness::open_store`).
+mod delegation_parity {
+    use std::collections::HashMap;
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::politeness::store::PolitenessStore;
+    use goodfetch_engine::politeness::{
+        Ending, Hold, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness,
+        PolitenessOptions, PolitenessTables, SharedRule, Step, Taken, Verdict, Wake,
+    };
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::home::POLITENESS_FILE;
+    use goodfetch_test_support::{TestEnv, Valkey};
+    use rstest::rstest;
+    use rusqlite::{Connection, OptionalExtension as _};
+    use tokio::sync::broadcast;
+
+    use super::server;
+
+    #[derive(Clone, Copy, Debug)]
+    enum ParityAdapter {
+        File,
+        Store,
+    }
+
+    const PARITY_TABLES: PolitenessTables = PolitenessTables {
+        name: "test-delegation-parity",
+        statements: &[
+            "CREATE TABLE IF NOT EXISTS test_delegation_parity (key TEXT NOT NULL PRIMARY KEY, last_start_ms INTEGER, ready_at_ms INTEGER, note INTEGER, crawl_delay_ms INTEGER) STRICT",
+        ],
+        prepared: &[
+            "SELECT last_start_ms, ready_at_ms, note, crawl_delay_ms FROM test_delegation_parity WHERE key = ?1",
+            "INSERT OR REPLACE INTO test_delegation_parity (key, last_start_ms, ready_at_ms, note, crawl_delay_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        ],
+    };
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct ParityState {
+        last_start_ms: Option<i64>,
+        ready_at_ms: Option<i64>,
+        note: Option<i64>,
+        crawl_delay_ms: Option<i64>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct ParityWrites {
+        state: bool,
+        asked: bool,
+    }
+
+    impl ParityWrites {
+        const NONE: Self = Self {
+            state: false,
+            asked: false,
+        };
+        const STATE: Self = Self {
+            state: true,
+            asked: false,
+        };
+        const ASKED: Self = Self {
+            state: true,
+            asked: true,
+        };
+    }
+
+    #[derive(Default)]
+    struct ParityMap(HashMap<String, ParityState>);
+
+    impl KeyState for ParityState {
+        type Key = str;
+        type Reads = ();
+        type Writes = ParityWrites;
+
+        const DELEGATES: bool = true;
+        const STORE_PART: Option<&'static str> = Some("parity_state");
+
+        fn load(connection: &Connection, key: &str, (): ()) -> rusqlite::Result<Self> {
+            Ok(connection
+                .prepare_cached(
+                    "SELECT last_start_ms, ready_at_ms, note, crawl_delay_ms FROM test_delegation_parity WHERE key = ?1",
+                )?
+                .query_row([key], |row| {
+                    Ok(Self {
+                        last_start_ms: row.get(0)?,
+                        ready_at_ms: row.get(1)?,
+                        note: row.get(2)?,
+                        crawl_delay_ms: row.get(3)?,
+                    })
+                })
+                .optional()?
+                .unwrap_or_default())
+        }
+
+        fn save(
+            &self,
+            connection: &Connection,
+            key: &str,
+            writes: &ParityWrites,
+        ) -> rusqlite::Result<()> {
+            if writes.state || writes.asked {
+                connection
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO test_delegation_parity (key, last_start_ms, ready_at_ms, note, crawl_delay_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?
+                    .execute((
+                        key,
+                        self.last_start_ms,
+                        self.ready_at_ms,
+                        self.note,
+                        self.crawl_delay_ms,
+                    ))?;
+            }
+            Ok(())
+        }
+
+        fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
+            tables
+                .get::<ParityMap>()
+                .and_then(|map| map.0.get(key).copied())
+                .unwrap_or_default()
+        }
+
+        fn save_to(&self, tables: &mut MemoryTables, key: &str, writes: &ParityWrites) {
+            if writes.state || writes.asked {
+                tables
+                    .get_mut::<ParityMap>()
+                    .0
+                    .insert(key.to_owned(), *self);
+            }
+        }
+
+        fn delegated_under(key: &str) -> Option<&str> {
+            Some(key)
+        }
+
+        fn asked(writes: &ParityWrites) -> bool {
+            writes.asked
+        }
+
+        fn delegate(
+            connection: &Connection,
+            key: &str,
+            tables: &mut MemoryTables,
+        ) -> rusqlite::Result<()> {
+            let state = Self::load(connection, key, ())?;
+            if state != Self::default() {
+                tables
+                    .get_mut::<ParityMap>()
+                    .0
+                    .insert(key.to_owned(), state);
+            }
+            Ok(())
+        }
+
+        fn write_back(
+            tables: &MemoryTables,
+            key: &str,
+            connection: &Connection,
+        ) -> rusqlite::Result<()> {
+            if let Some(state) = tables.get::<ParityMap>().and_then(|map| map.0.get(key)) {
+                state.save(connection, key, &ParityWrites::STATE)?;
+            }
+            Ok(())
+        }
+
+        fn forget(tables: &mut MemoryTables, key: &str) {
+            tables.get_mut::<ParityMap>().0.remove(key);
+        }
+
+        fn store_key(key: &str) -> Option<&str> {
+            Some(key)
+        }
+
+        fn encode_store(&self) -> Option<Vec<u8>> {
+            (*self != Self::default()).then(|| serde_json::to_vec(self).unwrap())
+        }
+
+        fn load_store(bytes: Option<&[u8]>, (): ()) -> Option<Self> {
+            Some(
+                bytes
+                    .and_then(|raw| serde_json::from_slice(raw).ok())
+                    .unwrap_or_default(),
+            )
+        }
+
+        fn encode_store_from(tables: &MemoryTables, key: &str) -> Option<Vec<u8>> {
+            tables
+                .get::<ParityMap>()
+                .and_then(|map| map.0.get(key))
+                .and_then(Self::encode_store)
+        }
+
+        fn decode_store_into(tables: &mut MemoryTables, key: &str, bytes: &[u8]) {
+            if let Ok(state) = serde_json::from_slice::<Self>(bytes) {
+                tables
+                    .get_mut::<ParityMap>()
+                    .0
+                    .insert(key.to_owned(), state);
+            }
+        }
+    }
+
+    struct ParityRule {
+        cap: u64,
+        delay: Duration,
+    }
+
+    impl PermitRule for ParityRule {
+        type State = ParityState;
+
+        fn concurrency(&self) -> Option<u64> {
+            Some(self.cap)
+        }
+
+        fn reads(&self, _: Step) {}
+
+        fn admit(&self, state: &ParityState, in_flight: u64, now: SystemTime) -> Verdict {
+            if let Some(ready_ms) = state.ready_at_ms {
+                let ready = from_ms(ready_ms);
+                if ready > now {
+                    return Verdict::Until(ready, Hold::BackOff);
+                }
+            }
+            if !self.delay.is_zero()
+                && let Some(last_ms) = state.last_start_ms
+            {
+                let ready = from_ms(last_ms) + self.delay;
+                if ready > now {
+                    return Verdict::Until(ready, Hold::Delay);
+                }
+            }
+            if in_flight >= self.cap {
+                Verdict::Busy
+            } else {
+                Verdict::Go
+            }
+        }
+
+        fn started(&self, state: &mut ParityState, now: SystemTime) -> ParityWrites {
+            state.last_start_ms = Some(to_ms(now));
+            ParityWrites::STATE
+        }
+
+        fn ended(
+            &self,
+            state: &mut ParityState,
+            _: u64,
+            ending: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ParityWrites) {
+            let asked_until = match ending {
+                Ending::Done | Ending::BackOff(None) | Ending::TooManyRequests(None) => None,
+                Ending::BackOff(Some(until))
+                | Ending::TooManyRequests(Some(until))
+                | Ending::Until(until) => Some(until),
+            };
+            let Some(until) = asked_until else {
+                return (None, ParityWrites::NONE);
+            };
+            let until_ms = to_ms(until);
+            let merged = state
+                .ready_at_ms
+                .map_or(until_ms, |prev| prev.max(until_ms));
+            state.ready_at_ms = Some(merged);
+            (Some(from_ms(merged)), ParityWrites::ASKED)
+        }
+    }
+
+    fn parity_rule(cap: u64, delay: Duration) -> SharedRule {
+        SharedRule::new(ParityRule { cap, delay })
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + seconds)
+    }
+
+    fn to_ms(moment: SystemTime) -> i64 {
+        i64::try_from(
+            moment
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    fn from_ms(ms: i64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap())
+    }
+
+    fn parity_holder(env: &TestEnv, run_id: &str, delegates: bool) -> Holder {
+        Holder {
+            run_id: run_id.to_owned(),
+            epoch: 1,
+            run_folder: env.folder().join(run_id),
+            delegates,
+        }
+    }
+
+    fn granted(taken: Taken) -> Permit {
+        match taken {
+            Taken::Granted(permit) => permit,
+            other => panic!("expected Taken::Granted, got {other:?}"),
+        }
+    }
+
+    async fn read_state(politeness: &Politeness, key: &str) -> ParityState {
+        politeness
+            .change::<ParityState, _, _, _>(key.to_owned(), (), |state| {
+                (*state, ParityWrites::NONE)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn wait_for_wake(wakes: &mut broadcast::Receiver<Wake>, run_id: &str, key: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let wake = wakes.recv().await.unwrap();
+                if wake.run_id == run_id && wake.key == key {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for wake {run_id}@{key}"));
+    }
+
+    async fn open_engine(
+        adapter: ParityAdapter,
+        env: &TestEnv,
+        valkey: Option<&Valkey>,
+        namespace: &str,
+        engine_name: &str,
+        work: &CountedWork,
+        owner: &TaskOwner,
+    ) -> Politeness {
+        let options = PolitenessOptions {
+            work: work.clone(),
+            ..PolitenessOptions::default()
+        };
+        match adapter {
+            ParityAdapter::File => Politeness::open(
+                env.home().join(POLITENESS_FILE),
+                &options,
+                vec![PARITY_TABLES],
+                |_, _| false,
+                engine_name.to_owned(),
+                owner,
+            )
+            .await
+            .unwrap(),
+            ParityAdapter::Store => {
+                let config = server(valkey.unwrap(), namespace);
+                let store = PolitenessStore::connect(&config, None).await.unwrap();
+                Politeness::open_store(
+                    store,
+                    &options,
+                    engine_name.to_owned(),
+                    Clock::system(),
+                    owner,
+                )
+                .await
+                .unwrap()
+            }
+        }
+    }
+
+    /// Mixed `politeness.delegation: true` and `politeness.delegation: false`
+    /// Runs on one Engine share the live Delegation's cap and delay in memory
+    /// with zero backing-store Permit transactions (`E6.transactions == 0`).
+    #[rstest]
+    #[case::file(ParityAdapter::File)]
+    #[case::store(ParityAdapter::Store)]
+    fn mixed_delegating_and_non_delegating_runs_share_live_delegation_cap_and_delay(
+        #[case] adapter: ParityAdapter,
+    ) {
+        let env = TestEnv::new();
+        let valkey = matches!(adapter, ParityAdapter::Store).then(|| Valkey::start(&env));
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let work = CountedWork::default();
+            let engine = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-mixed",
+                "engine-a",
+                &work,
+                &owner,
+            )
+            .await;
+            let mut wakes = engine.wakes();
+            let delegating = parity_holder(&env, "run-delegating", true);
+            let non_delegating = parity_holder(&env, "run-non-delegating", false);
+            let delay = Duration::from_secs(10);
+            let rule = parity_rule(2, delay);
+
+            let p1 = granted(
+                engine
+                    .take("mixed.test", &delegating, rule.clone(), at(0))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            // Non-delegating Run joins the live Delegation: obeys the 10s delay
+            // from `p1`'s start with zero backing-store Permit transactions.
+            let delayed = engine
+                .take("mixed.test", &non_delegating, rule.clone(), at(1))
+                .await
+                .unwrap();
+            assert_eq!(delayed, Taken::Wait(Some((at(0) + delay, Hold::Delay))));
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            // Once delay elapses, non-delegating Run takes slot 2/2 in memory.
+            let p2 = granted(
+                engine
+                    .take("mixed.test", &non_delegating, rule.clone(), at(10))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            // Past delay again, cap 2 holds the non-delegating Run as Busy.
+            let at_cap = engine
+                .take("mixed.test", &non_delegating, rule.clone(), at(20))
+                .await
+                .unwrap();
+            assert_eq!(at_cap, Taken::Wait(None));
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            // Giving back `p1` wakes the non-delegating Run locally and frees slot 2/2.
+            engine
+                .give_back(p1, rule.clone(), Ending::Done, at(21))
+                .await
+                .unwrap();
+            wait_for_wake(&mut wakes, "run-non-delegating", "mixed.test").await;
+            let p3 = granted(
+                engine
+                    .take("mixed.test", &non_delegating, rule.clone(), at(21))
+                    .await
+                    .unwrap(),
+            );
+            engine
+                .give_back(p2, rule.clone(), Ending::Done, at(22))
+                .await
+                .unwrap();
+            engine
+                .give_back(p3, rule, Ending::Done, at(22))
+                .await
+                .unwrap();
+
+            assert_eq!(work.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            drop(engine);
+            owner.stop().await;
+        });
+    }
+
+    /// Delegated `Politeness::record_ending` leaves `in_flight` unchanged,
+    /// incurs zero transactions for `Ending::Done`, and immediately writes
+    /// non-`Done` site asks on `E6.origin_transactions` so another Engine
+    /// observes the hold while the Delegation stays live.
+    #[rstest]
+    #[case::file(ParityAdapter::File)]
+    #[case::store(ParityAdapter::Store)]
+    fn delegated_record_ending_persists_non_done_immediately_without_decrementing_in_flight(
+        #[case] adapter: ParityAdapter,
+    ) {
+        let env = TestEnv::new();
+        let valkey = matches!(adapter, ParityAdapter::Store).then(|| Valkey::start(&env));
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let work_a = CountedWork::default();
+            let work_b = CountedWork::default();
+            let engine_a = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-record-ending",
+                "engine-a",
+                &work_a,
+                &owner,
+            )
+            .await;
+            let engine_b = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-record-ending",
+                "engine-b",
+                &work_b,
+                &owner,
+            )
+            .await;
+            let run_a = parity_holder(&env, "run-a", true);
+            let rule = parity_rule(1, Duration::ZERO);
+
+            let p1 = granted(
+                engine_a
+                    .take("ending.test", &run_a, rule.clone(), at(0))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 0);
+
+            // `Ending::Done` writes nothing and does not decrement `in_flight`.
+            let done_ready = engine_a
+                .record_ending("ending.test", rule.clone(), Ending::Done, at(1))
+                .await
+                .unwrap();
+            assert_eq!(done_ready, None);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(
+                engine_a
+                    .take_beside("ending.test", &run_a, rule.clone(), at(1))
+                    .await
+                    .unwrap(),
+                Taken::Wait(None),
+                "Done record_ending must not decrement in_flight"
+            );
+            assert_eq!(read_state(&engine_b, "ending.test").await.ready_at_ms, None);
+
+            // Non-`Done` updates in-memory state, persists immediately on
+            // `E6.origin_transactions`, keeps `in_flight == 1`, and is visible
+            // to Engine B while Engine A's Delegation remains live.
+            let hold_until = at(60);
+            let hold_ready = engine_a
+                .record_ending(
+                    "ending.test",
+                    rule.clone(),
+                    Ending::TooManyRequests(Some(hold_until)),
+                    at(2),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hold_ready, Some(hold_until));
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+
+            assert_eq!(
+                engine_a
+                    .take_beside("ending.test", &run_a, rule.clone(), at(3))
+                    .await
+                    .unwrap(),
+                Taken::Wait(Some((hold_until, Hold::BackOff))),
+                "in-memory Delegation state must reflect recorded hold"
+            );
+            assert_eq!(
+                engine_a
+                    .take_beside("ending.test", &run_a, rule.clone(), at(61))
+                    .await
+                    .unwrap(),
+                Taken::Wait(None),
+                "non-Done record_ending must not decrement in_flight"
+            );
+            assert_eq!(
+                read_state(&engine_b, "ending.test").await.ready_at_ms,
+                Some(to_ms(hold_until)),
+                "Engine B must observe persisted hold while Engine A's Delegation stays live"
+            );
+
+            // Engine A's Delegation is still live: returning `p1` and taking a
+            // fresh Permit after the hold both incur zero Permit transactions.
+            engine_a
+                .give_back(p1, rule.clone(), Ending::Done, at(61))
+                .await
+                .unwrap();
+            let p2 = granted(
+                engine_a
+                    .take("ending.test", &run_a, rule.clone(), at(62))
+                    .await
+                    .unwrap(),
+            );
+            engine_a
+                .give_back(p2, rule, Ending::Done, at(63))
+                .await
+                .unwrap();
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 1);
+
+            drop(engine_a);
+            drop(engine_b);
+            owner.stop().await;
+        });
+    }
+
+    /// `Politeness::stop_waiting` with an in-flight delegated Permit and a
+    /// local waiter withdraws the waiter without releasing the Delegation
+    /// early; the final `give_back` releases the now-idle Delegation, writes
+    /// its state back, emits no wake for the stopped Run, and lets Engine B
+    /// delegate cleanly.
+    #[rstest]
+    #[case::file(ParityAdapter::File)]
+    #[case::store(ParityAdapter::Store)]
+    fn stop_waiting_defers_idle_delegation_release_until_final_permit_returns(
+        #[case] adapter: ParityAdapter,
+    ) {
+        let env = TestEnv::new();
+        let valkey = matches!(adapter, ParityAdapter::Store).then(|| Valkey::start(&env));
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let work_a = CountedWork::default();
+            let work_b = CountedWork::default();
+            let engine_a = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-stop-waiting",
+                "engine-a",
+                &work_a,
+                &owner,
+            )
+            .await;
+            let engine_b = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-stop-waiting",
+                "engine-b",
+                &work_b,
+                &owner,
+            )
+            .await;
+            let mut wakes_a = engine_a.wakes();
+            let run_a = parity_holder(&env, "run-a", true);
+            let run_b = parity_holder(&env, "run-b", true);
+            let rule = parity_rule(1, Duration::ZERO);
+
+            let p1 = granted(
+                engine_a
+                    .take("stop.test", &run_a, rule.clone(), at(0))
+                    .await
+                    .unwrap(),
+            );
+            // Store non-ask state only in Engine A's delegated memory.
+            engine_a
+                .change::<ParityState, _, _, _>("stop.test", (), |state| {
+                    state.note = Some(42);
+                    ((), ParityWrites::STATE)
+                })
+                .await
+                .unwrap();
+            assert_eq!(read_state(&engine_b, "stop.test").await.note, None);
+
+            // Register `run-a` as a local waiter while `p1` is still in flight.
+            assert_eq!(
+                engine_a
+                    .take("stop.test", &run_a, rule.clone(), at(1))
+                    .await
+                    .unwrap(),
+                Taken::Wait(None)
+            );
+
+            // Stopping `run-a` withdraws its waiter without releasing the
+            // Delegation early while `p1` remains in flight.
+            engine_a.stop_waiting(&run_a, at(2)).await.unwrap();
+            assert_eq!(
+                read_state(&engine_b, "stop.test").await.note,
+                None,
+                "delegated state must not be written back early while p1 is still in flight"
+            );
+            assert_eq!(
+                read_state(&engine_a, "stop.test").await.note,
+                Some(42),
+                "live Delegation must remain intact in Engine A's memory"
+            );
+
+            // Final `give_back` releases the now-idle Delegation, writes state
+            // back to the backing store, and emits no wake for stopped `run-a`.
+            engine_a
+                .give_back(p1, rule.clone(), Ending::Done, at(3))
+                .await
+                .unwrap();
+            assert!(
+                wakes_a.try_recv().is_err(),
+                "stopped Run must not receive a wake when its final Permit returns"
+            );
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+
+            let persisted = read_state(&engine_b, "stop.test").await;
+            assert_eq!(persisted.note, Some(42));
+            assert_eq!(persisted.last_start_ms, Some(to_ms(at(0))));
+
+            // Engine B can now acquire a clean Delegation with zero Permit tx.
+            let tx_before_b_take = work_b.read(Row::PolitenessTransactions);
+            let pb = granted(
+                engine_b
+                    .take("stop.test", &run_b, rule.clone(), at(4))
+                    .await
+                    .unwrap(),
+            );
+            engine_b
+                .give_back(pb, rule, Ending::Done, at(5))
+                .await
+                .unwrap();
+            assert_eq!(work_b.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_b.read(Row::PolitenessTransactions), tx_before_b_take);
+
+            drop(engine_a);
+            drop(engine_b);
+            owner.stop().await;
+        });
+    }
+
+    /// Delegated `Politeness::change` keeps non-ask updates strictly in memory
+    /// (`E6.transactions == 0`, `E6.origin_transactions == 0`, invisible to
+    /// Engine B) and immediately writes `KeyState::asked == true` updates on
+    /// `E6.origin_transactions` so Engine B sees them while the Delegation
+    /// stays live.
+    #[rstest]
+    #[case::file(ParityAdapter::File)]
+    #[case::store(ParityAdapter::Store)]
+    fn delegated_change_keeps_non_ask_in_memory_and_persists_asked_immediately(
+        #[case] adapter: ParityAdapter,
+    ) {
+        let env = TestEnv::new();
+        let valkey = matches!(adapter, ParityAdapter::Store).then(|| Valkey::start(&env));
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let work_a = CountedWork::default();
+            let work_b = CountedWork::default();
+            let engine_a = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-change",
+                "engine-a",
+                &work_a,
+                &owner,
+            )
+            .await;
+            let engine_b = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-change",
+                "engine-b",
+                &work_b,
+                &owner,
+            )
+            .await;
+            let run_a = parity_holder(&env, "run-a", true);
+            let rule = parity_rule(2, Duration::ZERO);
+
+            let p1 = granted(
+                engine_a
+                    .take("change.test", &run_a, rule.clone(), at(0))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 0);
+
+            // Non-ask write stays in memory with zero backing-store transactions.
+            engine_a
+                .change::<ParityState, _, _, _>("change.test", (), |state| {
+                    state.note = Some(7);
+                    ((), ParityWrites::STATE)
+                })
+                .await
+                .unwrap();
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 0);
+            assert_eq!(read_state(&engine_a, "change.test").await.note, Some(7));
+            assert_eq!(read_state(&engine_b, "change.test").await.note, None);
+
+            // `KeyState::asked == true` writes back immediately on
+            // `E6.origin_transactions`, visible to Engine B while live.
+            engine_a
+                .change::<ParityState, _, _, _>("change.test", (), |state| {
+                    state.crawl_delay_ms = Some(5_000);
+                    ((), ParityWrites::ASKED)
+                })
+                .await
+                .unwrap();
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 1);
+            assert_eq!(
+                read_state(&engine_b, "change.test").await.crawl_delay_ms,
+                Some(5_000),
+                "asked write must be visible to Engine B immediately while Delegation stays live"
+            );
+
+            // Engine A's Delegation remains live across both changes.
+            let p2 = granted(
+                engine_a
+                    .take("change.test", &run_a, rule.clone(), at(1))
+                    .await
+                    .unwrap(),
+            );
+            engine_a
+                .give_back(p1, rule.clone(), Ending::Done, at(2))
+                .await
+                .unwrap();
+            engine_a
+                .give_back(p2, rule, Ending::Done, at(2))
+                .await
+                .unwrap();
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+            assert_eq!(work_a.read(Row::PolitenessOriginTransactions), 1);
+
+            drop(engine_a);
+            drop(engine_b);
+            owner.stop().await;
+        });
+    }
+
+    /// Recalling a live Delegation with an in-flight Permit promotes that
+    /// Permit so its subsequent `give_back` hits the backing store
+    /// (`E6.transactions += 1`) and wakes Engine B; once Engine B returns and
+    /// stops waiting, Engine A's next shared `give_back` marks the key
+    /// unshared so its following `take` re-acquires a Delegation
+    /// (`E6.delegations == 2`, zero Permit transactions).
+    #[rstest]
+    #[case::file(ParityAdapter::File)]
+    #[case::store(ParityAdapter::Store)]
+    fn recall_promotes_in_flight_permit_and_redelegates_once_engine_is_alone(
+        #[case] adapter: ParityAdapter,
+    ) {
+        let env = TestEnv::new();
+        let valkey = matches!(adapter, ParityAdapter::Store).then(|| Valkey::start(&env));
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let work_a = CountedWork::default();
+            let work_b = CountedWork::default();
+            let engine_a = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-recall",
+                "engine-a",
+                &work_a,
+                &owner,
+            )
+            .await;
+            let engine_b = open_engine(
+                adapter,
+                &env,
+                valkey.as_ref(),
+                "parity-recall",
+                "engine-b",
+                &work_b,
+                &owner,
+            )
+            .await;
+            let mut wakes_b = engine_b.wakes();
+            let run_a = parity_holder(&env, "run-a", true);
+            let run_b = parity_holder(&env, "run-b", true);
+            let rule = parity_rule(1, Duration::ZERO);
+
+            // Engine A acquires Delegation and holds `p1` in flight.
+            let p1 = granted(
+                engine_a
+                    .take("recall.test", &run_a, rule.clone(), at(0))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            assert_eq!(work_a.read(Row::PolitenessTransactions), 0);
+
+            // Engine B recalls the live Delegation; promoted `p1` still blocks cap 1.
+            assert_eq!(
+                engine_b
+                    .take("recall.test", &run_b, rule.clone(), at(1))
+                    .await
+                    .unwrap(),
+                Taken::Wait(None)
+            );
+            wait_for_wake(&mut wakes_b, "run-b", "recall.test").await;
+            assert_eq!(
+                engine_b
+                    .take("recall.test", &run_b, rule.clone(), at(1))
+                    .await
+                    .unwrap(),
+                Taken::Wait(None),
+                "promoted in-flight Permit must continue holding cap 1 in backing store"
+            );
+
+            // Returning promoted `p1` hits the backing store and wakes Engine B.
+            let tx_before_promoted_give_back = work_a.read(Row::PolitenessTransactions);
+            assert_eq!(tx_before_promoted_give_back, 0);
+            engine_a
+                .give_back(p1, rule.clone(), Ending::Done, at(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                work_a.read(Row::PolitenessTransactions),
+                tx_before_promoted_give_back + 1,
+                "promoted Permit give_back must hit the backing store"
+            );
+            wait_for_wake(&mut wakes_b, "run-b", "recall.test").await;
+
+            // Engine B takes, returns, and stops waiting so Engine A is alone again.
+            let pb = granted(
+                engine_b
+                    .take("recall.test", &run_b, rule.clone(), at(2))
+                    .await
+                    .unwrap(),
+            );
+            engine_b
+                .give_back(pb, rule.clone(), Ending::Done, at(3))
+                .await
+                .unwrap();
+            engine_b.stop_waiting(&run_b, at(3)).await.unwrap();
+
+            // Engine A's next take is still shared; its give_back sees Engine A
+            // alone and clears `shared`.
+            let p2 = granted(
+                engine_a
+                    .take("recall.test", &run_a, rule.clone(), at(4))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 1);
+            engine_a
+                .give_back(p2, rule.clone(), Ending::Done, at(5))
+                .await
+                .unwrap();
+            let tx_after_shared_give_back = work_a.read(Row::PolitenessTransactions);
+            assert!(
+                tx_after_shared_give_back > 1,
+                "contested take + give_back must run against the backing store"
+            );
+
+            // Subsequent take re-acquires a Delegation (`E6.delegations == 2`)
+            // and serves both take and give_back with zero Permit transactions.
+            let p3 = granted(
+                engine_a
+                    .take("recall.test", &run_a, rule.clone(), at(6))
+                    .await
+                    .unwrap(),
+            );
+            engine_a
+                .give_back(p3, rule, Ending::Done, at(7))
+                .await
+                .unwrap();
+            assert_eq!(work_a.read(Row::PolitenessDelegations), 2);
+            assert_eq!(
+                work_a.read(Row::PolitenessTransactions),
+                tx_after_shared_give_back,
+                "re-delegated take and give_back must incur zero Permit transactions"
+            );
+
+            drop(engine_a);
+            drop(engine_b);
+            owner.stop().await;
+        });
+    }
+}

@@ -797,6 +797,19 @@ impl std::fmt::Debug for SavedIdentityWritebackReport {
     }
 }
 
+/// Cached read-mostly control-state snapshot re-reported by a Group member to
+/// a promoted Lead Daemon together with the lead epoch that authored or
+/// reconciled it (ADR 0055).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RetainedControlStateSnapshot {
+    /// Lead epoch that authored or reconciled `snapshot`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lead_epoch: LeadEpoch,
+    /// The cached control-state snapshot.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub snapshot: ControlStateSnapshot,
+}
+
 /// Re-report sent by a Group member to a promoted Lead Daemon before Slice
 /// grants resume (ADR 0055).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -832,11 +845,12 @@ pub struct PeerMemberReReportParams {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub audit_entries: Vec<PeerAuditEntry>,
-    /// Cached read-mostly control-state snapshots so the promoted Lead Daemon
-    /// recovers the newest version any Group member holds (ADR 0055).
+    /// Cached read-mostly control-state snapshots together with their authoring
+    /// lead epochs so the promoted Lead Daemon recovers the newest
+    /// `(lead_epoch, version)` any Group member holds (ADR 0055).
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub control_state_snapshots: Vec<ControlStateSnapshot>,
+    pub control_state_snapshots: Vec<RetainedControlStateSnapshot>,
     /// Local Run index rows owned by this Group member.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]

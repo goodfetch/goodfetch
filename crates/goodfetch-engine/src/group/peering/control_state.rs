@@ -809,49 +809,64 @@ impl Peering {
         snapshots: Vec<ControlStateSnapshot>,
     ) -> Result<BTreeMap<String, u64>, CallError> {
         let mut state = self.control_state.lock().await;
-        self.apply_snapshots_locked(&mut state, lead_epoch, snapshots)
+        let tagged = snapshots
+            .into_iter()
+            .map(|snapshot| (lead_epoch, snapshot))
+            .collect();
+        self.apply_epoch_snapshots_locked(&mut state, tagged, true)
             .await?;
         Ok(state.versions_for_epoch(lead_epoch))
     }
 
-    /// Applies `snapshots` at `lead_epoch` with `self.control_state` already
-    /// locked, persisting each accepted snapshot to SQLite before mutating
-    /// in-memory state.
-    pub(super) async fn apply_snapshots_locked(
+    /// Applies epoch-tagged `snapshots` with `self.control_state` already
+    /// locked under strict `(snapshot_epoch, version)` order, persisting each
+    /// accepted snapshot to SQLite before mutating in-memory state.
+    pub(super) async fn apply_epoch_snapshots_locked(
         &self,
         state: &mut crate::control_state::ReplicatedState,
-        lead_epoch: LeadEpoch,
-        snapshots: Vec<ControlStateSnapshot>,
+        snapshots: Vec<(LeadEpoch, ControlStateSnapshot)>,
+        record_local_durable: bool,
     ) -> Result<(), CallError> {
-        for snapshot in snapshots {
-            let store_name = snapshot.store.clone();
-            let content = snapshot.content.clone();
-            let outcome = state
-                .check_apply_at_epoch(lead_epoch, &snapshot)
+        for (snap_epoch, snapshot) in &snapshots {
+            let _ = state
+                .check_apply_at_epoch(*snap_epoch, snapshot)
                 .map_err(|error| {
                     CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
                 })?;
-            if outcome == ApplyOutcome::Applied {
-                let version = snapshot.version;
-                store::save_replicated_store_at_epoch(&self.store, lead_epoch, snapshot.clone())
-                    .await
-                    .map_err(|error| store_failed(&error))?;
-                let _ = state
-                    .commit_snapshot_at_epoch(lead_epoch, snapshot)
-                    .map_err(|error| {
-                        CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
-                    })?;
+        }
+        for (snap_epoch, snapshot) in snapshots {
+            let store_name = snapshot.store.clone();
+            let content = snapshot.content.clone();
+            if state
+                .check_apply_at_epoch(snap_epoch, &snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?
+                != ApplyOutcome::Applied
+            {
+                continue;
+            }
+            let version = snapshot.version;
+            store::save_replicated_store_at_epoch(&self.store, snap_epoch, snapshot.clone())
+                .await
+                .map_err(|error| store_failed(&error))?;
+            let _ = state
+                .commit_snapshot_at_epoch(snap_epoch, snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?;
+            if record_local_durable {
                 self.control_protection
                     .lock()
                     .record_local_durable(&store_name, version);
-                if let Some(settings) = &self.services.settings
-                    && let Some(layer) = settings_layer_for(&store_name)
-                {
-                    settings
-                        .write_cached_file(layer, content)
-                        .await
-                        .map_err(|error| internal(&error))?;
-                }
+            }
+            if let Some(settings) = &self.services.settings
+                && let Some(layer) = settings_layer_for(&store_name)
+            {
+                settings
+                    .write_cached_file(layer, content)
+                    .await
+                    .map_err(|error| internal(&error))?;
             }
         }
         Ok(())
@@ -879,15 +894,9 @@ impl Peering {
         params: PeerControlStatePushParams,
     ) -> Result<PeerControlStatePushResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let Some((kept, _)) = store::identity(&self.store)
-            .await
-            .map_err(|error| store_failed(&error))?
-        else {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidRequest,
-                "this Daemon is no longer in a group",
-            ));
-        };
+        let kept = self
+            .identity_for_control_state_push(presented, lead_epoch)
+            .await?;
         // Only the Lead Daemon may push control-state snapshots.
         let _ = presented_name(presented, &kept.lead_name)?;
         let versions = self

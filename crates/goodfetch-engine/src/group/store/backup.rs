@@ -258,6 +258,40 @@ pub(crate) async fn load_promotion_recovery(
         .await
 }
 
+/// The identity this Daemon keeps in its group together with both the highest
+/// lead epoch it recorded and the epoch its current `lead_name` was bound at
+/// (`(identity, highest, bound)`). When `identity.is_lead()` and
+/// `highest > bound`, this Lead Daemon was fenced before restart (ADR 0055).
+///
+/// # Errors
+///
+/// The store's, or a row this version cannot read.
+pub(crate) async fn identity_with_epochs(
+    store: &UserStore,
+) -> Result<Option<(KeptIdentity, LeadEpoch, LeadEpoch)>, UserStoreError> {
+    store
+        .read(None, |connection| {
+            let Some(identity) = kept_identity(connection)? else {
+                return Ok(None);
+            };
+            let row: Option<(i64, i64)> = connection
+                .prepare_cached("SELECT highest, bound FROM lead_epoch")?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            row.map(|(highest, bound)| {
+                let highest = u64::try_from(highest).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(error))
+                })?;
+                let bound = u64::try_from(bound).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Integer, Box::new(error))
+                })?;
+                Ok((identity, LeadEpoch::new(highest), LeadEpoch::new(bound)))
+            })
+            .transpose()
+        })
+        .await
+}
+
 /// Persists updated post-promotion recovery progress atomically.
 pub(crate) async fn save_promotion_recovery(
     store: &UserStore,

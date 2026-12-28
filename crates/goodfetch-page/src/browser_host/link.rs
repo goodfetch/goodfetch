@@ -155,7 +155,7 @@ impl BrowserHostLink {
             Arc::downgrade(&remote),
             None,
         );
-        link.attach_connection(connection, Arc::clone(&remote));
+        let _ = link.attach_connection(connection, Arc::clone(&remote));
 
         let setup: Result<(), CallError> = async {
             let hello_params = HelloParams {
@@ -229,7 +229,7 @@ impl BrowserHostLink {
             Some(waiter_guard),
         );
         let _ = link.negotiated.set(first.negotiated);
-        link.attach_connection(first.connection, Arc::clone(&remote));
+        let _ = link.attach_connection(first.connection, Arc::clone(&remote));
 
         let setup: Result<(), CallError> = async {
             link.sync_cert_pins_to_host().await;
@@ -334,22 +334,48 @@ impl BrowserHostLink {
     }
 
     /// Attaches `connection`'s reader and writer tasks to this link, replacing
-    /// any previous transport.
+    /// any previous transport and atomically retiring open lends from any
+    /// superseded transport generation under strict `calls -> lends` lock order
+    /// (ADR 0003).
     pub(super) fn attach_connection(
         self: &Arc<Self>,
         connection: Connection,
         remote: Arc<RemoteSessions>,
-    ) {
+    ) -> Vec<lends::OpenRemoteLend> {
         let transport_shutdown = self.shutdown.child_token();
         let (reader, writer) = connection.split();
         let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(OUTGOING_CAPACITY);
 
-        let (generation, previous) = self
-            .calls
-            .lock()
-            .attach_transport(outgoing.clone(), transport_shutdown.clone());
+        let (generation, previous, dropped_lends) = {
+            let mut calls = self.calls.lock();
+            let (generation, previous) =
+                calls.attach_transport(outgoing.clone(), transport_shutdown.clone());
+            let dropped_lends = if generation.0 > 1 {
+                let retired = previous
+                    .as_ref()
+                    .map_or(TransportGeneration(generation.0 - 1), |prev| {
+                        prev.generation
+                    });
+                self.lends.lock().clear_all_for_lost_generation(retired)
+            } else {
+                Vec::new()
+            };
+            (generation, previous, dropped_lends)
+        };
         if let Some(previous) = previous {
             previous.transport_shutdown.cancel();
+        }
+        if generation.0 > 1 {
+            self.mirrored_pauses.lock().clear();
+        }
+        if !dropped_lends.is_empty() {
+            for open in &dropped_lends {
+                open.stop_forwarder.cancel();
+            }
+            let mut state = remote.lock_state();
+            for open in &dropped_lends {
+                state.lends.remove(&open.cdp_endpoint_id);
+            }
         }
 
         spawn_writer(
@@ -380,6 +406,8 @@ impl BrowserHostLink {
             clock: self.clock,
         }
         .spawn(reader, transport_shutdown);
+
+        dropped_lends
     }
 
     pub(super) fn current_outgoing(&self) -> Option<mpsc::Sender<Outbound>> {
@@ -387,6 +415,18 @@ impl BrowserHostLink {
             .lock()
             .transport
             .as_ref()
+            .map(|t| t.outgoing.clone())
+    }
+
+    pub(super) fn outgoing_for_generation(
+        &self,
+        generation: TransportGeneration,
+    ) -> Option<mpsc::Sender<Outbound>> {
+        self.calls
+            .lock()
+            .transport
+            .as_ref()
+            .filter(|t| t.generation == generation)
             .map(|t| t.outgoing.clone())
     }
 
@@ -459,6 +499,32 @@ impl BrowserHostLink {
         !self.shutdown.is_cancelled() && self.calls.lock().is_generation_active(generation)
     }
 
+    /// Stops lease forwarders, drops Session reservations, and records
+    /// `AttachCutReason::Unconfirmed` in Run state and the Audit log for
+    /// remote lends retired by transport loss or reconnect (ADR 0003).
+    pub(super) async fn retire_dropped_lends(&self, dropped: Vec<lends::OpenRemoteLend>) {
+        for open in dropped {
+            open.stop_forwarder.cancel();
+            let lends::OpenRemoteLend {
+                cdp_endpoint_id,
+                page_id,
+                session_id,
+                work_item_id,
+                _reservation,
+                ..
+            } = open;
+            drop(_reservation);
+            self.record_remote_attach_cut(
+                &cdp_endpoint_id,
+                &page_id,
+                &session_id,
+                work_item_id.as_deref(),
+                AttachCutReason::Unconfirmed,
+            )
+            .await;
+        }
+    }
+
     /// Handles an unexpected transport drop on this link (`LinkReader` EOF
     /// while `!self.shutdown.is_cancelled()`).
     pub(super) async fn on_transport_lost(
@@ -485,20 +551,18 @@ impl BrowserHostLink {
             previous.transport_shutdown.cancel();
         }
         self.mirrored_pauses.lock().clear();
+        if !dropped.is_empty() {
+            let mut state = remote.lock_state();
+            for open in &dropped {
+                state.lends.remove(&open.cdp_endpoint_id);
+            }
+        }
         // Record every open remote raw CDP attach on this link as `unconfirmed`
         // in the Audit log and Run state (ADR 0003).
-        for open in dropped {
-            open.stop_forwarder.cancel();
-            self.record_remote_attach_cut(
-                &open.cdp_endpoint_id,
-                &open.page_id,
-                &open.session_id,
-                open.work_item_id.as_deref(),
-                AttachCutReason::Unconfirmed,
-            )
-            .await;
+        self.retire_dropped_lends(dropped).await;
+        if !self.calls.lock().has_newer_generation(generation) {
+            remote.drop_lends_for_link(self);
         }
-        remote.drop_lends_for_link(self);
         if self.tracker.kind() != HostKind::Personal {
             remote.drop_page_leases_for_link(self);
         }
@@ -561,14 +625,21 @@ impl BrowserHostLink {
         self.tracker.hold_pause(held).await;
     }
 
-    /// Attaches a reconnected personal Browser host transport and transitions
-    /// the tracker back to `Open` (clearing `"your browser is offline"`).
+    /// Attaches a reconnected personal Browser host transport, retires any
+    /// stale lends from the replaced generation, and transitions the tracker
+    /// back to `Open` (clearing `"your browser is offline"`).
     pub(super) async fn handle_personal_reconnect(
         self: &Arc<Self>,
         accepted: AcceptedPersonalHost,
         remote: Arc<RemoteSessions>,
     ) {
-        self.attach_connection(accepted.connection, Arc::clone(&remote));
+        let dropped = self.attach_connection(accepted.connection, Arc::clone(&remote));
+        if !dropped.is_empty() {
+            self.retire_dropped_lends(dropped).await;
+            self.tracker
+                .end_lent_if(|| self.lends.lock().open.is_empty())
+                .await;
+        }
         self.sync_cert_pins_to_host().await;
         if self.start_remote_run().await.is_err() {
             return;

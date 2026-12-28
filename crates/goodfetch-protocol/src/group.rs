@@ -53,7 +53,7 @@ pub use backup::{
     MEMBERSHIP_CHANGE_BLOCKED, PeerBackupAnnouncedParams, PeerBackupAnnouncedResult,
     PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
     PeerPromotionNotifyParams, PeerPromotionNotifyResult, RetainedChargeReport,
-    RetainedSliceReport, SavedIdentityWritebackReport,
+    RetainedControlStateSnapshot, RetainedSliceReport, SavedIdentityWritebackReport,
 };
 pub use control_state::{
     CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateMode, ControlStateSnapshot,

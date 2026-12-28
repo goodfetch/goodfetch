@@ -349,6 +349,26 @@ impl ControlProtection {
         changed
     }
 
+    /// Resets durable write-protection tracking to this Lead Daemon's own
+    /// reconciled versions once post-promotion recovery completes at the new
+    /// lead epoch, ensuring no pre-promotion peer ack or superseded snapshot
+    /// version can be credited toward future write quorums (ADR 0055).
+    pub(in crate::group) fn reset_durable_to_local(
+        &mut self,
+        local_versions: &BTreeMap<String, u64>,
+    ) {
+        if !self.is_lead {
+            return;
+        }
+        self.durable.clear();
+        let self_name = self.self_name.clone();
+        for (store, &version) in local_versions {
+            if version > 0 {
+                let _ = self.record_member_version(&self_name, store, version);
+            }
+        }
+    }
+
     /// Records that `member` has completed its post-promotion re-report
     /// (carrying its retained control-state snapshots). Returns `true` when
     /// post-promotion recovery is now complete ([`RecoveryState::Ready`]).

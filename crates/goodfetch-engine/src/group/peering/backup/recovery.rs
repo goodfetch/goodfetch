@@ -9,10 +9,10 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    BackupMemberWatermark, ControlStateSnapshot, GROUP_LEAD_INFO, GROUP_MEMBER_RE_REPORT,
-    GROUP_PROMOTION_NOTIFY, LEAD_EPOCH_STALE, LeadEpoch, NOT_IN_A_GROUP, PEER_PROTOCOL_VERSION,
-    PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
-    PeerPromotionNotifyParams, PeerPromotionNotifyResult,
+    BackupMemberWatermark, GROUP_LEAD_INFO, GROUP_MEMBER_RE_REPORT, GROUP_PROMOTION_NOTIFY,
+    LEAD_EPOCH_STALE, LeadEpoch, NOT_IN_A_GROUP, PEER_PROTOCOL_VERSION, PeerLeadInfoParams,
+    PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
+    PeerPromotionNotifyParams, PeerPromotionNotifyResult, RetainedControlStateSnapshot,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunOwner;
@@ -298,15 +298,22 @@ impl Peering {
         params: PeerPromotionNotifyParams,
     ) -> Result<PeerPromotionNotifyResult, CallError> {
         let _ = presented_name(presented, &params.new_lead_name)?;
-        let (lead_epoch, was_lead) = match store::switch_lead(
-            &self.store,
-            params.new_lead_name.clone(),
-            params.new_lead_address.clone(),
-            params.lead_epoch,
-        )
-        .await
-        .map_err(|error| store_failed(&error))?
-        {
+        let switch_outcome = {
+            let _recovery_guard = self.promotion_recovery_write_lock.lock().await;
+            let outcome = store::switch_lead(
+                &self.store,
+                params.new_lead_name.clone(),
+                params.new_lead_address.clone(),
+                params.lead_epoch,
+            )
+            .await
+            .map_err(|error| store_failed(&error))?;
+            if matches!(outcome, SwitchLeadOutcome::Switched { was_lead: true, .. }) {
+                self.demote_leadership();
+            }
+            outcome
+        };
+        let (lead_epoch, was_lead) = match switch_outcome {
             SwitchLeadOutcome::NotInGroup => {
                 return Err(CallError::new(&NOT_IN_A_GROUP, "Not in a group.", &()));
             }
@@ -326,7 +333,6 @@ impl Peering {
             }
         };
         if was_lead {
-            self.demote_leadership();
             self.swap_to_member_tasks().await;
             if let Some(engine) = &self.services.engine
                 && let Some(peering) = super::super::running(engine)
@@ -452,7 +458,7 @@ impl Peering {
         };
         let control_state_snapshots = {
             let state = self.control_state.lock().await;
-            state.snapshots_newer_than(&BTreeMap::new())
+            state.snapshots_with_epoch()
         };
         let run_index_rows = if let Some(index) = &self.services.run_index {
             index.rows().await.unwrap_or_default()
@@ -715,14 +721,21 @@ impl Peering {
         }
         let (new_lead_name, new_lead_address) = (info.lead_name, info.lead_address);
         let target_epoch = info.lead_epoch.max(higher_epoch);
-        match store::demote_to_member(
-            &self.store,
-            Some(new_lead_name),
-            Some(new_lead_address),
-            Some(target_epoch),
-        )
-        .await
-        {
+        let demoted = {
+            let _recovery_guard = self.promotion_recovery_write_lock.lock().await;
+            let result = store::demote_to_member(
+                &self.store,
+                Some(new_lead_name),
+                Some(new_lead_address),
+                Some(target_epoch),
+            )
+            .await;
+            if let Ok(Some((_, _, true))) = &result {
+                self.demote_leadership();
+            }
+            result
+        };
+        match demoted {
             Ok(Some((_, epoch, was_lead))) => {
                 let mut epochs = self.epochs.lock().await;
                 if epoch > epochs.highest() {
@@ -738,7 +751,6 @@ impl Peering {
                 return;
             }
         }
-        self.demote_leadership();
         self.swap_to_member_tasks().await;
         if let Some(engine) = &self.services.engine
             && let Some(peering) = super::super::running(engine)
@@ -756,11 +768,51 @@ impl Peering {
         }
     }
 
+    /// Resolves this Daemon's kept identity for an incoming
+    /// `group.control_state.push` at `lead_epoch`. When this Daemon is a fenced
+    /// former Lead Daemon (`kept.is_lead()` with `highest > bound`) receiving a
+    /// higher-epoch push from a known Group member, transitions cleanly to
+    /// follow the successor Lead Daemon before returning the refreshed identity
+    /// (ADR 0055).
+    pub(in super::super) async fn identity_for_control_state_push(
+        &self,
+        presented: &CertificateDer<'_>,
+        lead_epoch: LeadEpoch,
+    ) -> Result<crate::group::identity::KeptIdentity, CallError> {
+        let Some((mut kept, highest_epoch, bound_epoch)) = store::identity_with_epochs(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+        else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidRequest,
+                "this Daemon is no longer in a group",
+            ));
+        };
+        if kept.is_lead()
+            && highest_epoch > bound_epoch
+            && presented_name(presented, &kept.lead_name).is_err()
+            && let Ok(members) = store::members(&self.store).await
+            && let Some(sender) = members
+                .into_iter()
+                .find(|member| presented_name(presented, &member.name).is_ok())
+        {
+            self.transition_fenced_lead_to_member(&sender.name, &sender.peer_address, lead_epoch)
+                .await;
+            if let Some((refreshed, _)) = store::identity(&self.store)
+                .await
+                .map_err(|error| store_failed(&error))?
+            {
+                kept = refreshed;
+            }
+        }
+        Ok(kept)
+    }
+
     async fn merge_re_report_control_state(
         &self,
         member: &str,
         lead_epoch: LeadEpoch,
-        snapshots: Vec<ControlStateSnapshot>,
+        snapshots: Vec<RetainedControlStateSnapshot>,
         writeback_only: bool,
     ) -> Result<(), CallError> {
         if writeback_only {
@@ -770,22 +822,25 @@ impl Peering {
         if self.control_protection.lock().is_reconciled() {
             return Ok(());
         }
-        let backup_epoch = self.promotion_recovery.lock().as_ref().map_or_else(
-            || LeadEpoch::new(lead_epoch.get().saturating_sub(1)),
-            |recovery| recovery.backup_epoch,
-        );
-
-        let mut peer_control_versions = BTreeMap::new();
-        for snapshot in &snapshots {
-            if snapshot.version > 0 {
-                peer_control_versions
-                    .entry(snapshot.store.clone())
-                    .and_modify(|existing: &mut u64| *existing = (*existing).max(snapshot.version))
-                    .or_insert(snapshot.version);
+        for item in &snapshots {
+            if item.lead_epoch >= lead_epoch {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "re-reported control-state snapshot for `{}` claims lead epoch {} >= current lead epoch {}",
+                        item.snapshot.store,
+                        item.lead_epoch.get(),
+                        lead_epoch.get(),
+                    ),
+                ));
             }
         }
         if !snapshots.is_empty() {
-            self.apply_snapshots_locked(&mut state, backup_epoch, snapshots)
+            let tagged = snapshots
+                .into_iter()
+                .map(|item| (item.lead_epoch, item.snapshot))
+                .collect();
+            self.apply_epoch_snapshots_locked(&mut state, tagged, false)
                 .await?;
         }
 
@@ -800,28 +855,20 @@ impl Peering {
             state.promote_to_epoch(lead_epoch);
         }
 
-        let (wake_protection, became_reconciled) = {
+        let became_reconciled = {
             let mut protection = self.control_protection.lock();
-            let mut wake = false;
-            if !peer_control_versions.is_empty()
-                && protection.record_peer_versions(member, &peer_control_versions)
-            {
-                wake = true;
-            }
             let was_reconciled = protection.is_reconciled();
             let now_reconciled = protection.record_recovery_member(member);
             let became = now_reconciled && !was_reconciled;
             if became {
-                wake = true;
+                protection.reset_durable_to_local(&state.versions());
             }
-            (wake, became)
+            became
         };
         drop(state);
 
-        if became_reconciled || !peer_control_versions.is_empty() {
+        if became_reconciled {
             self.notify_control_state();
-        }
-        if wake_protection {
             self.control_protection_notify.notify_waiters();
         }
         Ok(())
@@ -831,6 +878,10 @@ impl Peering {
     /// clearing the row once control-state recovery, previous-membership epoch
     /// recording, and Slice re-reporting have all completed.
     pub(in super::super) async fn persist_promotion_recovery(&self) {
+        let _write_guard = self.promotion_recovery_write_lock.lock().await;
+        if self.leadership.lock().status().is_err() {
+            return;
+        }
         let updated = {
             let mut slot = self.promotion_recovery.lock();
             let Some(recovery) = slot.as_mut() else {

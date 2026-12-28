@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goodfetch_protocol::group::{
-    ControlStateMode, ControlStateSnapshot, LeadEpoch, StoredReplicatedStore,
+    ControlStateMode, ControlStateSnapshot, LeadEpoch, RetainedControlStateSnapshot,
+    StoredReplicatedStore,
 };
 
 /// Registered store name for Operator policy (read-mostly, cached).
@@ -454,6 +455,24 @@ impl ReplicatedState {
                     version: entry.version,
                     content: entry.content.clone(),
                 })
+            })
+            .collect()
+    }
+
+    /// Every locally held snapshot together with the lead epoch that authored
+    /// or reconciled it, for post-promotion re-reporting
+    /// (`group.member.re_report`, ADR 0055).
+    #[must_use]
+    pub(crate) fn snapshots_with_epoch(&self) -> Vec<RetainedControlStateSnapshot> {
+        self.entries
+            .iter()
+            .map(|(store, entry)| RetainedControlStateSnapshot {
+                lead_epoch: entry.lead_epoch,
+                snapshot: ControlStateSnapshot {
+                    store: store.clone(),
+                    version: entry.version,
+                    content: entry.content.clone(),
+                },
             })
             .collect()
     }

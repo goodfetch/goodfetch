@@ -121,6 +121,19 @@ impl BrowserHostLink {
         self.next_attach_grant_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Sends one `$/attach_lease` notification over `generation`'s outgoing
+    /// channel only while `generation` remains active (ADR 0003).
+    async fn send_attach_lease_for_generation(
+        &self,
+        generation: TransportGeneration,
+        notice: &AttachLeaseNotice,
+    ) {
+        if let Some(outgoing) = self.outgoing_for_generation(generation) {
+            let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
+            let _ = outgoing.send(Outbound::Bytes(bytes)).await;
+        }
+    }
+
     /// Sends one `$/attach_lease` notification over this Browser host link
     /// (grant, revoke, renewal, or lease termination, ADR 0003).
     pub(in crate::browser_host) async fn send_attach_lease(&self, notice: &AttachLeaseNotice) {
@@ -287,6 +300,7 @@ impl BrowserHostLink {
                     signal_rx.or_else(|| reservation.as_ref().map(|r| r.signal.clone()))
                 {
                     self.spawn_attach_lease_forwarder(
+                        generation,
                         rx,
                         remote_cdp_endpoint_id.clone(),
                         stop_forwarder.clone(),
@@ -390,6 +404,7 @@ impl BrowserHostLink {
     /// until `stop` cancels or the lease ends.
     fn spawn_attach_lease_forwarder(
         self: &Arc<Self>,
+        generation: TransportGeneration,
         mut rx: watch::Receiver<AttachLeaseSignal>,
         remote_cdp_endpoint_id: String,
         stop: CancellationToken,
@@ -402,10 +417,13 @@ impl BrowserHostLink {
             let current = *rx.borrow();
             if let AttachLeaseSignal::Ended(end_reason) = current {
                 let _ = *rx.borrow_and_update();
-                link.send_attach_lease(&AttachLeaseNotice::Cut {
-                    cdp_endpoint_id: remote_cdp_endpoint_id,
-                    end_reason,
-                })
+                link.send_attach_lease_for_generation(
+                    generation,
+                    &AttachLeaseNotice::Cut {
+                        cdp_endpoint_id: remote_cdp_endpoint_id,
+                        end_reason,
+                    },
+                )
                 .await;
                 return;
             }
@@ -422,17 +440,23 @@ impl BrowserHostLink {
                                 }
                                 let remaining_ms =
                                     u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-                                link.send_attach_lease(&AttachLeaseNotice::Renew {
-                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
-                                    remaining_ms,
-                                })
+                                link.send_attach_lease_for_generation(
+                                    generation,
+                                    &AttachLeaseNotice::Renew {
+                                        cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                        remaining_ms,
+                                    },
+                                )
                                 .await;
                             }
                             AttachLeaseSignal::Ended(end_reason) => {
-                                link.send_attach_lease(&AttachLeaseNotice::Cut {
-                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
-                                    end_reason,
-                                })
+                                link.send_attach_lease_for_generation(
+                                    generation,
+                                    &AttachLeaseNotice::Cut {
+                                        cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                        end_reason,
+                                    },
+                                )
                                 .await;
                                 break;
                             }

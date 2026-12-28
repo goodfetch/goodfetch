@@ -672,18 +672,25 @@ pub(in crate::group) async fn demote_lead(
     store: UserStore,
     params: GroupDemoteParams,
 ) -> Result<GroupDemoted, CallError> {
-    if let Some(peering) = super::running(engine) {
-        peering.demote_leadership();
-    }
-    let Some((demoted_identity, final_epoch, was_lead)) = store::demote_to_member(
-        &store,
-        params.new_lead_name,
-        params.new_lead_address,
-        params.lead_epoch,
-    )
-    .await
-    .map_err(|error| store_failed(&error))?
-    else {
+    let demoted = {
+        let running_peering = super::running(engine);
+        let _recovery_guard = match running_peering.as_ref() {
+            Some(peering) => Some(peering.promotion_recovery_write_lock.lock().await),
+            None => None,
+        };
+        if let Some(peering) = running_peering.as_ref() {
+            peering.demote_leadership();
+        }
+        store::demote_to_member(
+            &store,
+            params.new_lead_name,
+            params.new_lead_address,
+            params.lead_epoch,
+        )
+        .await
+        .map_err(|error| store_failed(&error))?
+    };
+    let Some((demoted_identity, final_epoch, was_lead)) = demoted else {
         return Err(CallError::new(
             &NOT_IN_A_GROUP,
             "This Daemon belongs to no Daemon group.",

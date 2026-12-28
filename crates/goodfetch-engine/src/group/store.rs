@@ -15,10 +15,10 @@ mod backup;
 
 pub(crate) use backup::{
     PromotionRecovery, PromotionRestore, SwitchLeadOutcome, advance_member_watermark,
-    clear_promotion_recovery, demote_to_member, load_promotion_recovery, load_retained_state,
-    next_ledger_sequence, record_retained_charges_at, record_retained_slice_at,
-    record_retained_writeback, restore_from_promotion, save_promotion_recovery,
-    snapshot_for_backup, switch_lead, trim_retained_to_watermark,
+    clear_promotion_recovery, demote_to_member, identity_with_epochs, load_promotion_recovery,
+    load_retained_state, next_ledger_sequence, record_retained_charges_at,
+    record_retained_slice_at, record_retained_writeback, restore_from_promotion,
+    save_promotion_recovery, snapshot_for_backup, switch_lead, trim_retained_to_watermark,
 };
 
 use std::time::SystemTime;

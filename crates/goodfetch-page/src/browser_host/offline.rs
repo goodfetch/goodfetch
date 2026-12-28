@@ -120,6 +120,19 @@ impl OfflineSessionTracker {
         self.changed.notify_waiters();
     }
 
+    /// Transitions `SessionState::Lent` back to `SessionState::Open` if
+    /// `predicate` holds under the tracker lock (used when a fast Personal
+    /// Browser host reconnect retires generation-`N` lends before
+    /// `on_transport_lost` runs `on_link_lost`), never overwriting `Offline`
+    /// or `Closed`.
+    pub(crate) async fn end_lent_if(&self, predicate: impl FnOnce() -> bool) {
+        let mut guard = self.state.lock().await;
+        if guard.lifecycle == SessionState::Lent && predicate() {
+            guard.lifecycle = SessionState::Open;
+            self.changed.notify_waiters();
+        }
+    }
+
     /// Attaches a live Run [`PauseHeld`] guard for the active offline Human
     /// pause so the Run stays paused while the Browser host is offline and
     /// unpauses automatically when it reconnects or closes.

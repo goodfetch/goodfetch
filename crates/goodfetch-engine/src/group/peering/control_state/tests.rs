@@ -19,8 +19,8 @@ use goodfetch_protocol::group::{
     GROUP_RE_REPORTING, HELLO, LEAD_EPOCH_STALE, LEAD_UNCONFIRMED, LeadEpoch, NOT_LEAD_DAEMON,
     PEER_PROTOCOL_VERSION, PeerControlStatePushParams, PeerControlStatePushResult,
     PeerControlStateSyncParams, PeerControlStateSyncResult, PeerHelloParams, PeerHelloResult,
-    PeerMemberReReportParams, PeerMemberReReportResult, StoredMember, StoredReplicatedStore,
-    WireStoredLimit,
+    PeerMemberReReportParams, PeerMemberReReportResult, RetainedControlStateSnapshot, StoredMember,
+    StoredReplicatedStore, WireStoredLimit,
 };
 use goodfetch_protocol::run::{LimitScope, LimitSetter};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_NAVIGATION};
@@ -1174,6 +1174,24 @@ fn re_report_params(
     snapshots: Vec<ControlStateSnapshot>,
     writeback_only: bool,
 ) -> PeerMemberReReportParams {
+    let snapshot_epoch = LeadEpoch::new(lead_epoch.get().saturating_sub(1));
+    re_report_params_with_epochs(
+        member,
+        lead_epoch,
+        snapshots
+            .into_iter()
+            .map(|snapshot| (snapshot_epoch, snapshot))
+            .collect(),
+        writeback_only,
+    )
+}
+
+fn re_report_params_with_epochs(
+    member: &str,
+    lead_epoch: LeadEpoch,
+    snapshots: Vec<(LeadEpoch, ControlStateSnapshot)>,
+    writeback_only: bool,
+) -> PeerMemberReReportParams {
     PeerMemberReReportParams {
         protocol_version: PEER_PROTOCOL_VERSION,
         product: Product::Collie,
@@ -1184,7 +1202,13 @@ fn re_report_params(
         charges: Vec::new(),
         journaled_usage: Vec::new(),
         audit_entries: Vec::new(),
-        control_state_snapshots: snapshots,
+        control_state_snapshots: snapshots
+            .into_iter()
+            .map(|(snap_epoch, snapshot)| RetainedControlStateSnapshot {
+                lead_epoch: snap_epoch,
+                snapshot,
+            })
+            .collect(),
         run_index_rows: Vec::new(),
         writebacks: Vec::new(),
         writeback_only,
@@ -3185,5 +3209,1118 @@ fn promoted_lead_restarted_via_peering_resume_stays_in_group_re_reporting_in_vm_
         );
 
         k8s_owner.stop().await;
+    });
+}
+
+/// Helper seeding a promoted Lead Daemon at `new_epoch` from a backup at
+/// `backup_epoch` while optionally pre-seeding a locally cached replicated
+/// store row at `local_cached` (simulating a second promotion from an older
+/// epoch-1 backup).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture helper parameterizes authority, member roster, epochs, and pre-seeded cache rows"
+)]
+async fn start_promoted_node_at_epoch(
+    authority: &GroupAuthority,
+    revocations: rustls::pki_types::CertificateRevocationListDer<'static>,
+    member_name: &str,
+    previous_lead_name: &str,
+    new_epoch: LeadEpoch,
+    backup_epoch: LeadEpoch,
+    backup_members: Vec<StoredMember>,
+    backup_stores: Vec<StoredReplicatedStore>,
+    local_cached: Vec<(LeadEpoch, ControlStateSnapshot)>,
+    clock: crate::clock::Clock,
+) -> PromotedPeerNode {
+    let env = TestEnv::new();
+    let id = identity();
+    let home = Home::new(env.home().to_path_buf());
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let settings = Settings::new(
+        SettingsFiles::of(&home, &id.product_version),
+        Product::Collie,
+        owner.part("settings"),
+    );
+    settings.set_group_member(Some(member_name.to_owned()));
+    let store = UserStore::open(
+        home.per_major(&id.product_version).join(STORE.file()),
+        &STORE,
+        None,
+        Arc::clone(&owner),
+    );
+    let listener = listen_peer("127.0.0.1:0").await.unwrap();
+    let address = listener.local_address().unwrap().to_string();
+
+    let key = GroupMemberKey::generate().unwrap();
+    let signed = authority
+        .sign(&name(member_name), &key.public_key(), now())
+        .unwrap();
+    let initial_kept = KeptIdentity {
+        name: member_name.to_owned(),
+        key: key.kept(),
+        certificate: signed.certificate,
+        authority: authority.certificate().clone(),
+        revocations: revocations.clone(),
+        peer_address: address.clone(),
+        lead_address: "127.0.0.1:1".to_owned(),
+        lead_name: previous_lead_name.to_owned(),
+        certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+        renew_at: now() + CERTIFICATE_LIFETIME,
+    };
+    let join_epoch = local_cached
+        .iter()
+        .map(|(ep, _)| *ep)
+        .max()
+        .unwrap_or(backup_epoch);
+    assert!(
+        store::joined(&store, initial_kept, join_epoch)
+            .await
+            .unwrap()
+    );
+    for (cached_epoch, snap) in local_cached {
+        store::save_replicated_store_at_epoch(&store, cached_epoch, snap)
+            .await
+            .unwrap();
+    }
+
+    let mut members = backup_members;
+    if let Some(self_entry) = members.iter_mut().find(|m| m.name == member_name) {
+        self_entry.peer_address = address;
+    }
+    let previous_names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+    let promoted_kept = store::restore_from_promotion(
+        &store,
+        PromotionRestore {
+            authority: authority.kept(),
+            new_epoch,
+            backup_epoch,
+            backup_id: "test-backup-multi".to_owned(),
+            previous_lead_name: previous_lead_name.to_owned(),
+            revocations,
+            members,
+            certificates: Vec::new(),
+            replicated_stores: backup_stores,
+            pending_erasures: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let recovery = store::load_promotion_recovery(&store).await.unwrap();
+    let peering = Arc::new(
+        Peering::new_with_recovery(
+            id,
+            store.clone(),
+            &promoted_kept,
+            new_epoch,
+            previous_names,
+            true,
+            recovery,
+            clock,
+            PeerServices {
+                settings: Some(settings),
+                owner: Some(Arc::clone(&owner)),
+                ..PeerServices::default()
+            },
+        )
+        .unwrap(),
+    );
+    peering.set_self_peer(Arc::downgrade(&peering));
+    peering.hydrate_control_state().await;
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+    PromotedPeerNode {
+        _env: env,
+        owner,
+        peering,
+        kept: promoted_kept,
+        store,
+    }
+}
+
+fn signed_peer_identity(
+    authority: &GroupAuthority,
+    revocations: rustls::pki_types::CertificateRevocationListDer<'static>,
+    member_name: &str,
+    lead_name: &str,
+    lead_address: &str,
+) -> KeptIdentity {
+    let key = GroupMemberKey::generate().unwrap();
+    let signed = authority
+        .sign(&name(member_name), &key.public_key(), now())
+        .unwrap();
+    KeptIdentity {
+        name: member_name.to_owned(),
+        key: key.kept(),
+        certificate: signed.certificate,
+        authority: authority.certificate().clone(),
+        revocations,
+        peer_address: "127.0.0.1:9".to_owned(),
+        lead_address: lead_address.to_owned(),
+        lead_name: lead_name.to_owned(),
+        certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+        renew_at: now() + CERTIFICATE_LIFETIME,
+    }
+}
+
+/// Regression for R3 B1 (exploits 1 & 2): promoting a Group member from an
+/// older epoch-1 backup (`current_epoch = 2`, `new_epoch = 3`) preserves each
+/// re-reported snapshot's authoring `lead_epoch` (recovering confirmed
+/// `(epoch 2, v2)` over local `(epoch 2, v1)`), rejects forged snapshots
+/// claiming `snap_epoch >= current_lead_epoch`, and never credits unapplied or
+/// pre-promotion peer versions in `ControlProtection` (preventing false write
+/// quorum confirmation when a partitioned peer returns with unconfirmed
+/// `(epoch 1, v3)`).
+///
+/// Covers: `story:3-113`, `error:group_member_unreachable`
+#[test]
+fn double_promotion_from_epoch1_backup_preserves_epoch2_revocation_and_rejects_phantom_quorum() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+
+        let v1_active = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2_revoked = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+        let v3_unconfirmed = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 33000\n";
+        let v3_new = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 44000\n";
+
+        let members_3 = || {
+            vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-b".to_owned(),
+                    peer_address: "127.0.0.1:3".to_owned(),
+                    joined_at: now(),
+                },
+            ]
+        };
+        let backup_b1 = || {
+            vec![StoredReplicatedStore {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 1,
+                content: Some(v1_active.to_owned()),
+            }]
+        };
+
+        // --- Exploit 1: worker-b holds (epoch 2, v1), promotes from B1 (epoch 1)
+        // to epoch 3; returning `lead` re-reports confirmed (epoch 2, v2). ---
+        let promoted_1 = start_promoted_node_at_epoch(
+            &authority,
+            revocations.clone(),
+            "worker-b",
+            "lead",
+            LeadEpoch::new(3),
+            LeadEpoch::new(1),
+            members_3(),
+            backup_b1(),
+            vec![(
+                LeadEpoch::new(2),
+                ControlStateSnapshot {
+                    store: STORE_OPERATOR_POLICY.to_owned(),
+                    version: 1,
+                    content: Some(v1_active.to_owned()),
+                },
+            )],
+            clock,
+        )
+        .await;
+        promoted_1.peering.confirm_by_operator().unwrap();
+        let lead_kept_1 = signed_peer_identity(
+            &authority,
+            revocations.clone(),
+            "lead",
+            "worker-b",
+            &promoted_1.kept.peer_address,
+        );
+
+        // Forged snapshot claiming `snap_epoch >= current_lead_epoch` (3 >= 3)
+        // must be rejected without mutating state or completing recovery.
+        let forged_err = ask_peer::<PeerMemberReReportResult>(
+            &lead_kept_1,
+            "worker-b",
+            &promoted_1.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params_with_epochs(
+                "lead",
+                LeadEpoch::new(3),
+                vec![(
+                    LeadEpoch::new(3),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 9,
+                        content: Some(v3_unconfirmed.to_owned()),
+                    },
+                )],
+                false,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forged_err.code(), "invalid_params");
+        assert!(!promoted_1.peering.control_protection.lock().is_reconciled());
+
+        // Legitimate re-report of confirmed (epoch 2, v2) must win over local
+        // (epoch 2, v1) and promote to (epoch 3, v2).
+        let rep1: PeerMemberReReportResult = ask_peer(
+            &lead_kept_1,
+            "worker-b",
+            &promoted_1.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params_with_epochs(
+                "lead",
+                LeadEpoch::new(3),
+                vec![(
+                    LeadEpoch::new(2),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 2,
+                        content: Some(v2_revoked.to_owned()),
+                    },
+                )],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            rep1.re_reporting_complete
+                || promoted_1.peering.control_protection.lock().is_reconciled()
+        );
+        assert_eq!(
+            promoted_1
+                .peering
+                .require_protected_action_allowed()
+                .unwrap(),
+            LeadEpoch::new(3)
+        );
+        {
+            let state = promoted_1.peering.control_state.lock().await;
+            let entry = state.get(STORE_OPERATOR_POLICY).unwrap();
+            assert_eq!(entry.lead_epoch, LeadEpoch::new(3));
+            assert_eq!(entry.version, 2);
+            assert_eq!(entry.content.as_deref(), Some(v2_revoked));
+        }
+        let persisted_1 = store::load_replicated_stores_with_epoch(&promoted_1.store)
+            .await
+            .unwrap();
+        assert!(
+            persisted_1.iter().any(|(ep, row)| {
+                *ep == LeadEpoch::new(3)
+                    && row.store == STORE_OPERATOR_POLICY
+                    && row.version == 2
+                    && row.content.as_deref() == Some(v2_revoked)
+            }),
+            "SQLite must hold reconciled (epoch 3, v2): {persisted_1:?}"
+        );
+        promoted_1.owner.stop().await;
+
+        // --- Exploit 2: worker-b holds confirmed (epoch 2, v2), promotes from B1
+        // to epoch 3; returning partitioned `lead` re-reports unconfirmed (epoch 1, v3).
+        // (1, 3) must be dropped as stale AND must NEVER credit `lead` with v3 in
+        // ControlProtection. ---
+        let promoted_2 = start_promoted_node_at_epoch(
+            &authority,
+            revocations.clone(),
+            "worker-b",
+            "lead",
+            LeadEpoch::new(3),
+            LeadEpoch::new(1),
+            members_3(),
+            backup_b1(),
+            vec![(
+                LeadEpoch::new(2),
+                ControlStateSnapshot {
+                    store: STORE_OPERATOR_POLICY.to_owned(),
+                    version: 2,
+                    content: Some(v2_revoked.to_owned()),
+                },
+            )],
+            clock,
+        )
+        .await;
+        promoted_2.peering.confirm_by_operator().unwrap();
+        let lead_kept_2 = signed_peer_identity(
+            &authority,
+            revocations,
+            "lead",
+            "worker-b",
+            &promoted_2.kept.peer_address,
+        );
+
+        let _rep2: PeerMemberReReportResult = ask_peer(
+            &lead_kept_2,
+            "worker-b",
+            &promoted_2.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params_with_epochs(
+                "lead",
+                LeadEpoch::new(3),
+                vec![(
+                    LeadEpoch::new(1),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 3,
+                        content: Some(v3_unconfirmed.to_owned()),
+                    },
+                )],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            promoted_2
+                .peering
+                .require_protected_action_allowed()
+                .unwrap(),
+            LeadEpoch::new(3)
+        );
+        {
+            let state = promoted_2.peering.control_state.lock().await;
+            let entry = state.get(STORE_OPERATOR_POLICY).unwrap();
+            assert_eq!(entry.lead_epoch, LeadEpoch::new(3));
+            assert_eq!(entry.version, 2);
+            assert_eq!(entry.content.as_deref(), Some(v2_revoked));
+        }
+        assert_eq!(
+            promoted_2
+                .peering
+                .control_protection
+                .lock()
+                .acked_count(STORE_OPERATOR_POLICY, 3),
+            0,
+            "stale (epoch 1, v3) re-report must never credit phantom acks for v3"
+        );
+        // Publishing a new epoch-3 v3 with no peers reachable must fail closed
+        // instead of confirming via phantom ack from `lead`.
+        let cancel = CancellationToken::new();
+        let err = promoted_2
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v3_new.to_owned()),
+                clock.now() + Duration::from_millis(120),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), GROUP_MEMBER_UNREACHABLE.name);
+        promoted_2.owner.stop().await;
+    });
+}
+
+/// Regression for R3 B1 (exploit 3): in a 5-member multi-promotion
+/// `{lead, a, b, c, d}` from an epoch-1 backup (`new_epoch = 3`), confirmed
+/// `(epoch 2, v2)` beats unconfirmed `(epoch 1, v3)` regardless of re-report
+/// arrival order, and `ControlProtection` never retains a phantom `v3` durable
+/// version even when `(epoch 1, v3)` arrived first before being superseded.
+///
+/// Covers: `story:3-113`
+#[test]
+fn five_member_multi_promotion_preserves_epoch2_revocation_regardless_of_re_report_order() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+
+        let v1_active = "tokens=v1-active";
+        let v2_revoked = "tokens=v2-revoked-epoch2";
+        let v3_unconfirmed = "tokens=v3-unconfirmed-epoch1";
+
+        let members_5 = || {
+            ["lead", "a", "b", "c", "d"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, member)| StoredMember {
+                    name: member.to_owned(),
+                    peer_address: format!("127.0.0.1:{}", i + 1),
+                    joined_at: now(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let backup_b1 = || {
+            vec![StoredReplicatedStore {
+                store: STORE_NAMED_TOKENS.to_owned(),
+                version: 1,
+                content: Some(v1_active.to_owned()),
+            }]
+        };
+
+        for lead_arrives_first in [false, true] {
+            let promoted = start_promoted_node_at_epoch(
+                &authority,
+                revocations.clone(),
+                "d",
+                "lead",
+                LeadEpoch::new(3),
+                LeadEpoch::new(1),
+                members_5(),
+                backup_b1(),
+                Vec::new(),
+                clock,
+            )
+            .await;
+            promoted.peering.confirm_by_operator().unwrap();
+
+            let b_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "b",
+                "d",
+                &promoted.kept.peer_address,
+            );
+            let lead_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "lead",
+                "d",
+                &promoted.kept.peer_address,
+            );
+
+            let report_b = (
+                &b_kept,
+                re_report_params_with_epochs(
+                    "b",
+                    LeadEpoch::new(3),
+                    vec![(
+                        LeadEpoch::new(2),
+                        ControlStateSnapshot {
+                            store: STORE_NAMED_TOKENS.to_owned(),
+                            version: 2,
+                            content: Some(v2_revoked.to_owned()),
+                        },
+                    )],
+                    false,
+                ),
+            );
+            let report_lead = (
+                &lead_kept,
+                re_report_params_with_epochs(
+                    "lead",
+                    LeadEpoch::new(3),
+                    vec![(
+                        LeadEpoch::new(1),
+                        ControlStateSnapshot {
+                            store: STORE_NAMED_TOKENS.to_owned(),
+                            version: 3,
+                            content: Some(v3_unconfirmed.to_owned()),
+                        },
+                    )],
+                    false,
+                ),
+            );
+            let order = if lead_arrives_first {
+                [report_lead, report_b]
+            } else {
+                [report_b, report_lead]
+            };
+
+            // First peer reaches 2/5 -> still recovering.
+            let _: PeerMemberReReportResult = ask_peer(
+                order[0].0,
+                "d",
+                &promoted.kept.peer_address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &order[0].1,
+            )
+            .await
+            .unwrap();
+            assert!(!promoted.peering.control_protection.lock().is_reconciled());
+
+            // Second peer reaches 3/5 -> reconciles!
+            let _: PeerMemberReReportResult = ask_peer(
+                order[1].0,
+                "d",
+                &promoted.kept.peer_address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &order[1].1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                promoted.peering.require_protected_action_allowed().unwrap(),
+                LeadEpoch::new(3)
+            );
+            {
+                let state = promoted.peering.control_state.lock().await;
+                let entry = state.get(STORE_NAMED_TOKENS).unwrap();
+                assert_eq!(
+                    entry.lead_epoch,
+                    LeadEpoch::new(3),
+                    "lead_arrives_first={lead_arrives_first}"
+                );
+                assert_eq!(
+                    entry.version, 2,
+                    "lead_arrives_first={lead_arrives_first}"
+                );
+                assert_eq!(
+                    entry.content.as_deref(),
+                    Some(v2_revoked),
+                    "confirmed epoch-2 revocation must win (lead_arrives_first={lead_arrives_first})"
+                );
+            }
+            assert_eq!(
+                promoted
+                    .peering
+                    .control_protection
+                    .lock()
+                    .acked_count(STORE_NAMED_TOKENS, 3),
+                0,
+                "no phantom v3 durable version may remain after reconciling at v2 (lead_arrives_first={lead_arrives_first})"
+            );
+            assert_eq!(
+                promoted
+                    .peering
+                    .control_protection
+                    .lock()
+                    .acked_count(STORE_NAMED_TOKENS, 2),
+                1,
+                "only local reconciled v2 may be credited before epoch-3 push acks"
+            );
+
+            promoted.owner.stop().await;
+        }
+    });
+}
+
+/// Regression for R3 B2: restarting a fenced Lead Daemon via `peering::resume`
+/// (both a non-promoted Lead Daemon at `bound=1, highest=2` and a promoted
+/// Lead Daemon at `bound=2, highest=3` with a persisted `promotion_recovery`
+/// row) honors `lead_epoch.bound`, boots permanently fenced
+/// (`lead_epoch_stale`), never clears `promotion_recovery` into `Ready`, never
+/// confirms at the higher epoch even when peers at that epoch are reachable,
+/// and transitions cleanly to an ordinary Group member when a reconciled
+/// successor Lead Daemon pushes higher-epoch control state.
+///
+/// Covers: `story:3-113`, `error:lead_epoch_stale`
+#[test]
+fn fenced_lead_restarted_via_peering_resume_stays_fenced_and_transitions_on_higher_epoch_push() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+
+        // --- Case 1: Non-promoted Lead Daemon at bound=1, highest=2 ---
+        // Spin up a real reconciled successor Lead Daemon (`worker-a`) at epoch 2
+        // so we prove (a) restarted fenced `lead` does NOT confirm against it at
+        // epoch 2, and (b) a `CONTROL_STATE_PUSH(2)` from `worker-a` cleanly
+        // transitions restarted fenced `lead` into a member and applies v2.
+        let successor = start_promoted_node_at_epoch(
+            &authority,
+            revocations.clone(),
+            "worker-a",
+            "lead",
+            LeadEpoch::new(2),
+            LeadEpoch::new(1),
+            vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-b".to_owned(),
+                    peer_address: "127.0.0.1:3".to_owned(),
+                    joined_at: now(),
+                },
+            ],
+            vec![StoredReplicatedStore {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 1,
+                content: Some(v1.to_owned()),
+            }],
+            Vec::new(),
+            clock,
+        )
+        .await;
+        successor.peering.confirm_by_operator().unwrap();
+        let worker_b_kept = signed_peer_identity(
+            &authority,
+            revocations.clone(),
+            "worker-b",
+            "worker-a",
+            &successor.kept.peer_address,
+        );
+        let _: PeerMemberReReportResult = ask_peer(
+            &worker_b_kept,
+            "worker-a",
+            &successor.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params(
+                "worker-b",
+                LeadEpoch::new(2),
+                vec![ControlStateSnapshot {
+                    store: STORE_OPERATOR_POLICY.to_owned(),
+                    version: 2,
+                    content: Some(v2.to_owned()),
+                }],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            successor
+                .peering
+                .require_protected_action_allowed()
+                .unwrap(),
+            LeadEpoch::new(2)
+        );
+
+        let non_promoted_env = TestEnv::new();
+        let probe_listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let lead_addr = probe_listener.local_address().unwrap().to_string();
+        drop(probe_listener);
+        {
+            let home = Home::new(non_promoted_env.home().to_path_buf());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let store = UserStore::open(
+                home.per_major(&identity().product_version)
+                    .join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            let kept = KeptIdentity::lead(&mut authority, &name("lead"), lead_addr.clone(), now())
+                .unwrap();
+            assert_eq!(
+                store::form(&store, authority.kept(), kept, now())
+                    .await
+                    .unwrap(),
+                Some(LeadEpoch::new(1))
+            );
+            let token = crate::group::JoinToken::mint(now()).unwrap();
+            assert!(store::record_token(&store, &token, now()).await.unwrap());
+            let cert_a = authority
+                .sign(
+                    &name("worker-a"),
+                    &GroupMemberKey::generate().unwrap().public_key(),
+                    now(),
+                )
+                .unwrap();
+            let _ = store::admit(
+                &store,
+                secrecy::ExposeSecret::expose_secret(&token.token),
+                Joining {
+                    name: "worker-a".to_owned(),
+                    peer_address: successor.kept.peer_address.clone(),
+                    certificate: Certified::from(&cert_a),
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+            // Fence `lead` durably (`highest = 2 > bound = 1`) before restart.
+            assert_eq!(
+                store::admit_epoch(&store, LeadEpoch::new(2)).await.unwrap(),
+                Ok(LeadEpoch::new(2))
+            );
+            owner.stop().await;
+        }
+
+        let successor_kept = successor.kept.clone();
+        let lead_addr_for_push = lead_addr.clone();
+        let v2_owned = v2.to_owned();
+        let non_promoted_reply =
+            run_resume_engine_probe(&non_promoted_env, move |engine| async move {
+                super::super::resume(engine.clone(), identity()).await;
+                // Give any errant background confirmation task a window to run.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let peering = super::super::running(&engine).expect("fenced lead resumed");
+                let act_code = peering
+                    .require_confirmed_lead()
+                    .unwrap_err()
+                    .code()
+                    .to_owned();
+                let confirm_code = peering.confirm_by_operator().unwrap_err().code().to_owned();
+                let protected_code = crate::group::require_protected_action_allowed(&engine)
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .to_owned();
+                let status_code = peering.lead_status().unwrap_err().code().to_owned();
+
+                // Reconciled successor Lead Daemon `worker-a` pushes epoch-2 v2:
+                // fenced `lead` must transition cleanly to member and apply v2.
+                let push_reply: PeerControlStatePushResult = ask_peer(
+                    &successor_kept,
+                    "lead",
+                    &lead_addr_for_push,
+                    clock,
+                    Duration::from_secs(5),
+                    CONTROL_STATE_PUSH,
+                    &PeerControlStatePushParams {
+                        protocol_version: PEER_PROTOCOL_VERSION,
+                        product: Product::Collie,
+                        product_version: identity().product_version,
+                        lead_epoch: LeadEpoch::new(2),
+                        snapshots: vec![ControlStateSnapshot {
+                            store: STORE_OPERATOR_POLICY.to_owned(),
+                            version: 2,
+                            content: Some(v2_owned),
+                        }],
+                    },
+                )
+                .await
+                .unwrap();
+                let (demoted_kept, highest_after, bound_after) = store::identity_with_epochs(
+                    engine.user_store(&store::STORE).expect("group store"),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let applied_version = peering
+                    .control_state
+                    .lock()
+                    .await
+                    .version(STORE_OPERATOR_POLICY);
+                super::super::stop(&engine).await;
+                Ok(json!({
+                    "act_code": act_code,
+                    "confirm_code": confirm_code,
+                    "protected_code": protected_code,
+                    "status_code": status_code,
+                    "push_version": push_reply.versions.get(STORE_OPERATOR_POLICY).copied(),
+                    "is_lead_after": demoted_kept.is_lead(),
+                    "lead_name_after": demoted_kept.lead_name,
+                    "highest_after": highest_after.get(),
+                    "bound_after": bound_after.get(),
+                    "applied_version": applied_version,
+                }))
+            })
+            .await;
+        assert_eq!(
+            non_promoted_reply["result"],
+            json!({
+                "act_code": LEAD_EPOCH_STALE.name,
+                "confirm_code": LEAD_EPOCH_STALE.name,
+                "protected_code": LEAD_EPOCH_STALE.name,
+                "status_code": LEAD_EPOCH_STALE.name,
+                "push_version": 2,
+                "is_lead_after": false,
+                "lead_name_after": "worker-a",
+                "highest_after": 2,
+                "bound_after": 2,
+                "applied_version": 2,
+            }),
+            "non-promoted fenced lead resume failed: {non_promoted_reply}"
+        );
+        successor.owner.stop().await;
+
+        // --- Case 2: Promoted Lead Daemon at bound=2, highest=3 with durable
+        // `promotion_recovery` row at epoch 2 ---
+        let promoted_env = TestEnv::new();
+        let _ = seed_promoted_store_for_resume(
+            &promoted_env,
+            &authority,
+            revocations,
+            "worker-a",
+            "lead",
+            "worker-b",
+            v1,
+        )
+        .await;
+        {
+            let home = Home::new(promoted_env.home().to_path_buf());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let store = UserStore::open(
+                home.per_major(&identity().product_version)
+                    .join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            assert_eq!(
+                store::admit_epoch(&store, LeadEpoch::new(3)).await.unwrap(),
+                Ok(LeadEpoch::new(3))
+            );
+            owner.stop().await;
+        }
+        let promoted_reply = run_resume_engine_probe(&promoted_env, move |engine| async move {
+            super::super::resume(engine.clone(), identity()).await;
+            let peering = super::super::running(&engine).expect("fenced promoted lead resumed");
+            let act_code = peering
+                .require_confirmed_lead()
+                .unwrap_err()
+                .code()
+                .to_owned();
+            let confirm_code = peering.confirm_by_operator().unwrap_err().code().to_owned();
+            let protected_code = crate::group::require_protected_action_allowed(&engine)
+                .await
+                .unwrap_err()
+                .code()
+                .to_owned();
+            let recovery_epoch = store::load_promotion_recovery(
+                engine.user_store(&store::STORE).expect("group store"),
+            )
+            .await
+            .unwrap()
+            .map(|rec| rec.lead_epoch.get());
+            super::super::stop(&engine).await;
+            Ok(json!({
+                "act_code": act_code,
+                "confirm_code": confirm_code,
+                "protected_code": protected_code,
+                "recovery_epoch": recovery_epoch,
+            }))
+        })
+        .await;
+        assert_eq!(
+            promoted_reply["result"],
+            json!({
+                "act_code": LEAD_EPOCH_STALE.name,
+                "confirm_code": LEAD_EPOCH_STALE.name,
+                "protected_code": LEAD_EPOCH_STALE.name,
+                "recovery_epoch": 2,
+            }),
+            "promoted fenced lead resume failed: {promoted_reply}"
+        );
+    });
+}
+
+/// Regression for R3 B3: serializing `persist_promotion_recovery` (and
+/// demotions) under `promotion_recovery_write_lock` prevents a concurrent older
+/// `save_promotion_recovery` from overwriting a later `clear_promotion_recovery`
+/// or demotion delete, and prevents a fenced promoted Lead Daemon from clearing
+/// its persisted `promotion_recovery` row.
+///
+/// Covers: `story:3-113`
+#[test]
+fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
+    use goodfetch_protocol::group::{
+        GROUP_PROMOTION_NOTIFY, PeerPromotionNotifyParams, PeerPromotionNotifyResult,
+    };
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+
+        let members_3 = || {
+            vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-b".to_owned(),
+                    peer_address: "127.0.0.1:3".to_owned(),
+                    joined_at: now(),
+                },
+            ]
+        };
+        let backup_b1 = || {
+            vec![StoredReplicatedStore {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 1,
+                content: Some(v1.to_owned()),
+            }]
+        };
+
+        // --- Subcase 1: burst of concurrent `persist_promotion_recovery` calls
+        // racing final `group.member.re_report` completion ---
+        for _ in 0..8 {
+            let promoted = start_promoted_node_at_epoch(
+                &authority,
+                revocations.clone(),
+                "worker-a",
+                "lead",
+                LeadEpoch::new(2),
+                LeadEpoch::new(1),
+                members_3(),
+                backup_b1(),
+                Vec::new(),
+                clock,
+            )
+            .await;
+            let worker_b_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "worker-b",
+                "worker-a",
+                &promoted.kept.peer_address,
+            );
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let p = Arc::clone(&promoted.peering);
+                tasks.push(tokio::spawn(async move {
+                    p.persist_promotion_recovery().await;
+                }));
+            }
+            let addr = promoted.kept.peer_address.clone();
+            let re_report_task = tokio::spawn(async move {
+                ask_peer::<PeerMemberReReportResult>(
+                    &worker_b_kept,
+                    "worker-a",
+                    &addr,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_MEMBER_RE_REPORT,
+                    &re_report_params(
+                        "worker-b",
+                        LeadEpoch::new(2),
+                        vec![ControlStateSnapshot {
+                            store: STORE_OPERATOR_POLICY.to_owned(),
+                            version: 2,
+                            content: Some(v2.to_owned()),
+                        }],
+                        false,
+                    ),
+                )
+                .await
+                .unwrap()
+            });
+            for task in tasks {
+                task.await.unwrap();
+            }
+            let rep = re_report_task.await.unwrap();
+            assert!(rep.re_reporting_complete);
+            assert!(
+                store::load_promotion_recovery(&promoted.store)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "concurrent persist_promotion_recovery must never resurrect cleared row"
+            );
+            promoted.owner.stop().await;
+        }
+
+        // --- Subcase 2: concurrent `persist_promotion_recovery` racing demotion
+        // via `group.promotion.notify` at epoch 3 ---
+        let promoted_demote = start_promoted_node_at_epoch(
+            &authority,
+            revocations.clone(),
+            "worker-a",
+            "lead",
+            LeadEpoch::new(2),
+            LeadEpoch::new(1),
+            members_3(),
+            backup_b1(),
+            Vec::new(),
+            clock,
+        )
+        .await;
+        let worker_b_kept = signed_peer_identity(
+            &authority,
+            revocations.clone(),
+            "worker-b",
+            "worker-b",
+            "127.0.0.1:9",
+        );
+        let mut persist_tasks = Vec::new();
+        for _ in 0..8 {
+            let p = Arc::clone(&promoted_demote.peering);
+            persist_tasks.push(tokio::spawn(async move {
+                p.persist_promotion_recovery().await;
+            }));
+        }
+        let notify_reply: PeerPromotionNotifyResult = ask_peer(
+            &worker_b_kept,
+            "worker-a",
+            &promoted_demote.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_PROMOTION_NOTIFY,
+            &PeerPromotionNotifyParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: Product::Collie,
+                product_version: identity().product_version,
+                lead_epoch: LeadEpoch::new(3),
+                new_lead_name: "worker-b".to_owned(),
+                new_lead_address: "127.0.0.1:9".to_owned(),
+                backup_id: "backup-3".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(notify_reply.accepted);
+        for task in persist_tasks {
+            task.await.unwrap();
+        }
+        assert!(
+            store::load_promotion_recovery(&promoted_demote.store)
+                .await
+                .unwrap()
+                .is_none(),
+            "concurrent persist_promotion_recovery must never resurrect row deleted by demotion"
+        );
+        promoted_demote.owner.stop().await;
+
+        // --- Subcase 3: fencing a promoted Lead Daemon prevents
+        // `persist_promotion_recovery` from clearing its persisted row ---
+        let promoted_fenced = start_promoted_node_at_epoch(
+            &authority,
+            revocations,
+            "worker-a",
+            "lead",
+            LeadEpoch::new(2),
+            LeadEpoch::new(1),
+            members_3(),
+            backup_b1(),
+            Vec::new(),
+            clock,
+        )
+        .await;
+        // Mark control-state and re-reporting complete while previous-majority
+        // is still pending, then fence at epoch 3 and call persist.
+        let _ = promoted_fenced
+            .peering
+            .control_protection
+            .lock()
+            .record_recovery_member("worker-b");
+        let _ = promoted_fenced
+            .peering
+            .re_reporting
+            .mark_reported("worker-b");
+        let _ = promoted_fenced
+            .peering
+            .admit_epoch(LeadEpoch::new(3))
+            .await
+            .unwrap();
+        promoted_fenced.peering.persist_promotion_recovery().await;
+        assert_eq!(
+            store::load_promotion_recovery(&promoted_fenced.store)
+                .await
+                .unwrap()
+                .map(|rec| rec.lead_epoch),
+            Some(LeadEpoch::new(2)),
+            "fenced promoted lead must not clear promotion_recovery row"
+        );
+        promoted_fenced.owner.stop().await;
     });
 }

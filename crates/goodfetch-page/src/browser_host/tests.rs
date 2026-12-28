@@ -1954,3 +1954,236 @@ fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_
         link.shutdown().await;
     });
 }
+
+/// Regression for R3 B4: when a Personal Browser host reconnects
+/// (`handle_personal_reconnect` -> `attach_connection`) before `LinkReader(N)`
+/// runs `on_transport_lost(N)` (whether generation `N` is still attached or
+/// already detached by `LinkReader` right before `on_transport_lost`), open
+/// generation-`N` lends are retired atomically under `calls -> lends`: their
+/// `AttachReservation` drops, `raw_cdp_attaches.cut_reason = "unconfirmed"` and
+/// `LENT_PAGE_ENDED` are recorded, `link.lends.open` and `remote.state.lends`
+/// are emptied, `tracker` returns to `SessionState::Open`, and gen-`N`'s lease
+/// forwarder never sends `$/attach_lease` over gen-`N + 1`'s transport.
+///
+/// Covers: `story:3-113`
+#[test]
+fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::lease::{
+        ATTACH_LEASE_NOTIFICATION, AttachLeaseSignal, AttachReservation,
+    };
+    use goodfetch_protocol::audit::LENT_PAGE_ENDED;
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    run_with_context(|run, context| async move {
+        // --- Subcase 1: `handle_personal_reconnect` runs while gen 1 is still
+        // attached (before `LinkReader(1)` enters `on_transport_lost(1)`). ---
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        link.tracker.set_lifecycle(SessionState::Lent).await;
+
+        let local_eid = "bh-cdp-reconnect-race".to_owned();
+        let remote_eid = "remote-cdp-reconnect-race".to_owned();
+        remote
+            .lock_state()
+            .lends
+            .insert(local_eid.clone(), (Arc::clone(&link), remote_eid.clone()));
+
+        let (lease_tx, lease_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reservation = AttachReservation::with_commit(
+            "wi-reconnect-race".to_owned(),
+            lease_rx.clone(),
+            None,
+            DropFlag(Arc::clone(&dropped)),
+        );
+        assert!(
+            link.register_remote_lend(
+                local_eid.clone(),
+                remote_eid.clone(),
+                "bh-page-reconnect-race".to_owned(),
+                Some(reservation),
+                Some(lease_rx),
+                gen1,
+            )
+            .await,
+            "gen-1 lend must register while gen 1 is active"
+        );
+        assert!(link.lends.lock().open.contains_key(&local_eid));
+
+        // Spawn a mock gen-2 peer that replies OK to `run.start` and records
+        // any unexpected `$/attach_lease` notifications received on gen 2.
+        let (peer2, link2) = in_memory_pair().await;
+        let saw_stale_lease = Arc::new(AtomicBool::new(false));
+        let saw_stale_lease_bg = Arc::clone(&saw_stale_lease);
+        let peer2_task = tokio::spawn(async move {
+            let (reader, mut writer) = peer2.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parsed: Value = serde_json::from_str(&line).expect("jsonrpc line");
+                let method = parsed.get("method").and_then(Value::as_str);
+                if method == Some(ATTACH_LEASE_NOTIFICATION) {
+                    saw_stale_lease_bg.store(true, Ordering::SeqCst);
+                }
+                if method == Some(RUN_START.name) {
+                    let id = parsed.get("id").cloned().expect("run.start id");
+                    let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let negotiated =
+            NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+        link.handle_personal_reconnect(
+            AcceptedPersonalHost {
+                connection: link2,
+                negotiated,
+            },
+            Arc::clone(&remote),
+        )
+        .await;
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "Personal reconnect must drop gen-1 AttachReservation"
+        );
+        assert!(
+            link.lends.lock().open.is_empty(),
+            "Personal reconnect must clear gen-1 lends from link.lends.open"
+        );
+        assert!(
+            remote.lock_state().lends.is_empty(),
+            "Personal reconnect must prune gen-1 lends from remote.state.lends"
+        );
+        assert_eq!(
+            link.tracker.state().await,
+            SessionState::Open,
+            "Personal reconnect retiring gen-1 lends must leave tracker Open, not stuck Lent"
+        );
+
+        let row: (Option<String>, Option<String>) = link
+            .run_state
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
+                )?;
+                stmt.query_row(["bh-cdp-reconnect-race"], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
+            .await
+            .expect("read raw_cdp_attaches row");
+        assert_eq!(row.0.as_deref(), Some("unconfirmed"));
+        assert!(row.1.is_some(), "cut_at must be recorded");
+
+        // Firing a renewal on gen 1's lease channel after reconnect must NOT
+        // send any `$/attach_lease` frame over gen 2's transport.
+        let _ = lease_tx.send(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(15),
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !saw_stale_lease.load(Ordering::SeqCst),
+            "retired gen-1 lease forwarder must never write $/attach_lease onto gen 2"
+        );
+
+        // Late `on_transport_lost(gen1)` after reconnect must be a clean no-op
+        // (no duplicate `lent_page_ended`, tracker stays `Open`).
+        link.on_transport_lost(gen1, &remote).await;
+        assert_eq!(link.tracker.state().await, SessionState::Open);
+        let ended_count = link
+            .audit
+            .entries_after(0)
+            .expect("read audit entries")
+            .into_iter()
+            .filter(|e| {
+                e.kind == LENT_PAGE_ENDED.name
+                    && e.details["cdp_endpoint_id"] == json!("bh-cdp-reconnect-race")
+                    && e.details["reason"] == json!("unconfirmed")
+                    && e.details["work_item_id"] == json!("wi-reconnect-race")
+            })
+            .count();
+        assert_eq!(
+            ended_count, 1,
+            "LENT_PAGE_ENDED must be audited exactly once for the retired gen-1 lend"
+        );
+
+        link.shutdown().await;
+        let _ = peer2_task.await;
+
+        // --- Subcase 2: `LinkReader(1)` already detached gen-1 transport
+        // (`calls.transport == None`), then gen-2 `attach_connection` runs
+        // before `on_transport_lost(1)`. ---
+        let (remote2, link_b, _peer_b1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let local_eid_2 = "bh-cdp-detached-reconnect-race".to_owned();
+        let remote_eid_2 = "remote-cdp-detached-reconnect-race".to_owned();
+        remote2.lock_state().lends.insert(
+            local_eid_2.clone(),
+            (Arc::clone(&link_b), remote_eid_2.clone()),
+        );
+        let (_tx2, rx2) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let dropped_2 = Arc::new(AtomicBool::new(false));
+        let reservation_2 = AttachReservation::with_commit(
+            "wi-detached-race".to_owned(),
+            rx2.clone(),
+            None,
+            DropFlag(Arc::clone(&dropped_2)),
+        );
+        assert!(
+            link_b
+                .register_remote_lend(
+                    local_eid_2.clone(),
+                    remote_eid_2.clone(),
+                    "bh-page-detached-race".to_owned(),
+                    Some(reservation_2),
+                    Some(rx2),
+                    gen1,
+                )
+                .await
+        );
+        // Simulate `LinkReader(1)` detaching gen 1 before calling `on_transport_lost(1)`.
+        let detached = link_b.calls.lock().detach_generation(gen1);
+        assert!(detached.is_some());
+        if let Some(prev) = detached {
+            prev.transport_shutdown.cancel();
+        }
+        let (_peer_b2, link_b2) = in_memory_pair().await;
+        let dropped_lends = link_b.attach_connection(link_b2, Arc::clone(&remote2));
+        assert_eq!(
+            dropped_lends.len(),
+            1,
+            "attach_connection must retire gen-1 lends even when LinkReader already detached gen 1"
+        );
+        link_b.retire_dropped_lends(dropped_lends).await;
+        assert!(dropped_2.load(Ordering::SeqCst));
+        assert!(link_b.lends.lock().open.is_empty());
+        assert!(remote2.lock_state().lends.is_empty());
+
+        let row2: (Option<String>, Option<String>) = link_b
+            .run_state
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
+                )?;
+                stmt.query_row(["bh-cdp-detached-reconnect-race"], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
+            .await
+            .expect("read second raw_cdp_attaches row");
+        assert_eq!(row2.0.as_deref(), Some("unconfirmed"));
+        assert!(row2.1.is_some());
+
+        link_b.shutdown().await;
+    });
+}

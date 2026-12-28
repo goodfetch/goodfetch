@@ -188,7 +188,9 @@ impl Peering {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
                 let outcome = self.record_peer_exchange(&member.name, answered.lead_epoch);
-                self.persist_promotion_recovery().await;
+                if !matches!(outcome, ExchangeOutcome::Fenced(_)) {
+                    self.persist_promotion_recovery().await;
+                }
                 match outcome {
                     ExchangeOutcome::Confirmed => false,
                     ExchangeOutcome::Fenced(higher) => {

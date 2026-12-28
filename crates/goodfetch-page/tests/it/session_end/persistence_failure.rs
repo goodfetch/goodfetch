@@ -2134,6 +2134,27 @@ fn consent_on_wall_ask_sqlite_source_failure_reports_session_persistence_failed(
             .await
             .expect("consent.on_wall ask Human pause did not appear within 30s");
 
+            // Record an observed consent cookie during the Human pause so
+            // `#4926` classifies the pause ending as `ConfirmedAccepted` and
+            // requires persisting the consent scope to `page_sessions.source`.
+            let added = rpc
+                .call(
+                    "session.add_cookies",
+                    json!({
+                        "session_id": session_id,
+                        "cookies": [{
+                            "name": "consent_choice",
+                            "value": "accepted_all",
+                            "url": target_url,
+                        }],
+                    }),
+                )
+                .await;
+            assert!(
+                added.get("result").is_some(),
+                "session.add_cookies during consent ask pause: {added}"
+            );
+
             // Inject a SQLite failure on `page_sessions.source` updates right before answering Done.
             let run_db = HomeLayout::of(&home_path).run_file(run_id);
             exec_sqlite(

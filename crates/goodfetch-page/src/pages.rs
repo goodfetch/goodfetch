@@ -116,6 +116,7 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::launch::Launcher;
 use crate::cdp::{CdpPage, SerializedDocument};
 use crate::code_sources::CodeSources;
+use crate::consent_walls::VerdictWait;
 use crate::dialogs::{self, Dialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::extractor;
@@ -1268,6 +1269,90 @@ struct NavigateTarget<'a> {
     navigating: Navigating,
 }
 
+/// Original action deadline anchored when a navigation's consent check begins
+/// (ADR 0048, 2026-12-12; #4924), preserved across `wait_started`, Page
+/// recovery, cosmetic fallback, and duplicate detection notifications.
+#[derive(Clone, Debug)]
+struct ConsentDeadline {
+    deadline: Deadline,
+    started: tokio::time::Instant,
+    spent_before_start: Duration,
+    end: tokio::time::Instant,
+}
+
+impl ConsentDeadline {
+    fn start_action(page: &OpenPage) -> Self {
+        Self::from_action_deadline(page.driver.action_deadline(), page.clock.now())
+    }
+
+    fn from_action_deadline(action: &Deadline, now: tokio::time::Instant) -> Self {
+        Self {
+            deadline: action.clone(),
+            started: now,
+            spent_before_start: Duration::ZERO,
+            end: now + action.duration(),
+        }
+    }
+
+    fn start_navigation(
+        page: &OpenPage,
+        nav_deadline: Option<&Deadline>,
+        nav_started: tokio::time::Instant,
+        spent_before_nav: Duration,
+    ) -> Self {
+        Self::from_navigation_deadlines(
+            page.driver.action_deadline(),
+            nav_deadline,
+            nav_started,
+            spent_before_nav,
+            page.clock.now(),
+        )
+    }
+
+    fn from_navigation_deadlines(
+        action_deadline: &Deadline,
+        nav_deadline: Option<&Deadline>,
+        nav_started: tokio::time::Instant,
+        spent_before_nav: Duration,
+        now: tokio::time::Instant,
+    ) -> Self {
+        let action = Self::from_action_deadline(action_deadline, now);
+        let Some(nav) = nav_deadline else {
+            return action;
+        };
+        let nav_end = nav_started + nav.duration().saturating_sub(spent_before_nav);
+        if nav_end <= action.end {
+            Self {
+                deadline: nav.clone(),
+                started: nav_started,
+                spent_before_start: spent_before_nav,
+                end: nav_end,
+            }
+        } else {
+            action
+        }
+    }
+
+    fn remaining(&self, clock: goodfetch_engine::clock::Clock) -> Duration {
+        self.end.saturating_duration_since(clock.now())
+    }
+
+    fn end(&self) -> tokio::time::Instant {
+        self.end
+    }
+
+    fn exceeded(&self, clock: goodfetch_engine::clock::Clock) -> CallError {
+        let elapsed = clock.now().saturating_duration_since(self.started) + self.spent_before_start;
+        self.deadline
+            .exceeded_seeing(
+                WaitedFor::named("consent_verdict"),
+                elapsed,
+                Some("consent prompt detected; wall verdict still pending".to_owned()),
+            )
+            .non_retryable()
+    }
+}
+
 /// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
 struct FinishNavTarget<'a> {
     destination: Destination<'a>,
@@ -1277,6 +1362,10 @@ struct FinishNavTarget<'a> {
         reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
     )]
     timeout: Option<Option<u64>>,
+    /// Original action deadline (tightened by any explicit per-call
+    /// `timeout` argument on `page.goto`/`reload`/`go_back`/`go_forward`,
+    /// ADR 0080) preserved across detection, recovery, and consent verdict.
+    consent_deadline: ConsentDeadline,
 }
 
 /// Arrived document and navigation state passed to [`Pages::finish_navigation`].
@@ -1315,6 +1404,7 @@ struct SettledNav {
     operation: &'static str,
     navigated: Navigated,
     consent_observed: ConsentObserved,
+    consent_deadline: ConsentDeadline,
     wait_until: WaitUntil,
 }
 
@@ -2446,6 +2536,8 @@ impl Pages {
                 return Err(error);
             }
         };
+        let nav_deadline = deadline.clone();
+        let nav_started = page.clock.now();
         let navigated = run_navigation(
             &page,
             spent,
@@ -2475,6 +2567,8 @@ impl Pages {
             return Ok(Navigated { response: None });
         };
         record_arrived_observation(&page, &arrived);
+        let consent_deadline =
+            ConsentDeadline::start_navigation(&page, nav_deadline.as_ref(), nav_started, spent);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -2482,6 +2576,7 @@ impl Pages {
                 destination,
                 wait_until,
                 timeout,
+                consent_deadline,
             },
             FinishNavOutcome {
                 arrived,
@@ -2496,6 +2591,19 @@ impl Pages {
         .await
     }
 
+    async fn dispatch_nav_hook(
+        run_hooks: bool,
+        page_id: &PageId,
+        page: &OpenPage,
+        stage: goodfetch_protocol::plugin::HookStageName,
+        url: Option<&str>,
+    ) -> Result<(), CallError> {
+        if run_hooks {
+            hooks::dispatch(page_id, page, stage, url).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_navigation(
         &self,
         page_id: &PageId,
@@ -2505,16 +2613,17 @@ impl Pages {
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        use goodfetch_protocol::plugin::HookStageName;
+
         let mut response = outcome.arrived.response;
-        if outcome.run_hooks {
-            hooks::dispatch(
-                page_id,
-                page,
-                goodfetch_protocol::plugin::HookStageName::AFTER_NAVIGATION,
-                Some(response.url.as_str()),
-            )
-            .await?;
-        }
+        Self::dispatch_nav_hook(
+            outcome.run_hooks,
+            page_id,
+            page,
+            HookStageName::AFTER_NAVIGATION,
+            Some(response.url.as_str()),
+        )
+        .await?;
         // Every document a Session's navigation reached is judged in one
         // composed detection read (ADR 0140's C4, #3239): Block markers,
         // Page check / built-in detector / Wall detection, Consent prompt
@@ -2534,12 +2643,13 @@ impl Pages {
             mut consent_observed,
             mut read,
         } = self
-            .detect_navigation(
+            .detect_navigation_with_deadline(
                 page,
                 &judging,
                 &mut response,
                 outcome.arrived.loader.as_deref(),
                 outcome.read_encoding,
+                &target.consent_deadline,
             )
             .await?;
         if block.is_none() {
@@ -2560,24 +2670,20 @@ impl Pages {
             applied_scriptlets: outcome.applied_scriptlets,
         };
         let navigated = if let Some(block) = block {
-            self.finish_blocked_navigation(
-                page_id,
-                page,
-                BlockedNavContext {
-                    destination: target.destination,
-                    wait_until: target.wait_until,
-                    events,
-                    context,
-                },
-                BlockedNavDocument {
-                    response,
-                    block,
-                    touched,
-                    received,
-                },
-                provenance,
-            )
-            .await?
+            let nav = BlockedNavContext {
+                destination: target.destination,
+                wait_until: target.wait_until,
+                events,
+                context,
+            };
+            let doc = BlockedNavDocument {
+                response,
+                block,
+                touched,
+                received,
+            };
+            self.finish_blocked_navigation(page_id, page, nav, doc, provenance)
+                .await?
         } else {
             let judged = recovery::judge_with_read(&judging, &response, read).await;
             let first = blocking_off::FirstLoad {
@@ -2590,18 +2696,25 @@ impl Pages {
                 touched,
                 consent_observed,
             };
-            Box::pin(self.settle_navigation(page_id, page, first, provenance, events, context))
-                .await?
-        };
-        if outcome.run_hooks {
-            hooks::dispatch(
+            Box::pin(self.settle_navigation(
                 page_id,
                 page,
-                goodfetch_protocol::plugin::HookStageName::PAGE_READY,
-                navigated.response.as_ref().map(|resp| resp.url.as_str()),
-            )
-            .await?;
-        }
+                first,
+                target.consent_deadline,
+                provenance,
+                events,
+                context,
+            ))
+            .await?
+        };
+        Self::dispatch_nav_hook(
+            outcome.run_hooks,
+            page_id,
+            page,
+            HookStageName::PAGE_READY,
+            navigated.response.as_ref().map(|resp| resp.url.as_str()),
+        )
+        .await?;
         Ok(navigated)
     }
 
@@ -2652,6 +2765,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                consent_deadline: ConsentDeadline::start_action(page),
                 wait_until,
             },
             provenance,
@@ -2746,6 +2860,7 @@ impl Pages {
             operation,
             navigated,
             consent_observed,
+            consent_deadline,
             wait_until,
         } = settled;
         let NavProvenance {
@@ -2755,7 +2870,13 @@ impl Pages {
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, page, consent_observed, Some(context))
+            .consent_verdict(
+                page_id,
+                page,
+                consent_observed,
+                consent_deadline,
+                Some(context),
+            )
             .await
         {
             page.owner.interception().discard_cached_navigation();
@@ -2848,11 +2969,16 @@ impl Pages {
     /// Page check, consent wall verdict and wall ask verdict), committing or
     /// discarding any held main-frame Response cache entry accordingly
     /// (ADR 0046).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "navigation settlement threads the original action deadline alongside provenance and call context"
+    )]
     async fn settle_navigation(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         first: blocking_off::FirstLoad<'_>,
+        consent_deadline: ConsentDeadline,
         provenance: NavProvenance,
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
@@ -2860,25 +2986,32 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_observed) =
-            match Box::pin(self.unless_blocking_broke_it(page_id, page, first, events)).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    page.owner.interception().discard_cached_navigation();
-                    let recovered = Box::pin(self.recover_logged_out(
-                        page_id,
-                        page,
-                        destination,
-                        wait_until,
-                        page.driver.navigation_deadline(timeout)?,
-                        error,
-                        Some(events),
-                        Some(context),
-                    ))
-                    .await?;
-                    (recovered, ConsentObserved::None)
-                }
-            };
+        let (navigated, consent_observed, consent_deadline) = match Box::pin(
+            self.unless_blocking_broke_it(page_id, page, first, &consent_deadline, events),
+        )
+        .await
+        {
+            Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
+            Err(error) => {
+                page.owner.interception().discard_cached_navigation();
+                let recovered = Box::pin(self.recover_logged_out(
+                    page_id,
+                    page,
+                    destination,
+                    wait_until,
+                    page.driver.navigation_deadline(timeout)?,
+                    error,
+                    Some(events),
+                    Some(context),
+                ))
+                .await?;
+                (
+                    recovered,
+                    ConsentObserved::None,
+                    ConsentDeadline::start_action(page),
+                )
+            }
+        };
         self.complete_settled_navigation(
             page_id,
             page,
@@ -2886,6 +3019,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                consent_deadline,
                 wait_until,
             },
             provenance,
@@ -3444,8 +3578,14 @@ impl Pages {
                 })
                 .await?;
         }
-        self.consent_verdict(page_id, &page, ConsentObserved::None, context)
-            .await?;
+        self.consent_verdict(
+            page_id,
+            &page,
+            ConsentObserved::None,
+            ConsentDeadline::start_action(&page),
+            context,
+        )
+        .await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
         page.owner.interception().ensure_fetch_if_wanted().await?;
@@ -3519,12 +3659,33 @@ impl Pages {
         loader: Option<&str>,
         read_encoding: bool,
     ) -> Result<DetectedNavigation, CallError> {
+        let deadline = ConsentDeadline::start_action(page);
+        self.detect_navigation_with_deadline(
+            page,
+            judging,
+            response,
+            loader,
+            read_encoding,
+            &deadline,
+        )
+        .await
+    }
+
+    async fn detect_navigation_with_deadline(
+        &self,
+        page: &OpenPage,
+        judging: &recovery::Judging<'_>,
+        response: &mut PageResponse,
+        loader: Option<&str>,
+        read_encoding: bool,
+        consent_deadline: &ConsentDeadline,
+    ) -> Result<DetectedNavigation, CallError> {
         let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         let resolved_loader = loader.or_else(|| Some(PageEvents::loader_of(&response.request_id)));
         let consent = if ConsentHandling::of(&page.run.identity) == ConsentHandling::Off {
             recovery::ConsentCheck::Off
         } else {
-            let (_, wait_limit) = page.action_timeout;
+            let wait_limit = consent_deadline.remaining(page.clock);
             recovery::ConsentCheck::On {
                 loader: resolved_loader,
                 wait_limit,
@@ -3578,30 +3739,56 @@ impl Pages {
 
     /// Raises the consent wall the Consent prompt runner left in the main
     /// document of `page`, the page `page_id`, once, after waiting, within
-    /// the page's action deadline, for the verdict on a prompt the runner's
-    /// first pass there found (ADR 0048): `consent_observed` is what
-    /// `recovery`'s composed detection read saw on this navigation.
+    /// `deadline` (the original action deadline), for the verdict on a prompt
+    /// the runner's first pass there found (ADR 0048, 2026-12-12; #4924):
+    /// `consent_observed` is what `recovery`'s composed detection read saw on
+    /// this navigation. On deadline expiry returns non-retryable
+    /// `deadline_exceeded`, inferring neither clearance nor a Wall and leaving
+    /// the pending check alive for a late verdict on the same document.
     async fn consent_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         consent_observed: ConsentObserved,
+        deadline: ConsentDeadline,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
-            match loader.as_deref() {
-                Some(loader) => walls.detected_for(loader),
-                None => walls.detected(),
+            if walls.mark_detected(loader.as_deref()) {
+                page.owner
+                    .hiding()
+                    .consent_detected(page.driver.main_frame(), loader.as_deref());
             }
             loader
         } else {
             None
         };
-        let (_, limit) = &page.action_timeout;
-        if !walls.verdict(*limit, page.clock).await {
-            tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
+        let waited = tokio::select! {
+            biased;
+            waited = walls.verdict_until(
+                detected_loader.as_deref(),
+                deadline.end(),
+                page.clock,
+            ) => waited,
+            () = page.life.terminal() => VerdictWait::Retired,
+        };
+        match waited {
+            VerdictWait::TimedOut => {
+                tracing::debug!(
+                    page_id = %page_id.0,
+                    "the Consent prompt runner gave no verdict on a prompt it found within the action deadline"
+                );
+                return Err(deadline.exceeded(page.clock));
+            }
+            VerdictWait::Retired => {
+                page.life.call(PageEvent::Read, async { Ok(()) }).await?;
+                recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
+                    .await;
+                return Ok(());
+            }
+            VerdictWait::Settled => {}
         }
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
         if let Some((domain, wall)) = walls.take_ask() {
@@ -3636,23 +3823,29 @@ impl Pages {
                     return Err(error);
                 }
             };
-            record_consent_pause_accepted(
+            let loader_id = page.owner.events().document().map(|(loader, _, _)| loader);
+            let target = ConsentPauseTarget {
                 page_id,
-                page,
-                &domain,
-                before.as_ref(),
-                paused.person,
-                context,
-            )
-            .await;
-            self.sessions
-                .persist_recorded_source(
-                    &page.session,
-                    crate::sessions::PersistContext::after_input(
-                        context.map_or("consent.on_wall", |c| c.operation().name),
-                    ),
-                )
-                .await?;
+                session_id: &page.session,
+                run: &page.run,
+                driver: &page.driver,
+                accepted_consent: &page.accepted_consent,
+                domain: &domain,
+                loader_id: loader_id.as_deref(),
+                person: paused.person.as_deref(),
+                surface: context.map(CallContext::surface),
+            };
+            let state_changed = record_consent_pause_outcome(&target, before.as_ref()).await;
+            if state_changed {
+                self.sessions
+                    .persist_recorded_source(
+                        &page.session,
+                        crate::sessions::PersistContext::after_input(
+                            context.map_or("consent.on_wall", |c| c.operation().name),
+                        ),
+                    )
+                    .await?;
+            }
             return Ok(());
         }
         self.consent_wall(page_id)
@@ -3776,7 +3969,13 @@ impl Pages {
                     ))
                     .await?;
                     if let Err(error) = self
-                        .consent_verdict(page_id, page, consent_observed, context)
+                        .consent_verdict(
+                            page_id,
+                            page,
+                            consent_observed,
+                            ConsentDeadline::start_action(page),
+                            context,
+                        )
                         .await
                     {
                         page.owner.interception().discard_cached_navigation();
@@ -3800,7 +3999,13 @@ impl Pages {
                     ))
                     .await?;
                     if let Err(error) = self
-                        .consent_verdict(page_id, page, ConsentObserved::None, context)
+                        .consent_verdict(
+                            page_id,
+                            page,
+                            ConsentObserved::None,
+                            ConsentDeadline::start_action(page),
+                            context,
+                        )
                         .await
                     {
                         page.owner.interception().discard_cached_navigation();
@@ -4341,94 +4546,204 @@ async fn record_scriptlets_for_url(
     }
 }
 
-/// Records consent-set cookies/storage, Provenance, and `CONSENT_WALL_ACCEPTED`
-/// Audit log after a person finishes a `consent.on_wall: ask` Human pause.
-async fn record_consent_pause_accepted(
-    page_id: &PageId,
-    page: &OpenPage,
-    domain: &str,
-    before: Option<&crate::cdp::carried::Carried>,
-    person: Option<String>,
-    context: Option<&CallContext>,
-) {
-    let captured = match before {
-        Some(before) => {
-            match tokio::time::timeout(
-                crate::consent::SNAPSHOT_TIMEOUT,
-                crate::consent::snapshot_consent_state(&page.driver),
-            )
-            .await
-            {
-                Ok(Some(after)) => {
-                    let diff = crate::cdp::carried::Carried::diff_consent_items(before, &after);
-                    page.accepted_consent.lock().await.record(domain, diff);
-                    true
+/// Observed outcome after a person finishes a `consent.on_wall: ask` Human
+/// pause (#4926, ADR 0048).
+///
+/// Ending a Human pause alone never proves the site accepted consent: only a
+/// non-empty cookie/storage diff between pre- and post-pause snapshots proves
+/// an observed site response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConsentPauseOutcome {
+    /// Both pre- and post-pause snapshots succeeded and captured a non-empty
+    /// consent cookie/storage diff on the site.
+    ConfirmedAccepted(crate::cdp::carried::ConsentAcceptedItems),
+    /// Both pre- and post-pause snapshots succeeded and observed no consent
+    /// cookie/storage change on the site.
+    EndedNoChange,
+    /// Pre-pause or post-pause snapshot was unavailable or timed out, so site
+    /// consent state changes cannot be confirmed.
+    EndedUnknown,
+}
+
+impl ConsentPauseOutcome {
+    fn classify(
+        before: Option<&crate::cdp::carried::Carried>,
+        after: Option<&crate::cdp::carried::Carried>,
+    ) -> Self {
+        match (before, after) {
+            (Some(before), Some(after)) => {
+                let diff = crate::cdp::carried::Carried::diff_consent_items(before, after);
+                if diff.is_empty() {
+                    Self::EndedNoChange
+                } else {
+                    Self::ConfirmedAccepted(diff)
                 }
-                Ok(None) | Err(_) => false,
             }
+            _ => Self::EndedUnknown,
         }
-        None => false,
-    };
-    if !captured {
-        page.accepted_consent
-            .lock()
-            .await
-            .mark_scope_unconfirmed(domain);
     }
-    let url = CdpPage::of(&page.driver)
+
+    const fn answer(&self) -> &'static str {
+        match self {
+            Self::ConfirmedAccepted(_) => "accepted_by_person",
+            Self::EndedNoChange => "pause_ended_no_change",
+            Self::EndedUnknown => "pause_ended_unknown",
+        }
+    }
+
+    const fn verification(&self) -> crate::navigation_provenance::ConsentVerification {
+        match self {
+            Self::ConfirmedAccepted(_) => {
+                crate::navigation_provenance::ConsentVerification::Verified
+            }
+            Self::EndedNoChange => crate::navigation_provenance::ConsentVerification::Unverified,
+            Self::EndedUnknown => crate::navigation_provenance::ConsentVerification::Unknown,
+        }
+    }
+
+    const fn site_response(&self) -> &'static str {
+        match self {
+            Self::ConfirmedAccepted(_) => "confirmed",
+            Self::EndedNoChange => "none_observed",
+            Self::EndedUnknown => "unknown",
+        }
+    }
+}
+
+/// Target page and run state for recording the observed outcome of a
+/// `consent.on_wall: ask` Human pause (#4926, ADR 0048).
+struct ConsentPauseTarget<'a> {
+    page_id: &'a PageId,
+    session_id: &'a SessionId,
+    run: &'a BrowserRun,
+    driver: &'a crate::cdp::driver::PageDriver,
+    accepted_consent: &'a crate::sync::AsyncMutex<crate::consent_walls::ConsentAcceptedState>,
+    domain: &'a str,
+    loader_id: Option<&'a str>,
+    person: Option<&'a str>,
+    surface: Option<goodfetch_protocol::connection::Surface>,
+}
+
+/// Records observed consent-set cookies/storage, Provenance, and (only when
+/// an observed diff confirms acceptance) `CONSENT_WALL_ACCEPTED` Audit log
+/// after a person finishes a `consent.on_wall: ask` Human pause (#4926,
+/// ADR 0048).
+async fn record_consent_pause_outcome(
+    target: &ConsentPauseTarget<'_>,
+    before: Option<&crate::cdp::carried::Carried>,
+) -> bool {
+    let after = match before {
+        Some(_) => tokio::time::timeout(
+            crate::consent::SNAPSHOT_TIMEOUT,
+            crate::consent::snapshot_consent_state(target.driver),
+        )
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    let outcome = ConsentPauseOutcome::classify(before, after.as_ref());
+    let answer = outcome.answer();
+    let verification = outcome.verification();
+    let site_response = outcome.site_response();
+    let (confirmed_accepted, state_changed) = match outcome {
+        ConsentPauseOutcome::ConfirmedAccepted(diff) => {
+            target
+                .accepted_consent
+                .lock()
+                .await
+                .record(target.domain, diff);
+            (true, true)
+        }
+        ConsentPauseOutcome::EndedNoChange => (false, false),
+        ConsentPauseOutcome::EndedUnknown => {
+            target
+                .accepted_consent
+                .lock()
+                .await
+                .mark_scope_unconfirmed(target.domain);
+            (false, true)
+        }
+    };
+    let url = CdpPage::of(target.driver)
         .document_url(&crate::errors::Call::Document)
         .await
-        .unwrap_or_else(|_| format!("https://{domain}/"));
-    let loader_id = page.owner.events().document().map(|(loader, _, _)| loader);
-    if let Some(loader) = &loader_id {
-        page.run.navigation_provenance.record_non_runner(
-            &crate::navigation_provenance::NavigationKey::new(page_id.clone(), loader.clone()),
+        .unwrap_or_else(|_| format!("https://{}/", target.domain));
+    if let Some(loader) = target.loader_id {
+        target.run.navigation_provenance.record_non_runner(
+            &crate::navigation_provenance::NavigationKey::new(
+                target.page_id.clone(),
+                loader.to_owned(),
+            ),
             crate::navigation_provenance::NonRunnerEvent {
                 actor: crate::navigation_provenance::ProvenanceActor::Person,
-                kind: "accepted_by_person".to_owned(),
-                detail: Some(domain.to_owned()),
+                kind: answer.to_owned(),
+                detail: Some(target.domain.to_owned()),
             },
         );
     }
-    trace::provenance_with(&page.run.trace, || {
+    trace::provenance_with(&target.run.trace, || {
         let mut entry = serde_json::json!({
             "action": "consent",
-            "page_id": page_id,
+            "page_id": target.page_id,
             "url": url,
             "actor": crate::navigation_provenance::ProvenanceActor::Person,
-            "answer": "accepted_by_person",
-            "domain": domain,
+            "answer": answer,
+            "verification": verification,
+            "site_response": site_response,
+            "domain": target.domain,
         });
-        if let Some(loader) = &loader_id {
+        if let Some(name) = target.person {
+            entry["person"] = serde_json::json!(name);
+        }
+        if let Some(loader) = target.loader_id {
             entry["loader_id"] = serde_json::json!(loader);
         }
         entry
     })
     .await;
+    if confirmed_accepted {
+        record_confirmed_consent_pause_audit(target, &url).await;
+    }
+    state_changed
+}
+
+/// Writes the `CONSENT_WALL_ACCEPTED` Audit log entry once pre- and post-pause
+/// snapshots have observed a concrete consent state change (#4926, ADR 0048).
+async fn record_confirmed_consent_pause_audit(target: &ConsentPauseTarget<'_>, url: &str) {
     let origin = goodfetch_engine::audit::Origin {
-        actor: person.map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
-            goodfetch_protocol::audit::Actor::Person { name }
-        }),
-        surface: context.map(CallContext::surface),
+        actor: target
+            .person
+            .map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
+                goodfetch_protocol::audit::Actor::Person {
+                    name: name.to_owned(),
+                }
+            }),
+        surface: target.surface,
         layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
-        run_id: Some(page.run.identity.id().clone()),
+        run_id: Some(target.run.identity.id().clone()),
     };
-    let _ = page
+    let mut details = serde_json::json!({
+        "domain": target.domain,
+        "session_id": target.session_id,
+        "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
+        "layer": goodfetch_protocol::settings::SettingsLayer::Run,
+        "by": "person",
+        "verification": "confirmed",
+        "url": url,
+    });
+    if let Some(name) = target.person {
+        details["person"] = serde_json::json!(name);
+    }
+    let _ = target
         .run
         .engine
         .audit()
         .record(
             &origin,
             &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
-            serde_json::json!({
-                "domain": domain,
-                "session_id": page.session,
-                "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
-                "layer": goodfetch_protocol::settings::SettingsLayer::Run,
-                "by": "person",
-                "url": url,
-            }),
-            page.run.identity.clock().timestamp(),
+            details,
+            target.run.identity.clock().timestamp(),
         )
         .await;
 }
@@ -4614,5 +4929,892 @@ mod force_tests {
         assert_eq!(layout_err.code(), "convert_format_unsupported");
         let layout_details = layout_err.details().expect("details present");
         assert_eq!(layout_details["reason"], "incompatible_formats");
+    }
+
+    /// `ConsentDeadline::exceeded` returns a non-retryable `deadline_exceeded`
+    /// carrying `waited_for: "consent_verdict"`, the governing timeout setting
+    /// (`limit`), elapsed milliseconds, and a pending-verdict `observed` note
+    /// so callers infer neither clearance nor a Wall and never resend input
+    /// (#4924, ADR 0048, ADR 0080).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the deadline test uses the Clock's test version (ADR 0059)"
+    )]
+    fn consent_deadline_exceeded_is_non_retryable_with_consent_verdict_details() {
+        use std::time::{Duration, SystemTime};
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_protocol::settings::TIMEOUT_ACTION;
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let started = clock.now();
+            let deadline = super::ConsentDeadline {
+                deadline: Deadline::given(&TIMEOUT_ACTION, 4_000, SettingsLayer::Run),
+                started,
+                spent_before_start: Duration::ZERO,
+                end: started + Duration::from_secs(4),
+            };
+            clock.sleep(Duration::from_secs(4)).await;
+            let err = deadline.exceeded(clock);
+            assert_eq!(err.code(), "deadline_exceeded");
+            assert!(
+                !err.retryable(),
+                "unresolved consent verdict timeout must be non-retryable (#4747/#4924)"
+            );
+            let details = err.details().expect("deadline_exceeded details");
+            assert_eq!(details["waited_for"], json!("consent_verdict"));
+            assert_eq!(details["elapsed"], json!(4_000));
+            assert_eq!(details["limit"]["key"], json!("timeout.action"));
+            assert_eq!(details["limit"]["value"], json!(4_000));
+            assert_eq!(details["limit"]["layer"], json!("run"));
+            assert!(
+                details["observed"].as_str().is_some_and(|s| !s.is_empty()),
+                "observed must describe pending consent verdict: {details:?}"
+            );
+        });
+    }
+
+    /// `ConsentDeadline::from_navigation_deadlines` enforces Run-configured
+    /// `timeout.navigation` when per-call `timeout` is omitted (`None`),
+    /// accounts for time already `spent` in `open(...)`, enforces per-call
+    /// `timeout`, picks shorter `timeout.action` when it expires first, and
+    /// falls back to `timeout.action` when `timeout: null` (`None` deadline)
+    /// (#4924, ADR 0080).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the deadline test uses the Clock's test version (ADR 0059)"
+    )]
+    fn consent_deadline_navigation_enforces_run_navigation_timeout_and_action_fallback() {
+        use std::time::{Duration, SystemTime};
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_protocol::settings::{TIMEOUT_ACTION, TIMEOUT_NAVIGATION};
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let action_30s = Deadline::given(&TIMEOUT_ACTION, 30_000, SettingsLayer::Default);
+
+            // 1. Run-configured shorter `timeout.navigation` (4 s) with omitted per-call
+            //    `timeout` (`None`), 500 ms already spent in `open(...)`, 1 s navigation.
+            let nav_4s = Deadline::given(&TIMEOUT_NAVIGATION, 4_000, SettingsLayer::Run);
+            let nav_started = clock.now();
+            clock.sleep(Duration::from_secs(1)).await;
+            let resolved_run_nav = super::ConsentDeadline::from_navigation_deadlines(
+                &action_30s,
+                Some(&nav_4s),
+                nav_started,
+                Duration::from_millis(500),
+                clock.now(),
+            );
+            assert_eq!(
+                resolved_run_nav.remaining(clock),
+                Duration::from_millis(2_500),
+                "4 s navigation timeout minus 500 ms open-wait and 1 s nav leaves 2.5 s"
+            );
+            clock.sleep(Duration::from_millis(2_500)).await;
+            let err = resolved_run_nav.exceeded(clock);
+            let details = err.details().expect("details");
+            assert_eq!(details["limit"]["key"], json!("timeout.navigation"));
+            assert_eq!(details["limit"]["value"], json!(4_000));
+            assert_eq!(details["limit"]["layer"], json!("run"));
+            assert_eq!(details["elapsed"], json!(4_000));
+            assert!(!err.retryable());
+
+            // 2. Per-call `timeout: Some(Some(2000))` enforces argument origin.
+            let nav_arg = Deadline::argument(&TIMEOUT_NAVIGATION, 2_000).expect("valid");
+            let arg_started = clock.now();
+            let resolved_arg = super::ConsentDeadline::from_navigation_deadlines(
+                &action_30s,
+                Some(&nav_arg),
+                arg_started,
+                Duration::ZERO,
+                clock.now(),
+            );
+            assert_eq!(resolved_arg.remaining(clock), Duration::from_secs(2));
+            clock.sleep(Duration::from_secs(2)).await;
+            let arg_err = resolved_arg.exceeded(clock);
+            let arg_details = arg_err.details().expect("details");
+            assert_eq!(arg_details["limit"]["key"], json!("timeout.navigation"));
+            assert_eq!(arg_details["limit"]["value"], json!(2_000));
+            assert_eq!(arg_details["limit"]["origin"], json!("argument"));
+
+            // 3. Shorter `timeout.action` (3 s) beats longer `timeout.navigation` (30 s).
+            let short_action = Deadline::given(&TIMEOUT_ACTION, 3_000, SettingsLayer::Run);
+            let nav_30s = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+            let act_started = clock.now();
+            let resolved_action = super::ConsentDeadline::from_navigation_deadlines(
+                &short_action,
+                Some(&nav_30s),
+                act_started,
+                Duration::ZERO,
+                clock.now(),
+            );
+            assert_eq!(resolved_action.remaining(clock), Duration::from_secs(3));
+            let act_err = resolved_action.exceeded(clock);
+            let act_details = act_err.details().expect("details");
+            assert_eq!(act_details["limit"]["key"], json!("timeout.action"));
+            assert_eq!(act_details["limit"]["value"], json!(3_000));
+
+            // 4. `timeout: null` (`None` navigation deadline) falls back to `timeout.action`.
+            let fallback = super::ConsentDeadline::from_navigation_deadlines(
+                &short_action,
+                None,
+                clock.now(),
+                Duration::from_secs(1),
+                clock.now(),
+            );
+            assert_eq!(fallback.remaining(clock), Duration::from_secs(3));
+            let fb_err = fallback.exceeded(clock);
+            let fb_details = fb_err.details().expect("details");
+            assert_eq!(fb_details["limit"]["key"], json!("timeout.action"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod consent_pause_tests {
+    use goodfetch_protocol::audit::{Actor, CONSENT_WALL_ACCEPTED};
+    use goodfetch_protocol::connection::{ProductVersion, Surface};
+    use goodfetch_protocol::page::{PageId, SessionId};
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Value, json};
+
+    use super::{ConsentPauseTarget, record_consent_pause_outcome};
+    use crate::cdp::carried::Carried;
+    use crate::cdp::driver::replay::{self, FRAME, Played};
+    use crate::consent::snapshot_consent_state;
+    use crate::consent_walls::ConsentAcceptedState;
+    use crate::live_run::{LiveRun, Served, played_page};
+    use crate::navigation_provenance::{
+        ConsentOutcomeKind, ConsentVerification, NavigationKey, NonRunnerEvent, ProvenanceActor,
+        ProvenanceSlot, RunnerInterventionWitness, parse_provenance_entries,
+    };
+    use crate::sync::AsyncMutex;
+
+    const WALL_DOMAIN: &str = "consent.test";
+    const WALL_URL: &str = "https://consent.test/wall";
+
+    fn cookie(name: &str, value: &str, domain: &str) -> Value {
+        json!({
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": "/",
+            "expires": -1.0,
+            "size": name.len() + value.len(),
+            "httpOnly": false,
+            "secure": false,
+            "session": true,
+            "priority": "Medium",
+            "sourceScheme": "Secure",
+            "sourcePort": 443,
+        })
+    }
+
+    fn frame_tree_reply(loader_id: &str, url: &str) -> Value {
+        json!({
+            "frameTree": {
+                "frame": {
+                    "id": FRAME,
+                    "loaderId": loader_id,
+                    "url": url,
+                    "domainAndRegistry": WALL_DOMAIN,
+                    "securityOrigin": "https://consent.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                }
+            }
+        })
+    }
+
+    #[derive(Clone)]
+    enum SnapshotBehavior {
+        State {
+            cookies: Vec<Value>,
+            storage: Vec<(&'static str, &'static str)>,
+        },
+        Error,
+        Timeout,
+    }
+
+    async fn drive_cdp<T>(
+        played: &mut Played,
+        engine: &mut Served,
+        connection: &mut Served,
+        behavior: &SnapshotBehavior,
+        loader_id: &str,
+        fut: impl std::future::Future<Output = T>,
+    ) -> (T, usize) {
+        tokio::pin!(fut);
+        let mut cookie_reads = 0usize;
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut fut => return (output, cookie_reads),
+                cmd = played.command() => {
+                    match cmd["method"].as_str() {
+                        Some("Storage.getCookies") => {
+                            cookie_reads += 1;
+                            match behavior {
+                                SnapshotBehavior::State { cookies, .. } => {
+                                    played.send(&[replay::answer(&cmd, json!({ "cookies": cookies }))]).await;
+                                }
+                                SnapshotBehavior::Error => {
+                                    played.send(&[json!({
+                                        "id": cmd["id"],
+                                        "error": { "code": -32000, "message": "cookies unavailable" },
+                                    })]).await;
+                                }
+                                SnapshotBehavior::Timeout => {
+                                    played.send(&[replay::answer(&cmd, json!({ "cookies": [] }))]).await;
+                                }
+                            }
+                        }
+                        Some("Page.createIsolatedWorld") => {
+                            played.send(&[replay::answer(&cmd, json!({ "executionContextId": 41 }))]).await;
+                        }
+                        Some("Runtime.callFunctionOn") => {
+                            match behavior {
+                                SnapshotBehavior::State { storage, .. } => {
+                                    let items: Vec<Value> = storage
+                                        .iter()
+                                        .map(|(k, v)| json!([k, v]))
+                                        .collect();
+                                    played.send(&[replay::answer(&cmd, json!({
+                                        "result": {
+                                            "type": "object",
+                                            "value": {
+                                                "origin": "https://consent.test",
+                                                "items": items,
+                                            }
+                                        }
+                                    }))]).await;
+                                }
+                                SnapshotBehavior::Error => {
+                                    played.send(&[json!({
+                                        "id": cmd["id"],
+                                        "error": { "code": -32000, "message": "storage unavailable" },
+                                    })]).await;
+                                }
+                                SnapshotBehavior::Timeout => {
+                                    // Leave unanswered so SNAPSHOT_TIMEOUT fires on the paused clock.
+                                }
+                            }
+                        }
+                        Some("Page.getFrameTree") => {
+                            played.send(&[replay::answer(&cmd, frame_tree_reply(loader_id, WALL_URL))]).await;
+                        }
+                        other => panic!("unexpected CDP command during consent pause test: {other:?} ({cmd})"),
+                    }
+                }
+                () = &mut *engine => panic!("engine ended unexpectedly"),
+                () = &mut *connection => panic!("CDP connection ended unexpectedly"),
+            }
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test reads provenance.jsonl after the engine stops"
+    )]
+    fn read_provenance(env: &TestEnv, run_id: &RunId) -> Vec<Value> {
+        let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+            .expect("invariant: package version parses");
+        let prov_path = goodfetch_engine::home::Home::new(env.home().to_owned())
+            .runs(&version)
+            .join(run_id.as_str())
+            .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+        let text = std::fs::read_to_string(&prov_path).unwrap_or_else(|err| {
+            panic!("provenance.jsonl missing at {}: {err}", prov_path.display())
+        });
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    fn consent_audit_entries(live: &LiveRun) -> Vec<goodfetch_protocol::audit::ExportedAuditEntry> {
+        live.run
+            .engine
+            .audit()
+            .export()
+            .expect("audit export succeeds")
+            .into_iter()
+            .filter(|entry| entry.entry.kind == CONSENT_WALL_ACCEPTED.name)
+            .collect()
+    }
+
+    async fn capture_snapshot(
+        driver: &crate::cdp::driver::PageDriver,
+        played: &mut Played,
+        engine: &mut Served,
+        connection: &mut Served,
+        behavior: &SnapshotBehavior,
+        loader_id: &str,
+    ) -> Option<Carried> {
+        let (snap, _) = drive_cdp(
+            played,
+            engine,
+            connection,
+            behavior,
+            loader_id,
+            snapshot_consent_state(driver),
+        )
+        .await;
+        snap
+    }
+
+    #[test]
+    fn consent_pause_confirmed_accepted_records_diff_person_provenance_and_single_audit() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let run_id = live.run.identity.id().clone();
+            let (driver, mut played, mut connection) = played_page();
+            let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
+            let page_id = PageId("page-confirm".to_owned());
+            let session_id = SessionId("session-confirm".to_owned());
+
+            let before_state = SnapshotBehavior::State {
+                cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
+                storage: vec![("auth_token", "keep_token")],
+            };
+            let after_state = SnapshotBehavior::State {
+                cookies: vec![
+                    cookie("session_login", "keep_login", WALL_DOMAIN),
+                    cookie("consent_choice", "accepted_all", WALL_DOMAIN),
+                ],
+                storage: vec![("auth_token", "keep_token"), ("consent_pref", "all")],
+            };
+
+            let before = capture_snapshot(
+                &driver,
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &before_state,
+                "loader-confirmed",
+            )
+            .await;
+            assert!(before.is_some());
+
+            let target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some("loader-confirmed"),
+                person: Some("alice"),
+                surface: Some(Surface::Cli),
+            };
+            let (state_changed, cookie_reads) = drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &after_state,
+                "loader-confirmed",
+                record_consent_pause_outcome(&target, before.as_ref()),
+            )
+            .await;
+            assert!(state_changed);
+            assert_eq!(cookie_reads, 1);
+
+            // Confirmed acceptance records only the consent diff and marks domain verified.
+            let state = accepted_consent.lock().await;
+            assert!(!state.is_empty());
+            assert!(state.is_verified(WALL_DOMAIN));
+            assert!(!state.has_unconfirmed_scope());
+            let (_, recorded_items) = state.iter().next().expect("recorded domain items");
+            assert!(recorded_items.cookies.contains(&(
+                WALL_DOMAIN.to_owned(),
+                "/".to_owned(),
+                "consent_choice".to_owned(),
+            )));
+            assert!(
+                !recorded_items
+                    .cookies
+                    .iter()
+                    .any(|(_, _, n)| n == "session_login")
+            );
+            assert!(
+                recorded_items
+                    .storage
+                    .contains(&("https://consent.test".to_owned(), "consent_pref".to_owned()))
+            );
+            assert!(
+                !recorded_items
+                    .storage
+                    .iter()
+                    .any(|(_, k)| k == "auth_token")
+            );
+            drop(state);
+
+            // NavigationProvenance records a non-runner Person event without granting C4 runner credit.
+            let nav_key = NavigationKey::new(page_id.clone(), "loader-confirmed");
+            let nav_snap = live.run.navigation_provenance.snapshot();
+            let nav = &nav_snap[&nav_key];
+            assert!(!nav.consent_acted());
+            assert_eq!(nav.total_c4_entries(), 0);
+            assert_eq!(
+                nav.non_runner_events,
+                vec![NonRunnerEvent {
+                    actor: ProvenanceActor::Person,
+                    kind: "accepted_by_person".to_owned(),
+                    detail: Some(WALL_DOMAIN.to_owned()),
+                }]
+            );
+
+            // Audit log has exactly one CONSENT_WALL_ACCEPTED entry naming the actual person.
+            let audits = consent_audit_entries(&live);
+            assert_eq!(audits.len(), 1, "expected 1 audit entry: {audits:?}");
+            let audit = &audits[0].entry;
+            assert_eq!(
+                audit.actor,
+                Actor::Person {
+                    name: "alice".to_owned()
+                }
+            );
+            assert_eq!(audit.surface, Some(Surface::Cli));
+            assert_eq!(audit.details["domain"], json!(WALL_DOMAIN));
+            assert_eq!(audit.details["session_id"], json!(session_id.0));
+            assert_eq!(audit.details["by"], json!("person"));
+            assert_eq!(audit.details["verification"], json!("confirmed"));
+            assert_eq!(audit.details["person"], json!("alice"));
+            assert_eq!(audit.details["url"], json!(WALL_URL));
+
+            // Also verify omitted `person` leaves `person` out of Provenance and Audit details.
+            let anon_target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some("loader-confirmed-anon"),
+                person: None,
+                surface: None,
+            };
+            drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &after_state,
+                "loader-confirmed-anon",
+                record_consent_pause_outcome(&anon_target, before.as_ref()),
+            )
+            .await;
+            let audits_after = consent_audit_entries(&live);
+            assert_eq!(audits_after.len(), 2);
+            assert_eq!(audits_after[1].entry.actor, Actor::Engine);
+            assert!(audits_after[1].entry.details.get("person").is_none());
+
+            drop(live);
+            drop((driver, played));
+            tokio::join!(engine, connection);
+
+            let prov = read_provenance(&env, &run_id);
+            let consent_entries: Vec<&Value> = prov
+                .iter()
+                .filter(|e| e.get("action") == Some(&json!("consent")))
+                .collect();
+            assert_eq!(consent_entries.len(), 2, "provenance: {prov:?}");
+            assert_eq!(consent_entries[0]["actor"], json!("person"));
+            assert_eq!(consent_entries[0]["person"], json!("alice"));
+            assert_eq!(consent_entries[0]["answer"], json!("accepted_by_person"));
+            assert_eq!(consent_entries[0]["verification"], json!("verified"));
+            assert_eq!(consent_entries[0]["site_response"], json!("confirmed"));
+            assert_eq!(consent_entries[0]["domain"], json!(WALL_DOMAIN));
+            assert_eq!(consent_entries[0]["url"], json!(WALL_URL));
+            assert_eq!(consent_entries[0]["loader_id"], json!("loader-confirmed"));
+            assert!(consent_entries[1].get("person").is_none());
+        });
+    }
+
+    #[test]
+    fn consent_pause_ended_no_change_records_no_acceptance_no_audit_and_no_identity_change() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let run_id = live.run.identity.id().clone();
+            let (driver, mut played, mut connection) = played_page();
+            let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
+            let page_id = PageId("page-no-change".to_owned());
+            let session_id = SessionId("session-no-change".to_owned());
+
+            let unchanged_state = SnapshotBehavior::State {
+                cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
+                storage: vec![("auth_token", "keep_token")],
+            };
+            let before = capture_snapshot(
+                &driver,
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &unchanged_state,
+                "loader-no-change",
+            )
+            .await;
+            assert!(before.is_some());
+
+            let target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some("loader-no-change"),
+                person: Some("alice"),
+                surface: Some(Surface::Cli),
+            };
+            let (state_changed, _) = drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &unchanged_state,
+                "loader-no-change",
+                record_consent_pause_outcome(&target, before.as_ref()),
+            )
+            .await;
+            assert!(
+                !state_changed,
+                "EndedNoChange must not trigger persist_recorded_source"
+            );
+
+            // Neither `record` nor `mark_scope_unconfirmed` was called: no persistent consent,
+            // no Saved identity change, and no spurious unconfirmed-scope block.
+            let state = accepted_consent.lock().await;
+            assert!(state.is_empty());
+            assert!(!state.is_verified(WALL_DOMAIN));
+            assert!(!state.has_unconfirmed_scope());
+            assert!(state.verified_domains().is_empty());
+            assert!(state.unconfirmed_domains().is_empty());
+            drop(state);
+
+            // Zero CONSENT_WALL_ACCEPTED Audit entries when nothing changed on the site.
+            let audits = consent_audit_entries(&live);
+            assert!(
+                audits.is_empty(),
+                "EndedNoChange must emit ZERO CONSENT_WALL_ACCEPTED audit entries: {audits:?}"
+            );
+
+            let nav_key = NavigationKey::new(page_id.clone(), "loader-no-change");
+            let nav_snap = live.run.navigation_provenance.snapshot();
+            let nav = &nav_snap[&nav_key];
+            assert!(!nav.consent_acted());
+            assert_eq!(
+                nav.non_runner_events,
+                vec![NonRunnerEvent {
+                    actor: ProvenanceActor::Person,
+                    kind: "pause_ended_no_change".to_owned(),
+                    detail: Some(WALL_DOMAIN.to_owned()),
+                }]
+            );
+
+            drop(live);
+            drop((driver, played));
+            tokio::join!(engine, connection);
+
+            let prov = read_provenance(&env, &run_id);
+            let parsed = parse_provenance_entries(&prov);
+            assert_eq!(parsed.total_c4_entries, 0);
+            assert_eq!(parsed.total_non_runner_entries, 1);
+            let consent = prov
+                .iter()
+                .find(|e| e.get("action") == Some(&json!("consent")))
+                .expect("consent provenance entry present");
+            assert_eq!(consent["actor"], json!("person"));
+            assert_eq!(consent["person"], json!("alice"));
+            assert_eq!(consent["answer"], json!("pause_ended_no_change"));
+            assert_eq!(consent["verification"], json!("unverified"));
+            assert_eq!(consent["site_response"], json!("none_observed"));
+            assert_eq!(consent["domain"], json!(WALL_DOMAIN));
+            assert_eq!(consent["url"], json!(WALL_URL));
+            assert_eq!(consent["loader_id"], json!("loader-no-change"));
+        });
+    }
+
+    fn assert_consent_pause_ended_unknown(
+        case_name: &str,
+        has_before: bool,
+        post_behavior: &SnapshotBehavior,
+    ) {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let run_id = live.run.identity.id().clone();
+            let (driver, mut played, mut connection) = played_page();
+            let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
+            let page_id = PageId(format!("page-{case_name}"));
+            let session_id = SessionId(format!("session-{case_name}"));
+            let loader = format!("loader-{case_name}");
+
+            let before = if has_before {
+                let pre_state = SnapshotBehavior::State {
+                    cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
+                    storage: vec![("auth_token", "keep_token")],
+                };
+                capture_snapshot(
+                    &driver,
+                    &mut played,
+                    &mut engine,
+                    &mut connection,
+                    &pre_state,
+                    &loader,
+                )
+                .await
+            } else {
+                None
+            };
+
+            let target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some(&loader),
+                person: Some("bob"),
+                surface: Some(Surface::Cli),
+            };
+            let (state_changed, cookie_reads) = drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                post_behavior,
+                &loader,
+                record_consent_pause_outcome(&target, before.as_ref()),
+            )
+            .await;
+            assert!(
+                state_changed,
+                "{case_name}: EndedUnknown marks scope unconfirmed and requires persisting source"
+            );
+            if !has_before {
+                assert_eq!(
+                    cookie_reads, 0,
+                    "{case_name}: missing pre-snapshot skips redundant post-snapshot read"
+                );
+            }
+
+            // Retains #4748/#4785 fail-closed save checks without inventing an acceptance.
+            let state = accepted_consent.lock().await;
+            assert!(state.is_empty(), "{case_name}: no fabricated consent items");
+            assert!(!state.is_verified(WALL_DOMAIN), "{case_name}: not verified");
+            assert!(
+                state.has_unconfirmed_scope(),
+                "{case_name}: unknown outcome must mark scope unconfirmed"
+            );
+            assert!(state.unconfirmed_domains().contains(WALL_DOMAIN));
+            drop(state);
+
+            let audits = consent_audit_entries(&live);
+            assert!(
+                audits.is_empty(),
+                "{case_name}: EndedUnknown must emit ZERO CONSENT_WALL_ACCEPTED audit entries: {audits:?}"
+            );
+
+            let nav_key = NavigationKey::new(page_id.clone(), loader.clone());
+            let nav_snap = live.run.navigation_provenance.snapshot();
+            let nav = &nav_snap[&nav_key];
+            assert!(!nav.consent_acted());
+            assert_eq!(
+                nav.non_runner_events,
+                vec![NonRunnerEvent {
+                    actor: ProvenanceActor::Person,
+                    kind: "pause_ended_unknown".to_owned(),
+                    detail: Some(WALL_DOMAIN.to_owned()),
+                }]
+            );
+
+            drop(live);
+            drop((driver, played));
+            tokio::join!(engine, connection);
+
+            let prov = read_provenance(&env, &run_id);
+            let consent = prov
+                .iter()
+                .find(|e| e.get("action") == Some(&json!("consent")))
+                .expect("consent provenance entry present");
+            assert_eq!(consent["actor"], json!("person"), "{case_name}");
+            assert_eq!(consent["person"], json!("bob"), "{case_name}");
+            assert_eq!(
+                consent["answer"],
+                json!("pause_ended_unknown"),
+                "{case_name}"
+            );
+            assert_eq!(consent["verification"], json!("unknown"), "{case_name}");
+            assert_eq!(consent["site_response"], json!("unknown"), "{case_name}");
+            assert_eq!(consent["domain"], json!(WALL_DOMAIN), "{case_name}");
+        });
+    }
+
+    #[test]
+    fn consent_pause_ended_unknown_when_both_snapshots_unavailable_keeps_fail_closed_save_check() {
+        assert_consent_pause_ended_unknown(
+            "both_snapshots_unavailable",
+            false,
+            &SnapshotBehavior::Error,
+        );
+    }
+
+    #[test]
+    fn consent_pause_ended_unknown_when_post_snapshot_errors_keeps_fail_closed_save_check() {
+        assert_consent_pause_ended_unknown("post_snapshot_error", true, &SnapshotBehavior::Error);
+    }
+
+    #[test]
+    fn consent_pause_ended_unknown_when_post_snapshot_times_out_keeps_fail_closed_save_check() {
+        assert_consent_pause_ended_unknown(
+            "post_snapshot_timeout",
+            true,
+            &SnapshotBehavior::Timeout,
+        );
+    }
+
+    #[test]
+    fn consent_pause_outcomes_stay_distinct_from_runner_accepted_and_failed_outcomes() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let (driver, mut played, mut connection) = played_page();
+            let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
+            let page_id = PageId("page-contrast".to_owned());
+            let session_id = SessionId("session-contrast".to_owned());
+
+            // 1. Runner `Accepted` with independent VendorStateChange witness proves visitor choice.
+            let nav_accepted = NavigationKey::new(page_id.clone(), "loader-runner-accepted");
+            live.run.navigation_provenance.record_witness(
+                &nav_accepted,
+                RunnerInterventionWitness::VendorStateChange {
+                    frame_id: FRAME.to_owned(),
+                    detail: "storage_diff:consent.test".to_owned(),
+                },
+            );
+            let runner_accepted = live.run.navigation_provenance.record_consent_outcome(
+                &nav_accepted,
+                FRAME.to_owned(),
+                WALL_URL.to_owned(),
+                ConsentOutcomeKind::Accepted,
+                "Onetrust".to_owned(),
+                ConsentVerification::Verified,
+            );
+            assert_eq!(runner_accepted.slot, Some(ProvenanceSlot::ConsentExtra));
+            assert!(runner_accepted.witnessed_intervention);
+            assert!(runner_accepted.proves_visitor_choice);
+
+            // 2. Runner `Failed` with delivered input proves NO visitor choice.
+            let nav_failed = NavigationKey::new(page_id.clone(), "loader-runner-failed");
+            assert!(
+                live.run
+                    .navigation_provenance
+                    .claim_ordinary(&nav_failed)
+                    .is_some()
+            );
+            live.run.navigation_provenance.record_witness(
+                &nav_failed,
+                RunnerInterventionWitness::DeliveredInput {
+                    frame_id: FRAME.to_owned(),
+                },
+            );
+            let runner_failed = live.run.navigation_provenance.record_consent_outcome(
+                &nav_failed,
+                FRAME.to_owned(),
+                WALL_URL.to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Onetrust".to_owned(),
+                ConsentVerification::Unverified,
+            );
+            assert!(!runner_failed.proves_visitor_choice);
+            let flushed_failed = live
+                .run
+                .navigation_provenance
+                .flush_pending_failed_for_frame(&nav_failed, FRAME)
+                .expect("witnessed runner failure flushes");
+            assert_eq!(
+                flushed_failed.failed.verification,
+                ConsentVerification::Unverified
+            );
+            assert_eq!(
+                flushed_failed.ordered_outcomes[0].outcome,
+                ConsentOutcomeKind::Failed
+            );
+            assert!(!flushed_failed.ordered_outcomes[0].proves_visitor_choice);
+
+            // 3. Person pause ended without change on a third navigation records neither runner
+            //    intervention nor site acceptance nor audit entry.
+            let unchanged = SnapshotBehavior::State {
+                cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
+                storage: vec![],
+            };
+            let before = capture_snapshot(
+                &driver,
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &unchanged,
+                "loader-person-no-change",
+            )
+            .await;
+            let target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some("loader-person-no-change"),
+                person: Some("carol"),
+                surface: Some(Surface::Cli),
+            };
+            drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &unchanged,
+                "loader-person-no-change",
+                record_consent_pause_outcome(&target, before.as_ref()),
+            )
+            .await;
+
+            let snap = live.run.navigation_provenance.snapshot();
+            assert!(snap[&nav_accepted].consent_acted());
+            assert_eq!(
+                snap[&nav_accepted].outcomes[0].actor,
+                ProvenanceActor::Runner
+            );
+            assert!(snap[&nav_accepted].outcomes[0].proves_visitor_choice);
+
+            assert!(snap[&nav_failed].consent_acted());
+            assert_eq!(snap[&nav_failed].outcomes[0].actor, ProvenanceActor::Runner);
+            assert!(!snap[&nav_failed].outcomes[0].proves_visitor_choice);
+
+            let nav_person = NavigationKey::new(page_id.clone(), "loader-person-no-change");
+            assert!(!snap[&nav_person].consent_acted());
+            assert_eq!(snap[&nav_person].outcomes, []);
+            assert_eq!(
+                snap[&nav_person].non_runner_events,
+                vec![NonRunnerEvent {
+                    actor: ProvenanceActor::Person,
+                    kind: "pause_ended_no_change".to_owned(),
+                    detail: Some(WALL_DOMAIN.to_owned()),
+                }]
+            );
+            assert_eq!(consent_audit_entries(&live), []);
+
+            drop(live);
+            drop((driver, played));
+            tokio::join!(engine, connection);
+        });
     }
 }

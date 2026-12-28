@@ -7,7 +7,8 @@
 //! Each Product major has one SQLite store (`saved-identities.sqlite`) shared
 //! by both Collie and Foxhound, recording the lowest minor of its major that
 //! can use it (`lowest_minor::Opener`). Every secret field (cookies,
-//! `localStorage`, `IndexedDB`, OPFS) is sealed with XChaCha20-Poly1305 under
+//! `localStorage`, `IndexedDB`, OPFS, identity seed, proxy binding, and
+//! narrowing) is sealed with XChaCha20-Poly1305 under
 //! a per-identity random 256-bit data key, wrapped under HKDF-SHA256 of the
 //! key-encryption key that `run_state.key_reference` names. `PRAGMA
 //! secure_delete = ON` zeroes freed pages on replacement or deletion, files
@@ -16,6 +17,7 @@
 //! (`saved-identities.lock`) beside the store.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,11 +34,12 @@ use secrecy::zeroize::Zeroizing;
 use tokio::sync::watch;
 
 use crate::hostile_input::read_file_capped_blocking;
-use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
+use crate::lowest_minor::{self, Opener, Refusal, SqliteOpener, Transaction};
 use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_key::sealing::{
-    KEY_LENGTH, SAVED_IDENTITY, open_identity_payload, seal_identity_payload,
+    KEY_LENGTH, SAVED_IDENTITY, open_identity_binding, open_identity_payload,
+    seal_identity_binding, seal_identity_payload,
 };
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -61,12 +64,11 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS saved_identities (
         name TEXT NOT NULL PRIMARY KEY,
         access_mode TEXT NOT NULL,
-        identity_seed INTEGER NOT NULL,
         browser_family TEXT NOT NULL,
         user_agent TEXT,
         locale TEXT,
         timezone_id TEXT,
-        proxy_binding TEXT,
+        proxy_bound INTEGER NOT NULL DEFAULT 0,
         machine_binding TEXT,
         was_lent INTEGER NOT NULL DEFAULT 0,
         source_kind TEXT,
@@ -79,7 +81,8 @@ const SCHEMA: &[&str] = &[
         last_used_at TEXT NOT NULL,
         wrapped_key BLOB NOT NULL,
         key_reference TEXT NOT NULL,
-        sealed_payload BLOB NOT NULL
+        sealed_payload BLOB NOT NULL,
+        sealed_binding BLOB NOT NULL
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS cookie_expiry_notifications (
         name TEXT NOT NULL PRIMARY KEY,
@@ -88,10 +91,10 @@ const SCHEMA: &[&str] = &[
     ) STRICT",
 ];
 
-const COLUMNS: &str = "name, access_mode, identity_seed, browser_family, user_agent, locale, \
-    timezone_id, proxy_binding, machine_binding, was_lent, source_kind, domains, domain_expiries, \
+const COLUMNS: &str = "name, access_mode, browser_family, user_agent, locale, \
+    timezone_id, proxy_bound, machine_binding, was_lent, source_kind, domains, domain_expiries, \
     cookie_count, origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference, \
-    sealed_payload";
+    sealed_payload, sealed_binding";
 
 /// Error from the Saved identity store.
 #[derive(Debug, thiserror::Error)]
@@ -131,8 +134,53 @@ pub enum StoreError {
     },
 }
 
+/// Narrowing settings (`stealth.identity.os`, `.device`, `.brand`) active when
+/// a `stealth` Session was saved, sealed inside `sealed_binding` so reuse
+/// regenerates the exact same Identity profile (ADR 0035).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedIdentityNarrowing {
+    /// Effective `stealth.identity.os` values when saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub os: Vec<String>,
+    /// Effective `stealth.identity.device` values when saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device: Vec<String>,
+    /// Effective `stealth.identity.brand` values when saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brand: Vec<String>,
+}
+
+/// Encrypted binding payload sealed per Saved identity under its data key
+/// (`sealed_binding`), keeping `identity_seed`, `proxy_binding` (including
+/// `sticky_session`), and `narrowing` out of plaintext SQLite columns and
+/// binding plaintext metadata (`access_mode`, `browser_family`, `user_agent`,
+/// `locale`, `timezone_id`, `machine_binding`, `was_lent`, `proxy_bound`)
+/// against row tampering (ADRs 0015, 0035, 0056, 0089).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedBinding {
+    identity_seed: u64,
+    access_mode: String,
+    browser_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_binding: Option<SavedProxyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_binding: Option<String>,
+    #[serde(default)]
+    was_lent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    narrowing: Option<SavedIdentityNarrowing>,
+}
+
 /// Metadata + opaque secret payload bytes to save into the store.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewSavedIdentity {
     /// Unique name within this Product major.
     pub name: String,
@@ -150,6 +198,8 @@ pub struct NewSavedIdentity {
     pub timezone_id: Option<String>,
     /// Proxy binding, or `None` for direct egress.
     pub proxy_binding: Option<SavedProxyBinding>,
+    /// `stealth.identity.*` narrowing active when saved, if generated.
+    pub narrowing: Option<SavedIdentityNarrowing>,
     /// Machine identity binding, when direct-egress imported.
     pub machine_binding: Option<String>,
     /// Whether replacing an existing identity should preserve its
@@ -171,6 +221,35 @@ pub struct NewSavedIdentity {
     pub payload_plaintext: Zeroizing<Vec<u8>>,
 }
 
+impl fmt::Debug for NewSavedIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NewSavedIdentity")
+            .field("name", &self.name)
+            .field("access_mode", &self.access_mode)
+            .field("identity_seed", &"[redacted]")
+            .field("browser_family", &self.browser_family)
+            .field("user_agent", &self.user_agent)
+            .field("locale", &self.locale)
+            .field("timezone_id", &self.timezone_id)
+            .field("proxy_bound", &self.proxy_binding.is_some())
+            .field("narrowing", &self.narrowing)
+            .field("machine_binding", &self.machine_binding)
+            .field(
+                "preserve_existing_machine_binding",
+                &self.preserve_existing_machine_binding,
+            )
+            .field("was_lent", &self.was_lent)
+            .field("source_kind", &self.source_kind)
+            .field("domains", &self.domains)
+            .field("domain_expiries", &self.domain_expiries)
+            .field("cookie_count", &self.cookie_count)
+            .field("origin_count", &self.origin_count)
+            .field("payload_plaintext", &"[redacted]")
+            .finish()
+    }
+}
+
 /// A decrypted Saved identity read from the store.
 #[derive(Clone)]
 pub struct LoadedSavedIdentity {
@@ -182,6 +261,8 @@ pub struct LoadedSavedIdentity {
     pub user_agent: Option<String>,
     /// Proxy binding, if any.
     pub proxy_binding: Option<SavedProxyBinding>,
+    /// `stealth.identity.*` narrowing active when saved, if any.
+    pub narrowing: Option<SavedIdentityNarrowing>,
     /// Machine binding, if any.
     pub machine_binding: Option<String>,
     /// The Secret reference that wrapped the identity's data key.
@@ -190,41 +271,84 @@ pub struct LoadedSavedIdentity {
     pub payload_plaintext: Zeroizing<Vec<u8>>,
 }
 
+impl fmt::Debug for LoadedSavedIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoadedSavedIdentity")
+            .field("info", &self.info)
+            .field("identity_seed", &"[redacted]")
+            .field("user_agent", &self.user_agent)
+            .field("proxy_bound", &self.proxy_binding.is_some())
+            .field("narrowing", &self.narrowing)
+            .field("machine_binding", &self.machine_binding)
+            .field("key_reference", &self.key_reference)
+            .field("payload_plaintext", &"[redacted]")
+            .finish()
+    }
+}
+
 /// A raw encrypted row read from SQLite before unwrapping its data key.
 #[derive(Clone)]
 pub struct SealedSavedIdentity {
     /// Non-secret metadata.
     pub info: SavedIdentityInfo,
-    /// Identity profile seed.
-    pub identity_seed: u64,
     /// Recorded user agent, if any.
     pub user_agent: Option<String>,
-    /// Proxy binding, if any.
-    pub proxy_binding: Option<SavedProxyBinding>,
     /// Machine binding, if any.
     pub machine_binding: Option<String>,
     /// The Secret reference that wrapped `wrapped_key`.
     pub key_reference: String,
     wrapped_key: Vec<u8>,
     sealed_payload: Vec<u8>,
+    sealed_binding: Vec<u8>,
+}
+
+impl fmt::Debug for SealedSavedIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SealedSavedIdentity")
+            .field("info", &self.info)
+            .field("user_agent", &self.user_agent)
+            .field("machine_binding", &self.machine_binding)
+            .field("key_reference", &self.key_reference)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SealedSavedIdentity {
-    /// Unwraps the identity's data key under `kek` and decrypts its secret
-    /// payload.
+    /// Unwraps the identity's data key under `kek`, decrypts its secret
+    /// payload and binding, and verifies the authenticated binding against the
+    /// row's plaintext metadata columns.
     ///
     /// # Errors
     ///
-    /// [`KeyError::DoesNotOpen`] when `kek` does not match or the ciphertext
-    /// was moved or tampered with.
+    /// [`KeyError::DoesNotOpen`] when `kek` does not match, the ciphertext was
+    /// moved or tampered with, or plaintext metadata columns disagree with the
+    /// authenticated binding.
     pub fn open(self, kek: &SecretString) -> Result<LoadedSavedIdentity, KeyError> {
         let data_key = SAVED_IDENTITY.unwrap(&self.info.name, &self.wrapped_key, kek)?;
         let plaintext = open_identity_payload(&data_key, &self.info.name, &self.sealed_payload)?;
+        let binding_bytes =
+            open_identity_binding(&data_key, &self.info.name, &self.sealed_binding)?;
+        let binding: SealedBinding =
+            serde_json::from_slice(&binding_bytes).map_err(|_| KeyError::DoesNotOpen)?;
+        if binding.access_mode != self.info.access_mode
+            || binding.browser_family != self.info.browser_family
+            || binding.user_agent != self.user_agent
+            || binding.locale != self.info.locale
+            || binding.timezone_id != self.info.timezone_id
+            || binding.machine_binding != self.machine_binding
+            || binding.was_lent != self.info.was_lent
+            || binding.proxy_binding.is_some() != self.info.proxy_bound
+        {
+            return Err(KeyError::DoesNotOpen);
+        }
         Ok(LoadedSavedIdentity {
             info: self.info,
-            identity_seed: self.identity_seed,
+            identity_seed: binding.identity_seed,
             user_agent: self.user_agent,
-            proxy_binding: self.proxy_binding,
+            proxy_binding: binding.proxy_binding,
+            narrowing: binding.narrowing,
             machine_binding: self.machine_binding,
             key_reference: self.key_reference,
             payload_plaintext: plaintext,
@@ -390,6 +514,7 @@ impl SavedIdentityStore {
             &new_identity.name,
             &new_identity.payload_plaintext,
         )?;
+        let proxy_bound = new_identity.proxy_binding.is_some();
         let domains: Vec<String> = std::mem::take(&mut new_identity.domains)
             .into_iter()
             .collect();
@@ -404,32 +529,20 @@ impl SavedIdentityStore {
                 name: new_identity.name.clone(),
                 message: error.to_string(),
             })?;
-        let proxy_json = new_identity
-            .proxy_binding
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| StoreError::Corrupt {
-                name: new_identity.name.clone(),
-                message: error.to_string(),
-            })?;
-        let seed_i64 = i64::from_le_bytes(new_identity.identity_seed.to_le_bytes());
         let cookie_count_i64 = i64::try_from(new_identity.cookie_count).unwrap_or(i64::MAX);
         let origin_count_i64 = i64::try_from(new_identity.origin_count).unwrap_or(i64::MAX);
-        let proxy_bound = new_identity.proxy_binding.is_some();
 
         let prepared = PreparedSave {
             new_identity,
             key_reference,
+            data_key,
             wrapped_key,
             sealed_payload,
             domains,
             domains_json,
             domain_expiries,
             domain_expiries_json,
-            proxy_json,
             proxy_bound,
-            seed_i64,
             cookie_count_i64,
             origin_count_i64,
             now,
@@ -439,9 +552,10 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let result = file.in_transaction(connection, Transaction::Write, |connection| {
-                    upsert_row(connection, prepared)
-                });
+                let result =
+                    file.in_fallible_transaction(connection, Transaction::Write, |connection| {
+                        upsert_row(connection, prepared)
+                    });
                 file.restrict_permissions();
                 result
             })
@@ -908,49 +1022,36 @@ fn decode_sealed(
 ) -> rusqlite::Result<SealedSavedIdentity> {
     let name: String = row.get(0)?;
     let access_mode: String = row.get(1)?;
-    let seed_i64: i64 = row.get(2)?;
-    let identity_seed = u64::from_le_bytes(seed_i64.to_le_bytes());
-    let browser_family: String = row.get(3)?;
-    let user_agent: Option<String> = row.get(4)?;
-    let locale: Option<String> = row.get(5)?;
-    let timezone_id: Option<String> = row.get(6)?;
-    let proxy_json: Option<String> = row.get(7)?;
-    let proxy_binding: Option<SavedProxyBinding> = proxy_json
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                7,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?;
-    let machine_binding: Option<String> = row.get(8)?;
-    let was_lent_i64: i64 = row.get(9)?;
-    let was_lent = was_lent_i64 != 0;
-    let source_kind: Option<String> = row.get(10)?;
-    let domains_json: String = row.get(11)?;
+    let browser_family: String = row.get(2)?;
+    let user_agent: Option<String> = row.get(3)?;
+    let locale: Option<String> = row.get(4)?;
+    let timezone_id: Option<String> = row.get(5)?;
+    let proxy_bound = row.get::<_, i64>(6)? != 0;
+    let machine_binding: Option<String> = row.get(7)?;
+    let was_lent = row.get::<_, i64>(8)? != 0;
+    let source_kind: Option<String> = row.get(9)?;
+    let domains_json: String = row.get(10)?;
     let domains: Vec<String> = serde_json::from_str(&domains_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error))
+        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    let domain_expiries_json: String = row.get(12)?;
+    let domain_expiries_json: String = row.get(11)?;
     let domain_expiries: Vec<DomainCookieExpiry> = serde_json::from_str(&domain_expiries_json)
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                12,
+                11,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
         })?;
-    let cookie_count = u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
-    let origin_count = u64::try_from(row.get::<_, i64>(14)?).unwrap_or(0);
-    let created_at = row.get::<_, StoredTime>(15)?.0;
-    let updated_at = row.get::<_, StoredTime>(16)?.0;
-    let last_used_at = row.get::<_, StoredTime>(17)?.0;
-    let wrapped_key: Vec<u8> = row.get(18)?;
-    let key_reference: String = row.get(19)?;
-    let sealed_payload: Vec<u8> = row.get(20)?;
+    let cookie_count = u64::try_from(row.get::<_, i64>(12)?).unwrap_or(0);
+    let origin_count = u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
+    let created_at = row.get::<_, StoredTime>(14)?.0;
+    let updated_at = row.get::<_, StoredTime>(15)?.0;
+    let last_used_at = row.get::<_, StoredTime>(16)?.0;
+    let wrapped_key: Vec<u8> = row.get(17)?;
+    let key_reference: String = row.get(18)?;
+    let sealed_payload: Vec<u8> = row.get(19)?;
+    let sealed_binding: Vec<u8> = row.get(20)?;
     let expires_at = max_unused_age.and_then(|age| last_used_at.checked_add(age));
 
     Ok(SealedSavedIdentity {
@@ -966,7 +1067,7 @@ fn decode_sealed(
             origin_count,
             was_lent,
             machine_bound: machine_binding.is_some(),
-            proxy_bound: proxy_binding.is_some(),
+            proxy_bound,
             source_kind,
             created_at,
             updated_at,
@@ -974,13 +1075,12 @@ fn decode_sealed(
             expires_at,
             warnings: Vec::new(),
         },
-        identity_seed,
         user_agent,
-        proxy_binding,
         machine_binding,
         key_reference,
         wrapped_key,
         sealed_payload,
+        sealed_binding,
     })
 }
 
@@ -993,6 +1093,29 @@ struct IdentityStoreFile {
     settings: Option<crate::settings::Settings>,
 }
 
+enum Failure {
+    Sqlite(rusqlite::Error),
+    Refused(Refusal),
+    Store(StoreError),
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
 impl IdentityStoreFile {
     fn busy_timeout(&self) -> Duration {
         self.settings.as_ref().map_or_else(
@@ -1060,11 +1183,23 @@ impl IdentityStoreFile {
         mode: Transaction,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        self.in_fallible_transaction(connection, mode, |connection| {
+            work(connection).map_err(Failure::Sqlite)
+        })
+    }
+
+    fn in_fallible_transaction<T>(
+        &self,
+        connection: &Connection,
+        mode: Transaction,
+        work: impl FnOnce(&Connection) -> Result<T, Failure>,
+    ) -> Result<T, StoreError> {
         self.opener
-            .transaction(connection, mode, work)
-            .map_err(|error| match error {
-                TransactionError::Sqlite(error) => self.failed(&error),
-                TransactionError::Refused(refusal) => RunStateError::refused(refusal).into(),
+            .try_transaction(connection, mode, work)
+            .map_err(|failure| match failure {
+                Failure::Sqlite(error) => self.failed(&error),
+                Failure::Refused(refusal) => RunStateError::refused(refusal).into(),
+                Failure::Store(error) => error,
             })
     }
 }
@@ -1150,15 +1285,14 @@ impl StoreFile for IdentityStoreFile {
 struct PreparedSave {
     new_identity: NewSavedIdentity,
     key_reference: String,
+    data_key: Zeroizing<[u8; KEY_LENGTH]>,
     wrapped_key: Vec<u8>,
     sealed_payload: Vec<u8>,
     domains: Vec<String>,
     domains_json: String,
     domain_expiries: Vec<DomainCookieExpiry>,
     domain_expiries_json: String,
-    proxy_json: Option<String>,
     proxy_bound: bool,
-    seed_i64: i64,
     cookie_count_i64: i64,
     origin_count_i64: i64,
     now: SystemTime,
@@ -1166,23 +1300,25 @@ struct PreparedSave {
 }
 
 const UPSERT_SQL: &str = "INSERT INTO saved_identities (
-    name, access_mode, identity_seed, browser_family, user_agent, locale, timezone_id,
-    proxy_binding, machine_binding, was_lent, source_kind, domains, domain_expiries, cookie_count,
-    origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference, sealed_payload
+    name, access_mode, browser_family, user_agent, locale, timezone_id,
+    proxy_bound, machine_binding, was_lent, source_kind, domains, domain_expiries, cookie_count,
+    origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference,
+    sealed_payload, sealed_binding
 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
 ON CONFLICT (name) DO UPDATE SET
-    access_mode=excluded.access_mode, identity_seed=excluded.identity_seed,
+    access_mode=excluded.access_mode,
     browser_family=excluded.browser_family, user_agent=excluded.user_agent,
     locale=excluded.locale, timezone_id=excluded.timezone_id,
-    proxy_binding=excluded.proxy_binding, machine_binding=excluded.machine_binding,
+    proxy_bound=excluded.proxy_bound, machine_binding=excluded.machine_binding,
     was_lent=excluded.was_lent, source_kind=excluded.source_kind, domains=excluded.domains,
     domain_expiries=excluded.domain_expiries,
     cookie_count=excluded.cookie_count, origin_count=excluded.origin_count,
     created_at=excluded.created_at, updated_at=excluded.updated_at,
     last_used_at=excluded.last_used_at, wrapped_key=excluded.wrapped_key,
-    key_reference=excluded.key_reference, sealed_payload=excluded.sealed_payload";
+    key_reference=excluded.key_reference, sealed_payload=excluded.sealed_payload,
+    sealed_binding=excluded.sealed_binding";
 
-fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<SavedIdentityInfo> {
+fn upsert_row(connection: &Connection, mut p: PreparedSave) -> Result<SavedIdentityInfo, Failure> {
     let existing: Option<(StoredTime, Option<String>)> = connection
         .prepare_cached("SELECT created_at, machine_binding FROM saved_identities WHERE name = ?1")?
         .query_row([p.new_identity.name.as_str()], |row| {
@@ -1195,15 +1331,36 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         None if p.new_identity.preserve_existing_machine_binding => existing_machine,
         None => None,
     };
+    let binding = SealedBinding {
+        identity_seed: p.new_identity.identity_seed,
+        access_mode: p.new_identity.access_mode.clone(),
+        browser_family: p.new_identity.browser_family.clone(),
+        user_agent: p.new_identity.user_agent.clone(),
+        locale: p.new_identity.locale.clone(),
+        timezone_id: p.new_identity.timezone_id.clone(),
+        proxy_binding: p.new_identity.proxy_binding.take(),
+        machine_binding: effective_machine.clone(),
+        was_lent: p.new_identity.was_lent,
+        narrowing: p.new_identity.narrowing.take(),
+    };
+    let binding_plaintext =
+        Zeroizing::new(
+            serde_json::to_vec(&binding).map_err(|error| StoreError::Corrupt {
+                name: p.new_identity.name.clone(),
+                message: error.to_string(),
+            })?,
+        );
+    let sealed_binding =
+        seal_identity_binding(&p.data_key, &p.new_identity.name, &binding_plaintext)
+            .map_err(StoreError::Crypto)?;
     connection.prepare_cached(UPSERT_SQL)?.execute(params![
         p.new_identity.name.as_str(),
         p.new_identity.access_mode.as_str(),
-        p.seed_i64,
         p.new_identity.browser_family.as_str(),
         p.new_identity.user_agent.as_deref(),
         p.new_identity.locale.as_deref(),
         p.new_identity.timezone_id.as_deref(),
-        p.proxy_json.as_deref(),
+        i64::from(p.proxy_bound),
         effective_machine.as_deref(),
         i64::from(p.new_identity.was_lent),
         p.new_identity.source_kind.as_deref(),
@@ -1217,6 +1374,7 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         p.wrapped_key.as_slice(),
         p.key_reference.as_str(),
         p.sealed_payload.as_slice(),
+        sealed_binding.as_slice(),
     ])?;
     match earliest_domain_expiry(&p.domain_expiries) {
         Some(earliest) => {

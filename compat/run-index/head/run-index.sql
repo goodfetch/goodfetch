@@ -4,9 +4,11 @@ CREATE TABLE consent_walls (
         domain TEXT NOT NULL,
         run_id TEXT NOT NULL,
         seen_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        last_seq INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (domain, run_id)
     ) STRICT;
-INSERT INTO "consent_walls" VALUES('walled.example','finished-run','2026-01-05T09:00:00Z');
+INSERT INTO "consent_walls" VALUES('walled.example','finished-run','2026-01-05T09:00:00Z','2026-01-05T09:00:00Z',1);
 CREATE TABLE format (
     name TEXT NOT NULL PRIMARY KEY,
     version TEXT NOT NULL,

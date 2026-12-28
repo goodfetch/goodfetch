@@ -83,6 +83,16 @@ impl<F: StoreFile> KeptStore<F> {
         Arc::get_mut(&mut self.file)
     }
 
+    /// Configures the store's file descriptor before the store is shared or
+    /// opened.
+    pub(crate) fn configure_file(this: &mut Arc<Self>, configure: impl FnOnce(&mut F)) {
+        if let Some(store) = Arc::get_mut(this)
+            && let Some(file) = store.file_mut()
+        {
+            configure(file);
+        }
+    }
+
     /// Starts the writer actor now if it is not running, so later writes on a
     /// Shared path pay no actor start (ADR 0140).
     pub(crate) fn start(&self) {

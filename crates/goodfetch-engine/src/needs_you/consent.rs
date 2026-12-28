@@ -8,6 +8,7 @@
 //! dismiss an item. It reads again at each storage sample, which also
 //! catches another engine's Runs and an edited configuration file.
 
+use futures_util::StreamExt as _;
 use goodfetch_protocol::needs_you::{CONSENT_WALL, NEEDS_YOU_ALLOW_CONSENT_DOMAIN, NeedsYouItem};
 use goodfetch_protocol::settings::CONSENT_DOMAINS;
 use serde_json::{Map, Value, json};
@@ -76,6 +77,10 @@ impl Primitives for Walls {
         true
     }
 
+    fn preserves_since(&self) -> bool {
+        false
+    }
+
     fn items<'a>(
         &'a self,
         context: &'a SourceContext,
@@ -104,7 +109,47 @@ impl Primitives for Walls {
     }
 
     fn changes(&self, context: &SourceContext) -> Changes {
-        Changes::of(context.storage())
+        let storage = Some(context.storage());
+        let consent_walls = Some(context.run_index.subscribe_consent_walls());
+        Changes(
+            futures_util::stream::unfold(
+                (storage, consent_walls),
+                |(mut storage, mut consent_walls)| async move {
+                    loop {
+                        if storage.is_none() && consent_walls.is_none() {
+                            return None;
+                        }
+                        tokio::select! {
+                            changed = async {
+                                storage
+                                    .as_mut()
+                                    .expect("invariant: guarded by `if storage.is_some()`")
+                                    .changed()
+                                    .await
+                            }, if storage.is_some() => {
+                                if changed.is_ok() {
+                                    return Some(((), (storage, consent_walls)));
+                                }
+                                storage = None;
+                            }
+                            changed = async {
+                                consent_walls
+                                    .as_mut()
+                                    .expect("invariant: guarded by `if consent_walls.is_some()`")
+                                    .changed()
+                                    .await
+                            }, if consent_walls.is_some() => {
+                                if changed.is_ok() {
+                                    return Some(((), (storage, consent_walls)));
+                                }
+                                consent_walls = None;
+                            }
+                        }
+                    }
+                },
+            )
+            .boxed(),
+        )
     }
 }
 

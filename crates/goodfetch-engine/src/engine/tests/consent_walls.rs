@@ -474,3 +474,307 @@ fn an_answer_the_audit_log_cannot_record_is_written_and_says_so() {
         "{answer}"
     );
 }
+
+/// Helper that opens a fresh subscription with a stale position so the engine
+/// sends `events.resync`, returning the `consent_wall` items inside `needs_you`.
+async fn resync_consent_walls(client: &mut Client, id: i64, instance: &Value) -> Vec<Value> {
+    client
+        .send(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "events.subscribe",
+                "params": {
+                    "after": { "engine_instance": instance, "position": 1_000_000 }
+                }
+            }),
+            credit(id, 1),
+        ])
+        .await;
+    let resynced = loop {
+        let message = client.next().await.expect("the engine closed");
+        if message["method"] == "$/events" && message["params"]["id"] == json!(id) {
+            break message["params"]["events"][0].clone();
+        }
+    };
+    assert_eq!(resynced["event"], json!("events.resync"));
+    resynced["data"]["needs_you"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item["kind"] == json!("consent_wall"))
+        .collect()
+}
+
+/// Across Run A -> Run B -> Run A on one domain, "Needs you" and `events.resync`
+/// preserve Run A's earliest sighting (`since`) while updating `run` to A,
+/// survive restart, rebuild both `since` and `run` when Run A is discarded, and
+/// remove the item once Run B is discarded too without resurrecting erased
+/// sightings on repeated resynchronization (#4927, ADR 0048).
+///
+/// Covers: `operation:needs_you.list`, `event:events.resync`, `operation:run.discard`
+#[test]
+fn needs_you_consent_wall_history_survives_a_b_a_restart_erasure_and_resync() {
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    configure(&env, "");
+
+    let (before_restart, resync_before) = attached_on(
+        &walled_engine(&env),
+        &env,
+        |mut client| async move {
+            client
+            .send(&[json!({
+                "jsonrpc": "2.0", "id": 0, "method": "hello",
+                "params": { "protocol_version": "0.1", "surface": "kennel", "needs": "collie", "product_version": "1.4.0" },
+            })])
+            .await;
+            let opened = client.next().await.unwrap();
+            let instance = opened["result"]["engine_instance"].clone();
+            client
+            .send(&[
+                json!({ "jsonrpc": "2.0", "id": SUBSCRIPTION, "method": "events.subscribe", "params": {} }),
+                credit(SUBSCRIPTION, 10_000),
+            ])
+            .await;
+
+            let mut seen = Seen::default();
+            seen.call(&mut client, 2, "run.start", json!({ "run_id": "run-a" }))
+                .await;
+            seen.call(&mut client, 3, "run.start", json!({ "run_id": "run-b" }))
+                .await;
+
+            // t0: Run A sees walled.test
+            seen.call(
+                &mut client,
+                4,
+                "test.consent_wall",
+                json!({ "run_id": "run-a", "domain": "walled.test" }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // t0+5s: Run B sees walled.test and unrelated other.test
+            seen.call(
+                &mut client,
+                5,
+                "test.consent_wall",
+                json!({ "run_id": "run-b", "domain": "walled.test" }),
+            )
+            .await;
+            seen.call(
+                &mut client,
+                6,
+                "test.consent_wall",
+                json!({ "run_id": "run-b", "domain": "other.test" }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // t0+10s: Run A sees walled.test again -> latest must be run-a, since stays t0!
+            seen.call(
+                &mut client,
+                7,
+                "test.consent_wall",
+                json!({ "run_id": "run-a", "domain": "walled.test" }),
+            )
+            .await;
+            seen.call(&mut client, 8, "run.finish", json!({ "run_id": "run-a" }))
+                .await;
+            seen.call(&mut client, 9, "run.finish", json!({ "run_id": "run-b" }))
+                .await;
+
+            seen.until(&mut client, |items| {
+                items
+                    .get("consent_wall:walled.test")
+                    .is_some_and(|item| item["run"] == json!("run-a"))
+                    && items.contains_key("consent_wall:other.test")
+            })
+            .await;
+            let list = seen
+                .call(
+                    &mut client,
+                    10,
+                    "needs_you.list",
+                    json!({ "kinds": ["consent_wall"] }),
+                )
+                .await;
+            let resync = resync_consent_walls(&mut client, 11, &instance).await;
+            (listed(&list), resync)
+        },
+    );
+
+    let find = |items: &[Value], domain: &str| {
+        items
+            .iter()
+            .find(|item| item["details"]["domain"] == json!(domain))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {domain} in {items:?}"))
+    };
+    let walled_before = find(&before_restart, "walled.test");
+    let other_before = find(&before_restart, "other.test");
+    assert_eq!(walled_before["run"], json!("run-a"));
+    assert_eq!(other_before["run"], json!("run-b"));
+    assert_ne!(walled_before["since"], other_before["since"]);
+    assert_eq!(find(&resync_before, "walled.test")["run"], json!("run-a"));
+    assert_eq!(
+        find(&resync_before, "walled.test")["since"],
+        walled_before["since"]
+    );
+
+    // Restart engine on the same home, discard Run A, verify rebuild + resync,
+    // then discard Run B and verify removal + repeated resync never resurrects.
+    let (
+        after_restart,
+        after_discard_a,
+        resync_after_a,
+        resync_after_a_2,
+        after_discard_b,
+        resync_after_b,
+    ) = attached_on(&walled_engine(&env), &env, |mut client| async move {
+        client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": { "protocol_version": "0.1", "surface": "kennel", "needs": "collie", "product_version": "1.4.0" },
+                })])
+                .await;
+        let opened = client.next().await.unwrap();
+        let instance = opened["result"]["engine_instance"].clone();
+        client
+                .send(&[
+                    json!({ "jsonrpc": "2.0", "id": SUBSCRIPTION, "method": "events.subscribe", "params": {} }),
+                    credit(SUBSCRIPTION, 10_000),
+                ])
+                .await;
+
+        let mut seen = Seen::default();
+        let after_restart = listed(
+            &seen
+                .call(
+                    &mut client,
+                    20,
+                    "needs_you.list",
+                    json!({ "kinds": ["consent_wall"] }),
+                )
+                .await,
+        );
+        for item in &after_restart {
+            seen.items
+                .insert(item["id"].as_str().unwrap().to_owned(), item.clone());
+        }
+
+        // Discard Run A: `walled.test` must rebuild to Run B's sighting (both `run` AND `since`).
+        let discarded_a = seen
+            .call(&mut client, 21, "run.discard", json!({ "run_id": "run-a" }))
+            .await;
+        assert!(discarded_a["error"].is_null(), "{discarded_a}");
+        seen.until(&mut client, |items| {
+            items
+                .get("consent_wall:walled.test")
+                .is_some_and(|item| item["run"] == json!("run-b"))
+        })
+        .await;
+        let after_discard_a = listed(
+            &seen
+                .call(
+                    &mut client,
+                    22,
+                    "needs_you.list",
+                    json!({ "kinds": ["consent_wall"] }),
+                )
+                .await,
+        );
+        let resync_after_a = resync_consent_walls(&mut client, 23, &instance).await;
+        let resync_after_a_2 = resync_consent_walls(&mut client, 24, &instance).await;
+
+        // Discard Run B: no observations remain -> items removed.
+        let discarded_b = seen
+            .call(&mut client, 25, "run.discard", json!({ "run_id": "run-b" }))
+            .await;
+        assert!(discarded_b["error"].is_null(), "{discarded_b}");
+        seen.until(&mut client, std::collections::BTreeMap::is_empty)
+            .await;
+        let after_discard_b = listed(
+            &seen
+                .call(
+                    &mut client,
+                    26,
+                    "needs_you.list",
+                    json!({ "kinds": ["consent_wall"] }),
+                )
+                .await,
+        );
+        let resync_after_b = resync_consent_walls(&mut client, 27, &instance).await;
+
+        (
+            after_restart,
+            after_discard_a,
+            resync_after_a,
+            resync_after_a_2,
+            after_discard_b,
+            resync_after_b,
+        )
+    });
+
+    assert_eq!(find(&after_restart, "walled.test")["run"], json!("run-a"));
+    assert_eq!(
+        find(&after_restart, "walled.test")["since"],
+        walled_before["since"]
+    );
+
+    let walled_after_a = find(&after_discard_a, "walled.test");
+    assert_eq!(walled_after_a["run"], json!("run-b"));
+    assert_eq!(
+        walled_after_a["since"], other_before["since"],
+        "discarding Run A must rebuild `since` from surviving Run B (not stale Run A)"
+    );
+    assert_eq!(find(&resync_after_a, "walled.test"), walled_after_a);
+    assert_eq!(find(&resync_after_a_2, "walled.test"), walled_after_a);
+
+    assert!(after_discard_b.is_empty(), "{after_discard_b:?}");
+    assert!(resync_after_b.is_empty(), "{resync_after_b:?}");
+}
+
+/// Dismissal hides a consent wall item without writing `consent.domains` or
+/// creating a `consent_domain_allowed` Audit entry (#4927, ADR 0048).
+///
+/// Covers: `operation:needs_you.dismiss`, `operation:needs_you.list`
+#[test]
+fn dismissing_a_consent_wall_writes_no_persistent_grant_or_audit_entry() {
+    let env = TestEnv::new();
+    configure(&env, "");
+    let file = per_major(&env).join(USER_CONFIGURATION_FILE);
+    let before = std::fs::read_to_string(&file).unwrap();
+
+    let (dismissed, remaining) = attached_on(&walled_engine(&env), &env, |mut client| async move {
+        opened(&mut client, "kennel").await;
+        let mut seen = Seen::default();
+        met_walls(&mut client, &mut seen).await;
+        seen.until(&mut client, |items| items.len() == 2).await;
+        let dismissed = seen
+            .call(
+                &mut client,
+                10,
+                "needs_you.dismiss",
+                json!({ "item": "consent_wall:walled.test" }),
+            )
+            .await;
+        seen.until(&mut client, |items| items.len() == 1).await;
+        let remaining = listed(
+            &seen
+                .call(
+                    &mut client,
+                    11,
+                    "needs_you.list",
+                    json!({ "kinds": ["consent_wall"] }),
+                )
+                .await,
+        );
+        (dismissed["result"].clone(), remaining)
+    });
+
+    assert_eq!(dismissed, json!({ "dismissed": true }));
+    assert_eq!(walls_shown(&remaining), vec![offered("other.test")]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(audit_entries(&env), Vec::<Value>::new());
+}

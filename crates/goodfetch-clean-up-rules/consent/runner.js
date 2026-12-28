@@ -542,9 +542,17 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         path.unshift(`#${CSS.escape(node.id)}`);
         break;
       }
-      const index = [...(node.parentElement?.children ?? [])]
+      if (node.parentElement === null) {
+        path.unshift(node.localName);
+        break;
+      }
+      const index = [...node.parentElement.children]
         .filter((sibling) => sibling.localName === node.localName)
         .indexOf(node);
+      if (index < 0) {
+        path.unshift(node.localName);
+        break;
+      }
       path.unshift(`${node.localName}:nth-of-type(${index + 1})`);
     }
     return path.join(" > ");
@@ -618,17 +626,45 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         report({ action: "failed", rule: "heuristic" });
       }
       // No refusal, or one that did not go through: the Decision provider is
-      // asked when the Run has one; then the wall test. A framed prompt's
-      // cover is not measured from its frame, so it is left.
+      // asked when the Run has one; then the wall test. For a framed prompt
+      // with no refusal, the engine judges obstruction and payment against the
+      // top document rather than trusting the child frame's own dimensions.
       const light = lightOf(prompt);
+      const selector = selectorOf(light);
       if (!top) {
+        if (refusal !== undefined) {
+          report({ action: "left", rule: "heuristic" });
+          return;
+        }
+        const pays = paying(buttons);
+        const reason = pays ? "pays" : "covers";
+        const decision = await request({ kind: "frame_prompt", pays, selector });
+        if (decision === "read") return;
+        if (decision === "hide") {
+          await hide(light, `${selector} { display: none !important; }`);
+          report({ action: "hidden", rule: "heuristic" });
+          return;
+        }
+        if (decision === "accept") {
+          const acceptance = buttons.find((button) => button.regexClassification === "accept");
+          if (acceptance !== undefined && (await trusted(acceptance.element))) {
+            report({ action: "accepted", rule: "heuristic", reason, verified: await gone(prompt) });
+            return;
+          }
+          report({ action: "wall", rule: "heuristic", reason });
+          return;
+        }
+        if (decision === "block") {
+          report({ action: "wall", rule: "heuristic", reason });
+          return;
+        }
         report({ action: "left", rule: "heuristic" });
         return;
       }
       const pays = refusal === undefined && paying(buttons);
       if (!pays && readable(light)) {
         if (answering) {
-          await hide(light, `${selectorOf(light)} { display: none !important; }`);
+          await hide(light, `${selector} { display: none !important; }`);
           report({ action: "hidden", rule: "heuristic" });
         } else {
           report({ action: "left", rule: "heuristic" });
@@ -640,10 +676,13 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         report({ action: "left", rule: "heuristic" });
         return;
       }
-      // A consent wall: accepted only where the engine says a person approved
-      // its domain, else `consent_required`.
+      // A consent wall: read past first when `wall.domains` covers the domain
+      // and content is served; accept only where answering is enabled, content
+      // stays withheld, and `consent.domains` approves; else `consent_required`.
       const reason = pays ? "pays" : "covers";
-      if ((await request({ kind: "wall", reason })) === "accept") {
+      const decision = await request({ kind: "wall", reason, selector });
+      if (decision === "read") return;
+      if (decision === "accept") {
         const acceptance = buttons.find((button) => button.regexClassification === "accept");
         if (acceptance !== undefined && (await trusted(acceptance.element))) {
           report({ action: "accepted", rule: "heuristic", reason, verified: await gone(prompt) });

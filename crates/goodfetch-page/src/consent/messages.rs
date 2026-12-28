@@ -50,13 +50,30 @@ pub(crate) enum Message {
         /// Its CSS.
         text: String,
     },
-    /// A consent wall in the frame's document: answered `accept` when the
-    /// engine accepts it, `block` otherwise.
+    /// A consent wall in the frame's document: answered `read` when
+    /// `wall.domains` lets the engine read past served content, `accept` when
+    /// answering is enabled and `consent.domains` approves, `block` otherwise.
     Wall {
         /// The request's ID.
         id: u64,
         /// What makes it a wall.
         reason: WallReason,
+        /// CSS selector for the covering light-DOM prompt element, when known.
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    /// A prompt with no refusal inside a child frame: the engine judges
+    /// obstruction and payment against the top document and answers `hide`,
+    /// `left`, `read`, `accept`, or `block` (#4925).
+    FramePrompt {
+        /// The request's ID.
+        id: u64,
+        /// Whether one of the prompt's non-accept buttons asks for payment or a
+        /// subscription.
+        pays: bool,
+        /// CSS selector for the prompt element inside its child frame, when known.
+        #[serde(default)]
+        selector: Option<String>,
     },
     /// What the runner did with a prompt.
     Outcome(Outcome),

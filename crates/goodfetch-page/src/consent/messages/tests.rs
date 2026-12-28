@@ -38,7 +38,19 @@ use super::{Action, Message, Outcome, WallReason};
 )]
 #[case::a_wall_asked_about(
     r#"{"kind":"wall","reason":"covers","id":4}"#,
-    Message::Wall { id: 4, reason: WallReason::Covers }
+    Message::Wall { id: 4, reason: WallReason::Covers, selector: None }
+)]
+#[case::a_wall_asked_about_with_selector(
+    r##"{"kind":"wall","reason":"pays","selector":"#cmp-wall","id":5}"##,
+    Message::Wall { id: 5, reason: WallReason::Pays, selector: Some("#cmp-wall".to_owned()) }
+)]
+#[case::a_child_frame_prompt_asked_about(
+    r#"{"kind":"frame_prompt","pays":true,"selector":"body:nth-of-type(1)","id":6}"#,
+    Message::FramePrompt {
+        id: 6,
+        pays: true,
+        selector: Some("body:nth-of-type(1)".to_owned()),
+    }
 )]
 #[case::a_wall_left(
     r#"{"kind":"outcome","url":"https://news.example/","action":"wall","rule":"heuristic","reason":"pays"}"#,

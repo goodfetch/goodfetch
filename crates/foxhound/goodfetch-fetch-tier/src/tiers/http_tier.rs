@@ -33,6 +33,8 @@ use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::page::{BROWSER_HEADLESS_SHELL, SessionId};
 use goodfetch_protocol::run::RunWarning;
+use goodfetch_protocol::settings::SESSION_SOURCE;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES};
 use url::Url;
 
@@ -220,6 +222,48 @@ pub struct HttpTier {
     /// Per-attempt WARC capture tap when `warc.enabled` is true (ADRs 0105
     /// and 0122; spec #582).
     warc: Option<crate::warc::WarcCapture>,
+    /// Session-specific `Accept-Language` header set by [`HttpTier::of_session`]
+    /// so transport-rebuilding paths (`with_attempt`, `without_backend`,
+    /// `engine_transport`, `secret_uncached_with_jar`) preserve [`WithLocale`].
+    accept_language: Option<Arc<str>>,
+    /// Whether this tier sends through a Borrowed browser that other code may
+    /// read (`RunningBrowser` or non-exclusive `CdpUrl`, ADR 0092).
+    other_code_may_read: bool,
+}
+
+/// Access guards evaluated before resolving or sending any Secret placeholder
+/// on a served-tier or crawl-seed hop (ADRs 0042 and 0092).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::tiers) struct SecretHopAccess {
+    /// True when the tier sends inside a Borrowed browser other code may read.
+    pub(in crate::tiers) other_code_may_read: bool,
+    /// True when the hop is `https:` or `wss:` to a host covered by
+    /// `tls.accept_invalid_certs` (`null` or `"any"`).
+    pub(in crate::tiers) tls_exception: bool,
+}
+
+/// Whether `pooled` (falling back to `run`'s `session.source`) opens a
+/// Borrowed browser that other code may read (ADR 0092).
+fn session_other_code_may_read(run: &RunIdentity, pooled: &PooledSession) -> bool {
+    let source = match &pooled.source {
+        Some(own) => own.clone(),
+        None => run
+            .settings()
+            .and_then(|settings| settings.resolved().effective(&SESSION_SOURCE))
+            .and_then(|effective| {
+                serde_json::from_value::<SessionSource>(effective.value.clone()).ok()
+            }),
+    };
+    matches!(
+        source,
+        Some(
+            SessionSource::RunningBrowser { .. }
+                | SessionSource::CdpUrl {
+                    exclusive: None | Some(false),
+                    ..
+                }
+        )
+    )
 }
 
 /// The reqwest transport of each local source an open Session of the Run sends
@@ -474,7 +518,7 @@ async fn transport_identity(
 /// default (ADR 0021; issue 2533).
 struct WithLocale {
     transport: Arc<dyn Transport>,
-    accept_language: String,
+    accept_language: Arc<str>,
 }
 
 impl Transport for WithLocale {
@@ -616,6 +660,20 @@ fn select_run_site_transport(
 /// least.
 const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
 
+/// Which transport a served page's `page.request` hop uses (ADRs 0033,
+/// 0092, 0104 and 0106).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tiers) enum PageRequestTransport {
+    /// The tier's normal transport (may use a Fetch backend or Response cache).
+    Standard,
+    /// The engine's own transport, bypassing any Fetch backend (Effects).
+    BypassBackend,
+    /// Uncached engine transport (no Fetch backend, no Response cache unless
+    /// replaying) with Session cookies and optional `warc.content: all`
+    /// capture (Secret-bearing requests).
+    Secret,
+}
+
 impl HttpTier {
     /// Builds a Run's [`HttpTier`], using `transport_override` in place of
     /// reqwest when the fetch tiers serve from an in-memory test/benchmark
@@ -724,6 +782,8 @@ impl HttpTier {
             caching,
             jar: None,
             warc: None,
+            accept_language: None,
+            other_code_may_read: false,
         })
     }
 
@@ -738,6 +798,7 @@ impl HttpTier {
         context: &CallContext,
         reuse: ReleaseOptions,
     ) -> Self {
+        let other_code_may_read = session_other_code_may_read(run, pooled);
         let transport: Arc<dyn Transport> = Arc::new(BrowserFetch {
             pages,
             run_id: run.id().clone(),
@@ -760,6 +821,23 @@ impl HttpTier {
             caching: None,
             jar: None,
             warc: self.warc.clone(),
+            accept_language: None,
+            other_code_may_read,
+        }
+    }
+
+    /// Access guards for a Secret-bearing hop to `url` on this tier: refuses
+    /// Borrowed browsers that other code may read (ADR 0092) and `https:` /
+    /// `wss:` hosts covered by `tls.accept_invalid_certs` (ADR 0042) before
+    /// any Secret resolves or any network I/O leaves.
+    pub(in crate::tiers) fn secret_hop_access(&self, url: &Url) -> SecretHopAccess {
+        let tls_exception = matches!(url.scheme(), "https" | "wss")
+            && url
+                .host_str()
+                .is_some_and(|host| self.config.sessions.config.exceptions.covers(host));
+        SecretHopAccess {
+            other_code_may_read: self.other_code_may_read,
+            tls_exception,
         }
     }
 
@@ -839,6 +917,18 @@ impl HttpTier {
         }
     }
 
+    /// Wraps `transport` with this Session's [`WithLocale`] override when one
+    /// was set by [`Self::of_session`].
+    fn with_locale(&self, transport: Arc<dyn Transport>) -> Arc<dyn Transport> {
+        match &self.accept_language {
+            Some(accept_language) => Arc::new(WithLocale {
+                transport,
+                accept_language: Arc::clone(accept_language),
+            }),
+            None => transport,
+        }
+    }
+
     // Documents are captured in both WARC modes. Their caller decides whether
     // the underlying transport bypasses the cache or defers stores.
     fn document_transport(&self, transport: Arc<dyn Transport>) -> Arc<dyn Transport> {
@@ -876,14 +966,27 @@ impl HttpTier {
             caching: self.caching.clone(),
             jar: self.jar.clone(),
             warc: self.warc.clone(),
+            accept_language: self.accept_language.clone(),
+            other_code_may_read: self.other_code_may_read,
+        }
+    }
+
+    /// Builds the engine's uncached transport with Session locale for
+    /// Secret-bearing hops so plaintext Secrets never enter a Fetch backend
+    /// or Response cache while preserving Session `Accept-Language`
+    /// (ADRs 0021, 0033 and 0092).
+    fn secret_uncached(&self) -> Arc<dyn Transport> {
+        match &self.backend {
+            Some(backend) => self.with_locale(backend.fallback()),
+            None => Arc::clone(&self.uncached),
         }
     }
 
     /// Builds the transport for a secret-bearing crawl hop: replays through
     /// `serve_transport` when replaying, otherwise uses the engine's uncached
-    /// transport with Session cookies and optional WARC tap so plaintext
-    /// Secrets never enter a Fetch backend, coalescing, or Response cache
-    /// (ADR 0033).
+    /// transport with Session locale, cookies and optional WARC tap so
+    /// plaintext Secrets never enter a Fetch backend, coalescing, or Response
+    /// cache (ADR 0033).
     pub(super) fn secret_hop_transport(
         &self,
         serve_transport: &Arc<dyn Transport>,
@@ -891,11 +994,7 @@ impl HttpTier {
         if self.replaying() {
             return Arc::clone(serve_transport);
         }
-        let uncached = self
-            .backend
-            .as_ref()
-            .map_or_else(|| Arc::clone(&self.uncached), |backend| backend.fallback());
-        self.document_transport(uncached)
+        self.document_transport(self.secret_uncached())
     }
 
     /// Sends one hop on this tier's active transport under its bounds.
@@ -939,23 +1038,36 @@ impl HttpTier {
         fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
-    /// Sends one hop of a served page's `page.request`, bypassing any Fetch
-    /// backend when `bypass_backend` is true (Effects and Secret-bearing
-    /// requests; ADRs 0092, 0104 and 0106).
+    /// Sends one hop of a served page's `page.request`, selecting the
+    /// transport for `mode` (ADRs 0033, 0092, 0104 and 0106).
     pub(in crate::tiers) async fn send_page_request(
         &self,
         hop: &Hop,
         clock: &Clock,
-        bypass_backend: bool,
+        mode: PageRequestTransport,
     ) -> Result<Fetched, FetchFailure> {
-        let transport = if bypass_backend {
-            self.engine_transport()
-        } else {
-            Arc::clone(&self.transport)
+        let transport = match mode {
+            PageRequestTransport::Standard => Arc::clone(&self.transport),
+            PageRequestTransport::BypassBackend => self.engine_transport(),
+            PageRequestTransport::Secret => self.secret_page_request_transport(),
         };
         fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
+    /// Builds the transport for a secret-bearing `page.request` hop: replays
+    /// through [`Self::engine_transport`] when replaying, otherwise uses the
+    /// engine's uncached transport with Session locale, cookies and optional
+    /// `warc.content: all` tap so plaintext Secrets never enter a Fetch
+    /// backend or Response cache (ADRs 0033 and 0092).
+    pub(in crate::tiers) fn secret_page_request_transport(&self) -> Arc<dyn Transport> {
+        if self.replaying() {
+            return self.engine_transport();
+        }
+        wrap_warc_if_all(
+            self.warc.as_ref(),
+            self.with_session_cookies(self.secret_uncached()),
+        )
+    }
     /// The tier as the pool Session `session`, holding the local addresses
     /// `local` and resolved `browser.locale` `locale`, sends on it: its
     /// connections and DNS queries leave from `local` (ADR 0044), from the
@@ -1015,24 +1127,24 @@ impl HttpTier {
                 (None, None) => (Arc::clone(&self.uncached), None, None, false),
             }
         };
-        let accept_language = match locale {
+        let accept_language: Option<Arc<str>> = match locale {
             Some(locale)
                 if matches!(
                     self.config.sessions.presents,
                     Some(TransportIdentity::Browser(_))
                 ) =>
             {
-                Some(DocumentRequest::accept_language_for(
+                Some(Arc::from(DocumentRequest::accept_language_for(
                     Some(locale),
                     self.config.sessions.host_lang.as_deref(),
-                ))
+                )))
             }
             _ => None,
         };
-        if let Some(accept_language) = accept_language {
+        if let Some(accept_language) = &accept_language {
             uncached = Arc::new(WithLocale {
                 transport: uncached,
-                accept_language,
+                accept_language: Arc::clone(accept_language),
             });
             rebuilt = true;
         }
@@ -1040,7 +1152,11 @@ impl HttpTier {
             // The Run's own transport, already answering from its source.
             return Ok(self.clone());
         }
-        Ok(self.with_base_transport(uncached, backend, session_upstream, session_proxy))
+        let mut tier = self.with_base_transport(uncached, backend, session_upstream, session_proxy);
+        if let Some(accept_language) = accept_language {
+            tier.accept_language = Some(accept_language);
+        }
+        Ok(tier)
     }
 
     /// Whether this Session's proxy has not finished opening yet (spec #600;
@@ -1094,6 +1210,8 @@ impl HttpTier {
             caching: session_jar.caching,
             jar: Some(session_jar.jar),
             warc: self.warc.clone(),
+            accept_language: self.accept_language.clone(),
+            other_code_may_read: self.other_code_may_read,
         }
     }
 
@@ -1122,6 +1240,8 @@ impl HttpTier {
             caching: self.caching.clone(),
             jar: self.jar.clone(),
             warc: Some(capture),
+            accept_language: self.accept_language.clone(),
+            other_code_may_read: self.other_code_may_read,
         }
     }
 
@@ -1161,7 +1281,7 @@ impl HttpTier {
             return self.clone();
         };
         let bound = Arc::new(backend.for_attempt(lease, label_settings));
-        let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+        let uncached = self.with_locale(Arc::clone(&bound) as Arc<dyn Transport>);
         self.with_base_transport(
             uncached,
             Some(bound),
@@ -1180,7 +1300,7 @@ impl HttpTier {
             return self.clone();
         };
         self.with_base_transport(
-            backend.fallback(),
+            self.with_locale(backend.fallback()),
             None,
             self.session_upstream.clone(),
             self.session_proxy.clone(),
@@ -1196,7 +1316,7 @@ impl HttpTier {
         let Some(backend) = &self.backend else {
             return Arc::clone(&self.transport);
         };
-        self.ordinary_transport(&backend.fallback(), self.warc.as_ref())
+        self.ordinary_transport(&self.with_locale(backend.fallback()), self.warc.as_ref())
     }
 
     /// The tier Provenance names for a document this tier fetched under
@@ -1427,6 +1547,8 @@ mod test_helpers {
                 caching: None,
                 jar: None,
                 warc: None,
+                accept_language: None,
+                other_code_may_read: false,
             };
             (tier, bounds)
         }

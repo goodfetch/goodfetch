@@ -55,7 +55,7 @@
 //! | [`CdpPage::add_world_script_opening`]: a script run in a named isolated world of each document, before the page's own, and of those the target holds | `Page.addScriptToEvaluateOnNewDocument` with a `worldName` and `runImmediately` | `script.addPreloadScript` with a `sandbox` | none: Chromium only, as the driver runs no client's script in an isolated world |
 //! | [`CdpPage::follow_frames_opening`]: an out-of-process frame's target reports its frames' navigations | `Page.enable` | `session.subscribe` to the `browsingContext` module, which covers the page's frames | none: the driver reports a frame's navigations itself |
 //! | [`CdpPage::isolated_world`] and [`CdpPage::bind`]: a named isolated world in a frame's document, and a function there whose calls the engine reads | `Page.createIsolatedWorld`, and `Runtime.addBinding` named by the world's name | `script.addPreloadScript` with a `sandbox` and a `channel` argument | none: Chromium only, as the driver's `exposeBinding` binds in the main world |
-//! | [`CdpPage::frame_owner_origin`]: where a frame's owner element starts in its parent's viewport, scrolled into view | `DOM.getFrameOwner`, `DOM.scrollIntoViewIfNeeded` and `DOM.getBoxModel` | `script.callFunction` on the frame's owner element, reading its bounding box | `Frame.frameElement`, then `ElementHandle.scrollIntoViewIfNeeded` and `boundingBox` |
+//! | [`CdpPage::frame_owner_origin`] and [`CdpPage::frame_owner_rect`]: where a frame's owner element starts in its parent's viewport, scrolled into view, or its clipped visible rectangle against CSS clipping ancestors and the top viewport | `DOM.getFrameOwner`, `DOM.scrollIntoViewIfNeeded`, `DOM.getBoxModel`, `DOM.resolveNode`, `Runtime.callFunctionOn` and `Runtime.releaseObject` | `script.callFunction` on the frame's owner element, reading its bounding box and ancestor clip | `Frame.frameElement`, then `ElementHandle.scrollIntoViewIfNeeded` and `boundingBox` |
 //! | [`CdpPage::true_in_main_world`]: a snippet run on the main world's `document` of a frame whose guard world is known | `Runtime.evaluate` in the guard's world, `DOM.describeNode`, `DOM.resolveNode`, `Runtime.callFunctionOn` and `Runtime.releaseObject` | `script.callFunction` in the frame's window realm | `Frame.evaluate` |
 //! | [`CdpPage::pointer_press`] and [`CdpPage::pointer_move`]: a left click, or a move, at a point of the page's viewport, as trusted input, with no deadline | `Input.dispatchMouseEvent`: ×3 written as one burst, or one `mouseMoved` | `input.performActions` with a `pointer` source | `mouseClick` and `mouseMove` |
 //! | [`CdpPage::hiding_events`]: what live hiding follows of the page's events, each read once | `Page.frameNavigated` and `Page.lifecycleEvent` | `browsingContext.navigationCommitted`, `domContentLoaded` and `load` | a frame's `navigated` and `loadstate` |
@@ -166,7 +166,7 @@ pub(crate) const CREATE_TARGET: &str = goodfetch_cdp::generated::target::CreateT
 
 pub(crate) use self::carried::ConsentAcceptedItems;
 pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents};
-pub(crate) use self::consent::{ConsentEvent, ConsentEvents};
+pub(crate) use self::consent::{ConsentEvent, ConsentEvents, FrameOwnerRect, FrameRect};
 pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};
 pub(crate) use self::driver::SyncMode;
 pub(crate) use self::driver::identity::{Emulated, Geolocation, ScreenSize, UserAgentOverride};

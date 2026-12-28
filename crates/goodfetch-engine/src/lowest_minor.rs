@@ -181,6 +181,12 @@ pub(crate) enum TransactionError {
     Refused(Refusal),
 }
 
+impl From<Refusal> for TransactionError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
 impl SqliteOpener {
     pub(crate) fn new(opener: Opener) -> Self {
         Self {
@@ -221,7 +227,23 @@ impl SqliteOpener {
         mode: Transaction,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, TransactionError> {
-        let checked = |connection: &Connection| {
+        self.try_transaction(connection, mode, |connection| {
+            work(connection).map_err(TransactionError::Sqlite)
+        })
+    }
+
+    /// Like [`Self::transaction`], for work that may fail with a caller-owned
+    /// error before committing or advancing the format marker.
+    pub(crate) fn try_transaction<T, E>(
+        &self,
+        connection: &Connection,
+        mode: Transaction,
+        work: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<rusqlite::Error> + From<Refusal>,
+    {
+        let checked = |connection: &Connection| -> Result<T, E> {
             let name = self.opener.format.name;
             let found = read_sqlite(connection, name)?.unwrap_or_else(|| self.opener.created());
             if let Err(refusal) = self.opener.check(&found) {
@@ -229,7 +251,7 @@ impl SqliteOpener {
                     self.locked_out
                         .send_if_modified(|locked_out| !std::mem::replace(locked_out, true));
                 }
-                return Err(TransactionError::Refused(refusal));
+                return Err(E::from(refusal));
             }
             let answer = work(connection)?;
             if mode == Transaction::Write {

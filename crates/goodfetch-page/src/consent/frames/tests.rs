@@ -146,3 +146,110 @@ fn frames_pin_owning_main_navigation_across_iframes_and_page_reuse() {
         expected_first
     );
 }
+
+/// A large child frame clipped inside a small non-central top-document region
+/// is visible but does NOT obstruct the top document; an obstructing frame
+/// covering >= 50% of the top viewport or hitting its center DOES obstruct; a
+/// fully clipped/hidden frame is neither visible nor obstructing (#4925).
+#[test]
+fn top_doc_obstruction_distinguishes_clipped_small_region_from_covering_and_hidden_frames() {
+    use crate::cdp::FrameOwnerRect;
+
+    use super::{TopDocObstruction, evaluate_top_doc_rect};
+
+    // 1. Large child frame clipped to a 240x120 bottom-right region of a 1280x720 viewport.
+    let small_region = evaluate_top_doc_rect(&FrameOwnerRect {
+        visible: true,
+        left: 1024.0,
+        top: 584.0,
+        right: 1264.0,
+        bottom: 704.0,
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        center_hit: false,
+        selector: Some("#small-slot > iframe:nth-of-type(1)".to_owned()),
+    });
+    assert_eq!(
+        small_region,
+        TopDocObstruction {
+            visible: true,
+            obstructs: false,
+            selector: Some("#small-slot > iframe:nth-of-type(1)".to_owned()),
+        }
+    );
+
+    // 2. Frame covering >= 50% of the top viewport (1280x360 = exactly 50%).
+    let half_viewport = evaluate_top_doc_rect(&FrameOwnerRect {
+        visible: true,
+        left: 0.0,
+        top: 360.0,
+        right: 1280.0,
+        bottom: 720.0,
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        center_hit: false,
+        selector: Some("#cmp-frame".to_owned()),
+    });
+    assert!(half_viewport.visible);
+    assert!(half_viewport.obstructs);
+
+    // 3. Smaller centered modal hitting the top viewport center (300x200).
+    let centered_modal = evaluate_top_doc_rect(&FrameOwnerRect {
+        visible: true,
+        left: 490.0,
+        top: 260.0,
+        right: 790.0,
+        bottom: 460.0,
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        center_hit: true,
+        selector: Some("#modal-frame".to_owned()),
+    });
+    assert!(centered_modal.visible);
+    assert!(centered_modal.obstructs);
+
+    // 4. Fully clipped / invisible frame (zero clipped width/height) never obstructs.
+    let hidden_frame = evaluate_top_doc_rect(&FrameOwnerRect {
+        visible: false,
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        center_hit: true,
+        selector: None,
+    });
+    assert!(!hidden_frame.visible);
+    assert!(!hidden_frame.obstructs);
+}
+
+/// `owner_chain_with_host` walks nested same-process and out-of-process frames
+/// up to the top document, pairing each child frame with the exact owning
+/// frame inside the owning target session (#4925).
+#[test]
+fn owner_chain_with_host_tracks_nested_same_process_and_oopif_owners() {
+    let mut frames = page();
+    frames.set_parent(&session("page"), "inner-1", Some("main"));
+    frames.set_parent(&session("page"), "inner-2", Some("inner-1"));
+    frames.set_parent(&session("child"), "child-inner", Some("child-main"));
+
+    assert_eq!(
+        frames.owner_chain_with_host(&frame("page", "inner-2")),
+        Some(vec![
+            (session("page"), "inner-1".to_owned(), "inner-2".to_owned()),
+            (session("page"), "main".to_owned(), "inner-1".to_owned()),
+        ])
+    );
+    assert_eq!(
+        frames.owner_chain_with_host(&frame("child", "child-inner")),
+        Some(vec![
+            (
+                session("child"),
+                "child-main".to_owned(),
+                "child-inner".to_owned()
+            ),
+            (session("page"), "main".to_owned(), "child-main".to_owned()),
+        ])
+    );
+}

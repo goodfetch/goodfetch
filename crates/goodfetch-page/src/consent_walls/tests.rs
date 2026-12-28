@@ -10,7 +10,7 @@ use goodfetch_protocol::settings::SettingsLayer;
 use rstest::rstest;
 use serde_json::json;
 
-use super::{Approval, ConsentAcceptedItems, ConsentAcceptedState, Wall, Walls};
+use super::{Approval, ConsentAcceptedItems, ConsentAcceptedState, VerdictWait, Wall, Walls};
 
 /// `consent.domains` covers a document by its registrable domain (ADR
 /// 0004), a subdomain included, and `*` covers every one; another domain,
@@ -41,9 +41,9 @@ fn an_empty_list_approves_nothing() {
 }
 
 /// What a call waiting on the runner's first pass sees when `steps` run on
-/// the walls 2 s into its wait: whether the pass ended in time, and how
+/// the walls 2 s into its wait: the typed [`VerdictWait`] outcome, and how
 /// long it waited, of a 30 s limit.
-fn waited(detected: bool, steps: fn(&Walls)) -> (bool, Duration) {
+fn waited(detected: bool, steps: fn(&Walls)) -> (VerdictWait, Duration) {
     goodfetch_test_support::runtime().block_on(async {
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let walls = Walls::default();
@@ -54,7 +54,9 @@ fn waited(detected: bool, steps: fn(&Walls)) -> (bool, Duration) {
         let started = clock.now();
         let (seen, ()) = tokio::join!(
             async {
-                let ended = walls.verdict(Duration::from_secs(30), clock).await;
+                let ended = walls
+                    .verdict_until(None, clock.now() + Duration::from_secs(30), clock)
+                    .await;
                 (ended, clock.now() - started)
             },
             async {
@@ -69,15 +71,16 @@ fn waited(detected: bool, steps: fn(&Walls)) -> (bool, Duration) {
 /// A call waits on the runner's first pass only once it found a prompt, and
 /// then until the pass ends or the document goes, within its limit.
 #[rstest]
-#[case::nothing_detected(false, |_: &Walls| {}, (true, Duration::ZERO))]
-#[case::the_pass_settles(true, |walls: &Walls| walls.settled_for("loader-1"), (true, Duration::from_secs(2)))]
-#[case::the_document_goes(true, |walls: &Walls| walls.new_document(), (true, Duration::from_secs(2)))]
-#[case::a_different_loader_commits(true, |walls: &Walls| walls.navigated("loader-2"), (true, Duration::from_secs(2)))]
-#[case::the_pass_never_ends(true, |_: &Walls| {}, (false, Duration::from_secs(30)))]
+#[case::nothing_detected(false, |_: &Walls| {}, (VerdictWait::Settled, Duration::ZERO))]
+#[case::the_pass_settles(true, |walls: &Walls| walls.settled_for("loader-1"), (VerdictWait::Settled, Duration::from_secs(2)))]
+#[case::the_document_goes(true, |walls: &Walls| walls.new_document(), (VerdictWait::Retired, Duration::from_secs(2)))]
+#[case::a_different_loader_commits(true, |walls: &Walls| walls.navigated("loader-2"), (VerdictWait::Retired, Duration::from_secs(2)))]
+#[case::the_page_closes(true, |walls: &Walls| walls.close(), (VerdictWait::Retired, Duration::from_secs(2)))]
+#[case::the_pass_never_ends(true, |_: &Walls| {}, (VerdictWait::TimedOut, Duration::from_secs(30)))]
 fn a_call_waits_on_the_first_pass_only_once_it_found_a_prompt(
     #[case] detected: bool,
     #[case] steps: fn(&Walls),
-    #[case] seen: (bool, Duration),
+    #[case] seen: (VerdictWait, Duration),
 ) {
     assert_eq!(waited(detected, steps), seen);
 }
@@ -113,7 +116,9 @@ fn late_navigated_for_same_loader_keeps_detected_pass_pending() {
         let started = clock.now();
         let ((ended, elapsed), ()) = tokio::join!(
             async {
-                let ended = walls.verdict(Duration::from_secs(30), clock).await;
+                let ended = walls
+                    .verdict_until(None, clock.now() + Duration::from_secs(30), clock)
+                    .await;
                 (ended, clock.now() - started)
             },
             async {
@@ -134,7 +139,7 @@ fn late_navigated_for_same_loader_keeps_detected_pass_pending() {
         (ended, elapsed, walls.take())
     });
 
-    assert!(ended);
+    assert_eq!(ended, VerdictWait::Settled);
     assert_eq!(elapsed, Duration::from_secs(3));
     assert_eq!(
         wall,
@@ -514,4 +519,197 @@ fn mark_scope_unconfirmed_clears_stale_verified_domain_and_stays_unconfirmed() {
     assert!(state.has_unconfirmed_scope());
     state.mark_verified("example.test");
     assert!(!state.is_verified("example.test"));
+}
+
+/// Under a controlled clock, an 8-second verdict returns `Settled` with the
+/// Wall under a 15-second deadline (even across a duplicate `detected_for` at
+/// 2 s), while a 4-second deadline returns `TimedOut` at 4 s without clearing
+/// the pending check so the late 8-second verdict surfaces the Wall once on
+/// the next eligible call for the same loader (#4924, ADR 0048).
+#[test]
+fn eight_second_verdict_settles_under_longer_deadline_and_times_out_under_shorter_preserving_late_wall()
+ {
+    goodfetch_test_support::runtime().block_on(async {
+        // 1. Longer deadline (15 s): verdict at 8 s returns Settled with Wall once.
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.navigated("loader-long");
+        walls.detected_for("loader-long");
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .verdict_until(None, start + Duration::from_secs(15), clock)
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Duplicate detection must preserve the outstanding check.
+                walls.detected_for("loader-long");
+                assert!(walls.pending());
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                walls.put(Wall {
+                    loader: "loader-long".to_owned(),
+                    rule: "consent-wall-covers",
+                });
+                walls.settled_for("loader-long");
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_secs(8));
+        assert_eq!(
+            walls.take(),
+            Some(Wall {
+                loader: "loader-long".to_owned(),
+                rule: "consent-wall-covers",
+            })
+        );
+        assert_eq!(walls.take(), None, "wall must surface only once");
+
+        // 2. Shorter deadline (4 s): times out at 4 s, keeps pending alive, and
+        //    late verdict at 8 s surfaces the Wall once on the next eligible call.
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.navigated("loader-short");
+        walls.detected_for("loader-short");
+        let start = clock.now();
+        let first = walls
+            .verdict_until(None, start + Duration::from_secs(4), clock)
+            .await;
+        assert_eq!(first, VerdictWait::TimedOut);
+        assert_eq!(clock.now() - start, Duration::from_secs(4));
+        assert!(
+            walls.pending(),
+            "timeout must leave pending check alive for late verdict"
+        );
+        assert_eq!(walls.take(), None, "timeout must not invent a Wall");
+
+        // Late verdict arrives at 8 s for the same document.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        walls.put(Wall {
+            loader: "loader-short".to_owned(),
+            rule: "consent-wall-pays",
+        });
+        walls.settled_for("loader-short");
+
+        let next_start = clock.now();
+        let next = walls
+            .verdict_until(None, next_start + Duration::from_secs(10), clock)
+            .await;
+        assert_eq!(next, VerdictWait::Settled);
+        assert_eq!(clock.now() - next_start, Duration::ZERO);
+        assert_eq!(
+            walls.take(),
+            Some(Wall {
+                loader: "loader-short".to_owned(),
+                rule: "consent-wall-pays",
+            })
+        );
+        assert_eq!(walls.take(), None, "late wall must surface only once");
+    });
+}
+
+/// Cancelling a waiter (dropping its future) leaves the document's pending
+/// check intact for the same loader, while replacement (`navigated` or
+/// `detected_for` of a newer loader) retires the waiter and prevents any late
+/// verdict from transferring to the replacement document (#4924).
+#[test]
+fn verdict_cancellation_and_replacement_keep_late_signals_tied_to_their_document() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.navigated("loader-1");
+        walls.detected_for("loader-1");
+
+        // Cancel (drop) a waiter mid-flight.
+        {
+            let fut = walls.verdict_until(None, clock.now() + Duration::from_secs(30), clock);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("should still be pending before cancel"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(walls.pending());
+
+        // Replacement document immediately detects its own prompt -> waiter on
+        // `loader-1` sees `Retired` rather than waiting on `loader-2`.
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .verdict_until(None, start + Duration::from_secs(30), clock)
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                walls.detected_for("loader-2");
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Retired);
+        assert_eq!(elapsed, Duration::from_secs(2));
+
+        // Late Wall and settlement from `loader-1` must NEVER transfer to `loader-2`.
+        walls.put(Wall {
+            loader: "loader-1".to_owned(),
+            rule: "consent-wall-covers",
+        });
+        walls.settled_for("loader-1");
+        assert!(walls.pending(), "loader-2 must remain pending");
+        assert_eq!(walls.take(), None, "loader-1 wall must not transfer");
+    });
+}
+
+/// Binding `verdict_for_until` to the caller's loader returns `Retired`
+/// immediately when `loader-1` was already superseded by a pending `loader-2`,
+/// never blocking on `loader-2` and leaving `loader-2`'s `ask` wall (`domain`
+/// + `wall`) intact (#4924).
+#[test]
+fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_preserves_replacement_ask()
+ {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.navigated("loader-1");
+        walls.detected_for("loader-1");
+
+        // Replacement document supersedes `loader-1` and records its own pending
+        // check and `ask` wall before `loader-1`'s caller enters `verdict_for_until`.
+        walls.navigated("loader-2");
+        walls.detected_for("loader-2");
+        walls.put_ask(
+            Wall {
+                loader: "loader-2".to_owned(),
+                rule: "consent-wall-covers",
+            },
+            "replacement.test".to_owned(),
+        );
+
+        let start = clock.now();
+        let outcome = walls
+            .verdict_until(Some("loader-1"), start + Duration::from_secs(30), clock)
+            .await;
+        assert_eq!(
+            outcome,
+            VerdictWait::Retired,
+            "superseded loader-1 must retire immediately instead of blocking on loader-2"
+        );
+        assert_eq!(clock.now() - start, Duration::ZERO);
+
+        // `loader-2`'s pending check and `ask` wall remain completely intact.
+        assert!(walls.pending());
+        assert_eq!(
+            walls.take_ask(),
+            Some((
+                "replacement.test".to_owned(),
+                Some(Wall {
+                    loader: "loader-2".to_owned(),
+                    rule: "consent-wall-covers",
+                }),
+            ))
+        );
+    });
 }

@@ -7,12 +7,43 @@
 use goodfetch_cdp::Subscription;
 use goodfetch_cdp::generated::{dom, page, runtime, target};
 use goodfetch_engine::CallError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::driver::GUARD_WORLD;
 use super::followed::FrameNavigated;
 use super::paused::NotTaken;
 use super::{CdpPage, TargetSession};
+
+/// Isolated-world helper measuring a frame's owner `<iframe>` clipped against
+/// CSS clipping ancestors and its owning viewport (ADR 0048; #4925).
+const FRAME_OWNER_RECT: &str = include_str!("frame_owner_rect.js");
+
+/// Clipped rectangle projected from a nested child frame into its parent
+/// document's viewport coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FrameRect {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) right: f64,
+    pub(crate) bottom: f64,
+}
+
+/// Result of measuring a frame's owner `<iframe>` clipped against its owning
+/// document's clipping ancestors and viewport (ADR 0048; #4925).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(crate) struct FrameOwnerRect {
+    pub(crate) visible: bool,
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) right: f64,
+    pub(crate) bottom: f64,
+    pub(crate) viewport_w: f64,
+    pub(crate) viewport_h: f64,
+    pub(crate) center_hit: bool,
+    #[serde(default)]
+    pub(crate) selector: Option<String>,
+}
 
 /// What the Consent prompt runner follows of one of a page's targets.
 pub(crate) enum ConsentEvent {
@@ -287,6 +318,91 @@ impl CdpPage {
             model.content.first().copied().unwrap_or_default(),
             model.content.get(1).copied().unwrap_or_default(),
         ))
+    }
+
+    /// Reads the clipped visible rectangle of `frame`'s owner `<iframe>`
+    /// element inside `owner_session` using the owning document's isolated
+    /// guard world `owner_context`, optionally projecting `inner_rect` from
+    /// a nested child frame. `is_top` enables top-viewport center hit-testing
+    /// and light-DOM selector computation on the outermost hop (ADR 0048;
+    /// #4925).
+    ///
+    /// # Errors
+    ///
+    /// When the frame, its owner, or the owning guard world went.
+    pub(crate) async fn frame_owner_rect(
+        &self,
+        (owner_session, frame): (&TargetSession, &str),
+        owner_context: i64,
+        inner_rect: Option<&FrameRect>,
+        is_top: bool,
+    ) -> Result<FrameOwnerRect, NotTaken> {
+        let owner = self
+            .page
+            .command_on(
+                owner_session,
+                &dom::GetFrameOwnerParams {
+                    frame_id: frame.to_owned(),
+                },
+            )
+            .await?;
+        let resolved = self
+            .page
+            .command_on(
+                owner_session,
+                &dom::ResolveNodeParams {
+                    node_id: None,
+                    backend_node_id: Some(owner.backend_node_id),
+                    object_group: None,
+                    execution_context_id: Some(owner_context),
+                },
+            )
+            .await?;
+        let Some(object_id) = resolved.object.object_id else {
+            return Err(NotTaken::gone());
+        };
+        let arg = serde_json::to_value(inner_rect).unwrap_or(Value::Null);
+        let called = self
+            .page
+            .command_on(
+                owner_session,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: FRAME_OWNER_RECT.to_owned(),
+                    object_id: Some(object_id.clone()),
+                    arguments: Some(vec![
+                        runtime::CallArgument {
+                            value: Some(arg),
+                            unserializable_value: None,
+                            object_id: None,
+                        },
+                        runtime::CallArgument {
+                            value: Some(Value::Bool(is_top)),
+                            unserializable_value: None,
+                            object_id: None,
+                        },
+                    ]),
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: None,
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
+        self.release(owner_session, object_id).await;
+        let called = called?;
+        if called.exception_details.is_some() {
+            return Err(NotTaken::gone());
+        }
+        let Some(value) = called.result.value else {
+            return Err(NotTaken::gone());
+        };
+        serde_json::from_value(value).map_err(|_| NotTaken::gone())
     }
 
     /// Runs `code` in the main world of the document whose guard world is

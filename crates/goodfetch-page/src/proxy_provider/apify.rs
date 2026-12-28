@@ -11,7 +11,7 @@ use std::time::Duration;
 use goodfetch_protocol::page::proxy::{CountryCode, ProxyKind, ProxyProviderConfiguration};
 
 use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
-use super::{Offer, ProxyProvider, Sticky, hosted, sticky_session};
+use super::{Offer, ProxyProvider, Sticky, hosted};
 
 /// The adapter's name, as `proxy.provider` takes it.
 pub(super) const NAME: &str = "apify";
@@ -56,7 +56,7 @@ impl ProxyProvider for Apify {
         if sticky.kind == ProxyKind::Residential {
             parameters.push("groups-RESIDENTIAL".to_owned());
         }
-        parameters.push(format!("session-{}", sticky_session(sticky.session)));
+        parameters.push(format!("session-{}", sticky.token()));
         if let Some(country) = sticky.country {
             parameters.push(format!(
                 "country-{}",

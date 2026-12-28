@@ -559,10 +559,11 @@ pub const HUMAN_PAUSE_ENDED: SharedTypeValue = kind(
 );
 
 /// A consent wall was accepted under an explicit `consent.domains` approval
-/// (ADR 0048; ticket #2380).
+/// or confirmed after a person answered a `consent.on_wall: ask` Human pause
+/// (ADR 0048; tickets #2380, #4926).
 pub const CONSENT_WALL_ACCEPTED: SharedTypeValue = kind(
     "consent_wall_accepted",
-    "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
+    "A consent wall was accepted under an explicit `consent.domains` approval, or confirmed by observed site state changes after a person answered a `consent.on_wall: ask` Human pause on the affected Page (ADR 0048), naming the domain and approval source.",
 );
 
 /// Extra Filter-list scriptlets from `filter_lists.extra` ran on a page

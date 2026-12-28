@@ -486,6 +486,13 @@ struct Session {
     machine_binding: Option<String>,
     /// Whether this Session was ever lent via `page.lend()` (ADR 0089).
     was_lent: std::sync::OnceLock<()>,
+    /// Whether this Session inherited `was_lent: true` from a reused Saved
+    /// identity (ADR 0089; story 8-57). Kept separate from `was_lent` so
+    /// pooled lend reservation (`was_lent.get().is_none()`) is unaffected.
+    saved_was_lent: bool,
+    /// Effective `stealth.identity.*` narrowing active when this Session
+    /// opened (ADR 0035; story 8-52), persisted on `session.save_identity`.
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     /// The serving identity the crawl must reserve, distinct from the
     /// browser's own position in the Run.
     pool_id: Option<SessionId>,
@@ -545,6 +552,178 @@ impl Session {
         }
         Ok(())
     }
+
+    /// Whether this Session was ever lent to external code, either in this Run
+    /// or in a prior Run captured by its Saved identity (ADR 0089; story 8-57).
+    fn ever_lent(&self) -> bool {
+        self.saved_was_lent || self.was_lent.get().is_some()
+    }
+
+    /// Constructs a newly opened [`Session`] shared by `new_session` and
+    /// `open_held_with_settings`, seeding `saved_state`, `recorded_source_base`,
+    /// and login-held state from `resolved`.
+    fn open_fresh(
+        init: OpenSessionInit,
+        resolved: &ResolvedSource,
+        context: &CallContext,
+    ) -> Arc<Self> {
+        let opened = &resolved.opened;
+        let borrowed = opened.borrowed();
+        let carried = opened.carried();
+        let saved_state = carried.map_or_else(Arc::default, |carried| {
+            Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
+        });
+        let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
+        let defer_state_writes = is_sync_off(&init.run);
+        let open = Arc::new(Self {
+            pages: HeldPages::owned(init.owner.state_owner()),
+            spares: spare_store::SessionSpares::owned(init.owner.state_owner()),
+            hop_pages: hop::SessionHopPages::owned(init.owner.state_owner()),
+            evicting_spares: init.evicting_spares,
+            owner: init.owner,
+            run: init.run,
+            position: init.position,
+            seat: init.seat,
+            settings: init.settings,
+            page_check: init.page_check,
+            own_source: init.own_source,
+            life: init.life,
+            proxy: init.egress.proxy,
+            egress_marked: OnceCell::new(),
+            relay: init.egress.relay,
+            http_credentials: init.egress.http_credentials,
+            reopen_failed: std::sync::OnceLock::new(),
+            held_frames: borrowed.map(|_| HeldFrames::default()),
+            injections: Injections::default(),
+            fingerprint: init.fingerprint,
+            human_input: init.human_input,
+            hiding: Arc::default(),
+            interception: init.interception,
+            page_listeners: session_pages::PageListeners::default(),
+            run_index: context.engine().run_index().clone(),
+            is_profile_directory: opened.profile().is_some(),
+            borrowed_source: borrowed.map(|target| target.source_kind),
+            borrowed_browser_verified: std::sync::OnceLock::new(),
+            borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
+            borrowed_browser_key: crate::sync::Mutex::new(init.borrowed_browser_key),
+            browser_family: init.identity.browser_family,
+            access_mode: init.identity.access_mode,
+            identity_seed: init.identity.seed,
+            effective_user_agent: init.identity.effective_user_agent,
+            effective_locale: init.identity.effective_locale,
+            effective_timezone: init.identity.effective_timezone,
+            machine_binding: init.identity.machine_binding,
+            was_lent: std::sync::OnceLock::new(),
+            saved_was_lent: init.identity.saved_was_lent,
+            identity_narrowing: init.identity.narrowing,
+            pool_id: init.pool_id,
+            close_lend: crate::sync::Mutex::new(None),
+            external_driver: tokio::sync::OnceCell::new(),
+            accepted_consent: Arc::new(Mutex::new(
+                crate::consent_walls::ConsentAcceptedState::default(),
+            )),
+            window: init.window,
+            reimport_source: resolved.reimport_source.clone(),
+            recorded_source_base,
+            saved_state,
+            lend_teardown: LendTeardownGate::new(),
+            lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+            defer_state_writes,
+            unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
+        });
+        if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
+            open.pages.mark_login_held();
+        }
+        open
+    }
+}
+
+/// Inputs for resolving open-time identity metadata shared across
+/// `new_session` and `open_held_with_settings`.
+#[derive(Clone, Copy)]
+struct SessionIdentityContext<'a> {
+    browser_family: BrowserFamily,
+    identity: &'a SessionIdentityPlan,
+    seed: IdentitySeed,
+    fingerprint: Option<&'a FingerprintPlan>,
+    emulation: &'a SessionEmulation,
+    has_proxy: bool,
+    opened: &'a OpenedSource,
+    host_zone: &'a str,
+}
+
+/// Resolved identity metadata carried into a newly opened [`Session`].
+struct SessionIdentityInit {
+    browser_family: BrowserFamily,
+    access_mode: crate::access_mode::AccessMode,
+    seed: IdentitySeed,
+    effective_user_agent: Option<String>,
+    effective_locale: Option<String>,
+    effective_timezone: Option<String>,
+    machine_binding: Option<String>,
+    saved_was_lent: bool,
+    narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+}
+
+impl SessionIdentityInit {
+    fn resolve(ctx: SessionIdentityContext<'_>) -> Self {
+        let saved = ctx.opened.saved_identity();
+        let saved_narrowing = saved.and_then(|s| s.narrowing.as_ref());
+        let narrowing = crate::identity_binding::effective_narrowing(ctx.identity, saved_narrowing);
+        let saved_was_lent = saved.is_some_and(|s| s.was_lent);
+        let effective_locale = ctx.emulation.locale.clone();
+        let effective_timezone = ctx
+            .emulation
+            .timezone_id
+            .clone()
+            .or_else(|| Some(ctx.host_zone.to_owned()));
+        let effective_user_agent = ctx
+            .fingerprint
+            .and_then(FingerprintPlan::user_agent)
+            .map(str::to_owned)
+            .or_else(|| saved.and_then(|s| s.user_agent.clone()));
+        let machine_binding = if ctx.has_proxy {
+            None
+        } else {
+            ctx.opened.machine_binding().map(str::to_owned)
+        };
+        Self {
+            browser_family: ctx.browser_family,
+            access_mode: ctx.identity.mode,
+            seed: ctx.seed,
+            effective_user_agent,
+            effective_locale,
+            effective_timezone,
+            machine_binding,
+            saved_was_lent,
+            narrowing,
+        }
+    }
+}
+
+/// Owned fields handed into [`Session::open_fresh`].
+struct OpenSessionInit {
+    owner: TaskOwner,
+    evicting_spares: EvictingSpares,
+    run: Arc<BrowserRun>,
+    position: u32,
+    seat: Seat,
+    settings: Values,
+    page_check: Option<Arc<Declared>>,
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    own_source: Option<Option<SessionSource>>,
+    life: SessionLife,
+    egress: SessionEgress,
+    fingerprint: Option<FingerprintPlan>,
+    human_input: Option<human_input::Plan>,
+    interception: Arc<SessionInterception>,
+    borrowed_browser_key: Option<String>,
+    identity: SessionIdentityInit,
+    pool_id: Option<SessionId>,
+    window: Window,
 }
 
 /// Reason a Session or Page is quarantined after incomplete lend restoration
@@ -757,6 +936,11 @@ struct RecordedSourceBase {
     borrowed: Option<BorrowedTarget>,
     profile_directory: Option<RecordedProfileDirectory>,
     saved_identity_name: Option<String>,
+    saved_access_mode: Option<String>,
+    saved_browser_family: Option<String>,
+    saved_was_lent: bool,
+    saved_proxy_binding: Option<goodfetch_protocol::session_export::SavedProxyBinding>,
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     source_locale: Option<String>,
     source_timezone_id: Option<String>,
@@ -769,6 +953,11 @@ impl Default for RecordedSourceBase {
             borrowed: None,
             profile_directory: None,
             saved_identity_name: None,
+            saved_access_mode: None,
+            saved_browser_family: None,
+            saved_was_lent: false,
+            saved_proxy_binding: None,
+            identity_narrowing: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             source_locale: None,
             source_timezone_id: None,
@@ -798,6 +987,13 @@ impl RecordedSourceBase {
                 layer: resolved.source_layer,
             }),
             saved_identity_name: opened.saved_identity().map(|s| s.name.clone()),
+            saved_access_mode: opened.saved_identity().map(|s| s.access_mode.clone()),
+            saved_browser_family: opened.saved_identity().map(|s| s.browser_family.clone()),
+            saved_was_lent: opened.saved_identity().is_some_and(|s| s.was_lent),
+            saved_proxy_binding: opened
+                .saved_identity()
+                .and_then(|s| s.proxy_binding.clone()),
+            identity_narrowing: opened.saved_identity().and_then(|s| s.narrowing.clone()),
             presented_browser: resolved.presented_browser,
             source_locale,
             source_timezone_id,
@@ -2064,7 +2260,16 @@ impl Sessions {
             Some(saved) => saved.identity_seed,
             None => IdentitySeed(run.entropy.fork().await.next_u64()),
         };
-        let fingerprint = fingerprint_of(&run, &settings, &identity, seed, context).await?;
+        let browser_family = browser_family_for_resolved(&resolved_source, browser_family);
+        let saved_narrowing = opened
+            .saved_identity()
+            .and_then(|saved| saved.narrowing.as_ref());
+        let fingerprint =
+            fingerprint_of(&run, &settings, &identity, seed, saved_narrowing, context).await?;
+        let runtime_already_allowed = identity
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.runtime == crate::access_mode::RuntimeDomain::Allowed);
         let borrowed = opened.borrowed();
         let carried = opened.carried();
         no_local_address_on(&run, &settings, source_of(borrowed))?;
@@ -2079,33 +2284,61 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((&run, &owner), &settings, context, position, None).await?;
-        no_proxy_under(borrowed, proxy.as_deref())?;
-        if let Some(saved) = opened.saved_identity() {
-            let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
-            crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
-            crate::saved_identity::check_machine_binding(
-                saved.machine_binding.as_deref(),
-                proxy.is_some(),
-                run.identity.id(),
+        let requested_provider = requested_proxy_provider(&run, &settings);
+        let reuse_sticky = opened.saved_identity().and_then(|saved| {
+            crate::identity_binding::sticky_session_for_reuse(
+                saved.proxy_binding.as_ref(),
+                requested_provider.as_deref(),
+            )
+        });
+        let proxy = open_proxy(
+            (&run, &owner),
+            &settings,
+            context,
+            position,
+            None,
+            reuse_sticky,
+        )
+        .await?;
+        let relay = match async {
+            no_proxy_under(borrowed, proxy.as_deref())?;
+            if let Some(saved) = opened.saved_identity() {
+                let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
+                crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
+                crate::saved_identity::check_machine_binding(
+                    saved.machine_binding.as_deref(),
+                    proxy.is_some(),
+                    run.identity.id(),
+                    context,
+                )
+                .await?;
+            }
+            let relay = open_relay(
+                RelayOwner {
+                    run: &run,
+                    tasks: &owner,
+                },
+                &settings,
+                proxy.as_ref(),
+                borrowed.is_some(),
+                &pool,
+                rotation_ordinal(position),
                 context,
             )
             .await?;
-            crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
+            if let Some(saved) = opened.saved_identity() {
+                crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
+            }
+            Ok(relay)
         }
-        let relay = open_relay(
-            RelayOwner {
-                run: &run,
-                tasks: &owner,
-            },
-            &settings,
-            proxy.as_ref(),
-            borrowed.is_some(),
-            &pool,
-            rotation_ordinal(position),
-            context,
-        )
-        .await?;
+        .await
+        {
+            Ok(relay) => relay,
+            Err(error) => {
+                owner.stop().await;
+                return Err(error);
+            }
+        };
         let http_credentials = http_credentials_of(&run, &settings);
         let attributes = if borrowed.is_some() {
             BORROWED
@@ -2114,22 +2347,17 @@ impl Sessions {
         } else {
             FRESH
         };
-        let effective_locale = emulation.locale.clone();
-        let effective_timezone = emulation
-            .timezone_id
-            .clone()
-            .or_else(|| Some(context.engine().host_zone().to_owned()));
-        let effective_user_agent = fingerprint
-            .as_ref()
-            .and_then(FingerprintPlan::user_agent)
-            .map(str::to_owned)
-            .or_else(|| opened.saved_identity().and_then(|s| s.user_agent.clone()));
-        let saved_identity_name = opened.saved_identity().map(|s| s.name.clone());
-        let machine_binding = if proxy.is_none() {
-            opened.machine_binding().map(str::to_owned)
-        } else {
-            None
-        };
+        let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
+        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
+            browser_family,
+            identity: &identity,
+            seed,
+            fingerprint: fingerprint.as_ref(),
+            emulation: &emulation,
+            has_proxy: proxy.is_some(),
+            opened,
+            host_zone: context.engine().host_zone(),
+        });
         // It goes into the table under the lock, while its Run is there:
         // once the Run stops, its clean-up has taken the Run out, and a
         // Session put in after it would hold the Run forever (#1763).
@@ -2165,73 +2393,39 @@ impl Sessions {
                 identified: identity.mode == crate::access_mode::AccessMode::Identified,
                 own_settings: settings.clone(),
                 source_domains: resolved_source.source_domains.clone(),
-                saved_identity_name: saved_identity_name.as_deref(),
+                saved_identity_name,
                 approvals: Some((&self.approvals, context)),
                 proxy: proxy.as_deref(),
                 fingerprint: fingerprint.as_ref(),
                 emulation: &emulation,
             }));
-            let saved_state = carried.map_or_else(Arc::default, |carried| {
-                Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
-            });
-            let recorded_source_base = RecordedSourceBase::from_resolved(&resolved_source);
-            let open = Arc::new(Session {
-                pages: HeldPages::owned(owner.state_owner()),
-                spares: spare_store::SessionSpares::owned(owner.state_owner()),
-                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
-                evicting_spares: runs.evicting_spares.clone(),
-                owner,
-                run: Arc::clone(&run),
-                position,
-                seat,
-                settings: settings.clone(),
-                page_check,
-                own_source,
-                life: life.clone(),
-                proxy,
-                egress_marked: OnceCell::new(),
-                relay,
-                http_credentials,
-                reopen_failed: std::sync::OnceLock::new(),
-                held_frames: borrowed.map(|_| HeldFrames::default()),
-                injections: Injections::default(),
-                fingerprint,
-                human_input,
-                hiding: Arc::default(),
-                interception,
-                page_listeners: session_pages::PageListeners::default(),
-                run_index: context.engine().run_index().clone(),
-                is_profile_directory: opened.profile().is_some(),
-                borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_verified: std::sync::OnceLock::new(),
-                borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
-                browser_family,
-                access_mode: identity.mode,
-                identity_seed: seed,
-                effective_user_agent,
-                effective_locale,
-                effective_timezone,
-                machine_binding,
-                was_lent: std::sync::OnceLock::new(),
-                pool_id: None,
-                close_lend: crate::sync::Mutex::new(None),
-                external_driver: tokio::sync::OnceCell::new(),
-                accepted_consent: Arc::new(Mutex::new(
-                    crate::consent_walls::ConsentAcceptedState::default(),
-                )),
-                window,
-                reimport_source: resolved_source.reimport_source.clone(),
-                recorded_source_base,
-                saved_state,
-                lend_teardown: LendTeardownGate::new(),
-                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                defer_state_writes: is_sync_off(&run),
-                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            });
-            if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
-                open.pages.mark_login_held();
-            }
+            let open = Session::open_fresh(
+                OpenSessionInit {
+                    owner,
+                    evicting_spares: runs.evicting_spares.clone(),
+                    run: Arc::clone(&run),
+                    position,
+                    seat,
+                    settings: settings.clone(),
+                    page_check,
+                    own_source,
+                    life: life.clone(),
+                    egress: SessionEgress {
+                        proxy,
+                        relay,
+                        http_credentials,
+                    },
+                    fingerprint,
+                    human_input,
+                    interception,
+                    borrowed_browser_key,
+                    identity: session_identity,
+                    pool_id: None,
+                    window,
+                },
+                &resolved_source,
+                context,
+            );
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
             (session, life, open)
@@ -2246,6 +2440,7 @@ impl Sessions {
                 settings: &settings,
                 resolved: &resolved_source,
                 gpc,
+                runtime_already_allowed,
             },
             context,
         )
@@ -2350,6 +2545,7 @@ impl Sessions {
             settings,
             resolved,
             gpc,
+            runtime_already_allowed,
         } = seat;
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
@@ -2419,6 +2615,17 @@ impl Sessions {
             return Err(error);
         }
         mark_opened_session(run, open, session).await;
+        if let Some(saved) = resolved.opened.saved_identity() {
+            crate::identity_binding::record_reuse(
+                run,
+                session,
+                &saved.name,
+                saved.was_lent,
+                open.access_mode,
+                runtime_already_allowed,
+            )
+            .await;
+        }
         warn_gpc(run, session, gpc).await;
         warn_import(run, session, &resolved.opened, &self.pins).await;
         audit_opened_source(resolved.login_audit.as_ref(), run, session, context).await;
@@ -2598,7 +2805,16 @@ impl Sessions {
             Some(saved) => saved.identity_seed,
             None => IdentitySeed(run.entropy.fork().await.next_u64()),
         };
-        let fingerprint = fingerprint_of(run, own, identity, seed, context).await?;
+        let browser_family = browser_family_for_resolved(resolved, BrowserFamily::Chromium);
+        let saved_narrowing = source
+            .saved_identity()
+            .and_then(|saved| saved.narrowing.as_ref());
+        let fingerprint =
+            fingerprint_of(run, own, identity, seed, saved_narrowing, context).await?;
+        let runtime_already_allowed = identity
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.runtime == crate::access_mode::RuntimeDomain::Allowed);
         let gpc = GpcPlan::of_presented(
             own,
             run.identity.settings().map(RunSettings::resolved),
@@ -2608,51 +2824,74 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((run, &owner), own, context, position, opener.proxy_kind()).await?;
-        no_proxy_under(borrowed, proxy.as_deref())?;
-        if let Some(saved) = source.saved_identity() {
-            let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
-            crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
-            crate::saved_identity::check_machine_binding(
-                saved.machine_binding.as_deref(),
-                proxy.is_some(),
-                run.identity.id(),
+        let requested_provider = requested_proxy_provider(run, own);
+        let reuse_sticky = source.saved_identity().and_then(|saved| {
+            crate::identity_binding::sticky_session_for_reuse(
+                saved.proxy_binding.as_ref(),
+                requested_provider.as_deref(),
+            )
+        });
+        let proxy = open_proxy(
+            (run, &owner),
+            own,
+            context,
+            position,
+            opener.proxy_kind(),
+            reuse_sticky,
+        )
+        .await?;
+        let address_ordinal = opener.address_ordinal(position);
+        let local_cdp = opener.local_cdp().map(str::to_owned);
+        let relay = match async {
+            no_proxy_under(borrowed, proxy.as_deref())?;
+            if let Some(saved) = source.saved_identity() {
+                let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
+                crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
+                crate::saved_identity::check_machine_binding(
+                    saved.machine_binding.as_deref(),
+                    proxy.is_some(),
+                    run.identity.id(),
+                    context,
+                )
+                .await?;
+            }
+            // A pool Session's relay binds the position its pool gave it, which
+            // its HTTP requests leave from too (ADR 0044's #682 note).
+            let relay = open_relay(
+                RelayOwner { run, tasks: &owner },
+                own,
+                proxy.as_ref(),
+                borrowed.is_some() || local_cdp.is_some(),
+                &pool,
+                address_ordinal,
                 context,
             )
             .await?;
-            crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
+            if let Some(saved) = source.saved_identity() {
+                crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
+            }
+            Ok(relay)
         }
-        // A pool Session's relay binds the position its pool gave it, which
-        // its HTTP requests leave from too (ADR 0044's #682 note).
-        let address_ordinal = opener.address_ordinal(position);
-        let local_cdp = opener.local_cdp().map(str::to_owned);
-        let relay = open_relay(
-            RelayOwner { run, tasks: &owner },
-            own,
-            proxy.as_ref(),
-            borrowed.is_some() || local_cdp.is_some(),
-            &pool,
-            address_ordinal,
-            context,
-        )
-        .await?;
-        let http_credentials = http_credentials_of(run, own);
-        let effective_locale = emulation.locale.clone();
-        let effective_timezone = emulation
-            .timezone_id
-            .clone()
-            .or_else(|| Some(context.engine().host_zone().to_owned()));
-        let effective_user_agent = fingerprint
-            .as_ref()
-            .and_then(FingerprintPlan::user_agent)
-            .map(str::to_owned)
-            .or_else(|| source.saved_identity().and_then(|s| s.user_agent.clone()));
-        let saved_identity_name = source.saved_identity().map(|s| s.name.clone());
-        let machine_binding = if proxy.is_none() {
-            source.machine_binding().map(str::to_owned)
-        } else {
-            None
+        .await
+        {
+            Ok(relay) => relay,
+            Err(error) => {
+                owner.stop().await;
+                return Err(error);
+            }
         };
+        let http_credentials = http_credentials_of(run, own);
+        let saved_identity_name = source.saved_identity().map(|s| s.name.as_str());
+        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
+            browser_family,
+            identity,
+            seed,
+            fingerprint: fingerprint.as_ref(),
+            emulation: &emulation,
+            has_proxy: proxy.is_some(),
+            opened: source,
+            host_zone: context.engine().host_zone(),
+        });
         let seat_placement = placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let window = seat_placement.window;
         let seat = match (borrowed, local_cdp) {
@@ -2676,7 +2915,7 @@ impl Sessions {
                     own_source: own_source.as_ref(),
                 },
                 resolved,
-                machine_binding.as_deref(),
+                session_identity.machine_binding.as_deref(),
                 context,
             )
             .await?;
@@ -2705,7 +2944,7 @@ impl Sessions {
                 identified: identity.mode == crate::access_mode::AccessMode::Identified,
                 own_settings: own.clone(),
                 source_domains: resolved.source_domains.clone(),
-                saved_identity_name: saved_identity_name.as_deref(),
+                saved_identity_name,
                 approvals: Some((&self.approvals, context)),
                 proxy: proxy.as_deref(),
                 fingerprint: fingerprint.as_ref(),
@@ -2713,10 +2952,6 @@ impl Sessions {
             })
             .with_suppress_favicon(suppress_favicon),
         );
-        let saved_state = carried.map_or_else(Arc::default, |carried| {
-            Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
-        });
-        let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let held = {
             let mut state = self.state.lock().await;
             let evicting_spares = reached(&mut state, &run.identity)?.evicting_spares.clone();
@@ -2724,66 +2959,36 @@ impl Sessions {
                 Some(target) => state.claim_borrowed_browser(run.identity.id(), target)?,
                 None => None,
             };
-            let held = Arc::new(Session {
-                pages: HeldPages::owned(owner.state_owner()),
-                spares: spare_store::SessionSpares::owned(owner.state_owner()),
-                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
-                evicting_spares,
-                owner,
-                run: Arc::clone(run),
-                position,
-                seat,
-                settings: own.clone(),
-                page_check,
-                own_source,
-                life: SessionLife::new(session.clone(), attributes, SessionState::Open),
-                proxy,
-                egress_marked: OnceCell::new(),
-                relay,
-                http_credentials,
-                reopen_failed: std::sync::OnceLock::new(),
-                held_frames: borrowed.map(|_| HeldFrames::default()),
-                injections: Injections::default(),
-                fingerprint,
-                human_input,
-                hiding: Arc::default(),
-                interception,
-                page_listeners: session_pages::PageListeners::default(),
-                run_index: context.engine().run_index().clone(),
-                is_profile_directory: source.profile().is_some(),
-                borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_verified: std::sync::OnceLock::new(),
-                borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
-                browser_family: BrowserFamily::Chromium,
-                access_mode: identity.mode,
-                identity_seed: seed,
-                effective_user_agent,
-                effective_locale,
-                effective_timezone,
-                machine_binding,
-                was_lent: std::sync::OnceLock::new(),
-                pool_id: match opener {
-                    Opener::Pool { id, .. } => Some(id),
-                    Opener::Default => None,
+            let held = Session::open_fresh(
+                OpenSessionInit {
+                    owner,
+                    evicting_spares,
+                    run: Arc::clone(run),
+                    position,
+                    seat,
+                    settings: own.clone(),
+                    page_check,
+                    own_source,
+                    life: SessionLife::new(session.clone(), attributes, SessionState::Open),
+                    egress: SessionEgress {
+                        proxy,
+                        relay,
+                        http_credentials,
+                    },
+                    fingerprint,
+                    human_input,
+                    interception,
+                    borrowed_browser_key,
+                    identity: session_identity,
+                    pool_id: match opener {
+                        Opener::Pool { id, .. } => Some(id),
+                        Opener::Default => None,
+                    },
+                    window,
                 },
-                close_lend: crate::sync::Mutex::new(None),
-                external_driver: tokio::sync::OnceCell::new(),
-                accepted_consent: Arc::new(Mutex::new(
-                    crate::consent_walls::ConsentAcceptedState::default(),
-                )),
-                window,
-                reimport_source: resolved.reimport_source.clone(),
-                recorded_source_base,
-                saved_state,
-                lend_teardown: LendTeardownGate::new(),
-                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                defer_state_writes: is_sync_off(run),
-                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            });
-            if carried.is_some() || held.is_profile_directory || held.borrowed_source.is_some() {
-                held.pages.mark_login_held();
-            }
+                resolved,
+                context,
+            );
             self.index.opened(&session, Arc::clone(&held));
             self.watch_session(session.clone(), &held);
             held
@@ -2803,6 +3008,17 @@ impl Sessions {
         }
         if let Some(fingerprint) = &held.fingerprint {
             fingerprint.chosen(run, &session).await;
+        }
+        if let Some(saved) = source.saved_identity() {
+            crate::identity_binding::record_reuse(
+                run,
+                &session,
+                &saved.name,
+                saved.was_lent,
+                held.access_mode,
+                runtime_already_allowed,
+            )
+            .await;
         }
         warn_gpc(run, &session, gpc).await;
         warn_import(run, &session, source, &self.pins).await;
@@ -3089,6 +3305,8 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
+                saved_was_lent: false,
+                identity_narrowing: None,
                 pool_id: None,
                 close_lend: crate::sync::Mutex::new(None),
                 external_driver: tokio::sync::OnceCell::new(),
@@ -3477,9 +3695,10 @@ impl Sessions {
             locale: open.effective_locale.clone(),
             timezone_id: open.effective_timezone.clone(),
             proxy_binding: open.proxy.as_deref().map(SessionProxy::binding),
+            narrowing: open.identity_narrowing.clone(),
             machine_binding: open.machine_binding.clone(),
             preserve_existing_machine_binding: true,
-            was_lent: open.was_lent.get().is_some(),
+            was_lent: open.ever_lent(),
             source_kind: None,
             domains,
             domain_expiries,
@@ -5816,6 +6035,51 @@ fn insert_borrowed_source_fields(
     }
 }
 
+fn insert_recorded_source_base_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    base: &RecordedSourceBase,
+) {
+    if let Some(target) = &base.borrowed {
+        insert_borrowed_source_fields(obj, target);
+    }
+    if let Some(profile) = &base.profile_directory {
+        obj.insert("profile_directory".to_owned(), json!(profile));
+    }
+    if let Some(name) = &base.saved_identity_name {
+        obj.insert("saved_identity_name".to_owned(), json!(name));
+    }
+    if let Some(access_mode) = &base.saved_access_mode {
+        obj.insert("saved_access_mode".to_owned(), json!(access_mode));
+    }
+    if let Some(browser_family) = &base.saved_browser_family {
+        obj.insert("saved_browser_family".to_owned(), json!(browser_family));
+    }
+    if base.saved_was_lent {
+        obj.insert("saved_was_lent".to_owned(), json!(true));
+    }
+    if let Some(binding) = &base.saved_proxy_binding {
+        obj.insert("saved_proxy_binding".to_owned(), json!(binding));
+    }
+    if let Some(narrowing) = &base.identity_narrowing {
+        obj.insert("identity_narrowing".to_owned(), json!(narrowing));
+    }
+    if let Some(locale) = &base.source_locale {
+        obj.insert("source_locale".to_owned(), json!(locale));
+    }
+    if let Some(tz) = &base.source_timezone_id {
+        obj.insert("source_timezone_id".to_owned(), json!(tz));
+    }
+    if let Some(ua) = &base.source_user_agent {
+        obj.insert("source_user_agent".to_owned(), json!(ua));
+    }
+    if base.presented_browser != crate::consent::gpc::PresentedBrowser::Chrome {
+        obj.insert(
+            "presented_browser".to_owned(),
+            json!(base.presented_browser.as_str()),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "serializes every sealed Session source attribute in one canonical blob"
@@ -5832,39 +6096,14 @@ fn encode_session_source_blob(
     accepted_consent: &crate::consent_walls::ConsentAcceptedState,
     unconfirmed_recovery: Option<&SessionRecoveryReport>,
 ) -> String {
-    let has_non_default_presented =
-        base.presented_browser != crate::consent::gpc::PresentedBrowser::Chrome;
     let mut obj = serde_json::Map::new();
     // Always record `reimport_source_known: true` so `reopened_session` never
     // substitutes a changed Run default `session.source` on restart or login
     // recovery (#4784).
     obj.insert("reimport_source_known".to_owned(), json!(true));
-    if let Some(target) = &base.borrowed {
-        insert_borrowed_source_fields(&mut obj, target);
-    }
-    if let Some(profile) = &base.profile_directory {
-        obj.insert("profile_directory".to_owned(), json!(profile));
-    }
+    insert_recorded_source_base_fields(&mut obj, base);
     if let Some(binding) = machine_binding {
         obj.insert("machine_binding".to_owned(), json!(binding));
-    }
-    if let Some(name) = &base.saved_identity_name {
-        obj.insert("saved_identity_name".to_owned(), json!(name));
-    }
-    if let Some(locale) = &base.source_locale {
-        obj.insert("source_locale".to_owned(), json!(locale));
-    }
-    if let Some(tz) = &base.source_timezone_id {
-        obj.insert("source_timezone_id".to_owned(), json!(tz));
-    }
-    if let Some(ua) = &base.source_user_agent {
-        obj.insert("source_user_agent".to_owned(), json!(ua));
-    }
-    if has_non_default_presented {
-        obj.insert(
-            "presented_browser".to_owned(),
-            json!(base.presented_browser.as_str()),
-        );
     }
     if let Some(own) = own_source {
         obj.insert("own_source".to_owned(), json!(own));
@@ -6255,6 +6494,16 @@ fn set_outside_code(key: &str) -> Option<&'static str> {
     })
 }
 
+fn requested_proxy_provider(run: &BrowserRun, own: &Values) -> Option<String> {
+    if let Some(value) = own.get(PROXY_PROVIDER.name) {
+        return value.as_str().map(str::to_owned);
+    }
+    run.identity
+        .settings()
+        .and_then(|settings| settings.resolved().get::<Option<&str>>(&PROXY_PROVIDER))
+        .map(str::to_owned)
+}
+
 /// The proxy a Session of `run` opens with: the one its own settings `own`
 /// name, beneath the Run's, within the Run's locks and each key's
 /// authority, or the Run's. Its tasks are `tasks`', the Session's owner's.
@@ -6264,6 +6513,7 @@ async fn open_proxy(
     context: &CallContext,
     position: u32,
     proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    sticky_session: Option<&str>,
 ) -> Result<Option<Arc<SessionProxy>>, CallError> {
     let Some(settings) = run.identity.settings() else {
         return match own.keys().next() {
@@ -6311,7 +6561,7 @@ async fn open_proxy(
         proxy_kind,
     };
     Ok(
-        SessionProxy::open(&resolved, &proxy_run(run, tasks), &opening)
+        SessionProxy::open_with_sticky(&resolved, &proxy_run(run, tasks), &opening, sticky_session)
             .await?
             .map(Arc::new),
     )
@@ -6337,6 +6587,15 @@ enum RecordedReimport {
     Recorded(Option<(SessionSource, SettingsLayer)>),
 }
 
+/// Persisted lend provenance for a reopened Session: direct lending in this
+/// Run (`direct`) kept distinct from inherited `was_lent` carried by a reused
+/// Saved identity (`inherited`, ADR 0089; story 8-57).
+#[derive(Clone, Copy, Default)]
+struct ReopenedLent {
+    direct: bool,
+    inherited: bool,
+}
+
 /// Persisted metadata opened from `page_sessions.source` on `run.resume`
 /// (ADRs 0048, 0056, 0092; #4784).
 struct ReopenedSource {
@@ -6345,6 +6604,10 @@ struct ReopenedSource {
     machine_binding: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     saved_identity_name: Option<String>,
+    saved_access_mode: Option<String>,
+    saved_browser_family: Option<String>,
+    saved_proxy_binding: Option<goodfetch_protocol::session_export::SavedProxyBinding>,
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     source_locale: Option<String>,
     source_timezone_id: Option<String>,
     source_user_agent: Option<String>,
@@ -6356,7 +6619,7 @@ struct ReopenedSource {
     reimport: RecordedReimport,
     source_domains: Option<Arc<SourceDomains>>,
     is_profile_directory: bool,
-    was_lent: bool,
+    lent: ReopenedLent,
     holds_login: bool,
     accepted_consent: crate::consent_walls::ConsentAcceptedState,
     unconfirmed_recovery: Option<SessionRecoveryReport>,
@@ -6370,6 +6633,10 @@ impl Default for ReopenedSource {
             machine_binding: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             saved_identity_name: None,
+            saved_access_mode: None,
+            saved_browser_family: None,
+            saved_proxy_binding: None,
+            identity_narrowing: None,
             source_locale: None,
             source_timezone_id: None,
             source_user_agent: None,
@@ -6377,7 +6644,7 @@ impl Default for ReopenedSource {
             reimport: RecordedReimport::Legacy,
             source_domains: None,
             is_profile_directory: false,
-            was_lent: false,
+            lent: ReopenedLent::default(),
             holds_login: false,
             accepted_consent: crate::consent_walls::ConsentAcceptedState::default(),
             unconfirmed_recovery: None,
@@ -6504,6 +6771,16 @@ struct RecordedSourcePayload {
     #[serde(default)]
     saved_identity_name: Option<String>,
     #[serde(default)]
+    saved_access_mode: Option<String>,
+    #[serde(default)]
+    saved_browser_family: Option<String>,
+    #[serde(default)]
+    saved_was_lent: bool,
+    #[serde(default)]
+    saved_proxy_binding: Option<goodfetch_protocol::session_export::SavedProxyBinding>,
+    #[serde(default)]
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    #[serde(default)]
     source_locale: Option<String>,
     #[serde(default)]
     source_timezone_id: Option<String>,
@@ -6585,6 +6862,10 @@ fn recorded_source(
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
+        saved_access_mode: recorded.saved_access_mode,
+        saved_browser_family: recorded.saved_browser_family,
+        saved_proxy_binding: recorded.saved_proxy_binding,
+        identity_narrowing: recorded.identity_narrowing,
         source_locale: recorded.source_locale,
         source_timezone_id: recorded.source_timezone_id,
         source_user_agent: recorded.source_user_agent,
@@ -6594,7 +6875,10 @@ fn recorded_source(
         reimport,
         source_domains,
         is_profile_directory,
-        was_lent: recorded.flags.was_lent,
+        lent: ReopenedLent {
+            direct: recorded.flags.was_lent,
+            inherited: recorded.saved_was_lent,
+        },
         holds_login: recorded.flags.holds_login,
         accepted_consent,
         unconfirmed_recovery: recorded.unconfirmed_recovery,
@@ -6830,19 +7114,79 @@ async fn reopened_session(
     };
     let owner = run.identity.owner().child();
     let strict_http = run.identity.is_strict_http();
-    let (proxy, relay, reopen_failed) = if strict_http {
+    let reopened_named = if let Some(rec) = &reopened_source.profile_directory {
+        Some(NamedSource {
+            source: SessionSource::ProfileDirectory {
+                path: rec.path.clone(),
+                browser: rec.browser,
+                chromium_profile: rec.chromium_profile.clone(),
+                domains: reopened_source
+                    .source_domains
+                    .as_deref()
+                    .map(|bounds| bounds.snapshot().2)
+                    .unwrap_or_default(),
+            },
+            layer: rec.layer.unwrap_or(SettingsLayer::Run),
+            acting_for_model: false,
+        })
+    } else if let RecordedReimport::Recorded(Some((source, layer))) = &reopened_source.reimport {
+        Some(NamedSource {
+            source: source.clone(),
+            layer: *layer,
+            acting_for_model: false,
+        })
+    } else {
+        None
+    };
+    let browser_family = reopened_source.saved_browser_family.as_deref().map_or_else(
+        || {
+            browser_family_for_presented(
+                reopened_source.presented_browser,
+                BrowserFamily::of(reopened_named.as_ref().map(|named| &named.source)),
+            )
+        },
+        browser_family_from_name,
+    );
+    let (reopened, reopen_failed) = if strict_http {
         (
-            None,
-            None,
+            ReopenedIdentity::default(),
             Some(strict_http_browser_required("session.reopen")),
         )
     } else {
+        match reopened_identity(
+            ReopenedIdentityParams {
+                run,
+                human_cell,
+                settings: &settings,
+                borrowed: borrowed.is_some(),
+                named: reopened_named.as_ref(),
+                seed,
+                saved_narrowing: reopened_source.identity_narrowing.as_ref(),
+                saved_identity_name: reopened_source.saved_identity_name.as_deref(),
+                saved_access_mode: reopened_source.saved_access_mode.as_deref(),
+            },
+            context,
+        )
+        .await
+        {
+            Ok(identity) => (identity, None),
+            Err(error) => (ReopenedIdentity::default(), Some(error)),
+        }
+    };
+    let (proxy, relay, reopen_failed) = if strict_http || reopen_failed.is_some() {
+        (None, None, reopen_failed)
+    } else {
         reopened_egress(
-            (run, &owner),
-            &settings,
-            pool,
-            borrowed.as_ref().map(|target| target.source_kind),
-            position,
+            ReopenedEgressParams {
+                run,
+                tasks: &owner,
+                settings: &settings,
+                pool,
+                borrowed_source: borrowed.as_ref().map(|target| target.source_kind),
+                position,
+                saved_identity_name: reopened_source.saved_identity_name.as_deref(),
+                saved_proxy_binding: reopened_source.saved_proxy_binding.as_ref(),
+            },
             context,
         )
         .await
@@ -6898,55 +7242,25 @@ async fn reopened_session(
     } else {
         (None, reopen_failed)
     };
-    let reopened_named = if let Some(rec) = &reopened_source.profile_directory {
-        Some(NamedSource {
-            source: SessionSource::ProfileDirectory {
-                path: rec.path.clone(),
-                browser: rec.browser,
-                chromium_profile: rec.chromium_profile.clone(),
-                domains: reopened_source
-                    .source_domains
-                    .as_deref()
-                    .map(|bounds| bounds.snapshot().2)
-                    .unwrap_or_default(),
-            },
-            layer: rec.layer.unwrap_or(SettingsLayer::Run),
-            acting_for_model: false,
-        })
-    } else if let RecordedReimport::Recorded(Some((source, layer))) = &reopened_source.reimport {
-        Some(NamedSource {
-            source: source.clone(),
-            layer: *layer,
-            acting_for_model: false,
-        })
-    } else {
-        None
+    let (page_check, reopen_failed) = match Declared::of(&run.identity, &settings) {
+        Ok(check) => (check.map(Arc::new), reopen_failed),
+        Err(error) => (None, reopen_failed.or(Some(error))),
     };
-    let browser_family = BrowserFamily::of(reopened_named.as_ref().map(|named| &named.source));
-    let (reopened, reopen_failed) = if strict_http {
-        (ReopenedIdentity::default(), reopen_failed)
+    let (proxy, relay) = if reopen_failed.is_some() {
+        owner.stop().await;
+        (None, None)
     } else {
-        match reopened_identity(
-            (run, human_cell),
-            &settings,
-            borrowed.is_some(),
-            reopened_named.as_ref(),
-            seed,
-            context,
-        )
-        .await
-        {
-            Ok(identity) => (identity, reopen_failed),
-            Err(error) => (ReopenedIdentity::default(), reopen_failed.or(Some(error))),
-        }
+        (proxy, relay)
     };
     let ReopenedIdentity {
         signing,
         fingerprint,
         human_input,
         mut emulation,
-        identified,
+        access_mode,
+        identity_narrowing,
     } = reopened;
+    let identified = access_mode == crate::access_mode::AccessMode::Identified;
     if emulation.locale.is_none() {
         emulation.locale = reopened_source.source_locale.clone();
     }
@@ -7008,13 +7322,6 @@ async fn reopened_session(
         .and_then(FingerprintPlan::user_agent)
         .map(str::to_owned)
         .or_else(|| reopened_source.source_user_agent.clone());
-    let access_mode = if identified {
-        crate::access_mode::AccessMode::Identified
-    } else if fingerprint.is_some() {
-        crate::access_mode::AccessMode::Stealth
-    } else {
-        crate::access_mode::AccessMode::Standard
-    };
     let interception = Arc::new(session_interception(SessionInterceptionParams {
         session: &session,
         run,
@@ -7100,23 +7407,24 @@ async fn reopened_session(
         borrowed: borrowed.clone(),
         profile_directory: reopened_source.profile_directory,
         saved_identity_name: reopened_source.saved_identity_name,
+        saved_access_mode: reopened_source.saved_access_mode,
+        saved_browser_family: reopened_source.saved_browser_family,
+        saved_was_lent: reopened_source.lent.inherited,
+        saved_proxy_binding: reopened_source.saved_proxy_binding,
+        identity_narrowing: reopened_source.identity_narrowing,
         presented_browser: reopened_source.presented_browser,
         source_locale: reopened_source.source_locale,
         source_timezone_id: reopened_source.source_timezone_id,
         source_user_agent: reopened_source.source_user_agent,
     };
     let was_lent = std::sync::OnceLock::new();
-    if reopened_source.was_lent {
+    if reopened_source.lent.direct {
         let _ = was_lent.set(());
     }
     let pages = HeldPages::owned(owner.state_owner());
     if reopened_source.holds_login {
         pages.mark_login_held();
     }
-    let (page_check, reopen_failed) = match Declared::of(&run.identity, &settings) {
-        Ok(check) => (check.map(Arc::new), reopen_failed),
-        Err(error) => (None, reopen_failed.or(Some(error))),
-    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages,
@@ -7157,6 +7465,8 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent,
+        saved_was_lent: reopened_source.lent.inherited,
+        identity_narrowing,
         pool_id: None,
         close_lend: crate::sync::Mutex::new(None),
         external_driver: tokio::sync::OnceCell::new(),
@@ -7290,6 +7600,37 @@ fn emulation_opens(
         .map_err(|refusal| refusal.call_error(context))
 }
 
+fn browser_family_from_name(name: &str) -> BrowserFamily {
+    match name {
+        "firefox" => BrowserFamily::Firefox,
+        "webkit" => BrowserFamily::WebKit,
+        _ => BrowserFamily::Chromium,
+    }
+}
+
+fn browser_family_for_presented(
+    presented: crate::consent::gpc::PresentedBrowser,
+    fallback: BrowserFamily,
+) -> BrowserFamily {
+    match presented {
+        crate::consent::gpc::PresentedBrowser::Firefox => BrowserFamily::Firefox,
+        crate::consent::gpc::PresentedBrowser::Safari => BrowserFamily::WebKit,
+        crate::consent::gpc::PresentedBrowser::Chrome
+        | crate::consent::gpc::PresentedBrowser::Edge
+        | crate::consent::gpc::PresentedBrowser::Brave => fallback,
+    }
+}
+
+fn browser_family_for_resolved(
+    resolved: &ResolvedSource,
+    fallback: BrowserFamily,
+) -> BrowserFamily {
+    if let Some(saved) = resolved.opened.saved_identity() {
+        return browser_family_from_name(&saved.browser_family);
+    }
+    browser_family_for_presented(resolved.presented_browser, fallback)
+}
+
 /// The Fingerprint method a Session of `run`, opening as `plan` says with
 /// its `own` settings, masks its pages with, if it does: with the Identity
 /// profile `seed` draws from its narrowing of its browser family's
@@ -7307,19 +7648,41 @@ async fn fingerprint_of(
     own: &Values,
     plan: &SessionIdentityPlan,
     seed: IdentitySeed,
+    saved_narrowing: Option<&goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     context: &CallContext,
 ) -> Result<Option<FingerprintPlan>, CallError> {
     let identity = match plan.narrowing() {
-        Some(narrowing) => run
-            .identity
-            .owner()
-            .blocking(move || narrowing.identity(seed))
-            .await
-            .map_err(|error| {
-                let settings =
-                    SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
-                Refusal::outside_population(&settings, &error).call_error(context)
-            })?,
+        Some(narrowing) => {
+            let saved = saved_narrowing.cloned();
+            let regenerate_saved = saved.is_some()
+                && plan
+                    .profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.generated_identity);
+            let family = plan
+                .profile
+                .as_ref()
+                .map_or(goodfetch_identity_profile::EngineFamily::Chromium, |p| {
+                    p.family
+                });
+            run.identity
+                .owner()
+                .blocking(move || match (regenerate_saved, saved) {
+                    (true, Some(saved)) => {
+                        crate::identity_binding::regenerate_from_saved(seed, family, &saved)
+                            .map(Some)
+                    }
+                    _ => narrowing.identity(seed),
+                })
+                .await
+                .map_err(|error| {
+                    let settings = SessionSettings::new(
+                        own,
+                        run.identity.settings().map(RunSettings::resolved),
+                    );
+                    Refusal::outside_population(&settings, &error).call_error(context)
+                })?
+        }
         None => None,
     };
     Ok(FingerprintPlan::of(plan, identity))
@@ -7904,6 +8267,7 @@ struct OpenedSeat<'a> {
     settings: &'a Values,
     resolved: &'a ResolvedSource,
     gpc: GpcPlan,
+    runtime_already_allowed: bool,
 }
 
 struct SessionPlans<'a> {
@@ -8141,18 +8505,35 @@ async fn mark_egress(open: &Session, session: &SessionId) {
 /// Borrowed browser, `borrowed`, has neither (ADR 0056). One whose proxy
 /// or relay does not open raises why from each page it is asked for. Its
 /// relay's tasks are `tasks`', the Session's owner's.
-async fn reopened_egress(
-    (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
-    settings: &Values,
-    pool: &Pool,
-    borrowed_source: Option<&str>,
+struct ReopenedEgressParams<'a> {
+    run: &'a Arc<BrowserRun>,
+    tasks: &'a TaskStarter,
+    settings: &'a Values,
+    pool: &'a Pool,
+    borrowed_source: Option<&'a str>,
     position: u32,
+    saved_identity_name: Option<&'a str>,
+    saved_proxy_binding: Option<&'a goodfetch_protocol::session_export::SavedProxyBinding>,
+}
+
+async fn reopened_egress(
+    params: ReopenedEgressParams<'_>,
     context: &CallContext,
 ) -> (
     Option<Arc<SessionProxy>>,
     Option<Arc<EgressRelay>>,
     Option<CallError>,
 ) {
+    let ReopenedEgressParams {
+        run,
+        tasks,
+        settings,
+        pool,
+        borrowed_source,
+        position,
+        saved_identity_name,
+        saved_proxy_binding,
+    } = params;
     if let Some(source_kind) = borrowed_source {
         let failed = no_local_address_on(run, settings, Source::Borrowed)
             .and_then(|()| {
@@ -8161,10 +8542,34 @@ async fn reopened_egress(
             .err();
         return (None, None, failed);
     }
-    let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
+    let requested_provider = requested_proxy_provider(run, settings);
+    let reuse_sticky = crate::identity_binding::sticky_session_for_reuse(
+        saved_proxy_binding,
+        requested_provider.as_deref(),
+    );
+    let proxy = match open_proxy(
+        (run, tasks),
+        settings,
+        context,
+        position,
+        None,
+        reuse_sticky,
+    )
+    .await
+    {
         Ok(proxy) => proxy,
         Err(error) => return (None, None, Some(error)),
     };
+    if let Some(saved_name) = saved_identity_name {
+        let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
+        if let Err(error) = crate::identity_binding::check_proxy_binding(
+            saved_name,
+            saved_proxy_binding,
+            actual_proxy.as_ref(),
+        ) {
+            return (proxy, None, Some(error));
+        }
+    }
     match open_relay(
         RelayOwner { run, tasks },
         settings,
@@ -8232,23 +8637,55 @@ async fn human_input_of(
 ///
 /// As [`session_plans`], [`open_signing`] and [`fingerprint_of`] say:
 /// the Session then raises it from each page it is asked for.
-#[derive(Default)]
 struct ReopenedIdentity {
     signing: Option<Arc<RequestSigner>>,
     fingerprint: Option<FingerprintPlan>,
     human_input: Option<human_input::Plan>,
     emulation: SessionEmulation,
-    identified: bool,
+    access_mode: crate::access_mode::AccessMode,
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+}
+
+impl Default for ReopenedIdentity {
+    fn default() -> Self {
+        Self {
+            signing: None,
+            fingerprint: None,
+            human_input: None,
+            emulation: SessionEmulation::default(),
+            access_mode: crate::access_mode::AccessMode::Standard,
+            identity_narrowing: None,
+        }
+    }
+}
+
+struct ReopenedIdentityParams<'a> {
+    run: &'a Arc<BrowserRun>,
+    human_cell: &'a OnceCell<human_input::Plan>,
+    settings: &'a Values,
+    borrowed: bool,
+    named: Option<&'a NamedSource>,
+    seed: IdentitySeed,
+    saved_narrowing: Option<&'a goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    saved_identity_name: Option<&'a str>,
+    saved_access_mode: Option<&'a str>,
 }
 
 async fn reopened_identity(
-    (run, human_cell): (&Arc<BrowserRun>, &OnceCell<human_input::Plan>),
-    settings: &Values,
-    borrowed: bool,
-    named: Option<&NamedSource>,
-    seed: IdentitySeed,
+    params: ReopenedIdentityParams<'_>,
     context: &CallContext,
 ) -> Result<ReopenedIdentity, CallError> {
+    let ReopenedIdentityParams {
+        run,
+        human_cell,
+        settings,
+        borrowed,
+        named,
+        seed,
+        saved_narrowing,
+        saved_identity_name,
+        saved_access_mode,
+    } = params;
     if borrowed {
         return Ok(ReopenedIdentity {
             emulation: SessionEmulation::borrowed(),
@@ -8256,16 +8693,22 @@ async fn reopened_identity(
         });
     }
     let (identity, emulation) = session_plans(settings, &run.identity, named, context)?;
-    let identified = identity.mode == crate::access_mode::AccessMode::Identified;
+    if let (Some(saved_name), Some(saved_mode)) = (saved_identity_name, saved_access_mode) {
+        crate::identity_binding::check_access_mode(saved_name, saved_mode, identity.mode)?;
+    }
     let signing = open_signing(run, identity.signing.as_ref(), context).await?;
-    let fingerprint = fingerprint_of(run, settings, &identity, seed, context).await?;
+    let fingerprint =
+        fingerprint_of(run, settings, &identity, seed, saved_narrowing, context).await?;
+    let identity_narrowing =
+        crate::identity_binding::effective_narrowing(&identity, saved_narrowing);
     let human_input = human_input_of(human_cell, run, &identity, context).await;
     Ok(ReopenedIdentity {
         signing,
         fingerprint,
         human_input,
         emulation,
-        identified,
+        access_mode: identity.mode,
+        identity_narrowing,
     })
 }
 

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use goodfetch_protocol::page::PageId;
 
-use crate::cdp::{ExecutionContextId, FrameId, TargetSession};
+use crate::cdp::{ExecutionContextId, FrameId, FrameOwnerRect, TargetSession};
 use crate::navigation_provenance::NavigationKey;
 
 /// The browser's ID of a document's load.
@@ -41,6 +41,9 @@ pub(super) struct Frames {
     mains: BTreeMap<TargetSession, FrameId>,
     /// Each iframe target's parent.
     parents: BTreeMap<TargetSession, TargetSession>,
+    /// Each same-target subframe's parent frame ID, when reported by
+    /// `Page.frameNavigated`.
+    owners: BTreeMap<(TargetSession, FrameId), FrameId>,
     /// Each frame's guard world in its current document.
     contexts: BTreeMap<(TargetSession, FrameId), ExecutionContextId>,
     /// The browser's ID of each frame's current document's load.
@@ -59,6 +62,7 @@ impl Frames {
             page_main_frame: main.clone(),
             mains: BTreeMap::from([(page, main)]),
             parents: BTreeMap::new(),
+            owners: BTreeMap::new(),
             contexts: BTreeMap::new(),
             loaders: BTreeMap::new(),
             owning_navigations: BTreeMap::new(),
@@ -137,6 +141,36 @@ impl Frames {
         let key = (session.clone(), frame.to_owned());
         self.contexts.get(&key) == Some(&context)
             && self.loaders.get(&key).map(String::as_str) == Some(loader)
+    }
+
+    /// Records `parent` as the same-target parent frame of `frame` on
+    /// `session`, or clears it when `parent` is `None`.
+    pub(super) fn set_parent(
+        &mut self,
+        session: &TargetSession,
+        frame: &str,
+        parent: Option<&str>,
+    ) {
+        let key = (session.clone(), frame.to_owned());
+        match parent {
+            Some(parent_id) => {
+                self.owners.insert(key, parent_id.to_owned());
+            }
+            None => {
+                self.owners.remove(&key);
+            }
+        }
+    }
+
+    /// The page's current main-frame target session, frame ID, guard world
+    /// context (if created), and committed loader ID (if navigated).
+    pub(super) fn main_frame_document(
+        &self,
+    ) -> Option<(TargetSession, FrameId, Option<ExecutionContextId>, LoaderId)> {
+        let key = (self.page_session.clone(), self.page_main_frame.clone());
+        let loader = self.loaders.get(&key)?.clone();
+        let context = self.contexts.get(&key).copied();
+        Some((key.0, key.1, context, loader))
     }
 
     /// The browser's ID of the load of `frame`'s current document.
@@ -241,6 +275,7 @@ impl Frames {
     pub(super) fn forget_session(&mut self, session: &TargetSession) {
         self.mains.remove(session);
         self.parents.remove(session);
+        self.owners.retain(|(owner, _), _| owner != session);
         self.contexts.retain(|(owner, _), _| owner != session);
         self.loaders.retain(|(owner, _), _| owner != session);
         self.owning_navigations
@@ -254,11 +289,13 @@ impl Frames {
     /// immediately.
     pub(super) fn forget_frame(&mut self, session: &TargetSession, frame: &FrameId, removed: bool) {
         if removed {
+            self.owners.retain(|(_, id), _| id != frame);
             self.contexts.retain(|(_, id), _| id != frame);
             self.loaders.retain(|(_, id), _| id != frame);
             self.owning_navigations.retain(|(_, id), _| id != frame);
         } else {
             let key = (session.clone(), frame.clone());
+            self.owners.remove(&key);
             self.contexts.remove(&key);
             self.loaders.remove(&key);
             self.owning_navigations.remove(&key);
@@ -291,6 +328,81 @@ impl Frames {
             chain.push((parent.clone(), std::mem::replace(&mut current, above)));
             session = parent.clone();
         }
+    }
+    /// Like [`Self::owner_chain`], returning `(owner_session, owner_frame_id,
+    /// child_frame_id)` innermost first so each `DOM.getFrameOwner` lookup can
+    /// resolve the `<iframe>` element inside the exact owning frame's isolated
+    /// guard world (#4925).
+    pub(super) fn owner_chain_with_host(
+        &self,
+        frame: &Frame,
+    ) -> Option<Vec<(TargetSession, FrameId, FrameId)>> {
+        let mut chain = Vec::new();
+        let mut session = frame.session.clone();
+        let mut current = frame.id.clone();
+        let mut hops = 0usize;
+        loop {
+            hops += 1;
+            if hops > 64 {
+                return None;
+            }
+            let main = self.mains.get(&session)?;
+            if current != *main {
+                let host = self
+                    .owners
+                    .get(&(session.clone(), current.clone()))
+                    .filter(|parent| *parent != &current)
+                    .cloned()
+                    .unwrap_or_else(|| main.clone());
+                let child = std::mem::replace(&mut current, host.clone());
+                chain.push((session.clone(), host, child));
+                continue;
+            }
+            let Some(parent) = self.parents.get(&session) else {
+                return Some(chain);
+            };
+            let above = self.mains.get(parent)?.clone();
+            let host = self
+                .owners
+                .get(&(parent.clone(), current.clone()))
+                .filter(|p| *p != &current)
+                .cloned()
+                .unwrap_or(above);
+            let child = std::mem::replace(&mut current, host.clone());
+            chain.push((parent.clone(), host, child));
+            session = parent.clone();
+        }
+    }
+}
+
+/// Top-document obstruction verdict for a child-frame Consent prompt (#4925).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TopDocObstruction {
+    /// Whether any non-empty portion of the frame is visible in the top
+    /// document's viewport after ancestor clipping.
+    pub(super) visible: bool,
+    /// Whether the frame obstructs the top document (clipped visible area is at
+    /// least half the top viewport, or it / a full-viewport backdrop covers the
+    /// top viewport's center).
+    pub(super) obstructs: bool,
+    /// Unique CSS selector for the outermost `<iframe>` element in the top
+    /// document, when known.
+    pub(super) selector: Option<String>,
+}
+
+/// Evaluates ADR 0048's top-document obstruction rule on the clipped rectangle
+/// of a child frame's outermost `<iframe>` in the top viewport (#4925).
+pub(super) fn evaluate_top_doc_rect(rect: &FrameOwnerRect) -> TopDocObstruction {
+    let viewport_area = rect.viewport_w.max(0.0) * rect.viewport_h.max(0.0);
+    let width = (rect.right - rect.left).max(0.0);
+    let height = (rect.bottom - rect.top).max(0.0);
+    let visible = rect.visible && width > 0.0 && height > 0.0 && viewport_area > 0.0;
+    let area = width * height;
+    let obstructs = visible && (area >= viewport_area * 0.5 || rect.center_hit);
+    TopDocObstruction {
+        visible,
+        obstructs,
+        selector: rect.selector.clone(),
     }
 }
 

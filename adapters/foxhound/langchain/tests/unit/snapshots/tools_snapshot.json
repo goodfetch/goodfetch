@@ -6251,7 +6251,7 @@
           },
           "kubernetes_token_file": {
             "default": null,
-            "description": "Projected Kubernetes ServiceAccount token file path."
+            "description": "Projected Kubernetes `ServiceAccount` token file path."
           },
           "lead": {
             "description": "Lead Daemon peer host:port.",

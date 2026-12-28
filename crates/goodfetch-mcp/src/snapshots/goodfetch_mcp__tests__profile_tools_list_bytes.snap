@@ -18,7 +18,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
     },
     "full": {
       "tool_count": 111,
-      "tools_list_bytes": 197946
+      "tools_list_bytes": 197948
     },
     "run": {
       "tool_count": 22,
@@ -48,7 +48,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
     },
     "full": {
       "tool_count": 138,
-      "tools_list_bytes": 249917
+      "tools_list_bytes": 249919
     },
     "run": {
       "tool_count": 22,

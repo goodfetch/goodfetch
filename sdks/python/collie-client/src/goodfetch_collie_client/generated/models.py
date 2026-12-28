@@ -3027,7 +3027,7 @@ class GroupJoinParams(BaseModel):
     authority_key: str
     """Pinned group CA public key SHA-256 (sha256/...)."""
     kubernetes_token_file: str | None = None
-    """Projected Kubernetes ServiceAccount token file path."""
+    """Projected Kubernetes `ServiceAccount` token file path."""
     lead: str
     """Lead Daemon peer host:port."""
     name: str

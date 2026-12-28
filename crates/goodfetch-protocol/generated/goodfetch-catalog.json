@@ -14769,7 +14769,7 @@
         },
         "kubernetes_token_file": {
           "arrived_in": "0.1",
-          "description": "Projected Kubernetes ServiceAccount token file path.",
+          "description": "Projected Kubernetes `ServiceAccount` token file path.",
           "type": [
             "string",
             "null"

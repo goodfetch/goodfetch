@@ -8708,7 +8708,7 @@ export interface GroupJoinParams {
    */
   authorityKey: string;
   /**
-   * Projected Kubernetes ServiceAccount token file path.
+   * Projected Kubernetes `ServiceAccount` token file path.
    */
   kubernetesTokenFile?: string | null;
   /**

@@ -1012,8 +1012,6 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
     let mut completed_charges = 0_u64;
 
     let ledger_b = Ledger::at(env.folder().join("lead-b-usage.sqlite"), None);
-    let ledger_a_clone = ledger_a.clone();
-    let ledger_b_clone = ledger_b.clone();
     let run_folder_a = env.folder().join("run-a");
     let run_folder_b = env.folder().join("run-b");
 
@@ -1030,7 +1028,7 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
         );
         obs.push(Record::new("member-a", Operation::Lead { epoch: 1 }).at(10));
 
-        let (taken_1, _) = ledger_a_clone
+        let (taken_1, _) = ledger_a
             .take_slice_direct_with_thresholds(
                 &stored,
                 &Holder {
@@ -1052,14 +1050,14 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
         completed_charges += granted_1;
 
         // Take a consistent Group backup snapshot of the Usage ledger.
-        let backup_ledger = ledger_a_clone.snapshot_for_backup().unwrap();
+        let backup_ledger = ledger_a.snapshot_for_backup().unwrap();
 
         // 2. Operator demotes member-a (`group demote`), and promotes member-b
         //    from the Group backup at epoch 2 (`group promote --from-backup`).
         assert!(lead_a.demote());
         let mut lead_b = Leadership::promoted("member-b", LeadEpoch::new(2), all_member_names());
         epochs_b.admit(LeadEpoch::new(2)).unwrap();
-        ledger_b_clone.restore_from_backup(&backup_ledger).unwrap();
+        ledger_b.restore_from_backup(&backup_ledger).unwrap();
 
         // 3. Before a majority of previous members `{member-a, member-b, member-c}`
         //    records epoch 2, member-b cannot change membership even if hand-confirmed.
@@ -1079,7 +1077,7 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
 
         // 5. Promoted member-b grants remaining capacity without exceeding LIMIT_AMOUNT.
         let remaining = LIMIT_AMOUNT - granted_1;
-        let (taken_2, _) = ledger_b_clone
+        let (taken_2, _) = ledger_b
             .take_slice_direct_with_thresholds(
                 &stored,
                 &Holder {
@@ -1100,7 +1098,7 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
             completed_charges += s.size;
         }
         // Further request past LIMIT_AMOUNT is refused (Limit invariant!).
-        let (over, _) = ledger_b_clone
+        let (over, _) = ledger_b
             .take_slice_direct_with_thresholds(
                 &stored,
                 &Holder {
@@ -1205,12 +1203,15 @@ struct ProtectionDisk {
     replicated: ReplicatedState,
 }
 
+type LiveLeadershipMap = Rc<RefCell<BTreeMap<&'static str, Rc<RefCell<Leadership>>>>>;
+type LiveProtectionMap = Rc<RefCell<BTreeMap<&'static str, Rc<RefCell<ControlProtection>>>>>;
+
 #[derive(Clone)]
 struct ProtectionWorld {
     start: SystemTime,
     disks: Rc<RefCell<BTreeMap<&'static str, ProtectionDisk>>>,
-    live_lead: Rc<RefCell<BTreeMap<&'static str, Rc<RefCell<Leadership>>>>>,
-    live_prot: Rc<RefCell<BTreeMap<&'static str, Rc<RefCell<ControlProtection>>>>>,
+    live_lead: LiveLeadershipMap,
+    live_prot: LiveProtectionMap,
     backup: Rc<RefCell<Option<ProtectionBackup>>>,
     log: Rc<RefCell<ObservationLog<ProtectionSeen>>>,
     seen: Rc<RefCell<Vec<ProtectionSeen>>>,
@@ -1312,8 +1313,7 @@ async fn serve_protection_control(
     let sent_epoch = req
         .pointer("/params/lead_epoch")
         .and_then(Value::as_u64)
-        .map(LeadEpoch::new)
-        .unwrap_or(LeadEpoch::new(0));
+        .map_or(LeadEpoch::new(0), LeadEpoch::new);
     let admit_res = {
         let mut guard = epochs.borrow_mut();
         let before = guard.highest();
@@ -1416,7 +1416,7 @@ async fn run_member_a_protection(
     world: &ProtectionWorld,
 ) {
     let clock = *host.clock();
-    let epoch1 = LeadEpoch::new(1);
+    let initial_epoch = LeadEpoch::new(1);
     let already_started_before = world.backup.borrow().is_some();
 
     if already_started_before {
@@ -1425,7 +1425,7 @@ async fn run_member_a_protection(
         let mut fenced = false;
         while !fenced {
             for peer in [MEMBERS[2], MEMBERS[1]] {
-                if let Some(reply) = send_hello(peer, epoch1).await
+                if let Some(reply) = send_hello(peer, initial_epoch).await
                     && reply.pointer("/error/data/code").and_then(Value::as_str)
                         == Some(LEAD_EPOCH_STALE.name)
                 {
@@ -1466,7 +1466,7 @@ async fn run_member_a_protection(
     while leadership.borrow().is_unconfirmed() {
         let unconfirmed = leadership.borrow().unconfirmed_peers();
         for peer in unconfirmed {
-            if let Some(reply) = send_hello(&peer, epoch1).await
+            if let Some(reply) = send_hello(&peer, initial_epoch).await
                 && let Some(ep) = reply
                     .pointer("/result/lead_epoch")
                     .and_then(Value::as_u64)
@@ -1488,7 +1488,7 @@ async fn run_member_a_protection(
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    world.record_lead(clock, MEMBERS[0], epoch1);
+    world.record_lead(clock, MEMBERS[0], initial_epoch);
 
     // Publish baseline v1, replicate to both peers, and take `backup_v1`.
     let snap_v1 = {
@@ -1514,7 +1514,7 @@ async fn run_member_a_protection(
             .version(STORE_OPERATOR_POLICY)
             < 1
     {
-        push_control_to_peers(MEMBERS[0], epoch1, &snap_v1, protection).await;
+        push_control_to_peers(MEMBERS[0], initial_epoch, &snap_v1, protection).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     *world.backup.borrow_mut() = Some(ProtectionBackup {
@@ -1541,7 +1541,7 @@ async fn run_member_a_protection(
         .borrow_mut()
         .record_local_durable(&snap_v2.store, snap_v2.version);
     for _ in 0..4 {
-        push_control_to_peers(MEMBERS[0], epoch1, &snap_v2, protection).await;
+        push_control_to_peers(MEMBERS[0], initial_epoch, &snap_v2, protection).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(matches!(
@@ -1566,7 +1566,7 @@ async fn run_member_a_protection(
     // Phase 3 (after member-a <-> member-c heals at 550ms, while member-b stays
     // partitioned): delayed replication persists v2 on member-c -> 2/3 confirms!
     while !protection.borrow().is_confirmed(STORE_OPERATOR_POLICY, 2) {
-        push_control_to_peers(MEMBERS[0], epoch1, &snap_v2, protection).await;
+        push_control_to_peers(MEMBERS[0], initial_epoch, &snap_v2, protection).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     world.record_seen(
@@ -1631,15 +1631,16 @@ async fn run_member_b_protection(
     };
 
     // Phase 4: promote from older backup (v1) at epoch 2 & hand-confirm.
-    let epoch2 = LeadEpoch::new(2);
+    let promoted_epoch = LeadEpoch::new(2);
     {
         let mut disks = world.disks.borrow_mut();
         let disk = disks.get_mut(MEMBERS[1]).unwrap();
-        disk.highest = epoch2;
+        disk.highest = promoted_epoch;
         let _ = disk.replicated.apply(backup.snapshot.clone());
     }
-    *epochs.borrow_mut() = LeadEpochs::for_member(MEMBERS[1], epoch2);
-    *leadership.borrow_mut() = Leadership::promoted(MEMBERS[1], epoch2, backup.members.clone());
+    *epochs.borrow_mut() = LeadEpochs::for_member(MEMBERS[1], promoted_epoch);
+    *leadership.borrow_mut() =
+        Leadership::promoted(MEMBERS[1], promoted_epoch, backup.members.clone());
     *protection.borrow_mut() = ControlProtection::promoted(MEMBERS[1], backup.members);
     protection.borrow_mut().record_local_durable(
         &backup.snapshot.store,
@@ -1672,12 +1673,12 @@ async fn run_member_b_protection(
     // Phase 5: once partition to `member-c` heals, send `hello(2)` so
     // `member-c` raises epoch to 2 and re-reports its durable v2!
     loop {
-        if let Some(reply) = send_hello(MEMBERS[2], epoch2).await
+        if let Some(reply) = send_hello(MEMBERS[2], promoted_epoch).await
             && let Some(ep) = reply
                 .pointer("/result/lead_epoch")
                 .and_then(Value::as_u64)
                 .map(LeadEpoch::new)
-            && ep == epoch2
+            && ep == promoted_epoch
         {
             leadership.borrow_mut().record_peer_exchange(MEMBERS[2], ep);
             break;
@@ -1708,7 +1709,7 @@ async fn run_member_b_protection(
             version: 2,
         },
     );
-    world.record_lead(clock, MEMBERS[1], epoch2);
+    world.record_lead(clock, MEMBERS[1], promoted_epoch);
 
     // Publish post-promotion v3 and confirm across 2/3 majority (`member-b` + `member-c`).
     let snap_v3 = {
@@ -1728,7 +1729,7 @@ async fn run_member_b_protection(
         .borrow_mut()
         .record_local_durable(&snap_v3.store, snap_v3.version);
     while !protection.borrow().is_confirmed(STORE_OPERATOR_POLICY, 3) {
-        push_control_to_peers(MEMBERS[1], epoch2, &snap_v3, protection).await;
+        push_control_to_peers(MEMBERS[1], promoted_epoch, &snap_v3, protection).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     world.record_seen(
@@ -1876,10 +1877,10 @@ async fn protection_member(
 
     match name {
         "member-a" => {
-            run_member_a_protection(&host, &epochs, &leadership, &protection, &world).await
+            run_member_a_protection(&host, &epochs, &leadership, &protection, &world).await;
         }
         "member-b" => {
-            run_member_b_protection(&host, &epochs, &leadership, &protection, &world).await
+            run_member_b_protection(&host, &epochs, &leadership, &protection, &world).await;
         }
         "member-c" => run_member_c_protection(&epochs, &world).await,
         _ => {}
@@ -1996,10 +1997,10 @@ fn confirmation_across_promotion_sim(
     if let Err(violation) = one_lead(&log) {
         return Err(format!("one_lead violated: {violation:?}"));
     }
-    let seen = world.seen.borrow().clone();
+    let observed = world.seen.borrow().clone();
     Ok(ProtectionRun {
         log,
-        seen,
+        seen: observed,
         trace: captured.written(),
     })
 }

@@ -239,7 +239,7 @@ destructive: true,
 idempotent: false,
 openWorld: false,
 cancellable: false,
-inputSchema: {"additionalProperties":false,"properties":{"authority_key":{"description":"Pinned group CA public key SHA-256 (sha256/...).","type":"string"},"kubernetes_token_file":{"description":"Projected Kubernetes ServiceAccount token file path.","type":["string","null"]},"lead":{"description":"Lead Daemon peer host:port.","type":"string"},"name":{"description":"Lowercase DNS label for this Group member.","type":"string"},"peer_address":{"description":"Peer listener host:port (port 0 chooses a free port).","type":"string"},"token":{"description":"Join token from group token; omit on Kubernetes.","type":["string","null"]}},"required":["lead","authority_key","name","peer_address"],"type":"object"},
+inputSchema: {"additionalProperties":false,"properties":{"authority_key":{"description":"Pinned group CA public key SHA-256 (sha256/...).","type":"string"},"kubernetes_token_file":{"description":"Projected Kubernetes `ServiceAccount` token file path.","type":["string","null"]},"lead":{"description":"Lead Daemon peer host:port.","type":"string"},"name":{"description":"Lowercase DNS label for this Group member.","type":"string"},"peer_address":{"description":"Peer listener host:port (port 0 chooses a free port).","type":"string"},"token":{"description":"Join token from group token; omit on Kubernetes.","type":["string","null"]}},"required":["lead","authority_key","name","peer_address"],"type":"object"},
 },
   "group_lead": {
 name: "group_lead",

@@ -392,7 +392,7 @@ impl Operation {
         match self.name.split_once('.') {
             Some((
                 "group" | "daemon" | "connection" | "config" | "audit" | "certs" | "cache"
-                | "document" | "usage" | "needs_you",
+                | "document" | "human_pause" | "usage" | "needs_you",
                 _,
             )) => GroupRouting::Local,
             // Placement follows the registered name. An Opener can also open a

@@ -266,7 +266,7 @@ fn every_catalog_operation_has_a_daemon_group_route() {
             | "catalog_run.start" => GroupRouting::Placement,
             name => match name.split_once('.').unwrap().0 {
                 "audit" | "cache" | "certs" | "config" | "connection" | "daemon" | "document"
-                | "group" | "needs_you" | "usage" => GroupRouting::Local,
+                | "group" | "human_pause" | "needs_you" | "usage" => GroupRouting::Local,
                 "batch" | "catalog_run" | "cdp_endpoint" | "cdp_session" | "checkpoint"
                 | "crawl" | "crawl_request" | "dataset" | "dialog" | "download" | "effect"
                 | "engine" | "events" | "export" | "identity" | "key_value_store" | "locator"

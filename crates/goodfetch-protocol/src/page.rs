@@ -81,10 +81,12 @@ pub mod read;
 pub mod recovery;
 pub mod request;
 pub mod route;
+pub mod selectors;
 pub mod session;
 pub mod session_pages;
 pub mod signing_key;
 pub mod storage;
+pub mod tables;
 pub mod waits;
 
 use self::ai_work::{NOT_VERIFIED, PAGE_NAVIGATED_DURING_CALL};
@@ -111,9 +113,24 @@ use self::route::{
     PAGE_HANDLER_FAILED, PAGE_ROUTE, ROUTE_ABORT, ROUTE_ALREADY_HANDLED, ROUTE_CONTINUE,
     ROUTE_FALLBACK, ROUTE_FETCH, ROUTE_FULFILL, ROUTE_HANDLE, SESSION_ROUTE,
 };
+pub use self::selectors::{
+    AmbiguityReason, ExampleLocator, ExampleTarget, LocateTextLimits, LocateTextParams,
+    LocateTextResult, MatchSelector, PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED, RelatedNode,
+    RelatedSuggestion, SNAPSHOT_STALE, SUGGESTION_EXAMPLE_INVALID, SearchTruncation,
+    SnapshotStaleDetails, SuggestRelatedLimits, SuggestRelatedParams, SuggestRelatedResult,
+    SuggestTruncation, SuggestionAmbiguity, SuggestionExampleInvalidDetails,
+    SuggestionExampleInvalidReason, TEXT_PATTERN_INVALID, TextLocationMatch,
+    TextPatternInvalidDetails, TextQuery, UniqueSelectorFailureReason,
+};
 use self::session::BROWSER_BORROWED;
 use self::session::{RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE};
 use self::session_pages::{PAGE_POPUP, SESSION_ON, SESSION_PAGE, SESSION_PAGES};
+pub use self::tables::{
+    GridOverflowPolicy, GridPosition, TableAnomaly, TableCellKind, TableCellScope, TableGrid,
+    TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef, TableSection,
+    TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
+    TablesFormat, TablesOptions,
+};
 use self::waits::{
     LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LOCATOR_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_FUNCTION,
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
@@ -1879,10 +1896,10 @@ pub struct FormatsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub media: Option<Asked>,
-    /// The page's tables, as rows of cells.
+    /// Tables (`true` or grid options).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub tables: Option<Asked>,
+    pub tables: Option<TablesFormat>,
     /// The page's metadata: its title, description, canonical URL,
     /// language, Open Graph and Twitter tags, JSON-LD blocks and microdata
     /// items.
@@ -2014,7 +2031,8 @@ pub struct Media {
 
 /// A table of the page, in document order, a table inside another listed
 /// on its own: each row its cells' text, white space collapsed, a row's
-/// header kept as its first cell.
+/// header kept as its first cell. Optional grid fields appear only when
+/// `tables.expand_grid` is enabled (`#4861`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
@@ -2028,6 +2046,37 @@ pub struct Table {
     /// Its other rows, its `<tfoot>`'s last.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub body_rows: Vec<Vec<String>>,
+    /// 0-based document-order table index when `expand_grid` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub table_index: Option<u32>,
+    /// Enclosing table's index when nested and `expand_grid` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub parent_table_index: Option<u32>,
+    /// Expanded 2D grid or pre-allocation refusal when `expand_grid` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TableGridOutcome", extend("arrived_in" = "0.1"))]
+    pub grid: Option<TableGridOutcome>,
+}
+
+impl Table {
+    /// Constructs an ordinary table with no expanded grid fields.
+    #[must_use]
+    pub const fn ordinary(
+        caption: Option<String>,
+        header_rows: Vec<Vec<String>>,
+        body_rows: Vec<Vec<String>>,
+    ) -> Self {
+        Self {
+            caption,
+            header_rows,
+            body_rows,
+            table_index: None,
+            parent_table_index: None,
+            grid: None,
+        }
+    }
 }
 
 /// One `<meta>` tag of a vocabulary, Open Graph's or Twitter's, in
@@ -2339,7 +2388,8 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         && request.images.is_none()
         && request.media.is_none()
         && request.contacts.is_none()
-        && request.ocr.is_none();
+        && request.ocr.is_none()
+        && !request.tables.is_some_and(TablesFormat::expand_grid);
     let conditional_main_content = request.reads_main_content() && document_compatible;
     if request.reads_main_content() && !conditional_main_content {
         asked.insert("main_content".to_owned(), Value::Bool(true));
@@ -2443,6 +2493,8 @@ pub const ENTRIES: Entries = Entries {
         PAGE_CONTENT,
         PAGE_FORMATS,
         read::PAGE_READ,
+        selectors::PAGE_LOCATE_TEXT,
+        selectors::PAGE_SUGGEST_RELATED,
         aria_snapshot::PAGE_ARIA_SNAPSHOT,
         PAGE_BODY,
         LOCATOR_CLICK,
@@ -2576,6 +2628,9 @@ pub const ENTRIES: Entries = Entries {
         PAGE_FUNCTION_FAILED,
         PAGE_VALUE_INVALID,
         PASSAGE_INVALID,
+        selectors::SNAPSHOT_STALE,
+        selectors::TEXT_PATTERN_INVALID,
+        selectors::SUGGESTION_EXAMPLE_INVALID,
         NOT_VERIFIED,
         PAGE_NAVIGATED_DURING_CALL,
         pause::HUMAN_PAUSE_DECLINED,

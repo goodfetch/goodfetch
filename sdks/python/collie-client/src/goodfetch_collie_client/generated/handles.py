@@ -718,6 +718,33 @@ class AsyncPage(AsyncPageLocators):
         warn_experimental("page.local_storage")
         return result_of(models.PageStorageResult, await self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
+    async def locate_text(self, query: models.TextQuery, *, allow_positional_selectors: bool | None | NotGiven = not_given, expected_revision: str | NotGiven = not_given, max_depth: int | NotGiven = not_given, max_matches: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_selector_candidates: int | NotGiven = not_given, max_selector_depth: int | NotGiven = not_given, scope: str | NotGiven = not_given) -> models.LocateTextResult:
+        """Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.locate_text")
+        params = models.LocateTextParams(page_id=self._host.id, query=query)
+        if not isinstance(allow_positional_selectors, NotGiven):
+            params.allow_positional_selectors = allow_positional_selectors
+        if not isinstance(expected_revision, NotGiven):
+            params.expected_revision = expected_revision
+        if not isinstance(max_depth, NotGiven):
+            params.max_depth = max_depth
+        if not isinstance(max_matches, NotGiven):
+            params.max_matches = max_matches
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_selector_candidates, NotGiven):
+            params.max_selector_candidates = max_selector_candidates
+        if not isinstance(max_selector_depth, NotGiven):
+            params.max_selector_depth = max_selector_depth
+        if not isinstance(scope, NotGiven):
+            params.scope = scope
+        return result_of(models.LocateTextResult, await self._host.call("page.locate_text", params))
+
     async def new_cdp_session(self) -> AsyncCDPSession:
         """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
 
@@ -794,6 +821,31 @@ class AsyncPage(AsyncPageLocators):
         """
         warn_experimental("page.session_storage")
         return result_of(models.PageStorageResult, await self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    async def suggest_related(self, example: models.ExampleTarget, *, include_singleton: bool | None | NotGiven = not_given, max_ancestor_depth: int | NotGiven = not_given, max_candidates_evaluated: int | NotGiven = not_given, max_members_per_suggestion: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_suggestions: int | NotGiven = not_given, subtree_scope: str | NotGiven = not_given) -> models.SuggestRelatedResult:
+        """Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.suggest_related")
+        params = models.SuggestRelatedParams(page_id=self._host.id, example=example)
+        if not isinstance(include_singleton, NotGiven):
+            params.include_singleton = include_singleton
+        if not isinstance(max_ancestor_depth, NotGiven):
+            params.max_ancestor_depth = max_ancestor_depth
+        if not isinstance(max_candidates_evaluated, NotGiven):
+            params.max_candidates_evaluated = max_candidates_evaluated
+        if not isinstance(max_members_per_suggestion, NotGiven):
+            params.max_members_per_suggestion = max_members_per_suggestion
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_suggestions, NotGiven):
+            params.max_suggestions = max_suggestions
+        if not isinstance(subtree_scope, NotGiven):
+            params.subtree_scope = subtree_scope
+        return result_of(models.SuggestRelatedResult, await self._host.call("page.suggest_related", params))
 
     async def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -2030,6 +2082,33 @@ class Page(PageLocators):
         warn_experimental("page.local_storage")
         return result_of(models.PageStorageResult, self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
+    def locate_text(self, query: models.TextQuery, *, allow_positional_selectors: bool | None | NotGiven = not_given, expected_revision: str | NotGiven = not_given, max_depth: int | NotGiven = not_given, max_matches: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_selector_candidates: int | NotGiven = not_given, max_selector_depth: int | NotGiven = not_given, scope: str | NotGiven = not_given) -> models.LocateTextResult:
+        """Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.locate_text")
+        params = models.LocateTextParams(page_id=self._host.id, query=query)
+        if not isinstance(allow_positional_selectors, NotGiven):
+            params.allow_positional_selectors = allow_positional_selectors
+        if not isinstance(expected_revision, NotGiven):
+            params.expected_revision = expected_revision
+        if not isinstance(max_depth, NotGiven):
+            params.max_depth = max_depth
+        if not isinstance(max_matches, NotGiven):
+            params.max_matches = max_matches
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_selector_candidates, NotGiven):
+            params.max_selector_candidates = max_selector_candidates
+        if not isinstance(max_selector_depth, NotGiven):
+            params.max_selector_depth = max_selector_depth
+        if not isinstance(scope, NotGiven):
+            params.scope = scope
+        return result_of(models.LocateTextResult, self._host.call("page.locate_text", params))
+
     def new_cdp_session(self) -> CDPSession:
         """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
 
@@ -2106,6 +2185,31 @@ class Page(PageLocators):
         """
         warn_experimental("page.session_storage")
         return result_of(models.PageStorageResult, self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    def suggest_related(self, example: models.ExampleTarget, *, include_singleton: bool | None | NotGiven = not_given, max_ancestor_depth: int | NotGiven = not_given, max_candidates_evaluated: int | NotGiven = not_given, max_members_per_suggestion: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_suggestions: int | NotGiven = not_given, subtree_scope: str | NotGiven = not_given) -> models.SuggestRelatedResult:
+        """Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.suggest_related")
+        params = models.SuggestRelatedParams(page_id=self._host.id, example=example)
+        if not isinstance(include_singleton, NotGiven):
+            params.include_singleton = include_singleton
+        if not isinstance(max_ancestor_depth, NotGiven):
+            params.max_ancestor_depth = max_ancestor_depth
+        if not isinstance(max_candidates_evaluated, NotGiven):
+            params.max_candidates_evaluated = max_candidates_evaluated
+        if not isinstance(max_members_per_suggestion, NotGiven):
+            params.max_members_per_suggestion = max_members_per_suggestion
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_suggestions, NotGiven):
+            params.max_suggestions = max_suggestions
+        if not isinstance(subtree_scope, NotGiven):
+            params.subtree_scope = subtree_scope
+        return result_of(models.SuggestRelatedResult, self._host.call("page.suggest_related", params))
 
     def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.

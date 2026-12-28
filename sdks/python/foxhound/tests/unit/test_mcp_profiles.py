@@ -108,7 +108,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 65,
+                "count": 67,
                 "tools": [
                     "crawl_map",
                     "crawl_read",
@@ -148,6 +148,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -157,6 +158,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_add_seed",
                     "run_export",
@@ -196,7 +198,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                 "wire_bytes": 16842,
             },
             "browser": {
-                "count": 54,
+                "count": 56,
                 "tools": [
                     "identity_list",
                     "locator_aria_snapshot",
@@ -233,6 +235,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -242,6 +245,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_finish",
                     "run_new_session",
@@ -256,7 +260,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                 "wire_bytes": 137155,
             },
             "agent": {
-                "count": 54,
+                "count": 56,
                 "tools": [
                     "identity_list",
                     "locator_aria_snapshot",
@@ -293,6 +297,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -302,6 +307,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_finish",
                     "run_new_session",
@@ -345,7 +351,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 135,
+                "count": 137,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -424,6 +430,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -433,6 +440,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "plugin_list",
                     "plugin_search",

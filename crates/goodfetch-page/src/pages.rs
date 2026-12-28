@@ -85,6 +85,9 @@ use goodfetch_protocol::page::route::{
     ROUTE_FULFILL, RouteAbortParams, RouteAnswered, RouteFetched, RouteFulfillParams,
     RouteOverridesParams, SESSION_ROUTE, SessionRouteParams,
 };
+use goodfetch_protocol::page::selectors::{
+    LocateTextParams, PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED, SuggestRelatedParams,
+};
 use goodfetch_protocol::page::session::{
     NewSessionPageParams, NewSessionParams, RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE,
     SessionClosed, SessionOpened, SessionParams,
@@ -160,6 +163,7 @@ mod pause;
 mod plugin_extractor;
 mod recovery_ladder;
 mod scroll_collect;
+mod selectors;
 pub(crate) mod served_formats;
 mod storage;
 mod waits;
@@ -1409,9 +1413,16 @@ struct SettledNav {
     wait_until: WaitUntil,
 }
 
-/// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
+/// Adds the handlers of the page's reads, `page.content`, `page.formats`,
+/// `page.read`, `page.locate_text`, and `page.suggest_related`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
+    let (content, formatting, reading, locating, suggesting) = (
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+    );
     let contribution = contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
@@ -1432,6 +1443,20 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
             move |params: PageReadParams, context: CallContext| {
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &PAGE_LOCATE_TEXT,
+            move |params: LocateTextParams, context: CallContext| {
+                let pages = locating.clone();
+                async move { selectors::locate_text(&pages, params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &PAGE_SUGGEST_RELATED,
+            move |params: SuggestRelatedParams, context: CallContext| {
+                let pages = suggesting.clone();
+                async move { selectors::suggest_related(&pages, params, &context).await }
             },
         ));
     crate::convert::with_convert_handler(contribution)

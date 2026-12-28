@@ -68,6 +68,7 @@ use goodfetch_protocol::page::route::{
     PAGE_ROUTE, ROUTE_ABORT, ROUTE_CONTINUE, ROUTE_FALLBACK, ROUTE_FETCH, ROUTE_FULFILL,
     SESSION_ROUTE,
 };
+use goodfetch_protocol::page::selectors::{PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED};
 use goodfetch_protocol::page::session::{
     RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY,
 };
@@ -87,10 +88,12 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 96] = [
+const ROWS: [(&Operation, Row); 98] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
+    (&PAGE_LOCATE_TEXT, Row::Read),
+    (&PAGE_SUGGEST_RELATED, Row::Read),
     (&LOCATOR_IS_VISIBLE, Row::Question),
     (&LOCATOR_IS_HIDDEN, Row::Question),
     (&LOCATOR_COUNT, Row::Question),

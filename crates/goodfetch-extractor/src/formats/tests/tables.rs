@@ -32,15 +32,15 @@ fn a_tables_caption_header_rows_and_body_rows_keep_each_rows_header_first() {
 
     assert_eq!(
         tables(html),
-        [Table {
-            caption: Some("Line strength by material".to_owned()),
-            header_rows: rows(&[&["", "Breaking strain"], &["Material", "kg", "lb"]]),
-            body_rows: rows(&[
+        [Table::ordinary(
+            Some("Line strength by material".to_owned()),
+            rows(&[&["", "Breaking strain"], &["Material", "kg", "lb"]]),
+            rows(&[
                 &["Polyester", "45", "100"],
                 &["Dyneema", "90", "200"],
                 &["Measured", "dry, at 20 \u{b0}C"],
             ]),
-        }]
+        )]
     );
 }
 
@@ -51,11 +51,11 @@ fn without_a_thead_the_rows_of_th_it_begins_with_are_its_header_rows() {
 
     assert_eq!(
         tables(html),
-        [Table {
-            caption: None,
-            header_rows: rows(&[&["Knot", "Use"]]),
-            body_rows: rows(&[&["Bowline", "A loop that holds"], &["Hitch", "To a post"]]),
-        }]
+        [Table::ordinary(
+            None,
+            rows(&[&["Knot", "Use"]]),
+            rows(&[&["Bowline", "A loop that holds"], &["Hitch", "To a post"]]),
+        )]
     );
 }
 
@@ -67,16 +67,8 @@ fn a_table_inside_another_is_listed_on_its_own_after_it_and_a_tfoot_comes_last()
     assert_eq!(
         tables(html),
         [
-            Table {
-                caption: None,
-                header_rows: Vec::new(),
-                body_rows: rows(&[&["Outer"], &["Total"]]),
-            },
-            Table {
-                caption: None,
-                header_rows: Vec::new(),
-                body_rows: rows(&[&["Inner"]]),
-            },
+            Table::ordinary(None, Vec::new(), rows(&[&["Outer"], &["Total"]])),
+            Table::ordinary(None, Vec::new(), rows(&[&["Inner"]])),
         ]
     );
 }
@@ -85,4 +77,83 @@ fn a_table_inside_another_is_listed_on_its_own_after_it_and_a_tfoot_comes_last()
 #[test]
 fn a_page_with_no_table_answers_none() {
     assert_eq!(tables("<p>Only text</p>"), []);
+}
+
+/// `#4861`: `tables.expand_grid` is explicitly refused on non-HTML document
+/// families (CSV, DOCX, XLSX, XML) with `IncompatibleFormats`.
+#[rstest::rstest]
+#[case::csv("text/csv")]
+#[case::docx("application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
+#[case::xlsx("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")]
+#[case::xml("application/xml")]
+fn non_html_documents_refuse_expand_grid_explicitly(#[case] content_type: &str) {
+    use goodfetch_protocol::convert::ConvertUnsupportedReason;
+    use goodfetch_protocol::page::{FormatsRequest, TablesFormat, TablesOptions};
+
+    let expand_req = FormatsRequest {
+        tables: Some(TablesFormat::Options(TablesOptions {
+            expand_grid: true,
+            ..TablesOptions::default()
+        })),
+        ..FormatsRequest::default()
+    };
+    let err = crate::validate_document_page_formats(content_type, &expand_req)
+        .expect_err("non-HTML document must refuse expand_grid");
+    assert!(
+        matches!(
+            err,
+            crate::ConvertError::Unsupported {
+                reason: ConvertUnsupportedReason::IncompatibleFormats,
+                ..
+            }
+        ),
+        "{content_type}: {err:?}"
+    );
+}
+
+/// `#4861`: PDF documents explicitly refuse `tables.expand_grid` with
+/// `IncompatibleFormats`.
+#[test]
+fn pdf_documents_refuse_expand_grid_explicitly() {
+    use goodfetch_protocol::convert::ConvertUnsupportedReason;
+    use goodfetch_protocol::page::{FormatsRequest, TablesFormat, TablesOptions};
+
+    let expand_req = FormatsRequest {
+        tables: Some(TablesFormat::Options(TablesOptions {
+            expand_grid: true,
+            ..TablesOptions::default()
+        })),
+        ..FormatsRequest::default()
+    };
+    let pdf_err = crate::validate_pdf_page_formats(&expand_req)
+        .expect_err("PDF must refuse tables.expand_grid");
+    assert!(matches!(
+        pdf_err,
+        crate::ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::IncompatibleFormats,
+            ..
+        }
+    ));
+}
+
+/// `#4861`: ordinary `tables: true` and `expand_grid: false` stay valid on
+/// table-capable non-HTML document families such as CSV.
+#[test]
+fn csv_accepts_ordinary_tables_and_expand_grid_false() {
+    use goodfetch_protocol::page::{Asked, FormatsRequest, TablesFormat, TablesOptions};
+
+    let ordinary_req = FormatsRequest {
+        tables: Some(TablesFormat::Asked(Asked)),
+        ..FormatsRequest::default()
+    };
+    assert!(crate::validate_document_page_formats("text/csv", &ordinary_req).is_ok());
+
+    let false_req = FormatsRequest {
+        tables: Some(TablesFormat::Options(TablesOptions {
+            expand_grid: false,
+            ..TablesOptions::default()
+        })),
+        ..FormatsRequest::default()
+    };
+    assert!(crate::validate_document_page_formats("text/csv", &false_req).is_ok());
 }

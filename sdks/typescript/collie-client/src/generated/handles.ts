@@ -827,6 +827,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   }
 
   /**
+   * Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+   *
+   * @experimental
+   */
+  async locateText(query: types.LocateTextParams["query"], options: { readonly allowPositionalSelectors?: types.LocateTextParams["allowPositionalSelectors"] | undefined; readonly expectedRevision?: types.LocateTextParams["expectedRevision"] | undefined; readonly maxDepth?: types.LocateTextParams["maxDepth"] | undefined; readonly maxMatches?: types.LocateTextParams["maxMatches"] | undefined; readonly maxNodeTextBytes?: types.LocateTextParams["maxNodeTextBytes"] | undefined; readonly maxNodesVisited?: types.LocateTextParams["maxNodesVisited"] | undefined; readonly maxSelectorCandidates?: types.LocateTextParams["maxSelectorCandidates"] | undefined; readonly maxSelectorDepth?: types.LocateTextParams["maxSelectorDepth"] | undefined; readonly scope?: types.LocateTextParams["scope"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocateTextResult> {
+    warnExperimental("page.locate_text");
+    return this.#host.call("page.locate_text", defined({ pageId: this.#host.id, query, allowPositionalSelectors: options.allowPositionalSelectors, expectedRevision: options.expectedRevision, maxDepth: options.maxDepth, maxMatches: options.maxMatches, maxNodeTextBytes: options.maxNodeTextBytes, maxNodesVisited: options.maxNodesVisited, maxSelectorCandidates: options.maxSelectorCandidates, maxSelectorDepth: options.maxSelectorDepth, scope: options.scope }), { signal: options.signal });
+  }
+
+  /**
    * Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
    *
    * @experimental
@@ -886,6 +896,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   async sessionStorage(action: types.PageStorageParams["action"]): Promise<types.PageStorageResult> {
     warnExperimental("page.session_storage");
     return this.#host.call("page.session_storage", { pageId: this.#host.id, action }, {});
+  }
+
+  /**
+   * Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+   *
+   * @experimental
+   */
+  async suggestRelated(example: types.SuggestRelatedParams["example"], options: { readonly includeSingleton?: types.SuggestRelatedParams["includeSingleton"] | undefined; readonly maxAncestorDepth?: types.SuggestRelatedParams["maxAncestorDepth"] | undefined; readonly maxCandidatesEvaluated?: types.SuggestRelatedParams["maxCandidatesEvaluated"] | undefined; readonly maxMembersPerSuggestion?: types.SuggestRelatedParams["maxMembersPerSuggestion"] | undefined; readonly maxNodeTextBytes?: types.SuggestRelatedParams["maxNodeTextBytes"] | undefined; readonly maxNodesVisited?: types.SuggestRelatedParams["maxNodesVisited"] | undefined; readonly maxSuggestions?: types.SuggestRelatedParams["maxSuggestions"] | undefined; readonly subtreeScope?: types.SuggestRelatedParams["subtreeScope"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.SuggestRelatedResult> {
+    warnExperimental("page.suggest_related");
+    return this.#host.call("page.suggest_related", defined({ pageId: this.#host.id, example, includeSingleton: options.includeSingleton, maxAncestorDepth: options.maxAncestorDepth, maxCandidatesEvaluated: options.maxCandidatesEvaluated, maxMembersPerSuggestion: options.maxMembersPerSuggestion, maxNodeTextBytes: options.maxNodeTextBytes, maxNodesVisited: options.maxNodesVisited, maxSuggestions: options.maxSuggestions, subtreeScope: options.subtreeScope }), { signal: options.signal });
   }
 
   /**

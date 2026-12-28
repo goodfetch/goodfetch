@@ -437,6 +437,14 @@
           },
           {
             "commands": [],
+            "name": "locate-text"
+          },
+          {
+            "commands": [],
+            "name": "suggest-related"
+          },
+          {
+            "commands": [],
             "name": "aria-snapshot"
           },
           {
@@ -1220,6 +1228,14 @@
           {
             "commands": [],
             "name": "read"
+          },
+          {
+            "commands": [],
+            "name": "locate-text"
+          },
+          {
+            "commands": [],
+            "name": "suggest-related"
           },
           {
             "commands": [],

@@ -33,6 +33,7 @@ pub mod passages;
 pub mod pdf;
 mod plan;
 mod references;
+pub mod selectors;
 mod shadow;
 mod signature;
 mod social;
@@ -41,7 +42,7 @@ mod spreadsheet;
 mod stream;
 mod structured_data;
 mod sync;
-mod tables;
+pub mod tables;
 #[cfg(test)]
 mod test_fixtures;
 mod whitespace;
@@ -63,6 +64,7 @@ pub use formats::{
     CleanUp, Context, Document, Measured, Serialization, formats, fuzz_formats,
     main_content_length, main_content_length_of, measured_formats, measured_formats_of,
     measured_formats_of_with_options, measured_formats_with_options, resolve_passage,
+    resolved_tables, resolved_tables_of,
 };
 pub use main_content::compile_selectors;
 pub use passages::{

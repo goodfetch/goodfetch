@@ -739,7 +739,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 183] = [
+    const COLLIE: [&str; 185] = [
         "document.convert",
         "connection.set_log_level",
         "daemon.status",
@@ -772,6 +772,8 @@ mod tests {
         "page.content",
         "page.formats",
         "page.read",
+        "page.locate_text",
+        "page.suggest_related",
         "page.aria_snapshot",
         "page.body",
         "locator.click",

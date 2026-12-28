@@ -14,7 +14,7 @@ use goodfetch_extractor::{
 };
 use goodfetch_protocol::page::{
     Asked, FormatsRequest, HtmlFormat, MarkdownContent, MarkdownFormat, MarkdownOptions,
-    PageFormats,
+    PageFormats, TablesFormat,
 };
 
 /// The page's URL, its base URL too.
@@ -120,7 +120,7 @@ fn every_format() -> FormatsRequest {
         links: Some(Asked),
         images: Some(Asked),
         media: Some(Asked),
-        tables: Some(Asked),
+        tables: Some(TablesFormat::Asked(Asked)),
         metadata: Some(Asked),
         contacts: Some(Asked),
         passages: None,

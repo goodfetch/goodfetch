@@ -115,7 +115,18 @@ pub use crawl::{
     RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl, StaticExport,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
-pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
+pub use goodfetch_collie::{
+    AmbiguityReason, EngineChoice, EngineFallback, EngineInfo, EngineKind, ExampleLocator,
+    ExampleTarget, GridOverflowPolicy, GridPosition, LocateTextLimits, LocateTextParams,
+    LocateTextResult, MatchSelector, RelatedNode, RelatedSuggestion, RemoteDaemon,
+    SearchTruncation, SnapshotStaleDetails, SuggestRelatedLimits, SuggestRelatedParams,
+    SuggestRelatedResult, SuggestTruncation, SuggestionAmbiguity, SuggestionExampleInvalidDetails,
+    SuggestionExampleInvalidReason, TableAnomaly, TableCellKind, TableCellScope, TableGrid,
+    TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef, TableSection,
+    TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
+    TablesFormat, TablesOptions, TextLocationMatch, TextPatternInvalidDetails, TextQuery,
+    UniqueSelectorFailureReason,
+};
 pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, CallCancelledDetails, CancelledBy, Checkpoint, ClosedValue,
     Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult,

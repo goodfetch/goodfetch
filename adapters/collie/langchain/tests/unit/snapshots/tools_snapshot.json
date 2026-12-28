@@ -246,6 +246,13 @@
       "read_only": false
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "has_object_schema": true,
+      "name": "page_locate_text",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "has_object_schema": true,
       "name": "page_mouse_click",
@@ -307,6 +314,13 @@
       "name": "page_reload",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "has_object_schema": true,
+      "name": "page_suggest_related",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -626,6 +640,13 @@
       "read_only": false
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "has_object_schema": true,
+      "name": "page_locate_text",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "has_object_schema": true,
       "name": "page_mouse_click",
@@ -687,6 +708,13 @@
       "name": "page_reload",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "has_object_schema": true,
+      "name": "page_suggest_related",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -1217,6 +1245,13 @@
       "read_only": false
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "has_object_schema": true,
+      "name": "page_locate_text",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "has_object_schema": true,
       "name": "page_mouse_click",
@@ -1278,6 +1313,13 @@
       "name": "page_reload",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "has_object_schema": true,
+      "name": "page_suggest_related",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",

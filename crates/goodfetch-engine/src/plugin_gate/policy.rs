@@ -94,6 +94,8 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
         &page::PAGE_GO_BACK,
         &page::PAGE_GO_FORWARD,
         &page::read::PAGE_READ,
+        &page::selectors::PAGE_LOCATE_TEXT,
+        &page::selectors::PAGE_SUGGEST_RELATED,
         &page::PAGE_FORMATS,
         &page::PAGE_BODY,
         &aria_snapshot::PAGE_ARIA_SNAPSHOT,

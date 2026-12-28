@@ -137,11 +137,12 @@ const MIXED_NAMESPACE_FALLBACKS: [(&str, u32); 9] = [
 
 /// Specific protocol submodules whose owning area differs from their parent
 /// module folder.
-const PROTOCOL_SUBMODULE_AREAS: [(&str, u32); 7] = [
+const PROTOCOL_SUBMODULE_AREAS: [(&str, u32); 8] = [
     ("connection/bounds", 11),
     ("page/access_mode", 8),
     ("page/ai_work", 11),
     ("page/read", 6),
+    ("page/selectors", 6),
     ("page/signing_key", 8),
     ("plugin/secret", 4),
     ("secrets/code_sources", 5),

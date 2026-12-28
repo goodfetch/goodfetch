@@ -1249,6 +1249,17 @@
       ]
     },
     {
+      "id": "command:page.locate-text",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:page.mouse.click",
       "kind": "command",
       "area": 11,
@@ -1338,6 +1349,17 @@
     },
     {
       "id": "command:page.reload",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:page.suggest-related",
       "kind": "command",
       "area": 11,
       "milestone": null,
@@ -4792,12 +4814,34 @@
       ]
     },
     {
+      "id": "error:snapshot_stale",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:staging_full",
       "kind": "error",
       "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:suggestion_example_invalid",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
         "foxhound"
       ]
     },
@@ -4816,6 +4860,17 @@
       "id": "error:target_unsupported",
       "kind": "error",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:text_pattern_invalid",
+      "kind": "error",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -7394,6 +7449,17 @@
       ]
     },
     {
+      "id": "operation:page.locate_text",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:page.mouse.click",
       "kind": "operation",
       "area": 5,
@@ -7562,6 +7628,17 @@
       "id": "operation:page.session_storage",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.suggest_related",
+      "kind": "operation",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [

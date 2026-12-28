@@ -152,6 +152,49 @@ class AllowanceSource(StrEnum):
     """Half of physical memory, when nothing tighter applies."""
 
 
+class AmbiguityReason1(BaseModel):
+    """
+    Multiple reproducible candidate selectors yield distinct member groups.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    distinct_group_count: Annotated[int, Field(ge=0)]
+    """Number of distinct reproducible member sets found."""
+    kind: Literal["multiple_candidate_groups"]
+
+
+class AmbiguityReason2(BaseModel):
+    """
+    One candidate group mixes members from structurally different parent containers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    container_signatures: list[str]
+    """Distinct parent container signatures present in the matched group."""
+    kind: Literal["mixed_containers_in_candidate"]
+    selector: str
+    """Verified selector exhibiting mixed containers."""
+
+
+class AmbiguityReason(RootModel[AmbiguityReason1 | AmbiguityReason2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: AmbiguityReason1 | AmbiguityReason2
+    """
+    Evidence explaining ambiguity among or within returned suggestions.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class ApprovalAnswered(BaseModel):
     """
     What `needs_you.answer_approval` answers.
@@ -2586,6 +2629,63 @@ class EveryTrigger(BaseModel):
     """The interval, in milliseconds, at least 1."""
 
 
+class ExampleLocator1(BaseModel):
+    """
+    Unique CSS selector.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["selector"]
+    selector: str
+    """CSS selector string."""
+
+
+class ExampleLocator2(BaseModel):
+    """
+    Snapshot element index.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    element_index: Annotated[int, Field(ge=0)]
+    """0-based element index."""
+    kind: Literal["element"]
+
+
+class ExampleLocator(RootModel[ExampleLocator1 | ExampleLocator2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: ExampleLocator1 | ExampleLocator2
+    """
+    Example node locator.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class ExampleTarget(BaseModel):
+    """
+    Pinned example node.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: ExampleLocator
+    """Example node locator."""
+    revision: str
+    """Observed snapshot revision."""
+
+
 class ExecutableBlockedBySmartAppControlDetails(BaseModel):
     """What `executable_blocked_by_smart_app_control` details."""
 
@@ -2918,6 +3018,35 @@ class GovernorLevel(StrEnum):
     """A reading passed `governor.pressure`: concurrency drops."""
     critical = "critical"
     """Memory passed `governor.critical`, or the host's is critical."""
+
+
+class GridOverflowPolicy(StrEnum):
+    """
+    Overflow policy when expanded grid dimensions exceed bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    refuse = "refuse"
+    """Refuse before allocation."""
+    truncate = "truncate"
+    """Truncate explicitly."""
+
+
+class GridPosition(BaseModel):
+    """
+    0-based `(row, col)` coordinate in an expanded table grid.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    col: Annotated[int, Field(ge=0)]
+    """0-based expanded grid column index."""
+    row: Annotated[int, Field(ge=0)]
+    """0-based expanded grid row index."""
 
 
 class GroupInitParams(BaseModel):
@@ -3912,6 +4041,32 @@ class LocalAddressUnavailableDetails(BaseModel):
     """The setting it comes from: `egress.local_addresses`."""
 
 
+class LocateTextLimits(BaseModel):
+    """
+    Applied bounds echoed by `page.locate_text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    allow_positional_selectors: bool
+    """Whether positional `:nth-of-type(...)` steps were allowed."""
+    max_depth: Annotated[int, Field(ge=0)]
+    """Maximum traversal depth below each scope root."""
+    max_matches: Annotated[int, Field(ge=0)]
+    """Maximum deepest matches returned."""
+    max_node_text_bytes: Annotated[int, Field(ge=0)]
+    """Maximum text bytes accumulated per element."""
+    max_nodes_visited: Annotated[int, Field(ge=0)]
+    """Maximum elements visited."""
+    max_selector_candidates: Annotated[int, Field(ge=0)]
+    """Maximum candidate selectors verified per match."""
+    max_selector_depth: Annotated[int, Field(ge=0)]
+    """Maximum ancestor hops during selector synthesis."""
+
+
 class LocatorBool(BaseModel):
     """
     What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
@@ -4131,6 +4286,21 @@ class MarkdownOptions(BaseModel):
     """How much of the page it holds."""
     numbered_links: bool | None = None
     """Render stable numbered reference links and a reference list."""
+
+
+class MatchSelector1(BaseModel):
+    """
+    Verified CSS selector matching exclusively this node on the snapshot.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["unique"]
+    selector: str
+    """Independently round-trip verified CSS selector."""
 
 
 class MediaKind(StrEnum):
@@ -6946,6 +7116,50 @@ class Refused(StrEnum):
     """The value."""
 
 
+class RelatedNode(BaseModel):
+    """
+    One node belonging to a verified suggested group (or the example itself).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    element_index: Annotated[int, Field(ge=0)]
+    """0-based document-order element index within this snapshot."""
+    is_example: bool
+    """Whether this member is the supplied example element."""
+    tag: str
+    """Lowercase local tag name."""
+    text: str
+    """Bounded collapsed visible text preview."""
+
+
+class RelatedSuggestion(BaseModel):
+    """
+    One same-snapshot-verified related-node selector suggestion.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    container_signatures: list[str]
+    """Sorted deduplicated parent container signatures for the matched group."""
+    heterogeneous_parents: bool
+    """`true` when matched members have more than one distinct parent container signature."""
+    members: list[RelatedNode]
+    """Matched member nodes in document order (capped by `max_members_per_suggestion`)."""
+    members_truncated: bool
+    """`true` when `total_matched > members.len()`."""
+    selector: str
+    """Verified CSS selector reproducing the exact group on this snapshot."""
+    total_matched: Annotated[int, Field(ge=0)]
+    """Total number of elements matched by `selector` on the snapshot."""
+
+
 class ReplayNotAllowedDetails(BaseModel):
     """What `replay_not_allowed` details (ADRs 0036, 0046 and 0105)."""
 
@@ -8315,6 +8529,64 @@ class SearchQueryResult(BaseModel):
     """The ordered search hits."""
 
 
+class SearchTruncation1(BaseModel):
+    """
+    Stopped walking after visiting `limit` elements.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_nodes_visited"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_nodes_visited` limit."""
+
+
+class SearchTruncation2(BaseModel):
+    """
+    Stopped collecting matches after `limit` deepest matches.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_matches"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_matches` limit."""
+
+
+class SearchTruncation3(BaseModel):
+    """
+    Skipped descendants deeper than `limit` below a scope root.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_depth"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_depth` limit."""
+
+
+class SearchTruncation(
+    RootModel[SearchTruncation1 | SearchTruncation2 | SearchTruncation3]
+):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: SearchTruncation1 | SearchTruncation2 | SearchTruncation3
+    """
+    Which bound stopped `page.locate_text` early.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class SecretDomainNotAllowedDetails(BaseModel):
     """What `secret_domain_not_allowed` details."""
 
@@ -9311,6 +9583,18 @@ class SitePreferencesRefusedDetails(BaseModel):
     """The preference that refused it."""
 
 
+class SnapshotStaleDetails(BaseModel):
+    """Typed details for [`SNAPSHOT_STALE`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    actual: str
+    """Current observation revision."""
+    expected: str
+    """Expected observation revision."""
+
+
 class SocialNetwork(StrEnum):
     """
     A social network whose profiles the page links to.
@@ -9752,6 +10036,178 @@ class SubscriptionEnded(BaseModel):
     """
 
 
+class SuggestRelatedLimits(BaseModel):
+    """
+    Applied bounds echoed by `page.suggest_related`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    include_singleton: bool
+    """Whether single-node suggestions were allowed."""
+    max_ancestor_depth: Annotated[int, Field(ge=0)]
+    """Maximum ancestor levels walked from the example."""
+    max_candidates_evaluated: Annotated[int, Field(ge=0)]
+    """Maximum candidate selectors evaluated against the snapshot."""
+    max_members_per_suggestion: Annotated[int, Field(ge=0)]
+    """Maximum matched member nodes serialized per suggestion."""
+    max_node_text_bytes: Annotated[int, Field(ge=0)]
+    """Maximum text bytes captured per member preview."""
+    max_nodes_visited: Annotated[int, Field(ge=0)]
+    """Maximum elements inspected while indexing the declared subtree."""
+    max_suggestions: Annotated[int, Field(ge=0)]
+    """Maximum verified suggestions returned."""
+
+
+class SuggestRelatedParams(BaseModel):
+    """
+    Parameters for `page.suggest_related`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    example: ExampleTarget
+    """Pinned example node."""
+    include_singleton: bool | None = None
+    """Allow singleton groups."""
+    max_ancestor_depth: Annotated[int | None, Field(ge=0)] = None
+    """Max ancestor depth."""
+    max_candidates_evaluated: Annotated[int | None, Field(ge=0)] = None
+    """Max candidates evaluated."""
+    max_members_per_suggestion: Annotated[int | None, Field(ge=0)] = None
+    """Max members per suggestion."""
+    max_node_text_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max node text bytes."""
+    max_nodes_visited: Annotated[int | None, Field(ge=0)] = None
+    """Max elements visited."""
+    max_suggestions: Annotated[int | None, Field(ge=0)] = None
+    """Max suggestions returned."""
+    page_id: PageId
+    """The page."""
+    subtree_scope: str | None = None
+    """Subtree boundary CSS."""
+
+
+class SuggestTruncation1(BaseModel):
+    """
+    Stopped indexing the declared subtree after `limit` elements.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_nodes_visited"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_nodes_visited` limit."""
+
+
+class SuggestTruncation2(BaseModel):
+    """
+    Stopped evaluating candidates after `limit` selectors.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_candidates_evaluated"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_candidates_evaluated` limit."""
+
+
+class SuggestTruncation3(BaseModel):
+    """
+    Capped returned suggestions at `limit`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_suggestions"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_suggestions` limit."""
+
+
+class SuggestTruncation4(BaseModel):
+    """
+    Capped a suggestion's serialized `members` list at `limit`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["max_members_per_suggestion"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_members_per_suggestion` limit."""
+
+
+class SuggestTruncation(
+    RootModel[
+        SuggestTruncation1
+        | SuggestTruncation2
+        | SuggestTruncation3
+        | SuggestTruncation4
+    ]
+):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: (
+        SuggestTruncation1
+        | SuggestTruncation2
+        | SuggestTruncation3
+        | SuggestTruncation4
+    )
+    """
+    Which bound stopped `page.suggest_related` early.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class SuggestionAmbiguity(BaseModel):
+    """
+    Summary of ambiguity detected for a `page.suggest_related` response.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    distinct_group_count: Annotated[int, Field(ge=0)]
+    """Count of distinct reproducible member sets found before `max_suggestions` truncation."""
+    is_ambiguous: bool
+    """`true` when multiple distinct groups or mixed-container groups exist."""
+    reasons: list[AmbiguityReason] | None = None
+    """Structured evidence explaining why the result is ambiguous."""
+
+
+class SuggestionExampleInvalidReason(StrEnum):
+    """Why an example or subtree scope was rejected by `page.suggest_related`."""
+
+    example_not_found = "example_not_found"
+    """Example locator matched zero elements."""
+    ambiguous_example = "ambiguous_example"
+    """Example CSS selector matched more than one element."""
+    scope_not_found = "scope_not_found"
+    """Declared subtree scope matched zero elements."""
+    example_outside_subtree = "example_outside_subtree"
+    """Example lies outside the declared subtree boundary."""
+
+
 class Surface(StrEnum):
     """The surface a `hello` comes from (ADR 0024)."""
 
@@ -9794,11 +10250,287 @@ class Surface(StrEnum):
     """
 
 
-class Table(BaseModel):
+class TableAnomaly1(BaseModel):
     """
-    A table of the page, in document order, a table inside another listed
-    on its own: each row its cells' text, white space collapsed, a row's
-    header kept as its first cell.
+    Two source cells cover the same `(row, col)` position.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    col: Annotated[int, Field(ge=0)]
+    """Grid column coordinate."""
+    existing_cell: Annotated[int, Field(ge=0)]
+    """First source cell occupying the slot."""
+    kind: Literal["overlap"]
+    overlapping_cell: Annotated[int, Field(ge=0)]
+    """Later source cell overlapping the slot."""
+    row: Annotated[int, Field(ge=0)]
+    """Grid row coordinate."""
+
+
+class TableAnomaly2(BaseModel):
+    """
+    No source cell occupies `(row, col)` inside the grid rectangle.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    col: Annotated[int, Field(ge=0)]
+    """Grid column coordinate."""
+    kind: Literal["hole"]
+    row: Annotated[int, Field(ge=0)]
+    """Grid row coordinate."""
+
+
+class TableAnomaly6(BaseModel):
+    """
+    Header-reference resolution hit `max_header_refs` under `truncate` policy.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["header_refs_truncated"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_header_refs` limit."""
+    observed: Annotated[int | None, Field(ge=0)] = None
+    """Total header-reference associations observed before capping, omitted on overflow."""
+
+
+class TableAnomaly7(BaseModel):
+    """
+    Recorded overlaps hit `max_overlaps` under `truncate` policy.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["overlaps_truncated"]
+    limit: Annotated[int, Field(ge=0)]
+    """Configured `max_overlaps` limit."""
+
+
+class TableCellKind(StrEnum):
+    """
+    Whether an original cell is a header (`<th>`) or data (`<td>`) cell.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    header = "header"
+    """`<th>`."""
+    data = "data"
+    """`<td>`."""
+
+
+class TableCellScope(StrEnum):
+    """
+    Explicit HTML `scope` attribute on a `<th>` cell.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    row = "row"
+    """`scope="row"`."""
+    col = "col"
+    """`scope="col"`."""
+    row_group = "row_group"
+    """`scope="rowgroup"`."""
+    col_group = "col_group"
+    """`scope="colgroup"`."""
+
+
+class TableGridRefusal1(BaseModel):
+    """
+    Required dimensions or checked area exceeded bounds before allocation.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["excessive_area"]
+    max_area: Annotated[int, Field(ge=0)]
+    """Configured `max_area`."""
+    max_cols: Annotated[int, Field(ge=0)]
+    """Configured `max_cols`."""
+    max_rows: Annotated[int, Field(ge=0)]
+    """Configured `max_rows`."""
+    required_area: Annotated[int | None, Field(ge=0)] = None
+    """Checked product `required_rows * required_cols`, omitted on overflow."""
+    required_cols: Annotated[int, Field(ge=0)]
+    """Required expanded column count."""
+    required_rows: Annotated[int, Field(ge=0)]
+    """Required expanded row count."""
+
+
+class TableGridRefusal3(BaseModel):
+    """
+    Required header-reference associations exceeded `max_header_refs` before allocation.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["excessive_header_refs"]
+    max_header_refs: Annotated[int, Field(ge=0)]
+    """Configured `max_header_refs`."""
+    required_header_refs: Annotated[int | None, Field(ge=0)] = None
+    """Total header-reference associations required, omitted on overflow."""
+
+
+class TableGridRefusal4(BaseModel):
+    """
+    Malformed overlapping spans exceeded `max_overlaps`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["excessive_overlaps"]
+    max_overlaps: Annotated[int, Field(ge=0)]
+    """Configured `max_overlaps`."""
+
+
+class OverlappingCell(RootModel[int]):
+    root: Annotated[int, Field(ge=0)]
+
+
+class TableGridSlot2(BaseModel):
+    """
+    Unoccupied gap in an irregular row or extended span.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["hole"]
+
+
+class TableHeaderRef(BaseModel):
+    """
+    Reference to an original header cell associated with a grid slot.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cell_id: Annotated[int, Field(ge=0)]
+    """Original header cell identity."""
+    text: str
+    """Collapsed text of the header cell."""
+
+
+class TableSectionKind(StrEnum):
+    """
+    Structural section of an HTML `<table>`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    head = "head"
+    """`<thead>` or leading all-`<th>` rows."""
+    body = "body"
+    """`<tbody>` or direct `<tr>` rows."""
+    foot = "foot"
+    """`<tfoot>` rows."""
+
+
+class NestedTableIndice(RootModel[int]):
+    root: Annotated[int, Field(ge=0)]
+
+
+class TableSourceCell(BaseModel):
+    """
+    One original `<th>`/`<td>` cell in source order, preserving its identity
+    across every spanned grid position.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    colspan: Annotated[int, Field(ge=0)]
+    """Effective `colspan` (>= 1)."""
+    headers_attr: list[str] | None = None
+    """Whitespace-separated HTML `headers` attribute tokens."""
+    html_id: str | None = None
+    """Element `id` attribute when non-empty."""
+    id: Annotated[int, Field(ge=0)]
+    """0-based stable cell identity within this table."""
+    kind: TableCellKind
+    """Header (`<th>`) or data (`<td>`)."""
+    nested_table_indices: list[NestedTableIndice] | None = None
+    """Document-order indices of nested tables directly contained in this cell."""
+    origin: GridPosition | None = None
+    """Top-left anchor coordinate in the expanded grid, omitted if truncated before placement."""
+    rowspan: Annotated[int, Field(ge=0)]
+    """Effective `rowspan` (>= 1)."""
+    scope: TableCellScope | None = None
+    """Explicit HTML `scope` attribute when present and valid."""
+    section: TableSectionKind
+    """Section containing this cell."""
+    section_row_index: Annotated[int, Field(ge=0)]
+    """0-based row index within its section."""
+    source_cell_index: Annotated[int, Field(ge=0)]
+    """0-based cell index within its `<tr>`."""
+    source_row_index: Annotated[int, Field(ge=0)]
+    """0-based row index across the table's ordered rows."""
+    text: str
+    """Collapsed cell text excluding nested tables."""
+
+
+class TableSpanAttribute(StrEnum):
+    """
+    Span attribute that carried a malformed or overflowing value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    colspan = "colspan"
+    """`colspan`."""
+    rowspan = "rowspan"
+    """`rowspan`."""
+
+
+class TableTruncationReason(StrEnum):
+    """
+    Which bound triggered explicit truncation of an expanded table grid.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    max_rows = "max_rows"
+    """Row count exceeded `max_rows`."""
+    max_cols = "max_cols"
+    """Column count exceeded `max_cols`."""
+    max_area = "max_area"
+    """Checked area (`rows * cols`) exceeded `max_area`."""
+
+
+class TablesOptions(BaseModel):
+    """
+    Options for the `tables` format (`#4861`).
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -9806,15 +10538,20 @@ class Table(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
-    body_rows: list[list[str]]
-    """Its other rows, its `<tfoot>`'s last."""
-    caption: str | None = None
-    """Its `<caption>`'s text; `null` when it has none."""
-    header_rows: list[list[str]]
-    """
-    Its header rows: its `<thead>`'s, else the rows it begins with whose
-    cells are all `<th>`.
-    """
+    expand_grid: bool | None = None
+    """Expand 2D grid."""
+    max_area: Annotated[int | None, Field(ge=0)] = None
+    """Max grid area."""
+    max_cols: Annotated[int | None, Field(ge=0)] = None
+    """Max grid columns."""
+    max_header_refs: Annotated[int | None, Field(ge=0)] = None
+    """Max header refs."""
+    max_overlaps: Annotated[int | None, Field(ge=0)] = None
+    """Max overlap records."""
+    max_rows: Annotated[int | None, Field(ge=0)] = None
+    """Max grid rows."""
+    overflow_policy: GridOverflowPolicy | None = None
+    """Overflow policy."""
 
 
 class Tag(RootModel[str]):
@@ -9891,6 +10628,61 @@ class TargetUnsupportedDetails(BaseModel):
     """
     The element the locator matched (after following `<label>` when the
     action follows it), as its opening tag and text start.
+    """
+
+
+class TextPatternInvalidDetails(BaseModel):
+    """Typed details for [`TEXT_PATTERN_INVALID`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    pattern: str
+    """Rejected pattern string."""
+    reason: str
+    """Why the pattern was rejected."""
+
+
+class TextQuery1(BaseModel):
+    """
+    Literal substring match.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    case_sensitive: bool | None = None
+    """Case-sensitive match."""
+    kind: Literal["literal"]
+    needle: str
+    """Non-empty literal text."""
+
+
+class TextQuery2(BaseModel):
+    """
+    Regular expression match.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["regex"]
+    pattern: str
+    """Non-empty regex pattern."""
+
+
+class TextQuery(RootModel[TextQuery1 | TextQuery2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: TextQuery1 | TextQuery2
+    """
+    Literal or regex query.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -10203,6 +10995,21 @@ class UncertainEffect(BaseModel):
     """The crawl request it ran for, in a crawl; `null` on a Collie Run."""
     since: PointInTime
     """Since when it is uncertain."""
+
+
+class UniqueSelectorFailureReason(StrEnum):
+    """
+    Why no unique CSS selector could be verified for a matched element.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    ambiguous_within_bounds = "ambiguous_within_bounds"
+    """Every bounded candidate matched multiple nodes on this snapshot."""
+    candidate_budget_exhausted = "candidate_budget_exhausted"
+    """Candidate verification budget was exhausted before finding a unique selector."""
+    unselectable_node = "unselectable_node"
+    """Matched element could not be targeted by any valid CSS selector."""
 
 
 class UnreadReason(StrEnum):
@@ -13104,6 +13911,40 @@ class ListField(BaseModel):
     """The field read from each element."""
 
 
+class LocateTextParams(BaseModel):
+    """
+    Parameters for `page.locate_text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    allow_positional_selectors: bool | None = None
+    """Allow positional selectors."""
+    expected_revision: str | None = None
+    """Expected snapshot revision."""
+    max_depth: Annotated[int | None, Field(ge=0)] = None
+    """Max traversal depth."""
+    max_matches: Annotated[int | None, Field(ge=0)] = None
+    """Max matches returned."""
+    max_node_text_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max node text bytes."""
+    max_nodes_visited: Annotated[int | None, Field(ge=0)] = None
+    """Max elements visited."""
+    max_selector_candidates: Annotated[int | None, Field(ge=0)] = None
+    """Max selector candidates."""
+    max_selector_depth: Annotated[int | None, Field(ge=0)] = None
+    """Max selector depth."""
+    page_id: PageId
+    """The page."""
+    query: TextQuery
+    """Text query."""
+    scope: str | None = None
+    """Optional CSS scope."""
+
+
 class LocatorBy1(BaseModel):
     """
     `getByRole(role, options?)`: matches elements by explicit or implicit
@@ -13347,6 +14188,36 @@ class MarkdownFormat(RootModel[Asked | MarkdownOptions]):
     root: Asked | MarkdownOptions
     """
     The `markdown` format of a request: `true`, or its options.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class MatchSelector2(BaseModel):
+    """
+    No unique CSS selector could be verified within bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    candidates_tried: Annotated[int, Field(ge=0)]
+    """Number of candidate selectors verified against the snapshot."""
+    kind: Literal["not_unique"]
+    reason: UniqueSelectorFailureReason
+    """Structured failure reason."""
+    smallest_match_count: Annotated[int | None, Field(ge=0)] = None
+    """Smallest match count (> 1) observed among valid candidates, if any."""
+
+
+class MatchSelector(RootModel[MatchSelector1 | MatchSelector2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: MatchSelector1 | MatchSelector2
+    """
+    Outcome of same-snapshot unique CSS selector synthesis for one match.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -16276,6 +17147,50 @@ class StopReason(
     """
 
 
+class SuggestRelatedResult(BaseModel):
+    """
+    Result of `page.suggest_related`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    ambiguity: SuggestionAmbiguity
+    """Ambiguity evidence across and within returned suggestions."""
+    candidates_evaluated: Annotated[int, Field(ge=0)]
+    """Number of candidate selectors evaluated against the snapshot."""
+    example: RelatedNode
+    """Resolved example node."""
+    limits: SuggestRelatedLimits
+    """Applied traversal, candidate, and output bounds."""
+    omitted_unreproducible: Annotated[int, Field(ge=0)]
+    """Candidates omitted because they failed exact reproduction or crossed the declared subtree boundary."""
+    revision: str
+    """Revision token of the immutable snapshot analyzed."""
+    suggestions: list[RelatedSuggestion]
+    """Reproducible verified suggestions ordered most specific/coherent first."""
+    truncation: SuggestTruncation | None = None
+    """Truncation indicator when any bound stopped traversal, evaluation, or output early."""
+
+
+class SuggestionExampleInvalidDetails(BaseModel):
+    """Typed details for [`SUGGESTION_EXAMPLE_INVALID`]."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    match_count: Annotated[int | None, Field(ge=0)] = None
+    """Match count for an ambiguous example selector."""
+    reason: SuggestionExampleInvalidReason
+    """Structured rejection reason."""
+    scope: str | None = None
+    """Declared subtree scope when applicable."""
+    selector: str | None = None
+    """Rejected example selector when applicable."""
+
+
 class SyndicationSeed(BaseModel):
     """
     A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
@@ -16330,6 +17245,201 @@ class SystemInfo(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class TableAnomaly3(BaseModel):
+    """
+    A `colspan` or `rowspan` attribute had a malformed value and fell back to `fallback`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attribute: TableSpanAttribute
+    """Which attribute was malformed."""
+    cell_id: Annotated[int, Field(ge=0)]
+    """Source cell carrying the malformed attribute."""
+    fallback: Annotated[int, Field(ge=0)]
+    """Fallback span used (`1`)."""
+    kind: Literal["malformed_span"]
+    raw_value: str
+    """Raw attribute string."""
+
+
+class TableAnomaly4(BaseModel):
+    """
+    A `colspan` or `rowspan` attribute overflowed arithmetic bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attribute: TableSpanAttribute
+    """Which attribute overflowed."""
+    cell_id: Annotated[int, Field(ge=0)]
+    """Source cell carrying the overflowing attribute."""
+    kind: Literal["span_overflow"]
+    raw_value: str
+    """Raw attribute string."""
+
+
+class TableGridRefusal2(BaseModel):
+    """
+    A cell's span value overflowed integer arithmetic before allocation.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attribute: TableSpanAttribute
+    """Which attribute overflowed."""
+    cell_id: Annotated[int, Field(ge=0)]
+    """Source cell carrying the overflowing attribute."""
+    kind: Literal["span_arithmetic_overflow"]
+    raw_value: str
+    """Raw attribute string."""
+
+
+class TableGridRefusal(
+    RootModel[
+        TableGridRefusal1 | TableGridRefusal2 | TableGridRefusal3 | TableGridRefusal4
+    ]
+):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: TableGridRefusal1 | TableGridRefusal2 | TableGridRefusal3 | TableGridRefusal4
+    """
+    Why expanded grid generation was refused before allocation.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class TableGridSlot1(BaseModel):
+    """
+    Covered by one (or overlapping) source cell(s).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cell_id: Annotated[int, Field(ge=0)]
+    """Identity of the original cell occupying this slot."""
+    col_offset: Annotated[int, Field(ge=0)]
+    """Column offset from the cell's origin (`0` at origin)."""
+    column_headers: list[TableHeaderRef] | None = None
+    """Ordered parent-to-child column headers for this slot."""
+    explicit_headers: list[TableHeaderRef] | None = None
+    """Ordered headers explicitly named via HTML `headers="..."`."""
+    headers: list[TableHeaderRef] | None = None
+    """Canonical ordered headers (`explicit_headers` when non-empty, else `column_headers` + deduplicated `row_headers`)."""
+    is_origin: bool
+    """`true` only at the cell's top-left origin position."""
+    kind: Literal["occupied"]
+    overlapping_cells: list[OverlappingCell] | None = None
+    """Additional original cell IDs that malformedly overlapped this slot."""
+    row_headers: list[TableHeaderRef] | None = None
+    """Ordered left-to-right row headers for this slot."""
+    row_offset: Annotated[int, Field(ge=0)]
+    """Row offset from the cell's origin (`0` at origin)."""
+
+
+class TableGridSlot(RootModel[TableGridSlot1 | TableGridSlot2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: TableGridSlot1 | TableGridSlot2
+    """
+    One position in an expanded 2D table grid: occupied by a source cell or an absent hole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class TableSection(BaseModel):
+    """
+    One row-group section in an expanded table grid.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: TableSectionKind
+    """Section kind (`head`, `body`, `foot`)."""
+    row_count: Annotated[int, Field(ge=0)]
+    """Number of expanded grid rows in this section."""
+    start_row: Annotated[int, Field(ge=0)]
+    """First expanded grid row index belonging to this section."""
+
+
+class TableTruncation(BaseModel):
+    """
+    Details of explicit bounded truncation on an expanded table grid.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kept_cols: Annotated[int, Field(ge=0)]
+    """Actual columns kept in the allocated grid."""
+    kept_rows: Annotated[int, Field(ge=0)]
+    """Actual rows kept in the allocated grid."""
+    max_area: Annotated[int, Field(ge=0)]
+    """Configured `max_area`."""
+    max_cols: Annotated[int, Field(ge=0)]
+    """Configured `max_cols`."""
+    max_rows: Annotated[int, Field(ge=0)]
+    """Configured `max_rows`."""
+    observed_cols: Annotated[int, Field(ge=0)]
+    """Required columns observed before truncation."""
+    observed_rows: Annotated[int, Field(ge=0)]
+    """Required rows observed before truncation."""
+    reason: TableTruncationReason
+    """Primary bound that triggered truncation."""
+
+
+class TablesFormat(RootModel[Asked | TablesOptions]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: Asked | TablesOptions
+    """
+    The `tables` format: `true`, or its options.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class TextLocationMatch(BaseModel):
+    """
+    One deepest matching element in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    element_index: Annotated[int, Field(ge=0)]
+    """0-based document-order element index within this snapshot."""
+    matched_text: str
+    """Exact matched substring from the element's collapsed text."""
+    selector: MatchSelector
+    """Verified unique CSS selector or explicit failure evidence."""
+    tag: str
+    """Lowercase element tag name."""
+    text: str
+    """Bounded collapsed text of the matched element."""
 
 
 class TokenCount(BaseModel):
@@ -17035,9 +18145,9 @@ class FormatsRequest(BaseModel):
     """Cited passages with source and extraction identity and UTF-8 byte ranges."""
     per_page_markdown: Asked | None = None
     """Per-page Markdown (PDF)."""
-    tables: Asked | None = None
+    tables: TablesFormat | None = None
     """
-    The page's tables, as rows of cells.
+    Tables (`true` or grid options).
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -17232,6 +18342,28 @@ class LimitUsage(BaseModel):
     """
     standing: LimitStanding
     """What the engine that read it makes of it."""
+
+
+class LocateTextResult(BaseModel):
+    """
+    Result of `page.locate_text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    limits: LocateTextLimits
+    """Applied traversal, result, and selector limits."""
+    matches: list[TextLocationMatch]
+    """Deepest matches in document order, once each."""
+    nodes_visited: Annotated[int, Field(ge=0)]
+    """Number of elements visited during traversal."""
+    revision: str
+    """Revision token of the immutable snapshot searched."""
+    truncation: SearchTruncation | None = None
+    """Truncation indicator when a bound stopped search or output early."""
 
 
 class MissingBrowser1(BaseModel):
@@ -18206,6 +19338,117 @@ class SignedBundle(BaseModel):
     """The signed document."""
 
 
+class TableAnomaly5(BaseModel):
+    """
+    The expanded grid was explicitly truncated to fit bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["truncated"]
+    truncation: TableTruncation
+    """Truncation details."""
+
+
+class TableAnomaly(
+    RootModel[
+        TableAnomaly1
+        | TableAnomaly2
+        | TableAnomaly3
+        | TableAnomaly4
+        | TableAnomaly5
+        | TableAnomaly6
+        | TableAnomaly7
+    ]
+):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: (
+        TableAnomaly1
+        | TableAnomaly2
+        | TableAnomaly3
+        | TableAnomaly4
+        | TableAnomaly5
+        | TableAnomaly6
+        | TableAnomaly7
+    )
+    """
+    Structural or malformed-input anomaly detected while building a [`TableGrid`].
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class TableGrid(BaseModel):
+    """
+    Expanded 2D grid linking every position to its original cell and ordered headers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    anomalies: list[TableAnomaly] | None = None
+    """Explicit anomalies (overlaps, holes, malformed spans, overflow, truncation)."""
+    cells: list[TableSourceCell]
+    """All original cells in source order."""
+    col_count: Annotated[int, Field(ge=0)]
+    """Number of columns in each row of `rows`."""
+    row_count: Annotated[int, Field(ge=0)]
+    """Number of rows in `rows`."""
+    rows: list[list[TableGridSlot]]
+    """Rectangular `row_count x col_count` expanded grid."""
+    sections: list[TableSection]
+    """Ordered sections (`head`, `body`, `foot`) and their grid row ranges."""
+    truncated: TableTruncation | None = None
+    """Truncation details when truncated under `overflow_policy: "truncate"`."""
+
+
+class TableGridOutcome1(BaseModel):
+    """
+    Grid expanded within configured bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    grid: TableGrid
+    """Expanded 2D table grid."""
+    status: Literal["expanded"]
+
+
+class TableGridOutcome2(BaseModel):
+    """
+    Grid refused before allocating the matrix.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    refusal: TableGridRefusal
+    """Pre-allocation refusal details."""
+    status: Literal["refused"]
+
+
+class TableGridOutcome(RootModel[TableGridOutcome1 | TableGridOutcome2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: TableGridOutcome1 | TableGridOutcome2
+    """
+    Result of optional 2D grid expansion for one table.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class UsageListResult(BaseModel):
     """
     What `usage.list` answers, and what `usage --json` prints.
@@ -18461,6 +19704,36 @@ class RunReport(BaseModel):
     """What the areas warn of, each with a code and a message."""
     weakened: list[WeakenedSetting] | None = None
     """Every setting that weakened a safeguard for it (ADR 0028)."""
+
+
+class Table(BaseModel):
+    """
+    A table of the page, in document order, a table inside another listed
+    on its own: each row its cells' text, white space collapsed, a row's
+    header kept as its first cell. Optional grid fields appear only when
+    `tables.expand_grid` is enabled (`#4861`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body_rows: list[list[str]]
+    """Its other rows, its `<tfoot>`'s last."""
+    caption: str | None = None
+    """Its `<caption>`'s text; `null` when it has none."""
+    grid: TableGridOutcome | None = None
+    """Expanded 2D grid or pre-allocation refusal when `expand_grid` is enabled."""
+    header_rows: list[list[str]]
+    """
+    Its header rows: its `<thead>`'s, else the rows it begins with whose
+    cells are all `<th>`.
+    """
+    parent_table_index: Annotated[int | None, Field(ge=0)] = None
+    """Enclosing table's index when nested and `expand_grid` is enabled."""
+    table_index: Annotated[int | None, Field(ge=0)] = None
+    """0-based document-order table index when `expand_grid` is enabled."""
 
 
 class ClickParams(BaseModel):

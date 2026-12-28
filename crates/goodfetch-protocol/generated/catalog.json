@@ -3098,6 +3098,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The expected snapshot or example revision no longer matches the page's current document observation.",
+      "details": {
+        "$ref": "#/$defs/SnapshotStaleDetails"
+      },
+      "exit_code": null,
+      "group": "page",
+      "json_rpc_class": -32003,
+      "name": "snapshot_stale",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.",
       "details": {
         "$ref": "#/$defs/StagingFullDetails"
@@ -3107,6 +3120,19 @@
       "json_rpc_class": -32001,
       "name": "staging_full",
       "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The example or declared subtree scope for `page.suggest_related` could not be resolved uniquely (missing example, ambiguous example, missing scope, or example outside subtree).",
+      "details": {
+        "$ref": "#/$defs/SuggestionExampleInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "page",
+      "json_rpc_class": -32003,
+      "name": "suggestion_example_invalid",
+      "product": "collie",
       "retryable": false
     },
     {
@@ -3132,6 +3158,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "target_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The literal or regular expression pattern passed to `page.locate_text` is empty or failed to compile.",
+      "details": {
+        "$ref": "#/$defs/TextPatternInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "text_pattern_invalid",
       "product": "collie",
       "retryable": false
     },
@@ -6975,6 +7014,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "events": [],
+      "kind": "query",
+      "name": "page.locate_text",
+      "params": {
+        "$ref": "#/$defs/LocateTextParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/LocateTextResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -7290,6 +7348,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/PageStorageResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "events": [],
+      "kind": "query",
+      "name": "page.suggest_related",
+      "params": {
+        "$ref": "#/$defs/SuggestRelatedParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/SuggestRelatedResult"
       },
       "stability": "experimental"
     },

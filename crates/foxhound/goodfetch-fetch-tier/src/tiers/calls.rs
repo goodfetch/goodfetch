@@ -64,6 +64,7 @@ use goodfetch_protocol::page::events::{
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{PAGE_REQUEST, PageRequestParams};
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::page::selectors::{PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
@@ -123,6 +124,8 @@ pub(super) fn answer(
     match operation {
         name if name == PAGE_CONTENT.name => None,
         name if name == PAGE_FORMATS.name => None,
+        name if name == PAGE_LOCATE_TEXT.name => None,
+        name if name == PAGE_SUGGEST_RELATED.name => None,
         name if name == PAGE_READ.name => Some(fields_read(page, read(params)?)),
         name if name == PAGE_CLOSE.name => {
             tiers.close(page_id);

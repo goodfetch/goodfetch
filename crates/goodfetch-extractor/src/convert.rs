@@ -16,7 +16,9 @@ use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use goodfetch_protocol::convert::{
     ConvertFormats, ConvertInvalidReason, ConvertResult, ConvertUnsupportedReason,
 };
-use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlFormat, HtmlOptions, MarkdownFormat};
+use goodfetch_protocol::page::{
+    Asked, FormatsRequest, HtmlFormat, HtmlOptions, MarkdownFormat, TablesFormat,
+};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -241,7 +243,7 @@ fn to_formats_request(formats: ConvertFormats) -> FormatsRequest {
         links: (formats.links == Some(true)).then_some(Asked),
         images: (formats.images == Some(true)).then_some(Asked),
         media: None,
-        tables: (formats.tables == Some(true)).then_some(Asked),
+        tables: (formats.tables == Some(true)).then_some(TablesFormat::Asked(Asked)),
         metadata: (formats.metadata == Some(true)).then_some(Asked),
         contacts: (formats.contacts == Some(true)).then_some(Asked),
         passages: None,

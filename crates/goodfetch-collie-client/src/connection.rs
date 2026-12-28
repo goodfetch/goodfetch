@@ -40,7 +40,6 @@ pub use save::SaveFile;
 use save::decode_chunk;
 
 use crate::call::{Call, Query};
-use crate::call_bounds::CallBounds;
 use crate::connect_timeout::{self, ConnectTimeout};
 use crate::error::Error;
 use crate::event_stream::EventStream;
@@ -55,6 +54,7 @@ use crate::rpc::{self, Outgoing, OutgoingParams, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
 use crate::transport::{Endpoint, Network};
+use goodfetch_rpc_client::call_bounds::CallBounds;
 
 /// The crate-internal core of a [`ClientConnection`]: holds the transport,
 /// runtime, tasks, subscriptions and file-saving machinery without referencing
@@ -196,7 +196,8 @@ impl ClientConnection {
         trace_context_source: Option<Arc<dyn TraceContextSource>>,
     ) -> Result<(Self, HelloResult), Error> {
         timeout.check()?;
-        let bounds = CallBounds::of(&hello.settings)?;
+        let bounds = CallBounds::from_settings_map(&hello.settings)
+            .map_err(|err| Error::from_bounds_error(&err))?;
         let (handle, owned) = runtime.split();
         let tasks = TaskTracker::new();
         let (network, endpoint) = (network.clone(), endpoint.clone());

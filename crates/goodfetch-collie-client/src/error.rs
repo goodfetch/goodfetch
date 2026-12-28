@@ -13,9 +13,9 @@ use goodfetch_protocol::checkpoint::{
     FILE_WRITE_FAILED, FileWriteFailedDetails, PATH_NOT_WRITABLE, PathNotWritableDetails,
 };
 use goodfetch_protocol::connection::{
-    CALL_CANCELLED, CLOSED, CONNECTION_FORKED, CONNECTION_LOST, CallCancelledDetails, CancelledBy,
-    ClosedValue, DEADLINE_EXCEEDED, DeadlineExceededDetails, ENGINE_EXITED, EngineExitedDetails,
-    Form, INTERNAL, WaitedFor,
+    CALL_CANCELLED, CLOSED, CONNECTION_FORKED, CONNECTION_LOST, CONNECTION_OVERLOADED,
+    CallCancelledDetails, CancelledBy, ClosedValue, DEADLINE_EXCEEDED, DeadlineExceededDetails,
+    ENGINE_EXITED, EngineExitedDetails, Form, INTERNAL, WaitedFor,
 };
 use goodfetch_protocol::daemon::DAEMON_UNREACHABLE;
 use goodfetch_protocol::effect::{EFFECT_OUTPUT_INVALID, EFFECT_UNCERTAIN};
@@ -30,6 +30,7 @@ use goodfetch_protocol::run::UncertainEffect;
 use goodfetch_protocol::settings::{
     SETTING_INVALID, SETTING_UNKNOWN, SettingInvalidDetails, SettingLimit, SettingUnknownDetails,
 };
+use goodfetch_rpc_client::error::{BoundsError, OverloadedError, RedirectError, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -597,6 +598,52 @@ impl Error {
         details: &impl Serialize,
     ) -> Self {
         Self::of_runtime(defined, what_failed, fix).with_details(details)
+    }
+
+    /// Converts an internal `goodfetch-rpc-client` bounds validation error into
+    /// an opaque `setting_invalid` SDK [`Error`] (`answered: false`).
+    pub(crate) fn from_bounds_error(error: &BoundsError) -> Self {
+        Self::setting_invalid(error.to_string(), &error.details())
+    }
+
+    /// Converts an internal `goodfetch-rpc-client` local admission refusal into
+    /// an opaque `connection_overloaded` SDK [`Error`] (`answered: false`).
+    pub(crate) fn from_overloaded(error: &OverloadedError) -> Self {
+        Self::refused_by_client(
+            &CONNECTION_OVERLOADED,
+            &error.what_failed,
+            &error.fix,
+            &error.details(),
+        )
+    }
+
+    /// Converts an internal `goodfetch-rpc-client` wire serialization error
+    /// into an opaque `internal` SDK [`Error`] (`answered: false`).
+    pub(crate) fn from_wire_error(error: WireError) -> Self {
+        match error {
+            WireError::Serialize(source) => Self::shape(source),
+        }
+    }
+
+    /// Converts an internal `goodfetch-rpc-client` redirect failure into an
+    /// opaque SDK [`Error`], preserving `original` (`run_moved`) unchanged when
+    /// `advertise_url` was absent or rejected.
+    pub(crate) fn from_redirect_error(error: RedirectError, original: Self) -> Self {
+        match error {
+            RedirectError::InvalidAdvertiseUrl => original,
+            RedirectError::TimedOut => Self::timed_out(),
+            RedirectError::Closed => Self::closed(),
+            RedirectError::Unreachable {
+                advertise_url,
+                reason,
+            } => Self::daemon_unreachable(
+                format!("No Group member at {advertise_url} opened a WebSocket: {reason}"),
+                "Check that the target Group member is running and reachable at its advertise_url."
+                    .to_owned(),
+            ),
+            RedirectError::HelloRefused(refused) => Self::answered(*refused),
+            RedirectError::InvalidHello(reason) => Self::shape(serde::de::Error::custom(reason)),
+        }
     }
 
     /// The transport could not reach the engine: `connection_lost`, with

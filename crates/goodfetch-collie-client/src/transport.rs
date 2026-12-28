@@ -354,6 +354,81 @@ pub(crate) struct Opened {
     pub(crate) process: Option<Process>,
 }
 
+/// Failure opening a Group member's `advertise_url` over WebSocket (ADRs 0055
+/// and 0060).
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AdvertiseDialError {
+    /// `advertise_url` is malformed or disallowed by transport policy.
+    InvalidUrl,
+    /// Opening the WebSocket stream failed with an I/O error.
+    Io(io::Error),
+}
+
+impl fmt::Display for AdvertiseDialError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl => formatter.write_str("invalid or disallowed advertise_url"),
+            Self::Io(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for AdvertiseDialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidUrl => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+/// Type-erased split async halves of an opened advertise-URL WebSocket link.
+#[doc(hidden)]
+pub type AdvertiseStream = (
+    Box<dyn AsyncRead + Send + Unpin>,
+    Box<dyn AsyncWrite + Send + Unpin>,
+);
+
+/// Parses `advertise_url` via [`ExposedDaemon::parse_advertise_url`] (with
+/// optional `ca_file`) and opens the WebSocket link over `network`, returning
+/// its split async reader and writer halves (ADRs 0055 and 0060).
+pub(crate) async fn open_advertise_on(
+    network: &Network,
+    advertise_url: &str,
+    ca_file: Option<PathBuf>,
+) -> Result<AdvertiseStream, AdvertiseDialError> {
+    let Some(exposed) = ExposedDaemon::parse_advertise_url(advertise_url, ca_file) else {
+        return Err(AdvertiseDialError::InvalidUrl);
+    };
+    let opened = open(network, &Endpoint::Exposed(exposed))
+        .await
+        .map_err(AdvertiseDialError::Io)?;
+    let (reader, writer, _exit) = opened.link.split();
+    Ok((reader, writer))
+}
+
+/// Parses a Group member's `advertise_url` via
+/// [`ExposedDaemon::parse_advertise_url`] (with optional `ca_file`) and opens
+/// the WebSocket connection over [`Network::Os`] via [`open`], returning its
+/// split async reader and writer halves (ADRs 0055 and 0060).
+///
+/// # Errors
+///
+/// Returns [`AdvertiseDialError::InvalidUrl`] when `advertise_url` is
+/// malformed or disallowed, or [`AdvertiseDialError::Io`] when dialing fails.
+///
+/// # Cancel safety
+///
+/// Dropping the future closes the partially opened connection.
+#[doc(hidden)]
+pub async fn open_advertise_websocket(
+    advertise_url: &str,
+    ca_file: Option<PathBuf>,
+) -> Result<AdvertiseStream, AdvertiseDialError> {
+    open_advertise_on(&Network::Os, advertise_url, ca_file).await
+}
+
 /// Opens a Connection to the engine at `endpoint` over `network`. An
 /// in-memory network reaches its one engine whatever the endpoint, so a
 /// test stands it in for the OS's under the endpoint the code names.
@@ -864,6 +939,42 @@ mod tests {
         assert!(ExposedDaemon::parse_remote_url("http://127.0.0.1:7878", None).is_err());
         assert!(ExposedDaemon::parse_remote_url("wss://[not-an-ip]", None).is_err());
         assert!(ExposedDaemon::parse_remote_url("ws://127.0.0.1:80", None).is_ok());
+    }
+
+    #[test]
+    fn open_advertise_websocket_distinguishes_invalid_url_from_dial_io_error() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let invalid = super::open_advertise_websocket("ws://192.0.2.1:7878", None)
+                .await
+                .err()
+                .expect("non-loopback ws:// must be rejected");
+            assert!(matches!(invalid, super::AdvertiseDialError::InvalidUrl));
+
+            let malformed = super::open_advertise_websocket("not-a-url", None)
+                .await
+                .err()
+                .expect("malformed URL must be rejected");
+            assert!(matches!(malformed, super::AdvertiseDialError::InvalidUrl));
+
+            // Bind and immediately release an ephemeral loopback port so dialing fails with Io.
+            #[expect(
+                clippy::disallowed_types,
+                reason = "ephemeral closed loopback port probe in transport unit test"
+            )]
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let url = format!("ws://127.0.0.1:{port}");
+            let io_err = super::open_advertise_websocket(&url, None)
+                .await
+                .err()
+                .expect("closed loopback port must fail with Io error");
+            assert!(matches!(io_err, super::AdvertiseDialError::Io(_)));
+        });
     }
 
     #[cfg(windows)]

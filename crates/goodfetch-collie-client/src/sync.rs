@@ -20,4 +20,4 @@
 //! State that a panic interrupted mid-change is never read or changed again:
 //! taking an interrupted lock panics rather than reading through `PoisonError`.
 
-pub(crate) use goodfetch_sync::{AtomicBool, AtomicUsize, Mutex, MutexGuard, StaticMutex};
+pub(crate) use goodfetch_sync::{AtomicBool, Mutex, MutexGuard, StaticMutex};

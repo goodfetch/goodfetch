@@ -34,6 +34,9 @@ futures-core.workspace = true
 # The sink of an Exposed Daemon's WebSocket messages (ADR 0049).
 futures-util.workspace = true
 goodfetch-protocol.workspace = true
+# Shared bounded JSON-RPC client transport primitives, deadline horizon, and
+# single-hop `run_moved` redirect orchestrator (ADRs 0038, 0055, and 0080).
+goodfetch-rpc-client.workspace = true
 # The `v1` signatures `verify_webhook` checks, HMAC-SHA256 (issue 1391).
 hmac.workspace = true
 sha2.workspace = true

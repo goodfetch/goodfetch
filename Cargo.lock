@@ -3087,6 +3087,7 @@ dependencies = [
  "goodfetch-encoding",
  "goodfetch-engine",
  "goodfetch-protocol",
+ "goodfetch-rpc-client",
  "goodfetch-runtime",
  "goodfetch-saved-file",
  "goodfetch-sync",

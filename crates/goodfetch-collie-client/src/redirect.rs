@@ -6,19 +6,23 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
+use goodfetch_protocol::connection::HelloParams;
 use goodfetch_protocol::log::LogLevel;
+use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::error::RedirectDialError;
+use goodfetch_rpc_client::redirect::{
+    DialFuture, HELLO_ID, RedirectDialer, RedirectOrchestrator, SharedRedirectDialer,
+};
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
-use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
-use crate::rpc::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start};
-use crate::transport::{self, Endpoint, ExposedDaemon, Network};
+use crate::logging;
+use crate::rpc::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start_from_id};
+use crate::transport::{self, AdvertiseDialError, Link, Network};
 
 /// Shared, once-initialised slot holding a Connection's [`Redirector`] once
 /// `hello` completes on a Daemon connection (ADR 0055).
@@ -166,14 +170,29 @@ impl Drop for CloseOnDrop {
     }
 }
 
-/// Aborts an in-flight `transport::open` task if the redirect future is dropped.
-struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+/// Adapts `goodfetch-collie-client`'s `Network` + `transport::open` to
+/// `goodfetch-rpc-client`'s transport-agnostic [`RedirectDialer`] seam
+/// (ADRs 0055 and 0060).
+struct ClientRedirectDialer {
+    network: Network,
+    ca_file: Option<PathBuf>,
+}
 
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
+impl RedirectDialer for ClientRedirectDialer {
+    fn dial<'a>(&'a self, advertise_url: &'a str) -> DialFuture<'a> {
+        let network = self.network.clone();
+        let ca_file = self.ca_file.clone();
+        let target = advertise_url.to_owned();
+        Box::pin(async move {
+            transport::open_advertise_on(&network, &target, ca_file)
+                .await
+                .map_err(|err| match err {
+                    AdvertiseDialError::InvalidUrl => RedirectDialError::InvalidUrl,
+                    AdvertiseDialError::Io(io_err) => {
+                        RedirectDialError::Transport(io_err.to_string())
+                    }
+                })
+        })
     }
 }
 
@@ -196,13 +215,11 @@ impl Drop for CancelOnDrop {
 /// Follows a `run_moved` redirect to the named Group member's `advertise_url`
 /// once over WebSocket, greeting with the Connection's `hello` (ADR 0055).
 struct Redirector {
-    network: Network,
+    orchestrator: RedirectOrchestrator,
     hello: HelloParams,
     log_level: ReadLogLevel,
     streams: Streams,
     bounds: CallBounds,
-    ca_file: Option<PathBuf>,
-    connect_timeout: Option<Duration>,
     runtime: Handle,
     tracker: TaskTracker,
 }
@@ -215,126 +232,62 @@ impl fmt::Debug for Redirector {
 
 impl Redirector {
     fn new(config: RedirectConfig) -> Self {
-        Self {
+        let dialer = SharedRedirectDialer::new(ClientRedirectDialer {
             network: config.network,
+            ca_file: config.ca_file,
+        });
+        Self {
+            orchestrator: RedirectOrchestrator::new(dialer, config.connect_timeout),
             hello: config.hello,
             log_level: config.log_level,
             streams: config.streams,
             bounds: config.bounds,
-            ca_file: config.ca_file,
-            connect_timeout: config.connect_timeout,
             runtime: config.runtime,
             tracker: config.tracker,
         }
     }
 
-    /// Tighter of the Connection's `timeout.connect` and the call's timeout.
-    fn handshake_timeout(&self, call_timeout: Option<Deadline>) -> Option<Duration> {
-        match (
-            self.connect_timeout,
-            call_timeout.and_then(Deadline::explicit_after),
-        ) {
-            (Some(connect), Some(call)) => Some(connect.min(call)),
-            (Some(connect), None) => Some(connect),
-            (None, Some(call)) => Some(call),
-            (None, None) => None,
-        }
-    }
-
     /// Opens a WebSocket to `advertise_url` over the Connection's `network`,
-    /// greets with `hello` within the handshake budget, and validates the
-    /// `HelloResult` shape. The returned [`CloseOnDrop`] closes the temporary
-    /// connection on every exit or cancellation path.
+    /// greets with `hello` (`id = 1`) within the handshake budget via
+    /// [`RedirectOrchestrator::open_greeted`], and starts a temporary
+    /// correlation actor with subsequent request IDs starting at `2`. The
+    /// returned [`CloseOnDrop`] closes the temporary connection on every exit
+    /// or cancellation path.
     async fn open_channel(
         &self,
         advertise_url: &str,
         timeout: Option<Deadline>,
         original: Error,
     ) -> Result<CloseOnDrop, Error> {
-        let Some(exposed) = ExposedDaemon::parse_advertise_url(advertise_url, self.ca_file.clone())
-        else {
-            return Err(original);
-        };
-        let expiry = self.handshake_timeout(timeout).map(|after| {
-            let _entered = self.runtime.enter();
-            tokio::time::sleep(after).deadline()
-        });
-        let network = self.network.clone();
-        let endpoint = Endpoint::Exposed(exposed);
-        let opened_task = self.tracker.spawn_on(
-            async move {
-                let fut = transport::open(&network, &endpoint);
-                match expiry {
-                    Some(expiry) => tokio::time::timeout_at(expiry, fut)
-                        .await
-                        .map_err(|_| None)
-                        .and_then(|res| res.map_err(Some)),
-                    None => fut.await.map_err(Some),
-                }
-            },
-            &self.runtime,
-        );
-        let mut abort_open = AbortOnDrop(Some(opened_task));
-        let joined = abort_open
-            .0
-            .as_mut()
-            .expect("invariant: open handle present")
-            .await;
-        abort_open.0 = None;
-        let opened = match joined {
-            Ok(Ok(opened)) => opened,
-            Ok(Err(None)) => return Err(Error::timed_out()),
-            Ok(Err(Some(error))) => {
-                return Err(Error::daemon_unreachable(
-                    format!("No Group member at {advertise_url} opened a WebSocket: {error}"),
-                    "Check that the target Group member is running and reachable at its advertise_url."
-                        .to_owned(),
-                ));
-            }
-            Err(_) => return Err(Error::closed()),
-        };
-
-        let guard = CloseOnDrop::new(start(
-            opened.link,
-            &self.runtime,
-            &self.tracker,
-            self.streams.clone(),
-            self.bounds,
-            None,
-        ));
         let mut hello = self.hello.clone();
         let told = (self.log_level)();
         if told != hello.log_level.unwrap_or_default() {
             hello.log_level = Some(told);
         }
-        let hello_value = serde_json::to_value(&hello).map_err(Error::shape)?;
-        let (hello_tx, hello_rx) = oneshot::channel();
-        guard.sender().call(Outgoing {
-            method: Arc::from(HELLO),
-            params: OutgoingParams::Owned(hello_value),
-            timeout: None,
-            reply: hello_tx,
-            notified: None,
-            on_sent: None,
-            streams_itself: false,
-            resend: false,
-        });
-        let greeted = match expiry {
-            Some(expiry) => {
-                let wait = {
-                    let _entered = self.runtime.enter();
-                    tokio::time::timeout_at(expiry, hello_rx)
-                };
-                wait.await.map_err(|_| Error::timed_out())?
-            }
-            None => hello_rx.await,
-        }
-        .map_err(|_| Error::closed())??;
-        let said: HelloResult = serde_json::from_value(greeted).map_err(Error::shape)?;
-        guard
-            .sender()
-            .greeted(said.max_calls_in_flight, said.timeouts);
-        Ok(guard)
+        let greeted = self
+            .orchestrator
+            .open_greeted(
+                advertise_url,
+                &hello,
+                timeout.and_then(Deadline::explicit_after),
+                &self.runtime,
+                &self.tracker,
+                Some(logging::relay),
+            )
+            .await
+            .map_err(|err| Error::from_redirect_error(err, original))?;
+
+        let sender = start_from_id(
+            Link::new(greeted.reader, greeted.writer),
+            &self.runtime,
+            &self.tracker,
+            self.streams.clone(),
+            self.bounds,
+            None,
+            HELLO_ID,
+        );
+        sender.greeted(greeted.hello.max_calls_in_flight, greeted.hello.timeouts);
+        Ok(CloseOnDrop::new(sender))
     }
 
     /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.

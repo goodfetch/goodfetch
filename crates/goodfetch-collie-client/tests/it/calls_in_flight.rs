@@ -2510,3 +2510,319 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
         "only the first 2 starts (1 refused + 1 ok) should ever hit the wire; queued expiry, cancellation, and overload send 0 starts"
     );
 }
+
+/// Extreme wire timeouts (`ExplicitEngine` and `ResolvedSetting`) and
+/// `Deadline::Client` values exceeding `MAX_LOCAL_DEADLINE_MS` (such as
+/// `100_000_000_000` ms and `u64::MAX`) must not panic `DelayQueue`, must keep
+/// wire `timeout` intact on the wire, and must stay cancellable on drop or
+/// close (#5156).
+#[test]
+fn extreme_timeouts_do_not_panic_delay_queue_keep_wire_timeout_and_stay_cancellable() {
+    let (network, incoming) = scripted();
+    let huge_ms: u64 = 100_000_000_000;
+    let max_ms: u64 = u64::MAX;
+
+    let (observed_wire_timeouts, saw_cancel, close_err_code) = goodfetch_test_support::runtime()
+        .block_on(async {
+            let (drop_seen_tx, drop_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (close_seen_tx, close_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let client = async {
+                let (connection, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &Endpoint::InMemory,
+                    hello(),
+                )
+                .await
+                .unwrap();
+
+                // 1) ExplicitEngine above MAX_LOCAL_DEADLINE_MS: wire timeout intact, completes.
+                let explicit_huge: Value = connection
+                    .call::<Value>(PAGE_GOTO.name, &json!({ "case": "explicit_huge" }))
+                    .wire_timeout("timeout.navigation")
+                    .timeout(Duration::from_millis(huge_ms))
+                    .await
+                    .unwrap();
+                assert_eq!(explicit_huge["ok"], true);
+
+                // 2) ExplicitEngine at u64::MAX via raw_call: wire timeout intact, cancellable on drop.
+                {
+                    let mut dropped = connection
+                        .raw_call(PAGE_GOTO.name)
+                        .params(json!({ "case": "explicit_max_drop", "timeout": max_ms }))
+                        .into_future();
+                    std::future::poll_fn(|cx| {
+                        assert!(dropped.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    drop_seen_rx.await.unwrap();
+                }
+
+                // 3) ResolvedSetting above MAX_LOCAL_DEADLINE_MS (100_000_000_000 ms & u64::MAX).
+                let resolved_huge: Value = connection
+                    .call::<Value>(PAGE_GOTO.name, &json!({ "case": "resolved_huge" }))
+                    .wire_timeout("timeout.navigation")
+                    .await
+                    .unwrap();
+                assert_eq!(resolved_huge["ok"], true);
+
+                let resolved_max: Value = connection
+                    .call::<Value>(PAGE_GOTO.name, &json!({ "case": "resolved_max" }))
+                    .wire_timeout("timeout.action")
+                    .await
+                    .unwrap();
+                assert_eq!(resolved_max["ok"], true);
+
+                // 4) Deadline::Client above MAX_LOCAL_DEADLINE_MS: completes cleanly.
+                let client_huge: Value = connection
+                    .call::<Value>(ENGINE_INFO.name, &json!({ "case": "client_huge" }))
+                    .timeout(Duration::from_millis(huge_ms))
+                    .await
+                    .unwrap();
+                assert_eq!(client_huge["ok"], true);
+
+                // 5) Deadline::Client at u64::MAX: stays alive and cancels cleanly on connection close.
+                let mut client_max = connection
+                    .call::<Value>(ENGINE_INFO.name, &json!({ "case": "client_max_close" }))
+                    .timeout(Duration::from_millis(max_ms))
+                    .into_future();
+                std::future::poll_fn(|cx| {
+                    assert!(client_max.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                close_seen_rx.await.unwrap();
+
+                connection.close().await.unwrap();
+                client_max.await.unwrap_err().code()
+            };
+
+            let peer = async move {
+                let (mut lines, mut writer) = incoming.accept().await;
+                let greeting = lines.next_line().await.unwrap().unwrap();
+                let timeouts = json!([
+                    { "key": "timeout.navigation", "value": huge_ms, "layer": "default" },
+                    { "key": "timeout.action", "value": max_ms, "layer": "default" },
+                ]);
+                writer
+                    .write_all(&reply(&greeting, &capped_with_timeouts(4, timeouts)))
+                    .await
+                    .unwrap();
+
+                let mut wire_timeouts = Vec::new();
+                let mut cancel_seen = false;
+                let mut dropped_id = None;
+                let mut drop_seen_tx = Some(drop_seen_tx);
+                let mut close_seen_tx = Some(close_seen_tx);
+
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg["method"] == CANCEL {
+                        if dropped_id.as_ref() == Some(&msg["params"]["id"]) {
+                            cancel_seen = true;
+                        }
+                        continue;
+                    }
+                    let case = msg["params"]["case"].as_str().unwrap_or_default();
+                    if let Some(t) = msg["params"].get("timeout").and_then(Value::as_u64) {
+                        wire_timeouts.push((case.to_owned(), t));
+                    }
+                    match case {
+                        "explicit_max_drop" => {
+                            dropped_id = Some(msg["id"].clone());
+                            if let Some(tx) = drop_seen_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        "client_max_close" => {
+                            if let Some(tx) = close_seen_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        _ => {
+                            writer
+                                .write_all(&reply(&line, &json!({ "ok": true })))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+                let _ = writer.shutdown().await;
+                (wire_timeouts, cancel_seen)
+            };
+
+            let (close_code, (wire_timeouts, saw_cancel)) = tokio::join!(client, peer);
+            (wire_timeouts, saw_cancel, close_code)
+        });
+
+    assert_eq!(
+        observed_wire_timeouts,
+        vec![
+            ("explicit_huge".to_owned(), huge_ms),
+            ("explicit_max_drop".to_owned(), max_ms),
+        ]
+    );
+    assert!(
+        saw_cancel,
+        "dropping an untimed extreme-timeout call must still send $/cancel"
+    );
+    assert_eq!(close_err_code, ErrorCode::CALL_CANCELLED);
+}
+
+/// Empty-queue timer wheel resets allow arming timers after multi-year uptime
+/// (past `DelayQueue`'s `(1 << 36) - 1` ms wheel horizon), including across
+/// remote Daemon reconnect `rearm_for_hold` (#5156).
+#[test]
+fn empty_wheel_resets_past_delay_queue_horizon_and_across_relink_hold() {
+    struct MultiDial(mpsc::Sender<(PeerLines, PeerWriter)>);
+
+    impl Dial for MultiDial {
+        fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
+            let tx = self.0.clone();
+            Box::pin(async move {
+                let (client, peer) = tokio::io::duplex(64 * 1024);
+                let (reader, writer) = tokio::io::split(client);
+                let (input, output) = tokio::io::split(peer);
+                let lines = BufReader::new(input).lines();
+                tx.send((lines, output)).await.map_err(io::Error::other)?;
+                Ok(Link::new(reader, writer))
+            })
+        }
+    }
+
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(4);
+    let network = Network::in_memory(MultiDial(incoming_tx));
+    let past_horizon = Duration::from_millis((1_u64 << 36) + 60_000);
+    let exposed = Endpoint::Exposed(ExposedDaemon {
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
+        authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
+    });
+
+    let (queued_err, relink_err) = goodfetch_test_support::runtime().block_on(async {
+        let (hold_ready_tx, hold_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_hold_tx, release_hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let (relink_call_sent_tx, relink_call_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (allow_link2_tx, allow_link2_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let client = async {
+            let (connection, _) = ClientConnection::open_within(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &exposed,
+                hello(),
+                ConnectTimeout::Off,
+                ListenerQueue::DEFAULT,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 1) Arm and complete an initial timed call at t=0 so the wheel epoch starts at 0.
+            let initial: Value = connection
+                .call::<Value>(ENGINE_INFO.name, &json!({ "step": "prime" }))
+                .timeout(Duration::from_millis(500))
+                .await
+                .unwrap();
+            assert_eq!(initial["ok"], true);
+
+            // 2) Advance > 2.17 years while the timer queue is empty, then queue a 50ms call.
+            tokio::time::advance(past_horizon).await;
+            let mut blocker = connection
+                .call::<Value>(ENGINE_INFO.name, &json!({ "step": "blocker" }))
+                .into_future();
+            std::future::poll_fn(|cx| {
+                assert!(blocker.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            hold_ready_rx.await.unwrap();
+
+            let queued_err = connection
+                .call::<Value>(ENGINE_INFO.name, &json!({ "step": "queued_after_horizon" }))
+                .timeout(Duration::from_millis(50))
+                .await
+                .unwrap_err()
+                .clone_for_assert();
+
+            let _ = release_hold_tx.send(());
+            assert!(blocker.await.is_ok());
+
+            // 3) Send a resendable read with a resolved engine-kept timeout (5_000 ms),
+            //    advance > 2.17 years while its local timer is stopped (engine_keeps),
+            //    then drop the link so `Calls::hold` invokes `rearm_for_hold`.
+            let mut held_call = connection
+                .call::<Value>(ENGINE_INFO.name, &json!({ "step": "held_across_horizon" }))
+                .wire_timeout("timeout.navigation")
+                .into_future();
+            std::future::poll_fn(|cx| {
+                assert!(held_call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            relink_call_sent_rx.await.unwrap();
+
+            let relink_err = held_call.await.unwrap_err().clone_for_assert();
+            let _ = allow_link2_tx.send(());
+            connection.close().await.unwrap();
+            (queued_err, relink_err)
+        };
+
+        let peer = async move {
+            let timeouts = json!([
+                { "key": "timeout.navigation", "value": 5_000, "layer": "default" },
+            ]);
+            let (mut lines1, mut writer1) = incoming_rx.recv().await.unwrap();
+            let greeting1 = lines1.next_line().await.unwrap().unwrap();
+            writer1
+                .write_all(&reply(&greeting1, &capped_with_timeouts(1, timeouts)))
+                .await
+                .unwrap();
+
+            // Prime call
+            let prime = lines1.next_line().await.unwrap().unwrap();
+            writer1
+                .write_all(&reply(&prime, &json!({ "ok": true })))
+                .await
+                .unwrap();
+
+            // Blocker call
+            let blocker = lines1.next_line().await.unwrap().unwrap();
+            let _ = hold_ready_tx.send(());
+            release_hold_rx.await.unwrap();
+            writer1
+                .write_all(&reply(&blocker, &json!({ "ok": true })))
+                .await
+                .unwrap();
+
+            // Resendable call with engine-kept 5_000 ms timeout; advance > 2.17 years,
+            // then drop link 1 so `Calls::hold` calls `rearm_for_hold`.
+            let _held = lines1.next_line().await.unwrap().unwrap();
+            let _ = relink_call_sent_tx.send(());
+            tokio::time::advance(past_horizon).await;
+            drop(writer1);
+            drop(lines1);
+
+            // Delay answering link 2's hello until after the held call's 5_000 ms expires.
+            let (mut lines2, mut writer2) = incoming_rx.recv().await.unwrap();
+            let greeting2 = lines2.next_line().await.unwrap().unwrap();
+            let _ = allow_link2_rx.await;
+            let _ = writer2.write_all(&reply(&greeting2, &capped(1))).await;
+            let _ = writer2.shutdown().await;
+        };
+
+        tokio::join!(client, peer).0
+    });
+
+    assert_eq!(queued_err.0, ErrorCode::DEADLINE_EXCEEDED);
+    assert_eq!(queued_err.1.waited_for, WaitedFor::CALLS_IN_FLIGHT);
+    assert_eq!(relink_err.0, ErrorCode::DEADLINE_EXCEEDED);
+    assert_eq!(relink_err.1.waited_for, WaitedFor::HELLO);
+    assert_eq!(relink_err.1.limit.key, "timeout.navigation");
+    assert_eq!(relink_err.1.limit.value, json!(5_000));
+}

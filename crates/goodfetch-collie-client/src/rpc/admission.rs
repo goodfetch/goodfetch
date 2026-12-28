@@ -6,17 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
 
-use goodfetch_protocol::jsonrpc::{RequestId, Version};
+use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::wire::{
+    BorrowedRequest, cancel_notification, credit_notification, encode_line,
+};
+use goodfetch_rpc_client::write_queue::{Frame, Unwritten, WriteQueue};
 use tokio::sync::mpsc;
 
 use super::again::Retry;
-use super::notification::{cancelled, credited, encoded};
-use super::{Again, BorrowedRequest, CallId, Command, Ended, Held, Outgoing, Waiting};
-use crate::call_bounds::CallBounds;
+use super::{Again, CallId, Command, Ended, Held, Outgoing, Waiting, encode_notification};
 use crate::error::Error;
-use crate::line;
 use crate::sync::Mutex;
-use crate::write_queue::{Frame, Unwritten, WriteQueue};
 
 /// Concurrent callers may finish encoding out of id order. Admission
 /// order is the FIFO key on every link, including after a reconnect.
@@ -158,11 +158,11 @@ pub(super) struct Inbox {
 }
 
 impl Admission {
-    pub(super) fn new(bounds: CallBounds, writes: &WriteQueue) -> Self {
+    pub(super) fn new_with_last_id(bounds: CallBounds, writes: &WriteQueue, last_id: i64) -> Self {
         Self(Arc::new(Mutex::new(State {
             bounds,
             closed: false,
-            last_id: 0,
+            last_id,
             last_order: 0,
             commands: BTreeMap::new(),
             notes: BTreeMap::new(),
@@ -277,7 +277,7 @@ impl Commands {
         }
         if let Some(error) = state.bounds.refuses_pending(state.calls.len()) {
             drop(state);
-            return Err(error());
+            return Err(Error::from_overloaded(&error()));
         }
         let id = state.next_id();
         state.calls.insert(id, Phase::Encoding);
@@ -290,13 +290,8 @@ impl Commands {
             },
             owner: Arc::downgrade(&self.admission.0),
         };
-        let line = line::encode(&BorrowedRequest {
-            jsonrpc: Version,
-            id: RequestId::Number(id),
-            method: &call.method,
-            params: &call.params,
-        })
-        .map_err(Error::shape)?;
+        let line = encode_line(&BorrowedRequest::new(id, &call.method, &call.params))
+            .map_err(Error::from_wire_error)?;
         Ok((permit, line))
     }
 
@@ -305,7 +300,9 @@ impl Commands {
             Ok(prepared) => prepared,
             Err(error) => return call.refuse(error),
         };
-        let credit = credits.and_then(|credits| encoded(&credited(permit.ticket.id, credits)));
+        let credit = credits.and_then(|credits| {
+            encode_notification(&credit_notification(permit.ticket.id, credits))
+        });
         let mut state = self.admission.0.lock();
         let waiting = state.queued.bytes().saturating_add(state.writer.bytes());
         if state.closed {
@@ -316,7 +313,7 @@ impl Commands {
         if let Some(error) = state.bounds.refuses_bytes(waiting, line.len()) {
             drop(state);
             drop(permit);
-            return call.refuse(error());
+            return call.refuse(Error::from_overloaded(&error()));
         }
         // The initial credit must follow the request even at saturation.
         // Charge both before another caller can reserve bytes.
@@ -359,7 +356,7 @@ impl Commands {
         // Encode outside the lock. Only a sent call owes this frame.
         let line = ticket
             .cancellable
-            .then(|| encoded(&cancelled(ticket.id)))
+            .then(|| encode_notification(&cancel_notification(ticket.id)))
             .flatten();
         let Some(mut state) = self.admission.0.lock_on_drop() else {
             return;

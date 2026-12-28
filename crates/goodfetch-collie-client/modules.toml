@@ -53,10 +53,10 @@
 # `ai_work` is the result of AI work that can claim success, how it ended,
 # its Verdict and its model's claim apart, and `require_verified()`, which
 # fails with `error`'s `not_verified` (ADRs 0079 and 0117).
-# `call_bounds` reads a Connection's own bounds on the calls it holds and
-# the bytes it has not written, and refuses a call past them (issue 3189),
-# which `connection` reads and `rpc` applies; `write_queue` holds the lines
-# the Connection's writer has not written and counts their bytes.
+# `goodfetch-rpc-client` supplies the shared bounded JSON-RPC client transport
+# primitives (`CallBounds`, `WriteQueue`/`Unwritten`/`Frame`, `Deadlines`,
+# `InFlightCap`, wire framing, and single-hop `run_moved` orchestration)
+# consumed by `connection`, `error`, `handler`, `redirect`, and `rpc`.
 # `relink` is how a remote Daemon's Connection reaches its engine again
 # once the link drops (spec 606): the backoff, the same `hello`, and which
 # calls in flight are sent again, a stream's after the last item read, as
@@ -86,9 +86,8 @@ ai_work = ["error"]
 answer = []
 blocking = ["answer", "call", "connection", "effect", "error", "event_stream", "field_values", "generated", "handlerless", "identities", "key_value_store", "limits", "locator", "markers", "raw_call", "response", "run", "run_copies", "run_view", "schedules", "schema", "secrets", "selection", "settings"]
 call = ["error", "redirect", "rpc", "trace_context"]
-call_bounds = ["error"]
 connect_timeout = ["call", "error"]
-connection = ["call", "call_bounds", "connect_timeout", "error", "event_stream", "feed", "file_saving", "handler", "listener_queue", "logging", "published", "raw_call", "redirect", "relink", "rpc", "sync", "trace_context", "transport"]
+connection = ["call", "connect_timeout", "error", "event_stream", "feed", "file_saving", "handler", "listener_queue", "logging", "published", "raw_call", "redirect", "relink", "rpc", "sync", "trace_context", "transport"]
 connection_type = ["call", "error", "handlerless", "identities", "raw_call", "run", "run_view", "schedules"]
 effect = ["error", "generated", "host", "markers"]
 error = []
@@ -97,13 +96,12 @@ feed = ["error", "rpc"]
 field_values = ["answer", "call", "error"]
 file_saving = ["error"]
 generated = ["answer", "call", "connection", "error", "event_stream", "handler", "host", "markers", "raw_call", "response", "run_copies", "secrets", "settings"]
-handler = ["error", "line", "logging", "opening_process", "sync", "trace_context", "write_queue"]
+handler = ["error", "logging", "opening_process", "sync", "trace_context"]
 handlerless = ["connection", "error", "generated", "limits", "markers", "run", "settings"]
 key_value_store = ["call", "connection", "event_stream", "generated", "host", "markers", "run_view", "schema"]
 host = ["call", "connection", "error", "event_stream", "logging", "published", "raw_call", "run_copies", "sync"]
 identities = ["call", "connection", "host", "markers"]
 limits = []
-line = []
 listener_queue = ["error"]
 locator = ["call", "generated"]
 logging = ["sync"]
@@ -112,10 +110,10 @@ opening_process = ["error"]
 published = ["error", "listener_queue", "logging", "rpc", "sync"]
 raw_call = ["call", "error", "redirect", "rpc"]
 readme_doctests = []
-redirect = ["call_bounds", "error", "handler", "rpc", "transport"]
+redirect = ["error", "handler", "logging", "rpc", "transport"]
 relink = ["logging", "sync", "transport"]
 response = ["call", "error", "host"]
-rpc = ["call_bounds", "error", "handler", "line", "logging", "opening_process", "relink", "sync", "trace_context", "transport", "write_queue"]
+rpc = ["error", "handler", "logging", "opening_process", "relink", "sync", "trace_context", "transport"]
 run = ["answer", "call", "connection", "error", "event_stream", "generated", "host", "limits", "logging", "markers", "settings", "sync"]
 run_copies = ["connection", "error", "event_stream", "logging", "markers"]
 run_view = ["answer", "call", "connection", "error", "event_stream", "markers", "run", "run_copies", "schema"]
@@ -129,7 +127,6 @@ testing = ["error", "settings"]
 trace_context = []
 transport = ["logging"]
 webhook = ["error"]
-write_queue = ["sync"]
 
 # External crate confinement walls (ADR 0146).
 [crates]

@@ -548,7 +548,7 @@ fn a_link_not_reached_again_within_timeout_connect_closes_the_connection() {
 
     let (held, later) = runtime.block_on(async {
         let (connection, peer, mut link) =
-            opened(ConnectTimeout::After(Duration::from_secs(2))).await;
+            opened(ConnectTimeout::after(Duration::from_secs(2))).await;
         let (held, ()) = tokio::join!(connection.raw_call("run.list"), async move {
             link.line().await;
             drop((link, peer));
@@ -804,7 +804,7 @@ fn a_new_link_never_gets_a_seed_batch_for_a_lost_feed() {
     use goodfetch_collie_client::FeedEvent;
 
     goodfetch_test_support::runtime().block_on(async {
-        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::off()).await;
         let mut feed = connection.feed("run.add_seeds", &json!({"run_id": "nightly"}));
         let sent: Value = serde_json::from_str(&old.line().await).unwrap();
         let FeedEvent::Sent(id) = poll_fn(|cx| feed.poll_event(cx)).await else {
@@ -865,7 +865,7 @@ fn a_new_link_only_gets_credits_for_streams_sent_on_it(
     #[case] failure: Option<ErrorCode>,
 ) {
     goodfetch_test_support::runtime().block_on(async {
-        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::off()).await;
         let mut first = connection.stream::<Value>(
             "run.records",
             &json!({"run_id": "nightly", "dataset": "orders"}),
@@ -926,7 +926,7 @@ fn a_new_link_only_gets_credits_for_streams_sent_on_it(
 #[test]
 fn a_reconnected_connection_closes_with_a_partial_write_on_the_old_link() {
     goodfetch_test_support::runtime().block_on(async {
-        let (connection, mut peer, mut old) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut old) = opened(ConnectTimeout::off()).await;
         let read = connection
             .raw_call("run.list")
             .params(json!({"large": "x".repeat(100 * 1024)}));
@@ -966,7 +966,7 @@ fn a_call_waiting_for_a_new_link_fails_past_its_own_timeout() {
     let runtime = goodfetch_test_support::runtime();
 
     let failed = runtime.block_on(async {
-        let (connection, mut peer, mut link) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut link) = opened(ConnectTimeout::off()).await;
         let in_flight = connection
             .raw_call("run.list")
             .timeout(Duration::from_secs(3));
@@ -1015,7 +1015,7 @@ fn a_dropped_link_loses_a_page_listener() {
     let runtime = goodfetch_test_support::runtime();
 
     let (lost, resent) = runtime.block_on(async {
-        let (connection, mut peer, mut link) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut link) = opened(ConnectTimeout::off()).await;
         let mut console = connection.stream::<Value>(
             "page.on",
             &json!({"page_id": "page-1", "event": "console"}),
@@ -1054,7 +1054,7 @@ fn selected_start_dropped_reply_preserves_uncertainty_without_replay_on_reconnec
     let runtime = goodfetch_test_support::runtime();
 
     let (selected_wire_starts, single_wire_starts, reconciled_ok) = runtime.block_on(async {
-        let (connection, mut peer, mut link1) = opened(ConnectTimeout::Off).await;
+        let (connection, mut peer, mut link1) = opened(ConnectTimeout::off()).await;
 
         let mut selection = RunSelection::new();
         selection.add(SelectedRunSpec::run().label("ok-before-drop"));
@@ -1228,4 +1228,45 @@ fn selected_start_dropped_reply_preserves_uncertainty_without_replay_on_reconnec
         "ordinary single start keeps existing reconnect replay unchanged"
     );
     assert!(reconciled_ok);
+}
+
+/// Opening a remote Daemon Connection with a `rest()`-reduced `ConnectTimeout`
+/// configures post-open `Relinking` with the full configured duration, not the
+/// remaining sliver from opening.
+///
+/// Covers: `setting:timeout.connect`
+#[test]
+fn rest_reduced_connect_timeout_keeps_full_configured_duration_for_post_open_reconnect() {
+    let runtime = goodfetch_test_support::runtime();
+
+    let answer = runtime.block_on(async {
+        let reduced = ConnectTimeout::project(Duration::from_secs(10))
+            .rest(Duration::from_secs(9))
+            .unwrap();
+        let (connection, mut peer, mut old) = opened(reduced).await;
+        let read = connection.raw_call("run.list");
+        let (answer, ()) = tokio::join!(read, async {
+            old.line().await;
+            drop(old);
+            let mut next = peer.accept().await;
+            let greeting = next.line().await;
+            // Exceed the 1 s opening remainder while staying well inside the
+            // full 10 s configured `timeout.connect`.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            next.writer
+                .write_all(&reply(&greeting, &said()))
+                .await
+                .unwrap();
+            let resent = next.line().await;
+            next.writer
+                .write_all(&reply(&resent, &json!({"runs": []})))
+                .await
+                .unwrap();
+            drop(next);
+        });
+        connection.close().await.unwrap();
+        answer
+    });
+
+    assert_eq!(answer.unwrap(), json!({"runs": []}));
 }

@@ -178,14 +178,14 @@ impl ConnectOptions {
     /// `setting_invalid` before the engine starts.
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = ConnectTimeout::After(timeout);
+        self.timeout = ConnectTimeout::after(timeout);
         self
     }
 
     /// Waits for the engine to answer `hello` as long as it takes.
     #[must_use]
     pub fn no_timeout(mut self) -> Self {
-        self.timeout = ConnectTimeout::Off;
+        self.timeout = ConnectTimeout::off();
         self
     }
 
@@ -615,7 +615,7 @@ impl ProductConnection {
                     .await;
                     let refused = match opened {
                         Ok(opened) => return opened.reached(asked).await,
-                        Err(error) => refusable::past_deadline(asked.timeout, error),
+                        Err(error) => error,
                     };
                     let (Some(handed_over), Some(home_dir)) = (daemon.pid(), home.as_ref()) else {
                         return Err(refused);

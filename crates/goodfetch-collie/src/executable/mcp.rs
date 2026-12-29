@@ -9,6 +9,7 @@
 
 mod connector;
 mod docs;
+mod signals;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -56,6 +57,7 @@ use goodfetch_protocol::mcp::{
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
 use serde::Serialize;
+use signals::ShutdownSignals;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
@@ -925,116 +927,4 @@ async fn serve_http_in_process(
     );
     tracing::debug!(?engine_end, "in-process MCP engine stopped");
     http_res.map_err(|err| err.to_string())
-}
-
-/// Shutdown signals for `mcp --http`, installed before startup readiness is
-/// announced so an immediate `SIGTERM`/`SIGINT` (Unix) or Ctrl-C /
-/// `CTRL_BREAK_EVENT` (Windows, ADR 0093) never races listener registration.
-struct ShutdownSignals {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(windows)]
-    ctrl_c: Option<tokio::signal::windows::CtrlC>,
-    /// `CTRL_BREAK_EVENT`, which a process group receives where Unix sends
-    /// `SIGTERM`/`SIGINT` (ADR 0093).
-    #[cfg(windows)]
-    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
-}
-
-impl ShutdownSignals {
-    #[cfg(unix)]
-    fn listening() -> Self {
-        use tokio::signal::unix::{SignalKind, signal};
-        Self {
-            interrupt: signal(SignalKind::interrupt()).ok(),
-            terminate: signal(SignalKind::terminate()).ok(),
-        }
-    }
-
-    #[cfg(windows)]
-    fn listening() -> Self {
-        Self {
-            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
-            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn listening() -> Self {
-        Self {}
-    }
-
-    async fn wait(mut self, shutdown: CancellationToken) {
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                () = received(self.interrupt.as_mut().map(tokio::signal::unix::Signal::recv)) => {}
-                () = received(self.terminate.as_mut().map(tokio::signal::unix::Signal::recv)) => {}
-            }
-        }
-        #[cfg(windows)]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                () = received(self.ctrl_c.as_mut().map(tokio::signal::windows::CtrlC::recv)) => {}
-                () = received(self.ctrl_break.as_mut().map(tokio::signal::windows::CtrlBreak::recv)) => {}
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        }
-    }
-}
-
-/// Resolves once the signal `listening` waits for arrives; never when the
-/// signal could not be registered or its stream ended.
-#[cfg(any(unix, windows))]
-async fn received(listening: Option<impl Future<Output = Option<()>>>) {
-    let arrived = match listening {
-        Some(listening) => listening.await.is_some(),
-        None => false,
-    };
-    if !arrived {
-        std::future::pending::<()>().await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
-    use super::*;
-
-    #[test]
-    fn shutdown_signal_helper_resolves_only_on_delivered_signal_and_honors_cancellation() {
-        let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(
-            pin!(received(Some(std::future::ready(Some(()))))).poll(&mut cx),
-            Poll::Ready(())
-        );
-        assert_eq!(
-            pin!(received(Some(std::future::ready(None)))).poll(&mut cx),
-            Poll::Pending
-        );
-        assert_eq!(
-            pin!(received(None::<std::future::Ready<Option<()>>>)).poll(&mut cx),
-            Poll::Pending
-        );
-
-        let rt = runtime::multi_thread(Threads::of(None));
-        rt.block_on(async {
-            let shutdown = CancellationToken::new();
-            let signals = ShutdownSignals::listening();
-            shutdown.cancel();
-            signals.wait(shutdown).await;
-        });
-    }
 }

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "executable")]
 use std::time::Duration;
 
 use goodfetch_collie_client::{ConnectTimeout, ErrorCode};

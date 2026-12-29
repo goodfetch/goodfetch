@@ -1602,9 +1602,11 @@ fn engine_panicked_and_shared_link_loss_without_prohibited_replay() {
         let after_loss_peer = harness.client.peer().clone();
         drop(harness.engine);
         let start_out = await_handle(&mut in_flight_start, "in-flight run_start").await;
-        expect_error_code(&start_out, "connection_lost");
+        let start_err = expect_error_code(&start_out, "connection_lost");
+        assert_eq!(start_err["retryable"], Value::Bool(true));
         let goto_out = await_handle(&mut queued_goto, "queued page_goto").await;
-        expect_error_code(&goto_out, "connection_lost");
+        let goto_err = expect_error_code(&goto_out, "connection_lost");
+        assert_eq!(goto_err["retryable"], Value::Bool(true));
 
         let mut after_loss =
             harness.tasks.spawn(async move {
@@ -1615,8 +1617,11 @@ fn engine_panicked_and_shared_link_loss_without_prohibited_replay() {
                     .await
                     .expect("MCP tools/call transport succeeded")
             });
+        // `Harness::start` uses connector-less `McpServer::new`, so post-loss
+        // calls continue to fail closed with typed `connection_lost` (`retryable: true`).
         let after_loss_out = await_handle(&mut after_loss, "post-loss call").await;
-        expect_error_code(&after_loss_out, "connection_lost");
+        let after_loss_err = expect_error_code(&after_loss_out, "connection_lost");
+        assert_eq!(after_loss_err["retryable"], Value::Bool(true));
 
         let _ = harness.client.cancel().await;
         harness.tasks.close();
@@ -1771,6 +1776,100 @@ fn reconnect_observes_new_connection_cap() {
         let _ = await_handle(&mut s2_c, "s2_c").await;
 
         let _ = client2.cancel().await;
+        drop(engine2);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn same_session_evicts_closed_link_reconnects_without_replaying_effects() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let connector = Arc::new(ScriptedConnector {
+            caps: Mutex::new(VecDeque::from([Some(1), Some(2)])),
+            engines: Mutex::new(Vec::new()),
+            tasks: tasks.clone(),
+        });
+        let shared = SharedEngineConnector::new(ArcConnector(Arc::clone(&connector)));
+
+        let client = open_scripted_session(shared, &tasks).await;
+
+        // First call opens link 1 (cap 1): in-flight Effect `run.start` + queued `page.goto`.
+        let peer_start = client.peer().clone();
+        let mut in_flight_start = tasks.spawn(async move {
+            peer_start
+                .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+                .await
+                .expect("run_start MCP transport succeeded")
+        });
+        pump(32).await;
+        let mut engine1 = connector.engines.lock().remove(0);
+        let start_req = engine1.read_request().await;
+        assert_eq!(start_req.method, "run.start");
+
+        let peer_goto = client.peer().clone();
+        let mut queued_goto = tasks.spawn(async move {
+            peer_goto
+                .call_tool(
+                    CallToolRequestParams::new("page_goto").with_arguments(
+                        page_goto_args("p1", "https://example.com/queued", None)
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    ),
+                )
+                .await
+                .expect("page_goto MCP transport succeeded")
+        });
+        pump(16).await;
+
+        // Drop engine 1 while `run.start` is in flight and `page.goto` is queued.
+        drop(engine1);
+        let start_err = expect_error_code(
+            &await_handle(&mut in_flight_start, "in-flight run_start").await,
+            "connection_lost",
+        );
+        assert_eq!(start_err["retryable"], Value::Bool(true));
+        let goto_err = expect_error_code(
+            &await_handle(&mut queued_goto, "queued page_goto").await,
+            "connection_lost",
+        );
+        assert_eq!(goto_err["retryable"], Value::Bool(true));
+
+        // Subsequent call on the SAME session evicts the closed link and reconnects to engine 2
+        // (cap 2), with ZERO replay of `run.start` or `page.goto`.
+        let mut after_reconnect = spawn_report(&client, &tasks);
+        pump(32).await;
+        assert_eq!(
+            connector.engines.lock().len(),
+            1,
+            "closed link must be evicted and replaced by a single fresh EngineLink"
+        );
+        let mut engine2 = connector.engines.lock().remove(0);
+        let sub_req = engine2.read_request().await;
+        assert_eq!(sub_req.method, "events.subscribe");
+        match engine2.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit for lazy events.subscribe, got {other:?}"),
+        }
+        let report_req = engine2.read_request().await;
+        assert_eq!(
+            report_req.method, "run.report",
+            "reconnected link must receive ONLY the new call, never replayed run.start/page.goto"
+        );
+        engine2
+            .reply_ok(
+                &report_req.id,
+                json!({ "run_id": "reconnected", "ok": true }),
+            )
+            .await;
+        let report_out = await_handle(&mut after_reconnect, "post-reconnect report").await;
+        assert_ne!(report_out.is_error, Some(true));
+        assert_eq!(report_out.structured_content.unwrap()["ok"], true);
+
+        let _ = client.cancel().await;
         drop(engine2);
         tasks.close();
         tasks.wait().await;

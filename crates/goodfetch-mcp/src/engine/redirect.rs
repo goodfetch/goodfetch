@@ -515,8 +515,8 @@ async fn run_on_redirected_link(
 ) -> Result<Value, ErrorObject> {
     let (temp_req_id, temp_reply_rx) = match temp_link.admission.submit(
         &redirect_payload.method,
-        redirect_payload.arguments,
-        redirect_payload.trace,
+        &redirect_payload.arguments,
+        &redirect_payload.trace,
         redirect_payload.meta,
         redirect_payload.progress,
         None,
@@ -524,7 +524,7 @@ async fn run_on_redirected_link(
         Ok(pair) => pair,
         Err(err) => {
             close_disarmed(guard).await;
-            return Err(err);
+            return Err(err.into_error());
         }
     };
 

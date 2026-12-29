@@ -116,6 +116,14 @@ impl WatchedTabs {
         lock(&self.0).remove(session);
     }
 
+    /// Like [`Self::session_closed`], for `Drop` clean-up guards: skips
+    /// removal if the mutex was interrupted by an earlier panic (ADR 0148).
+    pub(crate) fn session_closed_on_drop(&self, session: &SessionId) {
+        if let Some(mut tabs) = self.0.lock_on_drop() {
+            tabs.remove(session);
+        }
+    }
+
     /// The Session `session` opened the tab `page`.
     pub(crate) fn page_opened(
         &self,

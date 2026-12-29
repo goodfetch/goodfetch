@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         open_values as open_values,
         operations as operations,
         plugins as plugins,
+        saved_file as saved_file,
         settings as settings,
         shared_types as shared_types,
     )
@@ -34,6 +35,7 @@ _SUBMODULES: Final[frozenset[str]] = frozenset({
     "open_values",
     "operations",
     "plugins",
+    "saved_file",
     "settings",
     "shared_types",
 })

@@ -710,6 +710,11 @@ impl SessionInterception {
         self.routes.close();
     }
 
+    /// Like [`Self::close`], for `Drop` clean-up guards (ADR 0148).
+    pub(crate) fn close_on_drop(&self) {
+        self.routes.close_on_drop();
+    }
+
     /// Enables CDP `Fetch` on every currently open clean page of this Session
     /// after a Session-level route is armed (#1895).
     pub(crate) async fn ensure_fetch_all(&self) -> Result<(), CallError> {
@@ -771,6 +776,9 @@ pub(super) struct PageState {
     /// How many of its requests the Filter lists blocked or redirected to a
     /// stand-in.
     lists_blocked: AtomicU64,
+    /// `lists_blocked` total captured when the previous main-frame document
+    /// settled on this page (ADR 0047, #5213).
+    lists_blocked_watermark: AtomicU64,
     /// How many of those blocked requests were known Wall vendor scripts
     /// (ADR 0052, issue 1637).
     lists_blocked_wall: AtomicU64,
@@ -955,6 +963,7 @@ fn worker_page_state(
         scriptlets: None,
         retrying: AtomicBool::new(false),
         lists_blocked: AtomicU64::new(0),
+        lists_blocked_watermark: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: AtomicU16::new(0),
         learned: shared.learned(run),
@@ -2136,6 +2145,7 @@ impl Interception {
             scriptlets,
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
+            lists_blocked_watermark: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: AtomicU16::new(0),
             learned: self.shared.learned(run),
@@ -2603,6 +2613,25 @@ impl PageInterception {
             .map_or(0, |state| state.lists_blocked.load(Ordering::Acquire))
     }
 
+    /// The `lists_blocked` count captured when the previous main-frame
+    /// document settled on this page (#5213).
+    pub(crate) fn lists_blocked_watermark(&self) -> u64 {
+        self.held().map_or(0, |state| {
+            state.lists_blocked_watermark.load(Ordering::Acquire)
+        })
+    }
+
+    /// Advances the settled `lists_blocked` watermark to the current
+    /// `lists_blocked` total (#5213).
+    pub(crate) fn advance_lists_blocked_watermark(&self) {
+        if let Some(state) = self.held() {
+            let current = state.lists_blocked.load(Ordering::Acquire);
+            state
+                .lists_blocked_watermark
+                .store(current, Ordering::Release);
+        }
+    }
+
     /// The Clean-up rules version digest held by its page when Filter lists
     /// are on; `None` when no Filter list is on.
     pub(crate) fn blocking_version(&self) -> Option<String> {
@@ -2894,6 +2923,7 @@ impl PageInterception {
             state.navigation.ended();
             state.filter_lists_off.store(false, Ordering::Release);
             state.lists_blocked.store(0, Ordering::Release);
+            state.lists_blocked_watermark.store(0, Ordering::Release);
             state.lists_blocked_wall.store(0, Ordering::Release);
             state.removed_fields.store(0, Ordering::Release);
             lock(&state.hook_blocked).clear();

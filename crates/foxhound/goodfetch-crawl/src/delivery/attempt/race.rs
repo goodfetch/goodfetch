@@ -233,7 +233,7 @@ async fn race_document_side(
         .now()
         .duration_since(side.started);
     let mut sticky = StickyFlags::default();
-    let passed = match found(side.tiering, served.page_id(), &facts).await {
+    let passed = match found(&side.tiering.tiers, served.page_id(), &facts).await {
         Found::Unreadable(_) => false,
         Found::Blocked(cause, _) => {
             side.first

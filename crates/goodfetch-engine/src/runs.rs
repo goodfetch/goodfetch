@@ -50,7 +50,10 @@
 //! [`RunParts`], the identity and the powers it hands a live Run's driver
 //! (ADR 0145). A Run's
 //! disk work runs beside that loop, which keeps each Run's calls in order
-//! meanwhile, `beside`'s; a start's or a resume's opening is `opening`'s. A Run's
+//! meanwhile, `beside`'s; a start's or a resume's opening is `opening`'s;
+//! off-loop Checkpoint staging and taking is `checkpoint`'s; off-loop closing
+//! teardown and end recording is `closing`'s; and outside-a-run Secret,
+//! key-encryption key, and Plugin helpers are `outside_a_run`'s. A Run's
 //! identity and the value that asks it to stop are `run_identity`'s; its
 //! charging, with what a refusal does to it, the ledger's charging
 //! module's; its Secrets with the making of its data key `keys`', its Run
@@ -72,15 +75,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tracing::Instrument as _;
 
-use goodfetch_protocol::audit::{Actor, CERTIFICATE_EXCEPTIONS_USED};
+use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::checkpoint::{
-    RUN_ABORTING, RUN_CHECKPOINTING, RUN_MIGRATING, RUN_STOPPING, RunAborting, RunBinding,
-    RunCheckpointing, RunMigrating, RunStatePosition, RunStopping,
+    RUN_ABORTING, RUN_MIGRATING, RUN_STOPPING, RunAborting, RunBinding, RunMigrating,
+    RunStatePosition, RunStopping,
 };
 use goodfetch_protocol::connection::{
-    ENGINE_PANICKED, EngineInstance, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy,
-    Surface,
+    ENGINE_PANICKED, EngineInstance, PanicEnded, ProductVersion, StoppedBy, Surface,
 };
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::governor::RUN_SHARE;
@@ -97,16 +99,17 @@ use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
 use goodfetch_protocol::security::{
     SECURITY_FIELD_ENCRYPTION, SECURITY_REDACTION, SECURITY_SECURE_DELETE,
 };
-use goodfetch_protocol::settings::{ExplainedSetting, SettingsLayer, WeakenedSetting};
+use goodfetch_protocol::settings::{SettingsLayer, WeakenedSetting};
 use goodfetch_protocol::storage::{SampledFolder, StorageLevel};
 use goodfetch_protocol::usage::{
     LEDGER_READ_INTERVAL, Limit, THRESHOLDS_DEFAULT, USAGE_THRESHOLDS,
 };
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+pub(crate) use self::checkpoint::StagedCheckpointFile;
 pub use self::clean_up::{
     Answering, Chosen, CleanUpRefresher, CleanUpVersions, Fallback, Holding, RulesContext, Switched,
 };
@@ -134,24 +137,24 @@ pub use crate::run_state::UnsupportedFolder;
 pub use crate::run_warnings::{RUN_WARNING_NOTIFICATION, ReportWarnings};
 
 use self::beside::{Order, Queues, Reach, Reply};
+use self::checkpoint::{CheckpointTo, Taking};
+use self::closing::{Closing, Recording, run_panicked_error};
 use self::ended::{EndedHere, EndedRuns};
 use self::folder::{
-    ChangeableSettings, ChangedSetting, Compared, FixedSettings, Found, Recorded, RunRow,
-    canonical_inputs, input_differences, masked_tags, read_report, text, write_end,
+    ChangeableSettings, ChangedSetting, Compared, FixedSettings, Found, RunRow, canonical_inputs,
+    input_differences, masked_tags, read_report, text,
 };
 use self::keys::KeysParts;
 use self::lifecycle::{InvalidRunTransition, Next, RunEvent};
+use self::outside_a_run::OutsideRunPluginsArgs;
 use self::plugin_secret::PluginSecretResolver;
 use self::progress::Progressing;
 use self::reader::Following;
-use self::report::EndFacts;
 pub(crate) use self::slices::Limits;
 use self::takeover::TakeOver;
-use self::writer::{LockError, take_lock};
 use crate::CallError;
 use crate::admission::{self, Admission, AdmissionError, Gates};
-use crate::audit::Origin;
-use crate::checkpoint::{self, CHECKPOINT_FILE, WriteError};
+use crate::checkpoint::{CHECKPOINT_FILE, Held as CheckpointHeld, WriteError};
 use crate::clock::Clock;
 use crate::controls::Controls;
 use crate::engine_context::{CALLER, EngineContext};
@@ -190,7 +193,7 @@ use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
     Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
 };
-use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
+use crate::run_trace::{self, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
 use crate::settings::{Resolved, ResumeSettings, RunSettings, get_or_default};
 use crate::tasks::{OwnerKind, TaskOwner};
@@ -716,7 +719,7 @@ pub enum Resumed {
 
 impl Resumed {
     /// The Run `run_id` as `held` holds it, left as it is.
-    fn unchanged(run_id: RunId, held: &checkpoint::Held) -> Self {
+    fn unchanged(run_id: RunId, held: &CheckpointHeld) -> Self {
         Self::Unchanged {
             run_id,
             lifecycle: held.lifecycle,
@@ -1098,7 +1101,7 @@ enum ResumeRead {
         inputs: String,
         fixed_settings: String,
     },
-    Stored(Box<checkpoint::Held>),
+    Stored(Box<CheckpointHeld>),
 }
 
 impl ResumeRead {
@@ -1824,44 +1827,25 @@ enum Command {
     Decide(Box<Decision>),
 }
 
-/// Inputs that build a resumed Run's [`LiveRun`] inside the registry loop.
-struct NewResumedRun {
-    run_id: RunId,
-    kind: RunKind,
-    state: RunState,
-    connection: Option<ConnectionId>,
-    behind_gateway: bool,
-    settings: Option<RunSettings>,
-    tags: Tags,
-    recipe: Option<crate::settings::RunRecipe>,
-    strict_replay: bool,
-    keys: Keys,
-    extra_limit_scopes: Vec<LimitScope>,
-    run_instance: Option<RunInstance>,
-}
-
-/// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
-struct PrepareResumedLive {
-    run_id: RunId,
-    run: LiveRun,
-    let_finish: watch::Sender<bool>,
-    folder: PathBuf,
-    recorded: Recorded,
-    fixed_settings: String,
-    weakened: Vec<WeakenedSetting>,
-    progress_message: Option<ProgressMessage>,
-    writer: Arc<TaskOwner>,
-    lock: File,
-    connection: Option<ConnectionId>,
-    lifecycle: Lifecycle,
-}
-
-/// What a [`Decision::PrepareStarted`] or [`Decision::PrepareResumedLive`] returns.
+/// What [`Decision::PrepareLive`] returns.
 struct PreparedLive {
     live: Live,
     row: RunIndexRow,
     index: RunIndex,
     events: Events,
+    disk: Arc<TaskOwner>,
+}
+
+/// Answer from [`Registry::claim_resume`] to [`Decisions::claim_resume`].
+enum ClaimResumeReply {
+    /// Machine identity is not cached yet; await the in-flight read off-loop
+    /// and resend the claim with the resolved machine identity.
+    NeedMachine {
+        machine: oneshot::Receiver<Result<String, RunError>>,
+        request: Box<opening::ClaimResumeRequest>,
+    },
+    /// Claim finished in one round trip.
+    Done(Result<opening::ResumeClaim, RunError>),
 }
 
 #[derive(Clone, Copy)]
@@ -1920,32 +1904,12 @@ enum Decision {
         run_id: RunId,
         answer: oneshot::Sender<Reply<Result<watch::Receiver<Option<Ended>>, RunError>>>,
     },
-    MayResume {
-        request: Box<opening::MayResumeRequest>,
-        answer: oneshot::Sender<(Result<Option<Lifecycle>, RunError>, checkpoint::Held)>,
+    ClaimResume {
+        request: Box<opening::ClaimResumeRequest>,
+        answer: oneshot::Sender<ClaimResumeReply>,
     },
-    SdkHandlers {
-        connection: Option<ConnectionId>,
-        answer: oneshot::Sender<Option<SdkHandlers>>,
-    },
-    ReopenCheck {
-        kind: RunKind,
-        answer: oneshot::Sender<Option<ReopenCheck>>,
-    },
-    ForgetEnded {
-        run_id: RunId,
-        answer: oneshot::Sender<Option<goodfetch_protocol::run::RedoneReport>>,
-    },
-    PrepareStarted {
-        activation: Box<opening::StartedActivation>,
-        answer: oneshot::Sender<PreparedLive>,
-    },
-    NewResumedRun {
-        params: Box<NewResumedRun>,
-        answer: oneshot::Sender<(LiveRun, watch::Sender<bool>, Arc<TaskOwner>)>,
-    },
-    PrepareResumedLive {
-        params: Box<PrepareResumedLive>,
+    PrepareLive {
+        activation: Box<opening::Activation>,
         answer: oneshot::Sender<PreparedLive>,
     },
     WentLive {
@@ -2735,7 +2699,7 @@ impl Runs {
     /// through them (ADR 0045), and `sink.probe` resolves a Sink's
     /// destination through them (ADR 0026).
     pub fn outside_a_run(&self) -> (&Secrets, RunSecrets) {
-        (&self.secrets, run_secrets(&self.secrets, None))
+        outside_a_run::outside_a_run(&self.secrets)
     }
 
     /// A scoped [`RunPlugins`] for an on-demand operation outside a live Run
@@ -2748,29 +2712,21 @@ impl Runs {
         run_id: RunId,
         sdk_handlers: Option<SdkHandlers>,
     ) -> Arc<RunPlugins> {
-        Arc::new(
-            RunPlugins::new(
-                self.engine.home(),
-                self.engine.places().cloned(),
-                self.limits.product,
-                run_id,
-                (Arc::clone(owner), self.engine.clock()),
-            )
-            .with_engine_identity(
-                self.engine_identity.clone(),
-                self.behind_gateway.load(crate::sync::Ordering::Acquire),
-            )
-            .with_audit(self.engine.audit().clone())
-            .with_shim(self.engine.plugin_shim().clone())
-            .with_sdk_handlers(sdk_handlers)
-            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
-        )
+        outside_a_run::outside_a_run_plugins(OutsideRunPluginsArgs {
+            engine: &self.engine,
+            product: self.limits.product,
+            engine_identity: self.engine_identity.clone(),
+            behind_gateway: self.behind_gateway.load(crate::sync::Ordering::Acquire),
+            owner,
+            run_id,
+            sdk_handlers,
+        })
     }
 
     /// What a call outside any Run (such as `identity.import` or
     /// `identity.export`) resolves Secret references through.
     pub fn outside_a_run_secrets(&self) -> RunSecrets {
-        run_secrets(&self.secrets, None)
+        outside_a_run::outside_a_run_secrets(&self.secrets)
     }
 
     /// Configured `saved_identity.max_unused_age` duration from the machine's
@@ -2780,11 +2736,7 @@ impl Runs {
     ///
     /// Dropping the future loses only the answer.
     pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
-        self.engine
-            .settings()
-            .snapshot()
-            .await
-            .saved_identity_max_unused_age()
+        outside_a_run::saved_identity_max_unused_age(&self.engine).await
     }
 
     /// Resolves the key-encryption key for writing to the Saved identity store
@@ -2802,36 +2754,8 @@ impl Runs {
     pub async fn saved_identity_save_kek(
         &self,
         run_id: Option<&RunId>,
-    ) -> Result<
-        (
-            goodfetch_protocol::secret_reference::SecretReference,
-            secrecy::SecretString,
-        ),
-        crate::secrets::SecretError,
-    > {
-        use crate::secrets::{Purpose, is_engine_key};
-        use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, SecretFailure};
-
-        let (reference, layer) = self.saved_identity_key_reference().await;
-        let resolving = self.outside_a_run_secrets();
-        let purpose = Purpose {
-            placeholder: RUN_STATE_KEY_REFERENCE.name,
-            domain: None,
-            domains: &[],
-            layer: Some(layer),
-            run_id,
-        };
-        let kek = match resolving.resolve(&reference, &purpose).await {
-            Err(crate::secrets::SecretError::Unavailable {
-                failure: SecretFailure::Missing | SecretFailure::NotConfigured,
-                ..
-            }) if is_engine_key(&reference) => {
-                self.secrets.make_key(&reference).await?;
-                resolving.resolve(&reference, &purpose).await?
-            }
-            other => other?,
-        };
-        Ok((reference, kek))
+    ) -> Result<(SecretReference, secrecy::SecretString), SecretError> {
+        outside_a_run::saved_identity_save_kek(&self.engine, &self.secrets, run_id).await
     }
 
     /// Resolves the key-encryption key for decrypting a Saved identity that
@@ -2848,62 +2772,9 @@ impl Runs {
         &self,
         wrapped_by: &str,
         run_id: Option<&RunId>,
-    ) -> Result<secrecy::SecretString, crate::secrets::SecretError> {
-        use crate::secrets::Purpose;
-        use goodfetch_protocol::secret_reference::SecretReference;
-        use goodfetch_protocol::secrets::RUN_STATE_KEY_REFERENCE;
-
-        let (reference, layer) = match SecretReference::parse(wrapped_by) {
-            Ok(reference) => (
-                reference,
-                goodfetch_protocol::settings::SettingsLayer::Default,
-            ),
-            Err(_) => self.saved_identity_key_reference().await,
-        };
-        let resolving = self.outside_a_run_secrets();
-        let purpose = Purpose {
-            placeholder: RUN_STATE_KEY_REFERENCE.name,
-            domain: None,
-            domains: &[],
-            layer: Some(layer),
-            run_id,
-        };
-        resolving.resolve(&reference, &purpose).await
-    }
-
-    async fn saved_identity_key_reference(
-        &self,
-    ) -> (
-        goodfetch_protocol::secret_reference::SecretReference,
-        goodfetch_protocol::settings::SettingsLayer,
-    ) {
-        use goodfetch_protocol::secret_reference::SecretReference;
-        use goodfetch_protocol::secrets::{KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE};
-        use goodfetch_protocol::settings::SettingsLayer;
-
-        let snapshot = self.engine.settings().snapshot().await;
-        if let Ok(resolved) = snapshot.resolved()
-            && let Some(effective) = resolved.effective(&RUN_STATE_KEY_REFERENCE)
-            && effective.layer != SettingsLayer::Default
-            && let Some(reference) =
-                resolved.get::<Option<SecretReference>>(&RUN_STATE_KEY_REFERENCE)
-        {
-            return (reference, effective.layer);
-        }
-        let default = self
-            .engine
-            .settings()
-            .host_defaults()
+    ) -> Result<secrecy::SecretString, SecretError> {
+        outside_a_run::saved_identity_open_kek(&self.engine, &self.secrets, wrapped_by, run_id)
             .await
-            .of(&RUN_STATE_KEY_REFERENCE);
-        let reference = default
-            .as_str()
-            .and_then(|text| SecretReference::parse(text).ok())
-            .unwrap_or_else(|| {
-                SecretReference::parse(KEY_REFERENCE_IN_KEYCHAIN)
-                    .expect("invariant: the keychain's default is a Secret reference")
-            });
-        (reference, SettingsLayer::Default)
     }
 
     /// How the gate in admission of a Run with the settings `settings`
@@ -4720,51 +4591,15 @@ impl Runs {
         secrets: &RunSecrets,
     ) -> Result<StagedCheckpointFile, RunError> {
         let folder = self.folder(run_id.clone()).await?;
-        let machine_snapshot;
-        let resolved = if let Some(s) = settings {
-            s.resolved()
-        } else {
-            machine_snapshot = self.engine.settings().snapshot().await;
-            machine_snapshot
-                .resolved()
-                .map_err(|error| RunError::Unavailable {
-                    run_id: run_id.clone(),
-                    folder: folder.clone(),
-                    error: error.to_string(),
-                })?
-        };
-        let driver = crate::checkpoint_storage::Driver::from_settings(
-            object.scheme,
-            resolved,
+        checkpoint::stage_remote_checkpoint_with_secrets(
+            &self.engine,
+            run_id,
+            folder,
+            object,
+            settings,
             secrets,
-            Some(run_id),
-            self.engine.clock(),
-            self.engine.blocking_threads(),
         )
         .await
-        .map_err(|error| RunError::Unavailable {
-            run_id: run_id.clone(),
-            folder: folder.clone(),
-            error: error.to_string(),
-        })?;
-        let bytes = driver
-            .download_bytes(object)
-            .await
-            .map_err(|error| RunError::Unavailable {
-                run_id: run_id.clone(),
-                folder: folder.clone(),
-                error: error.to_string(),
-            })?;
-        let nonce = self.engine.draw_u64();
-        let staged = folder.join(format!(".resume-checkpoint-{nonce}.sqlite"));
-        StagedCheckpointFile::write(&self.engine.blocking_threads(), staged, bytes)
-            .await
-            .map_err(|error| RunError::Unavailable {
-                run_id: run_id.clone(),
-                folder: folder.clone(),
-                error: crate::checkpoint_storage::StoreError::LocalIo(error.to_string())
-                    .to_string(),
-            })
     }
 
     /// The fixed settings, Recipe identity and Response recording to check
@@ -8075,9 +7910,14 @@ impl Registry {
         let essential = self.engine_folders().essential();
         let opening = self.opening(&run_id, client, essential, start.settings.as_ref());
         self.beside(Some(run_id), async move {
-            let started = opening
-                .start(declared, start, extra_limit_scopes, secrets, (row, syncing))
-                .await;
+            let started = Box::pin(opening.start(
+                declared,
+                start,
+                extra_limit_scopes,
+                secrets,
+                (row, syncing),
+            ))
+            .await;
             if let Ok(Started::New(run)) = &started {
                 link.add_to(run.identity.span());
             }
@@ -8122,9 +7962,7 @@ impl Registry {
         ];
         let opening = self.opening(&run_id, client, essential, resume.settings.as_ref());
         self.beside(Some(run_id), async move {
-            let resumed = opening
-                .resume(resume, fixed, unlocked, *expected, ready)
-                .await;
+            let resumed = Box::pin(opening.resume(resume, fixed, unlocked, *expected, ready)).await;
             if let Ok(Resumed::New { run, .. }) = &resumed {
                 link.add_to(run.identity.span());
             }
@@ -8217,7 +8055,7 @@ impl Registry {
     fn may_resume(
         &self,
         run_id: &RunId,
-        held: &checkpoint::Held,
+        held: &CheckpointHeld,
         host: ResumeHostCheck,
         fixed: &FixedSettings,
         event: RunEvent,
@@ -8281,15 +8119,79 @@ impl Registry {
         run
     }
 
-    /// Builds a newly started Run's [`Live`] entry and Run index row before it
-    /// goes live.
-    fn prepare_started(&mut self, activation: opening::StartedActivation) -> PreparedLive {
-        let opening::StartedActivation {
+    /// Runs the coarse claim phase of a resume in one registry step: forgets
+    /// any unclean discard, reads the cached machine identity (kicking off
+    /// the off-loop read if not cached yet), validates `may_resume`, and
+    /// gathers `SdkHandlers`, `ReopenCheck`, and peeked prior unrecorded
+    /// `RedoneReport` without mutating ended/unrecorded maps before commit.
+    fn claim_resume(&mut self, mut request: opening::ClaimResumeRequest) -> ClaimResumeReply {
+        if request.discarded {
+            self.forget(&request.run_id);
+            request.discarded = false;
+        }
+        if matches!(request.held.binding, Some(RunBinding::Machine { .. }))
+            && request.machine.is_none()
+        {
+            match &self.machine {
+                Machine::Read(machine) => {
+                    request.machine = Some(machine.clone());
+                }
+                Machine::Unread | Machine::Reading(_) => {
+                    let (answer, answered) = oneshot::channel();
+                    self.machine(answer);
+                    return ClaimResumeReply::NeedMachine {
+                        machine: answered,
+                        request: Box::new(request),
+                    };
+                }
+            }
+        }
+        let opening::ClaimResumeRequest {
+            run_id,
+            held,
+            machine,
+            critical,
+            fixed,
+            event,
+            connection,
+            discarded: _,
+        } = request;
+        let decided = match self.may_resume(
+            &run_id,
+            &held,
+            ResumeHostCheck { machine, critical },
+            &fixed,
+            event,
+        ) {
+            Ok(Some(lifecycle)) => {
+                let sdk_handlers = self.sdk_handlers.get(&connection).cloned();
+                let reopen_check = self.driving(held.kind).reopen_check;
+                let prior_redone = self.unrecorded_redone.get(&run_id).copied();
+                Ok(opening::ResumeClaim::Claimed(Box::new(
+                    opening::ClaimedResume {
+                        lifecycle,
+                        held,
+                        sdk_handlers,
+                        reopen_check,
+                        prior_redone,
+                    },
+                )))
+            }
+            Ok(None) => Ok(opening::ResumeClaim::Unchanged(Box::new(held))),
+            Err(error) => Err(error),
+        };
+        ClaimResumeReply::Done(decided)
+    }
+
+    /// Builds a newly started or resumed Run's [`Live`] entry and Run index
+    /// row before it goes live; for a resume, atomically forgets prior ended
+    /// and unrecorded entries in the same registry step.
+    fn prepare_live(&mut self, activation: opening::Activation) -> PreparedLive {
+        let opening::Activation {
             run_id,
             run_instance,
             folder,
             state,
-            charging,
             connection,
             behind_gateway,
             settings,
@@ -8300,13 +8202,13 @@ impl Registry {
             tags,
             inputs,
             fixed_settings,
-            ended_by,
             started_at,
             policy_version,
             weakened,
             writer,
             lock,
             detached,
+            mode,
             ..
         } = activation;
         let (recipe, recording) = parse_recorded_inputs(&inputs).unwrap_or_default();
@@ -8325,7 +8227,22 @@ impl Registry {
             extra_limit_scopes: &extra_limit_scopes,
             run_instance: run_instance.clone(),
         });
-        run.shared.charging.hold(charging);
+        let (ended_by, lifecycle, progress_message) = match mode {
+            opening::ActivationMode::Started { charging, ended_by } => {
+                run.shared.charging.hold(*charging);
+                (ended_by, Lifecycle::Running, None)
+            }
+            opening::ActivationMode::Resumed {
+                lifecycle,
+                progress_message,
+                ..
+            } => {
+                self.ended.forget(&run_id);
+                self.unrecorded.remove(&run_id);
+                self.unrecorded_redone.remove(&run_id);
+                (self.driving(kind).ended_by, lifecycle, progress_message)
+            }
+        };
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
         let live = Live {
             id: run_id,
@@ -8350,67 +8267,6 @@ impl Registry {
             // end stops it (ADR 0102).
             connection: connection.filter(|_| !detached),
             checkpoint: None,
-            progress_message: None,
-            lifecycle: Lifecycle::Running,
-            storage: None,
-            warned_low: BTreeSet::new(),
-            sampled_after: self.setup.governor.storage_samples_begun(),
-            raw_endings: Vec::new(),
-            _trace_sampled: trace_sampled,
-            essential_folder: None,
-            closing_endings: None,
-            collie_recipe_run: false,
-        };
-        let row = self.index_row(&live, Lifecycle::Running, None);
-        let index = self.setup.engine.run_index().clone();
-        let events = self.setup.events.clone();
-        PreparedLive {
-            live,
-            row,
-            index,
-            events,
-        }
-    }
-
-    /// Builds a resumed Run's [`Live`] entry and Run index row before it goes live.
-    fn prepare_resumed_live(&self, params: PrepareResumedLive) -> PreparedLive {
-        let PrepareResumedLive {
-            run_id,
-            run,
-            let_finish,
-            folder,
-            recorded,
-            fixed_settings,
-            weakened,
-            progress_message,
-            writer,
-            lock,
-            connection,
-            lifecycle,
-        } = params;
-        let trace_sampled = self.setup.governor.sample(folder.join("trace"));
-        let kind = recorded.kind;
-        let live = Live {
-            id: run_id,
-            run_instance: recorded.run_instance,
-            progress: run.shared.progress.clone(),
-            run: Some(run),
-            let_finish,
-            folder,
-            kind,
-            needs: recorded.needs,
-            tags: recorded.tags,
-            inputs: recorded.inputs,
-            fixed_settings,
-            ended_by: self.driving(kind).ended_by,
-            started_at: recorded.started_at,
-            policy_version: recorded.policy_version,
-            weakened,
-            report: watch::Sender::new(None),
-            writer,
-            lock: Arc::new(lock),
-            connection,
-            checkpoint: None,
             progress_message,
             lifecycle,
             storage: None,
@@ -8430,6 +8286,7 @@ impl Registry {
             row,
             index,
             events,
+            disk: Arc::clone(&self.disk),
         }
     }
 
@@ -8472,43 +8329,11 @@ impl Registry {
             Decision::ReportOf { run_id, answer } => {
                 let _ = answer.send(self.report_of(&run_id));
             }
-            Decision::MayResume { request, answer } => {
-                let opening::MayResumeRequest {
-                    run_id,
-                    held,
-                    machine,
-                    critical,
-                    fixed,
-                    event,
-                } = *request;
-                let decided = self.may_resume(
-                    &run_id,
-                    &held,
-                    ResumeHostCheck { machine, critical },
-                    &fixed,
-                    event,
-                );
-                let _ = answer.send((decided, held));
+            Decision::ClaimResume { request, answer } => {
+                let _ = answer.send(self.claim_resume(*request));
             }
-            Decision::SdkHandlers { connection, answer } => {
-                let _ = answer.send(self.sdk_handlers.get(&connection).cloned());
-            }
-            Decision::ReopenCheck { kind, answer } => {
-                let _ = answer.send(self.driving(kind).reopen_check);
-            }
-            Decision::ForgetEnded { run_id, answer } => {
-                self.ended.forget(&run_id);
-                self.unrecorded.remove(&run_id);
-                let _ = answer.send(self.unrecorded_redone.remove(&run_id));
-            }
-            Decision::PrepareStarted { activation, answer } => {
-                let _ = answer.send(self.prepare_started(*activation));
-            }
-            Decision::NewResumedRun { params, answer } => {
-                let _ = answer.send(self.new_resumed_run(*params));
-            }
-            Decision::PrepareResumedLive { params, answer } => {
-                let _ = answer.send(self.prepare_resumed_live(*params));
+            Decision::PrepareLive { activation, answer } => {
+                let _ = answer.send(self.prepare_live(*activation));
             }
             Decision::WentLive {
                 live,
@@ -8532,27 +8357,6 @@ impl Registry {
             self.index_row(live, Lifecycle::Running, None),
             live.progress.clone(),
         ))
-    }
-
-    fn new_resumed_run(
-        &mut self,
-        params: NewResumedRun,
-    ) -> (LiveRun, watch::Sender<bool>, Arc<TaskOwner>) {
-        let (run, let_finish) = self.new_run(NewRunArgs {
-            run_id: &params.run_id,
-            kind: params.kind,
-            state: params.state,
-            connection: params.connection,
-            behind_gateway: params.behind_gateway,
-            settings: params.settings,
-            tags: &params.tags,
-            recipe: params.recipe,
-            strict_replay: params.strict_replay,
-            keys: params.keys,
-            extra_limit_scopes: &params.extra_limit_scopes,
-            run_instance: params.run_instance,
-        });
-        (run, let_finish, Arc::clone(&self.disk))
     }
 }
 
@@ -8656,13 +8460,6 @@ impl Decisions {
         .await
     }
 
-    /// The machine's identity, which the loop reads once (ADR 0056).
-    async fn machine(&self) -> Result<String, RunError> {
-        let (answer, answered) = oneshot::channel();
-        self.send(Command::Machine(answer)).await?;
-        answered.await.map_err(|_| RunError::Stopped)?
-    }
-
     /// Sends `command` to the loop, holding its mailbox only meanwhile, so
     /// the work beside it never keeps the registry from ending.
     async fn send(&self, command: Command) -> Result<(), Gone> {
@@ -8683,6 +8480,7 @@ impl Decisions {
             row,
             index,
             events,
+            disk: _,
         } = prepared;
         let LiveTimers { timeout, interval } = timers;
         opening::write_index(&index, row).await;
@@ -8746,154 +8544,77 @@ impl Decisions {
         ))
     }
 
-    /// Decides in the loop whether this engine may resume the Run.
-    async fn may_resume(
+    /// Runs the coarse resume claim phase in one round trip when the machine
+    /// identity is cached (or awaits the off-loop machine identity read first
+    /// on cold cache).
+    async fn claim_resume(
         &self,
-        request: opening::MayResumeRequest,
-    ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
-        let (decided, held) = self
-            .ask(|answer| Decision::MayResume {
-                request: Box::new(request),
-                answer,
-            })
-            .await?;
-        Ok((decided?, held))
+        mut request: opening::ClaimResumeRequest,
+    ) -> Result<opening::ResumeClaim, RunError> {
+        loop {
+            match self
+                .ask(|answer| Decision::ClaimResume {
+                    request: Box::new(request),
+                    answer,
+                })
+                .await?
+            {
+                ClaimResumeReply::Done(result) => return result,
+                ClaimResumeReply::NeedMachine {
+                    machine,
+                    request: mut next,
+                } => {
+                    let resolved = machine.await.map_err(|_| RunError::Stopped)??;
+                    next.machine = Some(resolved);
+                    request = *next;
+                }
+            }
+        }
     }
 
-    /// The SDK handlers registered on `connection`, if any.
-    async fn sdk_handlers(
-        &self,
-        connection: Option<ConnectionId>,
-    ) -> Result<Option<SdkHandlers>, Gone> {
-        self.ask(|answer| Decision::SdkHandlers { connection, answer })
-            .await
-    }
-
-    /// The kind's reopen check registered for `kind`, if any.
-    async fn reopen_check(&self, kind: RunKind) -> Result<Option<ReopenCheck>, Gone> {
-        self.ask(|answer| Decision::ReopenCheck { kind, answer })
-            .await
-    }
-
-    /// Forgets remembered ended/unrecorded state for `run_id` and returns any
-    /// unrecorded redone report to carry into the resumed Run.
-    async fn forget_ended(
-        &self,
-        run_id: RunId,
-    ) -> Result<Option<goodfetch_protocol::run::RedoneReport>, Gone> {
-        self.ask(|answer| Decision::ForgetEnded { run_id, answer })
-            .await
-    }
-
-    /// Makes a newly started Run live in the registry and returns its [`RunParts`].
-    async fn activate_started(
-        &self,
-        activation: opening::StartedActivation,
-    ) -> Result<RunParts, Gone> {
+    /// Makes a newly started or reopened Run live in the registry and returns
+    /// its [`RunParts`].
+    async fn activate(&self, mut activation: opening::Activation) -> Result<RunParts, Gone> {
         let timers = LiveTimers {
             timeout: activation.timeout,
             interval: activation.checkpoint_interval,
         };
+        let (lifecycle, resume_work) = match &mut activation.mode {
+            opening::ActivationMode::Started { .. } => (Lifecycle::Running, None),
+            opening::ActivationMode::Resumed {
+                lifecycle,
+                progress_message,
+                changed,
+                was_running,
+            } => (
+                *lifecycle,
+                Some((
+                    std::mem::take(changed),
+                    *was_running,
+                    progress_message.clone(),
+                )),
+            ),
+        };
         let prepared = self
-            .ask(|answer| Decision::PrepareStarted {
+            .ask(|answer| Decision::PrepareLive {
                 activation: Box::new(activation),
                 answer,
             })
             .await?;
-        let run = self
-            .finish_go_live(prepared, Lifecycle::Running, timers)
-            .await?;
-        Ok(parts(&run))
-    }
-
-    /// Makes a reopened Run live in the registry and returns its [`RunParts`].
-    async fn activate_resumed(
-        &self,
-        activation: opening::ResumedActivation,
-    ) -> Result<RunParts, Gone> {
-        let opening::ResumedActivation {
-            run_id,
-            folder,
-            state,
-            connection,
-            behind_gateway,
-            settings,
-            keys,
-            extra_limit_scopes,
-            recorded,
-            fixed_settings,
-            weakened,
-            changed,
-            was_running,
-            lifecycle,
-            progress_message,
-            writer,
-            lock,
-            detached,
-            timeout,
-            checkpoint_interval,
-        } = activation;
-        let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
-        let (recipe, recording) = parse_recorded_inputs(&recorded.inputs).unwrap_or_default();
-        let strict_replay = is_strict_replay(recording.as_ref());
-        let (run, let_finish, disk_owner) = self
-            .ask(|answer| Decision::NewResumedRun {
-                params: Box::new(NewResumedRun {
-                    run_id: id,
-                    kind,
-                    state,
-                    connection,
-                    behind_gateway,
-                    settings,
-                    tags,
-                    recipe,
-                    strict_replay,
-                    keys,
-                    extra_limit_scopes,
-                    run_instance: recorded.run_instance.clone(),
-                }),
-                answer,
-            })
-            .await?;
-        trace_changes(&run, &changed).await;
-        run.shared.charging.read_limits(&disk_owner).await;
-        if was_running {
-            warn_over_charged(&run).await;
+        if let Some((changed, was_running, progress_message)) = resume_work {
+            let run = prepared
+                .live
+                .run
+                .as_ref()
+                .expect("invariant: a prepared Run holds its writer");
+            trace_changes(run, &changed).await;
+            run.shared.charging.read_limits(&prepared.disk).await;
+            if was_running {
+                warn_over_charged(run).await;
+            }
+            run.shared.progress.resumed(lifecycle, progress_message);
         }
-        run.shared
-            .progress
-            .resumed(lifecycle, progress_message.clone());
-        let prepared = self
-            .ask(|answer| Decision::PrepareResumedLive {
-                params: Box::new(PrepareResumedLive {
-                    run_id,
-                    run,
-                    let_finish,
-                    folder,
-                    recorded,
-                    fixed_settings,
-                    weakened,
-                    progress_message,
-                    writer,
-                    lock,
-                    // A detached Run is no Connection's, so no Connection's end
-                    // stops it (ADR 0102).
-                    connection: connection.filter(|_| !detached),
-                    lifecycle,
-                }),
-                answer,
-            })
-            .await?;
-        let run = self
-            .finish_go_live(
-                prepared,
-                lifecycle,
-                LiveTimers {
-                    timeout,
-                    interval: checkpoint_interval,
-                },
-            )
-            .await?;
+        let run = self.finish_go_live(prepared, lifecycle, timers).await?;
         Ok(parts(&run))
     }
 }
@@ -8984,288 +8705,6 @@ async fn periodic_checkpoints(
     }
 }
 
-/// Removes a temporary staged Checkpoint file on async blocking threads when
-/// explicitly cleaned up, with a best-effort fallback on drop for panics or
-/// cancelled futures.
-pub(crate) struct StagedCheckpointFile(Option<PathBuf>);
-
-impl StagedCheckpointFile {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    /// Atomically writes `bytes` to `path` on `blocking` and returns a guard
-    /// owning the staged file.
-    ///
-    /// Constructing the guard inside the blocking closure before writing
-    /// guarantees cleanup on both post-`persist` errors (such as a failing
-    /// `sync_folder`) and future cancellation/drop (Tokio drops an unreceived
-    /// blocking return value on the blocking thread).
-    pub(crate) async fn write(
-        blocking: &crate::tasks::BlockingThreads,
-        path: PathBuf,
-        bytes: hyper::body::Bytes,
-    ) -> std::io::Result<Self> {
-        blocking
-            .run(move || {
-                let guard = Self::new(path);
-                crate::durable::create_and_replace(guard.path(), &bytes)?;
-                Ok(guard)
-            })
-            .await
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        self.0
-            .as_deref()
-            .expect("invariant: staged checkpoint path is present until removed")
-    }
-
-    pub(crate) async fn remove(mut self, blocking: &crate::tasks::BlockingThreads) {
-        if let Some(path) = self.0.take() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "removes temporary staged Checkpoint file on the owner's blocking threads"
-            )]
-            let _ = blocking.run(move || std::fs::remove_file(&path)).await;
-        }
-    }
-}
-
-impl Drop for StagedCheckpointFile {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "best-effort fallback cleanup of a temporary Checkpoint staging file on drop"
-            )]
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// A Checkpoint being written of a Run, live or interrupted.
-struct Taking {
-    run_id: RunId,
-    folder: PathBuf,
-    destination: PathBuf,
-    vfs: Option<String>,
-    nonce: u64,
-    clock: Clock,
-    events: Events,
-    tasks: Arc<TaskOwner>,
-    /// What tells whether its destination's filesystem is at `critical`.
-    governor: Governor,
-    /// A live Run's writer, whose open batch it seals before it copies the
-    /// run file, so the copy holds every write answered before it (ADR
-    /// 0142); none once the Run's end was written.
-    sealing: Option<RunState>,
-    /// Settings and Secret resolver for object-storage Checkpoints (`s3://`,
-    /// `gs://`, `az://`, issue 3472).
-    object_storage: Option<(Arc<Resolved>, RunSecrets)>,
-}
-
-/// An object upload keeps its staging guard through the last read. The
-/// governor, writer and driver all use the path owned by that guard.
-enum CheckpointDestination {
-    Local(PathBuf),
-    ObjectStore {
-        target: crate::checkpoint_storage::ObjectLocation,
-        driver: Box<crate::checkpoint_storage::Driver>,
-        staged: StagedCheckpointFile,
-    },
-}
-
-impl CheckpointDestination {
-    fn path(&self) -> &Path {
-        match self {
-            Self::Local(path) => path,
-            Self::ObjectStore { staged, .. } => staged.path(),
-        }
-    }
-
-    async fn remove_staging(self, blocking: &crate::tasks::BlockingThreads) {
-        match self {
-            Self::Local(_) => {}
-            Self::ObjectStore { staged, .. } => staged.remove(blocking).await,
-        }
-    }
-}
-
-impl Taking {
-    fn store_error(&self, error: &crate::checkpoint_storage::StoreError) -> RunError {
-        RunError::WriteFailed {
-            run_id: self.run_id.clone(),
-            message: error.to_string(),
-            folder: self.folder.clone(),
-            reason: error.write_reason(),
-            os_code: None,
-        }
-    }
-
-    /// Resolve credentials before announcing a Checkpoint or writing any bytes.
-    async fn prepare_destination(&self) -> Result<CheckpointDestination, RunError> {
-        use crate::checkpoint_storage::{Driver, Location};
-
-        let location = match self.destination.to_str() {
-            Some(raw) => Location::parse(raw).map_err(|error| self.store_error(&error.into()))?,
-            None => Location::Local(self.destination.clone()),
-        };
-        let target = match location {
-            Location::Local(path) => return Ok(CheckpointDestination::Local(path)),
-            Location::Object(target) => target,
-        };
-        let Some((settings, secrets)) = &self.object_storage else {
-            return Err(RunError::WriteFailed {
-                run_id: self.run_id.clone(),
-                message: "object-storage Checkpoints require a live Run's settings and Secrets"
-                    .to_owned(),
-                folder: self.folder.clone(),
-                reason: "invalid_input",
-                os_code: None,
-            });
-        };
-        let driver = Driver::from_settings(
-            target.scheme,
-            settings,
-            secrets,
-            Some(&self.run_id),
-            self.clock,
-            self.tasks.blocking_threads(),
-        )
-        .await
-        .map_err(|error| self.store_error(&error))?;
-        let path = self
-            .folder
-            .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
-        Ok(CheckpointDestination::ObjectStore {
-            target,
-            driver: Box::new(driver),
-            staged: StagedCheckpointFile::new(path),
-        })
-    }
-
-    /// Refuse a critical filesystem first (ADR 0122), then announce a live
-    /// Checkpoint and seal any open Run-state batch before copying it (ADR 0142).
-    async fn begin_copy(&self, live_epoch: Option<u64>, path: &Path) -> Result<(), RunError> {
-        let (governor, check_path) = (self.governor.clone(), path.to_owned());
-        let critical = self
-            .tasks
-            .blocking(move || governor.storage_at(&check_path))
-            .await
-            .is_some_and(|filesystem| filesystem.is_critical());
-        if critical {
-            return Err(RunError::WriteFailed {
-                run_id: self.run_id.clone(),
-                message: format!(
-                    "the filesystem of `{}` is at the critical storage level",
-                    path.display()
-                ),
-                folder: crate::durable::parent_folder(path).to_path_buf(),
-                reason: "storage_full",
-                os_code: None,
-            });
-        }
-        if let Some(run_epoch) = live_epoch {
-            let checkpointing = RunCheckpointing {
-                run_id: self.run_id.clone(),
-                run_epoch,
-            };
-            self.events
-                .publish(
-                    &RUN_CHECKPOINTING,
-                    Some(self.run_id.as_str()),
-                    &checkpointing,
-                )
-                .await;
-        }
-        if let Some(state) = &self.sealing {
-            state.seal().await.map_err(|error| {
-                RunError::of_write(&self.run_id, &self.folder, WriteError::Source(error))
-            })?;
-        }
-        Ok(())
-    }
-
-    async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
-        let destination = self.prepare_destination().await?;
-        let blocking = self.tasks.blocking_threads();
-        if let Err(error) = self.begin_copy(live_epoch, destination.path()).await {
-            destination.remove_staging(&blocking).await;
-            return Err(error);
-        }
-
-        // A blocking copy can outlive its waiter. Its guard travels with the
-        // write and comes back only with a complete file.
-        let (folder, vfs, nonce) = (self.folder.clone(), self.vfs.clone(), self.nonce);
-        let written = self
-            .tasks
-            .blocking(move || {
-                let _lock = match live_epoch {
-                    Some(_) => None,
-                    None => match take_lock(&folder) {
-                        Ok(lock) => Some(lock),
-                        Err(LockError::Held) => return Ok(None),
-                        Err(LockError::Io(error)) => {
-                            return Err(WriteError::Source(RunStateError::Sqlite {
-                                path: folder,
-                                message: error,
-                            }));
-                        }
-                    },
-                };
-                let run_file = folder.join(RUN_FILE);
-                let written = if live_epoch.is_some() {
-                    checkpoint::write_live(&run_file, vfs.as_deref(), destination.path(), nonce)
-                } else {
-                    checkpoint::write(&run_file, vfs.as_deref(), destination.path(), nonce)
-                };
-                written.map(|written| Some((written, destination)))
-            })
-            .await
-            .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;
-        let Some((written, destination)) = written else {
-            return Err(RunError::Busy {
-                run_id: self.run_id,
-                folder: self.folder,
-            });
-        };
-        let result = self.finish(written, &destination).await;
-        destination.remove_staging(&blocking).await;
-        result
-    }
-
-    async fn finish(
-        self,
-        written: checkpoint::Written,
-        destination: &CheckpointDestination,
-    ) -> Result<Checkpoint, RunError> {
-        let reported_location = match destination {
-            CheckpointDestination::Local(path) => path.display().to_string(),
-            CheckpointDestination::ObjectStore {
-                target,
-                driver,
-                staged,
-            } => {
-                driver
-                    .upload(staged.path(), target)
-                    .await
-                    .map_err(|error| self.store_error(&error))?;
-                target.raw.clone()
-            }
-        };
-        Ok(Checkpoint {
-            run_id: self.run_id,
-            location: reported_location,
-            size: written.size,
-            digest: written.digest,
-            run_epoch: written.run_epoch,
-            journal_position: written.journal_position,
-            time: self.clock.point_in_time(),
-        })
-    }
-}
-
 /// Journals in a Run's run state, under `epoch`, what a charge took from
 /// each Slice and what it counted, and that the Run is *uncapped* once it
 /// is: what each Run's charging journals with (ADR 0145).
@@ -9290,738 +8729,10 @@ fn journal(
     Ok(())
 }
 
-/// Records the certificate exceptions `run` used in the Audit log, once as
-/// it ends, by host and kind with the key each presented (ADR 0042):
-/// nothing when it reached no host through one. A failure to record is
-/// logged, and the Run ends all the same.
-async fn exceptions_used(run: &LiveRun, clock: Clock) {
-    let used = run.shared.keys.secrets().exception_hosts().used().await;
-    if used.is_empty() {
-        return;
-    }
-    let hosts: Vec<Value> = used
-        .into_iter()
-        .map(|(host, key, kind)| {
-            json!({ "host": host, "kind": kind.as_str(), "spki_sha256": key.to_string() })
-        })
-        .collect();
-    let origin = Origin {
-        actor: Actor::Engine,
-        surface: None,
-        layer: None,
-        run_id: Some(run.identity.id().clone()),
-    };
-    let recorded = run
-        .engine
-        .audit()
-        .record(
-            &origin,
-            &CERTIFICATE_EXCEPTIONS_USED,
-            json!({ "hosts": hosts }),
-            clock.timestamp(),
-        )
-        .await;
-    if let Err(error) = recorded {
-        tracing::warn!(run_id = %run.identity.id(), %error, "the Audit log cannot record the certificate exceptions the Run used");
-    }
-}
-
-/// Where a stopping Run's Checkpoint goes, and what writes it.
-struct CheckpointTo {
-    destination: PathBuf,
-    vfs: Option<String>,
-    nonce: u64,
-    events: Events,
-    governor: Governor,
-    object_storage: Option<(Arc<Resolved>, RunSecrets)>,
-}
-
-/// What a stop of the Run `run_id` in `folder` that its run file could not
-/// record answers its waiting call with (ADR 0122): its folder's filesystem
-/// as `governor` reads it now, under `writer`'s blocking work, or a full one
-/// when it cannot be read.
-async fn unrecorded(
-    run_id: RunId,
-    folder: PathBuf,
-    governor: &Governor,
-    writer: &TaskOwner,
-) -> Box<StorageExhausted> {
-    let (governor, probed) = (governor.clone(), folder.clone());
-    let filesystem = writer
-        .blocking(move || governor.storage_at(&probed))
-        .await
-        .unwrap_or_else(|| Filesystem {
-            folders: vec![folder.clone()],
-            level: StorageLevel::Critical,
-            free: 0,
-            free_inodes: None,
-            limit: None,
-        });
-    Box::new(StorageExhausted {
-        run_id,
-        folder,
-        filesystem,
-    })
-}
-
-/// Where a Run's end is recorded beside its run file: its Run index row,
-/// its axes on the event stream, its Notification (ADR 0027 and 0122), and
-/// the registry.
-struct Recording {
-    index: RunIndex,
-    row: RunIndexRow,
-    events: Events,
-    registry: mpsc::WeakSender<Command>,
-    engine: EngineContext,
-    product: Product,
-    epoch: u64,
-    clock: Clock,
-}
-
-impl Recording {
-    /// Ends `closing`'s Run, then records its end; a stop its run file could
-    /// not record goes to the registry alone, its Run index row left as it
-    /// was, as after a crash (ADR 0122). Recorded stops deliver ADR 0027's
-    /// `run_stopped` / `run_incomplete` Notifications through the Run-end
-    /// observers and delivery ledger inside `closing.end()`; only an
-    /// unrecorded critical storage stop (where observers did not run)
-    /// dispatches `storage_critical_stop_notification` directly.
-    async fn end(self, closing: Closing) {
-        let run_id = closing.run.identity.id().clone();
-        let ended = Box::pin(closing.end()).await;
-        if let Ended::Unrecorded(exhausted, _) = &ended {
-            let folder = exhausted.folder.display().to_string();
-            let notification = crate::notification::storage_critical_stop_notification(
-                &run_id,
-                self.epoch,
-                self.product,
-                Some(folder.as_str()),
-                self.clock.point_in_time(),
-            );
-            self.engine.dispatch_notification(notification).await;
-        }
-        let Some(report) = ended.report() else {
-            if matches!(ended, Ended::Interrupted(_)) {
-                let row = RunIndexRow {
-                    owner: None,
-                    ..self.row
-                };
-                if let Err(error) = self.index.write(row).await {
-                    tracing::warn!(%error, "the Run index row was not updated; `runs reindex` restores it");
-                }
-            }
-            if let Some(registry) = self.registry.upgrade() {
-                let _ = registry.send(Command::Ended(run_id, Box::new(ended))).await;
-            }
-            return;
-        };
-        let row = RunIndexRow {
-            lifecycle: report.lifecycle,
-            verdict: Some(report.verdict.clone()),
-            completeness: Some(report.completeness),
-            ended_at: Some(report.ended_at),
-            owner: None,
-            stop_reason: report.stop_reason.clone(),
-            replayed: report.replayed(),
-            ..self.row
-        };
-        if let Err(error) = self.index.write(row).await {
-            tracing::warn!(%error, "the Run index row was not written; `runs reindex` restores it");
-        }
-        self.events
-            .publish_axes(RunAxes {
-                run_id: run_id.clone(),
-                lifecycle: report.lifecycle,
-                verdict: Some(report.verdict.clone()),
-                completeness: Some(report.completeness),
-            })
-            .await;
-        if let Some(registry) = self.registry.upgrade() {
-            let _ = registry.send(Command::Ended(run_id, Box::new(ended))).await;
-        }
-    }
-}
-
-/// The settings `run`'s report keeps, explained. The host's default of
-/// `run_state.key_reference` shows only once the Run holds its data key,
-/// when the host has answered it; before, the catalog's shows, since
-/// asking for it here would open the OS keychain (issue 2204).
-fn kept_settings(run: &LiveRun) -> Option<Vec<ExplainedSetting>> {
-    let mut settings = run
-        .identity
-        .settings()?
-        .resolved()
-        .explain(&[], Vec::new())
-        .settings;
-    if run.shared.keys.holds_key()
-        && let Some(known) = run.engine.settings().known_host_defaults()
-        && let Some(default) = settings.iter_mut().find(|explained| {
-            explained.key == RUN_STATE_KEY_REFERENCE.name
-                && explained.layer == SettingsLayer::Default
-        })
-    {
-        default.value = known.of(&RUN_STATE_KEY_REFERENCE);
-    }
-    Some(settings)
-}
-
-/// A Run on its way to its end.
-struct Closing {
-    run: LiveRun,
-    kind: RunKind,
-    tags: Tags,
-    writer: Arc<TaskOwner>,
-    lock: Arc<File>,
-    started_at: SystemTime,
-    policy_version: Option<String>,
-    weakened: Vec<WeakenedSetting>,
-    clock: Clock,
-    end: End,
-    /// The Lifecycle the Run's table gave its end.
-    lifecycle: Lifecycle,
-    /// A stop's Checkpoint, written once its end is.
-    checkpoint_to: Option<CheckpointTo>,
-    /// The last Checkpoint written before.
-    last_checkpoint: Option<Checkpoint>,
-    /// What the composition's areas add to its report.
-    parts: Vec<Arc<dyn ReportPart>>,
-    /// What reads the filesystem of a stop its run file could not record.
-    governor: Governor,
-    /// Observers notified once the Run's end is recorded, while its run state
-    /// is still open (ADR 0027).
-    run_end_observers: Vec<RunEndObserver>,
-    /// Shared engine context handed to `run_end_observers`.
-    engine: EngineContext,
-    /// Product running this engine.
-    product: Product,
-    /// The engine's metrics, for counting a writer panic that happens during
-    /// the Run's end.
-    metrics: Metrics,
-    /// Whether this Run's panic was already counted on `metrics`.
-    panic_counted: bool,
-    /// Concurrent raw ending entries arriving after the Run's end was decided,
-    /// drained before the Run trace writer stops (ADR 0099, issue 3183).
-    raw_endings: mpsc::Receiver<ClosingEnding>,
-}
-
-/// The `engine_panicked` error that fails a Run whose own task panicked
-/// (ADR 0148): names the Run and the crash report, never the panic's own text.
-fn run_panicked_error(run_id: &RunId, crash_report: Option<String>) -> EndingError {
-    let details = EnginePanickedDetails {
-        ended: PanicEnded::Run,
-        id: Some(run_id.to_string()),
-        crash_report,
-    };
-    let Value::Object(details) =
-        serde_json::to_value(details).expect("invariant: `EnginePanickedDetails` serializes")
-    else {
-        unreachable!("invariant: `EnginePanickedDetails` serializes as a JSON object");
-    };
-    EndingError {
-        code: ENGINE_PANICKED.name.to_owned(),
-        message: format!(
-            "The engine hit a bug in Goodfetch while it served the Run `{run_id}`, which ended the Run; resume it with its Run ID"
-        ),
-        details,
-    }
-}
-
-/// Finishes teardown for a Run whose run-file writer panicked: counts the
-/// panic once if not yet counted, stops the trace and writer owners, drops
-/// its lock, and leaves the Run interrupted (ADR 0148).
-async fn finish_writer_panicked(
-    run_id: RunId,
-    state: RunState,
-    writer: Arc<TaskOwner>,
-    trace_owner: &TaskOwner,
-    lock: Arc<File>,
-    metrics: &Metrics,
-    panic_counted: bool,
-) -> Ended {
-    if !panic_counted {
-        metrics.panicked(PanicEnded::Run);
-    }
-    drop(state);
-    trace_owner.stop().await;
-    writer.stop().await;
-    drop(lock);
-    Ended::Interrupted(run_id)
-}
-
-/// Finishes teardown for a Run whose end could not be masked because the
-/// engine's masks were interrupted by an earlier panic (ADR 0148): stops the
-/// trace and writer cleanly, drops the lock, and leaves the Run interrupted
-/// without counting a separate Run panic.
-async fn finish_masks_interrupted(
-    run_id: RunId,
-    state: RunState,
-    writer: Arc<TaskOwner>,
-    trace_owner: &TaskOwner,
-    lock: Arc<File>,
-) -> Ended {
-    drop(state);
-    trace_owner.stop().await;
-    writer.stop().await;
-    drop(lock);
-    Ended::Interrupted(run_id)
-}
-
-impl Closing {
-    /// Stops the Run's tasks, judges each declared Effect's body still
-    /// running as cut short, gives back its Slices, writes its end into
-    /// run state with its report, assembled there (ADR 0102), as its
-    /// writer's last write, a stop's Checkpoint after it, waits for its
-    /// writer and frees its lock. An end whose commit meets a full disk or
-    /// an I/O error is unrecorded (ADR 0122); one whose run-file writer
-    /// panicked leaves the Run interrupted (ADR 0148).
-    ///
-    /// The end waits for the Run's tasks and for the writes queued before
-    /// its record, never for the handles on the Run left anywhere else: its
-    /// record closes the writer, which then refuses each of their later
-    /// writes as `Closed`, so none can keep the Run from ending or reach
-    /// the run file after its end (#1763, #1736).
-    async fn end(self) -> Ended {
-        let trace_owner = Arc::clone(&self.run.trace_owner);
-        if let End::Stopped(reason) = &self.end {
-            // Kept, unless one was asked before, as what a call in flight
-            // reads once the Run's tasks are cancelled (ADR 0113), waking
-            // nothing that waits for a safe point: the Run ends now.
-            self.run.shared.stop.at_once(reason.clone());
-        }
-        self.run.owner.stop().await;
-        // Release any Politeness waiters and Delegations (such as proxy limits
-        // on Collie Runs without an Admission) once all Run tasks—including
-        // spawned `ProxyPermit::drop` give-backs—have finished (ADR 0142).
-        self.run
-            .shared
-            .politeness
-            .stop_waiting(self.clock.wall())
-            .await;
-        if matches!(self.end, End::WriterPanicked) || self.writer.has_panicked() {
-            tracing::warn!(
-                run_id = %self.run.identity.id(),
-                "the Run's run-file writer panicked; its end cannot be written and it is left interrupted"
-            );
-            let _ = self.run.shared.charging.give_back(&self.writer).await;
-            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
-            drop(self.run);
-            return finish_writer_panicked(
-                run_id,
-                state,
-                self.writer,
-                &trace_owner,
-                self.lock,
-                &self.metrics,
-                self.panic_counted,
-            )
-            .await;
-        }
-        if self
-            .run
-            .shared
-            .keys
-            .secrets()
-            .mask()
-            .masks()
-            .is_interrupted()
-        {
-            tracing::warn!(
-                run_id = %self.run.identity.id(),
-                "the engine's masks were interrupted; the Run's end cannot be masked and it is left interrupted"
-            );
-            let _ = self.run.shared.charging.give_back(&self.writer).await;
-            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
-            drop(self.run);
-            return finish_masks_interrupted(run_id, state, self.writer, &trace_owner, self.lock)
-                .await;
-        }
-        Box::pin(self.record_and_finish()).await
-    }
-
-    async fn build_end_facts(&mut self, no_trace: Option<run_trace::TraceStopped>) -> EndFacts {
-        // Each declared Effect's body still running is cut short now, its
-        // judgement in the report (ADR 0106).
-        self.run
-            .shared
-            .send_window
-            .settle(Some(self.clock.now()))
-            .await;
-        let end = std::mem::replace(&mut self.end, End::WriterPanicked);
-        let (stop_reason, error, finished) = match end {
-            End::Finished(reasons) => (None, None, reasons),
-            End::Failed(error) => (None, Some(error), Vec::new()),
-            End::Stopped(reason) => (Some(reason), None, Vec::new()),
-            End::WriterPanicked => unreachable!("invariant: handled in `end`"),
-        };
-        let limits = self.run.shared.charging.give_back(&self.writer).await;
-        exceptions_used(&self.run, self.clock).await;
-        EndFacts {
-            run_id: self.run.identity.id().clone(),
-            kind: self.kind,
-            lifecycle: self.lifecycle,
-            stop_reason,
-            started_at: self.started_at,
-            ended_at: self.clock.point_in_time(),
-            policy_version: self.policy_version.take(),
-            weakened: std::mem::take(&mut self.weakened),
-            settings: kept_settings(&self.run),
-            checkpoint: None,
-            limits,
-            error,
-            finished,
-            no_trace,
-            cache_mode: replay_cache_mode(&self.run.identity),
-        }
-    }
-
-    /// Settles effects, gives back charging, writes the Run's end and report,
-    /// notifies observers, takes any stop Checkpoint, drains the Run trace,
-    /// and releases the lock.
-    async fn record_and_finish(mut self) -> Ended {
-        let trace_owner = Arc::clone(&self.run.trace_owner);
-        let trace = self.run.shared.trace.clone();
-        let (run_id, folder) = (
-            self.run.identity.id().clone(),
-            self.run.identity.folder().to_owned(),
-        );
-        let no_trace = trace.stopped_info().cloned().or_else(|| {
-            trace
-                .is_stopped()
-                .then(|| run_trace::TraceStopped::storage_critical_fallback(&folder.join("trace")))
-        });
-        let facts = self.build_end_facts(no_trace).await;
-        let state = self.run.state.clone();
-        let rolled_back = state.rolled_back();
-        // Keep the Run's resolved settings, Secrets (and its Mask), and SDK
-        // handlers alive through report masking and run-end observers (ADR 0027).
-        let run_settings = self.run.identity.settings().map(|s| s.resolved().clone());
-        let secrets = self.run.shared.keys.secrets().clone();
-        let sdk_handlers = self.run.shared.plugins.sdk_handlers().cloned();
-        let mask = secrets.mask().clone();
-        drop(self.run);
-        let Some(unwritten) =
-            report::masked_if_live(report::unwritten(&facts, &self.parts), mask.masks())
-        else {
-            tracing::warn!(
-                run_id = %run_id,
-                "the engine's masks were interrupted while recording the Run's end; it is left interrupted"
-            );
-            return finish_masks_interrupted(run_id, state, self.writer, &trace_owner, self.lock)
-                .await;
-        };
-        let ended = write_end_and_notify(
-            &state,
-            facts,
-            self.parts,
-            mask,
-            (!rolled_back.is_empty()).then_some(rolled_back),
-            &self.run_end_observers,
-            RunEndNotificationInputs {
-                trace: &trace,
-                engine: &self.engine,
-                product: self.product,
-                tags: &self.tags,
-                settings: run_settings.as_ref(),
-                secrets: &secrets,
-                sdk_handlers: sdk_handlers.as_ref(),
-            },
-            &run_id,
-        )
-        .await;
-        Box::pin(finish_written_end(WrittenEndArgs {
-            ended,
-            unwritten,
-            rolled_back,
-            run_id,
-            folder,
-            state,
-            trace,
-            trace_owner,
-            last_checkpoint: self.last_checkpoint,
-            checkpoint_to: self.checkpoint_to,
-            clock: self.clock,
-            governor: self.governor,
-            raw_endings: self.raw_endings,
-            writer: self.writer,
-            lock: self.lock,
-            metrics: self.metrics,
-            panic_counted: self.panic_counted,
-        }))
-        .await
-    }
-}
-
-struct WrittenEndArgs {
-    ended: WriteEnd,
-    unwritten: RunReport,
-    rolled_back: goodfetch_protocol::run::RedoneReport,
-    run_id: RunId,
-    folder: PathBuf,
-    state: RunState,
-    trace: RunTrace,
-    trace_owner: Arc<TaskOwner>,
-    last_checkpoint: Option<Checkpoint>,
-    checkpoint_to: Option<CheckpointTo>,
-    clock: Clock,
-    governor: Governor,
-    raw_endings: mpsc::Receiver<ClosingEnding>,
-    writer: Arc<TaskOwner>,
-    lock: Arc<File>,
-    metrics: Metrics,
-    panic_counted: bool,
-}
-
-async fn finish_written_end(args: WrittenEndArgs) -> Ended {
-    let WrittenEndArgs {
-        ended,
-        unwritten,
-        rolled_back,
-        run_id,
-        folder,
-        state,
-        trace,
-        trace_owner,
-        last_checkpoint,
-        checkpoint_to,
-        clock,
-        governor,
-        raw_endings,
-        writer,
-        lock,
-        metrics,
-        panic_counted,
-    } = args;
-    let written = matches!(ended, WriteEnd::Written(_));
-    // A report its run file holds, or the unwritten one, the only one there is.
-    let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
-        WriteEnd::Written(report) => (report, Ended::Report),
-        WriteEnd::MasksInterrupted => {
-            tracing::warn!(run_id = %run_id, "the engine's masks were interrupted while writing the Run's end; it is left interrupted");
-            return finish_masks_interrupted(run_id, state, writer, &trace_owner, lock).await;
-        }
-        WriteEnd::Failed(error) if writer.has_panicked() => {
-            tracing::warn!(%error, run_id = %run_id, "the Run's run-file writer panicked while recording its end; it is left interrupted");
-            return finish_writer_panicked(
-                run_id,
-                state,
-                writer,
-                &trace_owner,
-                lock,
-                &metrics,
-                panic_counted,
-            )
-            .await;
-        }
-        WriteEnd::Failed(RunStateError::Storage { message, .. }) => {
-            tracing::warn!(%message, run_id = %run_id, "the Run's stop was not recorded: its run file met a full disk or an I/O error, and it is left interrupted");
-            drop(state);
-            let exhausted = unrecorded(run_id, folder, &governor, &writer).await;
-            finish_trace_and_unlock(raw_endings, &trace, &trace_owner, &writer, lock).await;
-            return Ended::Unrecorded(exhausted, rolled_back);
-        }
-        WriteEnd::Failed(error) => {
-            tracing::warn!(%error, "the Run's end was not written to its run state");
-            (Box::new(unwritten), Ended::Unwritten)
-        }
-    };
-    report.checkpoint = last_checkpoint;
-    if let Some(to) = checkpoint_to
-        && written
-    {
-        take_closing_checkpoint(
-            &mut report,
-            run_id,
-            folder,
-            to,
-            clock,
-            &writer,
-            state.epoch(),
-        )
-        .await;
-    }
-    drop(state);
-    finish_trace_and_unlock(raw_endings, &trace, &trace_owner, &writer, lock).await;
-    kept(report)
-}
-
-async fn finish_trace_and_unlock(
-    raw_endings: mpsc::Receiver<ClosingEnding>,
-    trace: &RunTrace,
-    trace_owner: &TaskOwner,
-    writer: &TaskOwner,
-    lock: Arc<File>,
-) {
-    finish_trace(raw_endings, trace, trace_owner).await;
-    writer.wait().await;
-    drop(lock);
-}
-
-/// Drains late-arriving concurrent raw ending entries into the Run trace before
-/// stopping the trace writer (ADR 0099, issue 3183).
-async fn finish_trace(
-    mut raw_endings: mpsc::Receiver<ClosingEnding>,
-    trace: &RunTrace,
-    trace_owner: &TaskOwner,
-) {
-    raw_endings.close();
-    let mut calls_log: Option<CallLog> = None;
-    while let Ok(ending) = raw_endings.try_recv() {
-        match ending {
-            ClosingEnding::Line(line) => line.write(Ok(())),
-            ClosingEnding::Meta(meta) => {
-                if calls_log.is_none() {
-                    match trace.calls().await {
-                        Ok(log) => calls_log = Some(log),
-                        Err(error) => tracing::warn!(
-                            %error,
-                            operation = meta.operation,
-                            "a late raw ending call is not in the Run trace"
-                        ),
-                    }
-                }
-                if let Some(log) = &calls_log {
-                    log.raw_call(meta.operation, meta.arrived_at, Ok(()));
-                }
-            }
-        }
-    }
-    trace_owner.stop().await;
-}
-
-async fn take_closing_checkpoint(
-    report: &mut RunReport,
-    run_id: RunId,
-    folder: PathBuf,
-    to: CheckpointTo,
-    clock: Clock,
-    writer: &Arc<TaskOwner>,
-    epoch: u64,
-) {
-    let taking = Taking {
-        run_id,
-        destination: to.destination,
-        vfs: to.vfs,
-        nonce: to.nonce,
-        clock,
-        events: to.events,
-        tasks: Arc::clone(writer),
-        folder,
-        governor: to.governor,
-        sealing: None,
-        object_storage: to.object_storage,
-    };
-    match taking.take(Some(epoch)).await {
-        Ok(checkpoint) => report.checkpoint = Some(checkpoint),
-        Err(error) => {
-            tracing::warn!(%error, "the stopping Run's Checkpoint was not written; its run file resumes it");
-        }
-    }
-}
-
-enum WriteEnd {
-    Written(Box<RunReport>),
-    MasksInterrupted,
-    Failed(RunStateError),
-}
-
-struct RunEndNotificationInputs<'a> {
-    trace: &'a RunTrace,
-    engine: &'a EngineContext,
-    product: Product,
-    tags: &'a Tags,
-    settings: Option<&'a Resolved>,
-    secrets: &'a RunSecrets,
-    sdk_handlers: Option<&'a SdkHandlers>,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper splitting `end()` so run-end observation stays readable"
-)]
-async fn write_end_and_notify(
-    state: &RunState,
-    facts: EndFacts,
-    parts: Vec<Arc<dyn ReportPart>>,
-    mask: crate::mask::Mask,
-    pending_redone: Option<goodfetch_protocol::run::RedoneReport>,
-    observers: &[RunEndObserver],
-    inputs: RunEndNotificationInputs<'_>,
-    run_id: &RunId,
-) -> WriteEnd {
-    let check = RunEndCheck {
-        engine: inputs.engine,
-        product: inputs.product,
-        tags: inputs.tags,
-        lifecycle: facts.lifecycle,
-        settings: inputs.settings,
-    };
-    let mut active_observers = Vec::new();
-    for observer in observers {
-        if observer.has_work(&check).await {
-            active_observers.push(observer);
-        }
-    }
-    if active_observers.is_empty() {
-        return match state
-            .write_last(move |connection| {
-                let assembled = report::assemble(connection, &facts, &parts)?;
-                let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
-                    return Ok(None);
-                };
-                write_end(connection, &report)?;
-                if let Some(pending) = pending_redone {
-                    crate::run_warnings::add_redone(connection, pending)?;
-                }
-                Ok(Some(report))
-            })
-            .await
-        {
-            Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
-            Ok(None) => WriteEnd::MasksInterrupted,
-            Err(error) => WriteEnd::Failed(error),
-        };
-    }
-    let written = match state
-        .write(move |connection| {
-            let assembled = report::assemble(connection, &facts, &parts)?;
-            let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
-                return Ok(None);
-            };
-            write_end(connection, &report)?;
-            if let Some(pending) = pending_redone {
-                crate::run_warnings::add_redone(connection, pending)?;
-            }
-            Ok(Some(report))
-        })
-        .await
-    {
-        Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
-        Ok(None) => return WriteEnd::MasksInterrupted,
-        Err(error) => WriteEnd::Failed(error),
-    };
-    if let WriteEnd::Written(ref report) = written {
-        let context = RunEndedContext {
-            report,
-            state,
-            trace: inputs.trace,
-            engine: inputs.engine,
-            product: inputs.product,
-            tags: inputs.tags,
-            settings: inputs.settings,
-            secrets: inputs.secrets,
-            sdk_handlers: inputs.sdk_handlers,
-        };
-        for observer in active_observers {
-            observer.on_run_end(&context).await;
-        }
-    }
-    if let Err(error) = state.write_last(|_| Ok(())).await {
-        tracing::warn!(%error, run_id = %run_id, "the Run's state writer did not close cleanly after run-end observers");
-    }
-    written
-}
 mod beside;
+mod checkpoint;
 mod clean_up;
+mod closing;
 mod discard;
 mod edit;
 mod end;
@@ -10034,6 +8745,7 @@ pub mod lifecycle;
 mod list;
 mod opening;
 pub mod outcome;
+mod outside_a_run;
 mod plugin_secret;
 mod progress;
 mod reader;

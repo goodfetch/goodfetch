@@ -4,19 +4,51 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
 use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::SubmittedDeadline;
 use goodfetch_rpc_client::wire::{
     BorrowedRequest, cancel_notification, credit_notification, encode_line,
 };
 use goodfetch_rpc_client::write_queue::{Frame, Unwritten, WriteQueue};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::again::Retry;
 use super::{Again, CallId, Command, Ended, Held, Outgoing, Waiting, encode_notification};
 use crate::error::Error;
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex};
+
+/// Authoritative evidence recorded synchronously by the Connection's RPC
+/// admission state when a Run-opening call crosses `Admission::dispatch` from
+/// queued to sent (used by multi-Run selection starts to distinguish unsent
+/// withdrawal from in-flight cancellation, ADR 0081).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct DispatchEvidence(Arc<AtomicBool>);
+
+impl DispatchEvidence {
+    /// Creates an undispatched evidence handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Records authoritatively that the request crossed `Admission::dispatch`
+    /// from queued to sent under the admission mutex.
+    pub(crate) fn mark_dispatched(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the Connection's RPC admission transitioned this call
+    /// from queued to sent.
+    #[must_use]
+    pub fn is_dispatched(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// Concurrent callers may finish encoding out of id order. Admission
 /// order is the FIFO key on every link, including after a reconnect.
@@ -54,7 +86,10 @@ pub(super) struct Frames {
 
 enum Phase {
     Encoding,
-    Queued(Frames),
+    Queued {
+        frames: Frames,
+        dispatched: Option<DispatchEvidence>,
+    },
     Sent,
 }
 
@@ -114,7 +149,7 @@ impl State {
     fn release(&mut self, id: i64) -> Option<(Phase, Vec<Command>)> {
         let phase = self.calls.remove(&id)?;
         let mut withdrawn = Vec::new();
-        if matches!(phase, Phase::Queued(_))
+        if matches!(phase, Phase::Queued { .. })
             && let Some(orders) = self.notes.remove(&id)
         {
             withdrawn.extend(
@@ -150,6 +185,7 @@ pub(super) struct Commands {
     admission: Admission,
     ended: Arc<OnceLock<Ended>>,
     ready: mpsc::Sender<()>,
+    runtime: Handle,
 }
 
 pub(super) struct Inbox {
@@ -174,7 +210,11 @@ impl Admission {
         })))
     }
 
-    pub(super) fn mailbox(&self, ended: Arc<OnceLock<Ended>>) -> (Commands, Inbox) {
+    pub(super) fn mailbox(
+        &self,
+        ended: Arc<OnceLock<Ended>>,
+        runtime: Handle,
+    ) -> (Commands, Inbox) {
         // The channel signals work only. A stalled correlator needs one
         // wakeup, however many callers submit and withdraw their calls.
         let (ready, wake) = mpsc::channel(1);
@@ -183,6 +223,7 @@ impl Admission {
                 admission: self.clone(),
                 ended,
                 ready,
+                runtime,
             },
             Inbox {
                 admission: self.clone(),
@@ -207,15 +248,18 @@ impl Admission {
             // Cancellation can win while the retry is being encoded.
             // Its command will remove the held call and stop its timer.
             if let Some(phase) = calls.get_mut(&retry.id) {
-                *phase = Phase::Queued(Frames {
-                    line: queued.charge(retry.line),
-                    notes: retry
-                        .notes
-                        .into_iter()
-                        .map(|note| queued.charge(note))
-                        .collect(),
-                    again: Some(retry.again),
-                });
+                *phase = Phase::Queued {
+                    frames: Frames {
+                        line: queued.charge(retry.line),
+                        notes: retry
+                            .notes
+                            .into_iter()
+                            .map(|note| queued.charge(note))
+                            .collect(),
+                        again: Some(retry.again),
+                    },
+                    dispatched: None,
+                };
             }
         }
     }
@@ -225,9 +269,16 @@ impl Admission {
     pub(super) fn dispatch(&self, id: i64) -> Option<Frames> {
         let mut state = self.0.lock();
         let phase = state.calls.get_mut(&id)?;
-        let Phase::Queued(mut frames) = std::mem::replace(phase, Phase::Sent) else {
+        let Phase::Queued {
+            mut frames,
+            dispatched,
+        } = std::mem::replace(phase, Phase::Sent)
+        else {
             return None;
         };
+        if let Some(evidence) = dispatched {
+            evidence.mark_dispatched();
+        }
         if id <= state.before_link {
             state.carried.insert(id);
         }
@@ -246,7 +297,7 @@ impl Admission {
         credits: Option<u32>,
     ) -> Option<Frame> {
         let mut state = self.0.lock();
-        if let Some(Phase::Queued(frames)) = id.and_then(|id| state.calls.get_mut(&id)) {
+        if let Some(Phase::Queued { frames, .. }) = id.and_then(|id| state.calls.get_mut(&id)) {
             if let Some(again) = &mut frames.again
                 && let Some(credits) = credits
             {
@@ -303,6 +354,9 @@ impl Commands {
         let credit = credits.and_then(|credits| {
             encode_notification(&credit_notification(permit.ticket.id, credits))
         });
+        let submitted_deadline = call
+            .timeout
+            .map(|deadline| SubmittedDeadline::stamp(deadline, &self.runtime));
         let mut state = self.admission.0.lock();
         let waiting = state.queued.bytes().saturating_add(state.writer.bytes());
         if state.closed {
@@ -327,24 +381,31 @@ impl Commands {
         };
         permit.ticket.order = state.next_order();
         let ticket = permit.ticket;
-        state.calls.insert(ticket.id, Phase::Queued(frames));
+        state.calls.insert(
+            ticket.id,
+            Phase::Queued {
+                frames,
+                dispatched: call.dispatched,
+            },
+        );
         state.commands.insert(
             ticket.order,
             Command::Call(
-                Held {
+                Box::new(Held {
                     waiting: Waiting {
                         permit,
                         method: call.method,
                         reply: call.reply,
                         deadline: None,
+                        timer_key: None,
                         notified: call.notified,
                     },
                     on_sent: call.on_sent,
                     credits,
                     streams_itself: call.streams_itself,
                     resend: call.resend,
-                },
-                call.timeout,
+                }),
+                submitted_deadline,
             ),
         );
         drop(state);

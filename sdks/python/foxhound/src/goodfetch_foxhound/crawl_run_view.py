@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.models import RunId
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, Order, spawner
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync, open_sequence
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
-from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
+from goodfetch_collie_client.sequence import AsyncSequence, Reading
 from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label, read_record
@@ -67,6 +66,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.sequence import Sequence
 
     from goodfetch_foxhound.generated.open_values import OutcomeKind
     from goodfetch_foxhound.generated.settings import CrawlSettings
@@ -434,17 +434,13 @@ class CrawlRunView(RunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         view = self._crawl_view
-
-        async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return view.records(
+        return open_sequence(
+            self._loop,
+            "run.records",
+            lambda: view.records(
                 dataset, after=after, through=through, wall=wall, fresh=fresh
-            )
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.records") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.records"))
+            ),
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -458,17 +454,10 @@ class CrawlRunView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        view = self._crawl_view
-
-        async def reading() -> AsyncSequence[RejectedRecord]:
-            return view.rejected_records(dataset, after=after)
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.rejected_records") from None
-        return Sequence(
-            self._loop, sequence, lambda: closed_error("run.rejected_records")
+        return open_sequence(
+            self._loop,
+            "run.rejected_records",
+            functools.partial(self._crawl_view.rejected_records, dataset, after=after),
         )
 
     def export(
@@ -499,10 +488,7 @@ class CrawlRunView(RunView):
             wall=wall,
             settings=settings,
         )
-        try:
-            exported = self._loop.call(exporting)
-        except LoopStopped:
-            raise closed_error("run.export") from None
+        exported = call_sync(self._loop, "run.export", exporting)
         return Export(self._loop, exported)
 
     def export_static(
@@ -527,10 +513,7 @@ class CrawlRunView(RunView):
             max_pages=max_pages,
             max_bytes=max_bytes,
         )
-        try:
-            exported = self._loop.call(exporting)
-        except LoopStopped:
-            raise closed_error("run.export_static") from None
+        exported = call_sync(self._loop, "run.export_static", exporting)
         return StaticExport(self._loop, exported)
 
     def outcomes(
@@ -555,24 +538,20 @@ class CrawlRunView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        view = self._crawl_view
         kind_list = None if kinds is None else list(kinds)
         label_list = None if labels is None else list(labels)
         code_list = None if codes is None else list(codes)
-
-        async def reading() -> AsyncSequence[CrawlRequestOutcome]:
-            return view.outcomes(
+        return open_sequence(
+            self._loop,
+            "run.outcomes",
+            functools.partial(
+                self._crawl_view.outcomes,
                 kinds=kind_list,
                 labels=label_list,
                 codes=code_list,
                 after=after,
-            )
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.outcomes") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.outcomes"))
+            ),
+        )
 
     def failed_requests(self, *, blocked: bool = False) -> list[CrawlRequestOutcome]:
         """Lists the requests whose latest outcome is `failed` (`run.failed_requests`).
@@ -584,9 +563,8 @@ class CrawlRunView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(self._crawl_view.failed_requests, blocked=blocked)
-            )
-        except LoopStopped:
-            raise closed_error("run.failed_requests") from None
+        return call_sync(
+            self._loop,
+            "run.failed_requests",
+            functools.partial(self._crawl_view.failed_requests, blocked=blocked),
+        )

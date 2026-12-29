@@ -19,8 +19,8 @@ use goodfetch_protocol::group::{
 use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunOwner, Tags};
 use goodfetch_test_support::TestEnv;
 
-use super::super::loopback::{self, clock_at, identity, now};
-use super::super::{PeerServices, ask_lead};
+use super::super::ask_lead;
+use super::super::loopback::{self, LoopbackPeerServices, clock_at, identity, now};
 use super::{KeptAdoptPeerClient, adopt_runs, place_for_adopt, prepare_checkpoint};
 use crate::engine_context::AdoptPeerClient as _;
 use crate::group::store;
@@ -101,10 +101,10 @@ fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
             None,
             Arc::clone(&owner),
         );
-        let services = PeerServices {
+        let services = LoopbackPeerServices {
             run_index: Some(run_index.clone()),
             owner: Some(Arc::clone(&owner)),
-            ..PeerServices::default()
+            ..LoopbackPeerServices::default()
         };
         let lead =
             loopback::lead_with_services(clock, now() + Duration::from_hours(12), services).await;

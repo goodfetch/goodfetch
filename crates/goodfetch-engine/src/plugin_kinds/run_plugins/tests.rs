@@ -1864,17 +1864,17 @@ impl StartedPublicHandle {
         use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
 
         use crate::deadline::Deadline;
+        use crate::plugin_host::instance::CallOptions;
         use crate::plugin_kinds::CallFailure;
         use crate::plugin_kinds::extractor::ExtractPrimitives as _;
-        use crate::plugin_kinds::hook::HookPrimitives as _;
         use crate::plugin_kinds::notification::NotificationPrimitives as _;
-        use crate::plugin_kinds::secret::SecretPrimitives as _;
 
         let extract_code = |outcome: Result<_, CallFailure>| match outcome {
             Err(CallFailure::Unavailable(err)) => err.code().to_owned(),
             other => panic!("expected CallFailure::Unavailable after revocation, got {other:?}"),
         };
 
+        let deadline = Deadline::given(&TIMEOUT_PLUGIN, 1_000, SettingsLayer::Default);
         match self {
             Self::Extractor(ext) => {
                 let params = ExtractContentParams {
@@ -1885,14 +1885,14 @@ impl StartedPublicHandle {
                     bytes: None,
                     filename: None,
                 };
-                extract_code(ext.content(&params).await)
+                extract_code(ext.content(&params, CallOptions::default()).await)
             }
             Self::SecretProvider(provider) => {
                 let params = SecretResolveParams {
                     reference: "plugin:acme-rev:key".to_owned(),
                     handler: None,
                 };
-                extract_code(provider.resolve(&params).await)
+                extract_code(provider.resolve_under(&params, &deadline).await)
             }
             Self::Hook(hook) => {
                 let params = HookCallParams {
@@ -1901,7 +1901,6 @@ impl StartedPublicHandle {
                     url: None,
                     run: RunId::parse("revoke-all-kinds").unwrap(),
                 };
-                let deadline = Deadline::given(&TIMEOUT_PLUGIN, 1_000, SettingsLayer::Default);
                 extract_code(hook.call_under(&params, &deadline, None).await)
             }
             Self::NotificationChannel(channel) => {
@@ -1912,7 +1911,7 @@ impl StartedPublicHandle {
                     link: None,
                     handler: None,
                 };
-                extract_code(channel.send(&params).await)
+                extract_code(channel.send(&params, CallOptions::default()).await)
             }
             Self::OtherKind(instance) => instance
                 .ended()

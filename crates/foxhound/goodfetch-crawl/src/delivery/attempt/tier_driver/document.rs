@@ -272,7 +272,7 @@ impl<'a> PageTier for DocumentTier<'a> {
                 recorded: &recorded,
                 no_wall_test: self.no_wall_test,
             };
-            match found(self.tiering, &page_id, &page.facts).await {
+            match found(&self.tiering.tiers, &page_id, &page.facts).await {
                 Found::Unreadable(call) => {
                     let origin = page.facts.origin.clone();
                     let _ = page.served.close();
@@ -580,7 +580,7 @@ async fn judge_unhandled(
         .page_check
         .clone()
         .or_else(|| run_page_check(ctx.run.identity()));
-    match judged_with(tiering, page_id, page_check.as_ref()).await {
+    match judged_with(tiers, page_id, page_check.as_ref()).await {
         Some(Judged::Passed) | None => {
             if session.session.revalidate
                 && (choice.forced.is_none() || choice.tier == FetchTier::BrowserFetch)
@@ -642,14 +642,14 @@ async fn judge_unhandled(
 /// handler runs, checked in one order on every document tier, a tier
 /// race's first request included ([`Found`]).
 pub(in super::super) async fn found(
-    tiering: &Tiering,
+    tiers: &FetchTiers,
     page_id: &PageId,
     facts: &PageFacts,
 ) -> Found {
     if let Some(call) = facts.escalated {
         return Found::Unreadable(call);
     }
-    if let Some((block, error)) = tiering.tiers.block(page_id).await {
+    if let Some((block, error)) = tiers.block(page_id).await {
         let checks_the_browser = block.checks_the_browser();
         let cause = BlockCause::from(block.cause);
         if checks_the_browser

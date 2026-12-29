@@ -25,7 +25,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{InChallengeGuard, InRecoveryGuard, PageOwner};
+use super::{InChallengeGuard, InFlightGestureGuard, InRecoveryGuard, PageOwner};
 use crate::cdp::FrameId;
 use crate::consent_walls::{VerdictWait, Wall};
 use crate::dialogs::Armed as ArmedDialog;
@@ -316,6 +316,19 @@ impl PageOwner {
             .await;
     }
 
+    /// Subscribes [`crate::turns::TurnWatch`] to this Page's single-reader
+    /// cross-document main-frame navigation and event-loss streams
+    /// (ADR 0114, ADR 0140, ADR 0146).
+    pub(crate) fn turn_watch_streams(
+        &self,
+    ) -> (
+        PageId,
+        crate::page_events::NavigationStream,
+        watch::Receiver<bool>,
+    ) {
+        self.parts.request.events.turn_watch_streams()
+    }
+
     /// Disables `Runtime` on release into `Spare` if a listener enabled it.
     pub(crate) async fn disable_runtime_for_release(&self) -> bool {
         self.parts
@@ -448,6 +461,21 @@ impl PageOwner {
     /// Returns how many requests Filter lists have blocked on this Page so far.
     pub(crate) fn filter_lists_blocked(&self) -> u64 {
         self.parts.request.interception.lists_blocked()
+    }
+
+    /// Returns the `lists_blocked` count captured when the previous
+    /// main-frame document settled on this Page (#5213).
+    pub(crate) fn filter_lists_blocked_watermark(&self) -> u64 {
+        self.parts.request.interception.lists_blocked_watermark()
+    }
+
+    /// Advances the settled `lists_blocked` watermark to the current total
+    /// after a main-frame document settles (#5213).
+    pub(crate) fn advance_lists_blocked_watermark(&self) {
+        self.parts
+            .request
+            .interception
+            .advance_lists_blocked_watermark();
     }
 
     /// Returns the Clean-up rules version digest active on this Page, if any.
@@ -706,5 +734,46 @@ impl PageOwner {
     /// Returns the Consent prompt runner's hidden selectors for extraction.
     pub(crate) fn runner_hidden(&self) -> Vec<String> {
         self.parts.browser.hiding.runner_hidden()
+    }
+
+    // ── Post-lend Page-local quarantine ──────────────────────────────────────
+
+    /// Returns the Page-local post-lend quarantine reason, if this Page is
+    /// quarantined after incomplete Page-local restoration (#4786, #5212).
+    pub(crate) fn lend_quarantine_reason(&self) -> Option<String> {
+        self.parts.request.page_quarantine.reason()
+    }
+
+    /// Quarantines this Page after failed or cancelled Page-local post-lend
+    /// restoration (#4786, #5212).
+    pub(crate) fn quarantine_after_lend(&self, reason: String) {
+        self.parts.request.page_quarantine.set(reason);
+    }
+
+    /// Quarantines this Page from a `Drop` guard using `lock_on_drop` so
+    /// unwinding never aborts (ADR 0148; #4786, #5212).
+    pub(crate) fn quarantine_after_lend_on_drop(&self, reason: String) {
+        self.parts.request.page_quarantine.set_on_drop(reason);
+    }
+
+    /// Clears this Page's post-lend quarantine once Page-local restoration
+    /// succeeds (#4786, #5212).
+    pub(crate) fn clear_lend_quarantine(&self) {
+        self.parts.request.page_quarantine.clear();
+    }
+
+    // ── In-flight locator gestures ──────────────────────────────────────────
+
+    /// Marks a locator gesture as in flight on this Page until the returned
+    /// guard drops (lock-free, zero `PageOwner` actor round trips; ADR 0146,
+    /// #5214).
+    pub(crate) fn enter_in_flight_gesture(&self) -> InFlightGestureGuard {
+        self.parts.request.in_flight_gestures.enter()
+    }
+
+    /// Whether any locator gesture is currently in flight on this Page
+    /// (lock-free, zero `PageOwner` actor round trips; ADR 0146, #5214).
+    pub(crate) fn has_in_flight_gestures(&self) -> bool {
+        self.parts.request.in_flight_gestures.is_active()
     }
 }

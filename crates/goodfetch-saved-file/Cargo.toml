@@ -11,6 +11,7 @@ publish.workspace = true
 autobenches = false
 
 [dependencies]
+goodfetch-protocol.workspace = true
 goodfetch-workspace-hack.workspace = true
 icu_normalizer.workspace = true
 # The hidden temporary file a Saved file is written to (ADR 0116).

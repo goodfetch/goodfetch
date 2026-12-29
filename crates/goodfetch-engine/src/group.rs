@@ -57,11 +57,11 @@ pub use operations::contribution;
 pub use peer_tls::{
     PeerIdentity, PeerTlsError, PeerTrust, accepting, client_verifier, connecting, joining,
 };
-pub(crate) use peering::resume;
 pub use peering::{
     AdoptedSummary, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, adopt_runs, adopt_runs_with_hooks,
     reindex_to_lead,
 };
+pub(crate) use peering::{PeerHost, resume};
 
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::connection::{

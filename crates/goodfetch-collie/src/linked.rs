@@ -304,9 +304,8 @@ impl ConnectOptions {
         };
         check_environment(&environment).map_err(environment_refused)?;
         let project = self.project.read()?;
-        let timeout = self
-            .timeout
-            .with_project(project.as_ref().and_then(Project::connect_timeout))?;
+        let timeout =
+            crate::discovery::resolve_connect_timeout_with_project(self.timeout, project.as_ref())?;
         Ok(Parts {
             environment,
             environment_source,
@@ -504,7 +503,7 @@ impl ProductConnection {
         needs: Product,
         options: ConnectOptions,
     ) -> Result<Self, Error> {
-        Self::open_planned(Opening::of(engine, needs, options)?).await
+        Self::open_planned(Opening::of_async(engine, needs, options).await?).await
     }
 
     /// Opens a connection as [`ProductConnection::connect`] does, blocking
@@ -637,9 +636,7 @@ impl ProductConnection {
                     }
                     let product = engine.product;
                     let given = refused.fix().unwrap_or_default();
-                    let fix = format!("{given} {}", refusable::linked_fix(product))
-                        .trim()
-                        .to_owned();
+                    let fix = refusable::linked_fix(given, product);
                     let Some(environment) = auto else {
                         return Err(refused.with_fix(fix));
                     };
@@ -990,10 +987,24 @@ pub(crate) fn hello_params(needs: Product) -> HelloParams {
     }
 }
 
+/// Checked connection inputs prior to local Daemon discovery and runtime
+/// construction, shared by [`Opening::of`] and [`Opening::of_async`].
+struct PreparedOpening {
+    engine: Composed,
+    hello: HelloParams,
+    asked: Asked,
+    environment: BTreeMap<OsString, OsString>,
+    linked_keychain: LinkedKeychain,
+    found: Option<Home>,
+    auto: bool,
+}
+
 impl Opening {
-    /// The connection `options` open, whose `hello` needs `needs`, to the
-    /// engine they choose, `engine` when it is the linked one.
-    fn of(engine: Composed, needs: Product, options: ConnectOptions) -> Result<Self, Error> {
+    fn prepare(
+        engine: Composed,
+        needs: Product,
+        options: ConnectOptions,
+    ) -> Result<(PreparedOpening, EngineChoice), Error> {
         let Parts {
             environment,
             environment_source,
@@ -1010,13 +1021,66 @@ impl Opening {
         };
         let auto = matches!(choice, EngineChoice::Auto);
         let found = home_in(&environment, environment_source);
+        Ok((
+            PreparedOpening {
+                engine,
+                hello,
+                asked,
+                environment,
+                linked_keychain,
+                found,
+                auto,
+            },
+            choice,
+        ))
+    }
+
+    /// The connection `options` open, whose `hello` needs `needs`, to the
+    /// engine they choose, `engine` when it is the linked one (blocking path).
+    fn of(engine: Composed, needs: Product, options: ConnectOptions) -> Result<Self, Error> {
+        let (prepared, choice) = Self::prepare(engine, needs, options)?;
         let reach = engine_choice::reach(
             choice,
-            &environment,
-            found.as_ref(),
-            engine.product,
+            &prepared.environment,
+            prepared.found.as_ref(),
+            prepared.engine.product,
             &version(),
         )?;
+        Self::from_reach(prepared, reach)
+    }
+
+    /// Async counterpart to [`Opening::of`] that offloads local Daemon
+    /// runtime-file discovery (which retries transient Windows sharing errors
+    /// with a short sleep) onto Tokio's blocking pool when invoked inside a
+    /// Tokio runtime (ADR 0060), while preserving direct execution on
+    /// non-Tokio async executors (ADR 0081).
+    async fn of_async(
+        engine: Composed,
+        needs: Product,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let (prepared, choice) = Self::prepare(engine, needs, options)?;
+        let reach = reach_offloaded(
+            choice,
+            &prepared.environment,
+            prepared.found.as_ref(),
+            prepared.engine.product,
+            &version(),
+        )
+        .await?;
+        Self::from_reach(prepared, reach)
+    }
+
+    fn from_reach(prepared: PreparedOpening, reach: Reach) -> Result<Self, Error> {
+        let PreparedOpening {
+            engine,
+            hello,
+            asked,
+            environment,
+            linked_keychain,
+            found,
+            auto,
+        } = prepared;
         let (runtime, target) = match reach {
             Reach::Linked => {
                 let dependencies = dependencies(environment, found, linked_keychain)?;
@@ -1053,6 +1117,36 @@ impl Opening {
             asked,
         })
     }
+}
+
+/// Resolves the target engine without blocking a Tokio async worker during
+/// local Daemon runtime-file reads (ADR 0060), while remaining executor-agnostic
+/// outside Tokio (ADR 0081).
+async fn reach_offloaded(
+    choice: EngineChoice,
+    environment: &BTreeMap<OsString, OsString>,
+    home: Option<&Home>,
+    product: Product,
+    version: &ProductVersion,
+) -> Result<Reach, Error> {
+    if matches!(choice, EngineChoice::Auto | EngineChoice::Daemon)
+        && let Ok(handle) = Handle::try_current()
+    {
+        let environment = environment.clone();
+        let home = home.cloned();
+        let version = version.clone();
+        let tasks = TaskTracker::new();
+        return tasks
+            .spawn_blocking_on(
+                move || {
+                    engine_choice::reach(choice, &environment, home.as_ref(), product, &version)
+                },
+                &handle,
+            )
+            .await
+            .unwrap_or_else(|_| Err(Error::closed()));
+    }
+    engine_choice::reach(choice, environment, home, product, version)
 }
 
 /// The runtime a production linked engine of `product` in `home` and its

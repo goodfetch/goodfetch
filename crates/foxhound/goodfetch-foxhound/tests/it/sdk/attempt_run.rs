@@ -474,3 +474,279 @@ fn a_blocking_handlers_run_reads_what_had_committed_and_ends() {
     assert_eq!(report.report.lifecycle, Lifecycle::Finished, "{report:?}");
     assert_eq!(*read.lock().unwrap(), committed_before_each());
 }
+
+/// Erases committed Record `number` of `dataset` directly from the Run's
+/// SQLite file to simulate expiry while the Run is live.
+fn erase_committed_record(home: &std::path::Path, run_id: &str, dataset: &str, number: i64) {
+    let run_file = goodfetch_test_client::HomeLayout::of(home).run_file(run_id);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test directly deletes a run-state SQLite row to simulate expiry"
+    )]
+    {
+        let conn = rusqlite::Connection::open(&run_file).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = ?1 AND number = ?2",
+            rusqlite::params![dataset, number],
+        )
+        .unwrap();
+    }
+}
+
+/// Outcome of exercising intermediate and tail gaps plus `.fresh()` recovery
+/// inside a live crawl handler's `ctx.run().records(...)`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GapParity {
+    calls: u32,
+    intermediate_leading: Vec<u64>,
+    intermediate_gap: Option<String>,
+    after_intermediate_gap: Option<String>,
+    fresh_after_intermediate: Vec<u64>,
+    fresh_with_after: Option<String>,
+    tail_gap: Option<String>,
+    fresh_after_tail: Vec<u64>,
+}
+
+fn expected_gap_parity() -> GapParity {
+    GapParity {
+        calls: 2,
+        intermediate_leading: vec![1],
+        intermediate_gap: Some(error_code::DATASET_GAP.as_str().to_owned()),
+        after_intermediate_gap: Some(error_code::DATASET_GAP.as_str().to_owned()),
+        fresh_after_intermediate: vec![1, 3],
+        fresh_with_after: Some("invalid_params".to_owned()),
+        tail_gap: Some(error_code::DATASET_GAP.as_str().to_owned()),
+        fresh_after_tail: vec![1],
+    }
+}
+
+/// Erasing an unread intermediate or tail committed Record causes an async
+/// handler's `ctx.run().records` to fail with `dataset_gap`, `.fresh()`
+/// recovers currently retained Records cleanly, and `.fresh().after(1)` fails
+/// with `invalid_params` (ADR 0103).
+///
+/// Covers: `story:11-1060`, `operation:run.records`, `error:dataset_gap`
+#[test]
+fn a_handlers_run_records_raises_dataset_gap_and_recovers_with_fresh() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    let start = site.start_url(TASK).unwrap();
+    let home = env.home().to_path_buf();
+    let observed = Arc::new(Mutex::new(GapParity::default()));
+    let mut crawl = Crawl::new();
+    let page = crawl.label::<()>("page").unwrap();
+    let notes = crawl
+        .dataset(DatasetDeclaration::<Value>::new("notes").key(&["id"]))
+        .unwrap();
+    let given = (
+        page.clone(),
+        notes,
+        start.clone(),
+        home,
+        Arc::clone(&observed),
+    );
+    crawl
+        .handle(&page, move |ctx: CrawlContext<()>| {
+            let (page, notes, start, home, observed) = given.clone();
+            async move {
+                let call = {
+                    let mut guard = observed.lock().unwrap();
+                    guard.calls += 1;
+                    guard.calls
+                };
+                if call == 1 {
+                    for id in ["r1", "r2", "r3"] {
+                        ctx.push(&notes, &json!({ "id": id })).await?;
+                    }
+                    ctx.enqueue(start, &page, ()).key("second").await?;
+                    return Ok(());
+                }
+                let run = ctx.run();
+                erase_committed_record(&home, run.id().as_str(), "notes", 2);
+
+                let mut leading = Vec::new();
+                let mut stream = run.records(&notes);
+                let mut intermediate_gap = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(record) => leading.push(record.number),
+                        Err(error) => {
+                            intermediate_gap = Some(error.code().as_str().to_owned());
+                            break;
+                        }
+                    }
+                }
+                let after_intermediate_gap = run
+                    .records(&notes)
+                    .after(1)
+                    .next()
+                    .await
+                    .and_then(Result::err)
+                    .map(|error| error.code().as_str().to_owned());
+
+                let mut fresh_after_intermediate = Vec::new();
+                let mut fresh = run.records(&notes).fresh();
+                while let Some(item) = fresh.next().await {
+                    fresh_after_intermediate.push(item?.number);
+                }
+
+                let fresh_with_after = run
+                    .records(&notes)
+                    .after(1)
+                    .fresh()
+                    .next()
+                    .await
+                    .and_then(Result::err)
+                    .map(|error| error.code().as_str().to_owned());
+
+                erase_committed_record(&home, run.id().as_str(), "notes", 3);
+
+                let tail_gap = run
+                    .records(&notes)
+                    .after(1)
+                    .next()
+                    .await
+                    .and_then(Result::err)
+                    .map(|error| error.code().as_str().to_owned());
+
+                let mut fresh_after_tail = Vec::new();
+                let mut fresh_tail = run.records(&notes).fresh();
+                while let Some(item) = fresh_tail.next().await {
+                    fresh_after_tail.push(item?.number);
+                }
+
+                let mut guard = observed.lock().unwrap();
+                guard.intermediate_leading = leading;
+                guard.intermediate_gap = intermediate_gap;
+                guard.after_intermediate_gap = after_intermediate_gap;
+                guard.fresh_after_intermediate = fresh_after_intermediate;
+                guard.fresh_with_after = fresh_with_after;
+                guard.tail_gap = tail_gap;
+                guard.fresh_after_tail = fresh_after_tail;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let report = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(one_at_a_time(&env, &site)).await.unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &page, ())])
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        foxhound.close().await.unwrap();
+        report
+    });
+
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished, "{report:?}");
+    assert_eq!(*observed.lock().unwrap(), expected_gap_parity());
+}
+
+/// Blocking handler twin for intermediate and tail `dataset_gap` detection and
+/// `.fresh()` recovery (ADR 0103).
+///
+/// Covers: `story:11-1060`, `operation:run.records`, `error:dataset_gap`
+#[test]
+fn a_blocking_handlers_run_records_raises_dataset_gap_and_recovers_with_fresh() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    let start = site.start_url(TASK).unwrap();
+    let home = env.home().to_path_buf();
+    let foxhound = blocking::Foxhound::connect(one_at_a_time(&env, &site)).unwrap();
+    let observed = Arc::new(Mutex::new(GapParity::default()));
+    let mut crawl = blocking::Crawl::new();
+    let page = crawl.label::<()>("page").unwrap();
+    let notes = crawl
+        .dataset(DatasetDeclaration::<Value>::new("notes").key(&["id"]))
+        .unwrap();
+    let given = (page.clone(), start.clone(), home, Arc::clone(&observed));
+    crawl
+        .handle(&page, move |ctx: blocking::CrawlContext<()>| {
+            let (page, start, home, observed) = &given;
+            let call = {
+                let mut guard = observed.lock().unwrap();
+                guard.calls += 1;
+                guard.calls
+            };
+            if call == 1 {
+                for id in ["r1", "r2", "r3"] {
+                    ctx.push(&notes, &json!({ "id": id }))?;
+                }
+                ctx.enqueue(start.clone(), page, ()).key("second").send()?;
+                return Ok(());
+            }
+            let run = ctx.run();
+            erase_committed_record(home, run.id().as_str(), "notes", 2);
+
+            let mut leading = Vec::new();
+            let mut intermediate_gap = None;
+            for item in run.records(&notes) {
+                match item {
+                    Ok(record) => leading.push(record.number),
+                    Err(error) => {
+                        intermediate_gap = Some(error.code().as_str().to_owned());
+                        break;
+                    }
+                }
+            }
+            let after_intermediate_gap = run
+                .records(&notes)
+                .after(1)
+                .next()
+                .and_then(Result::err)
+                .map(|error| error.code().as_str().to_owned());
+
+            let fresh_after_intermediate = run
+                .records(&notes)
+                .fresh()
+                .map(|item| item.map(|record| record.number))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let fresh_with_after = run
+                .records(&notes)
+                .after(1)
+                .fresh()
+                .next()
+                .and_then(Result::err)
+                .map(|error| error.code().as_str().to_owned());
+
+            erase_committed_record(home, run.id().as_str(), "notes", 3);
+
+            let tail_gap = run
+                .records(&notes)
+                .after(1)
+                .next()
+                .and_then(Result::err)
+                .map(|error| error.code().as_str().to_owned());
+
+            let fresh_after_tail = run
+                .records(&notes)
+                .fresh()
+                .map(|item| item.map(|record| record.number))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut guard = observed.lock().unwrap();
+            guard.intermediate_leading = leading;
+            guard.intermediate_gap = intermediate_gap;
+            guard.after_intermediate_gap = after_intermediate_gap;
+            guard.fresh_after_intermediate = fresh_after_intermediate;
+            guard.fresh_with_after = fresh_with_after;
+            guard.tail_gap = tail_gap;
+            guard.fresh_after_tail = fresh_after_tail;
+            Ok(())
+        })
+        .unwrap();
+
+    let run = foxhound
+        .start_crawl(&crawl, [Seed::new(&start, &page, ())])
+        .send()
+        .unwrap();
+    let report = crawl.serve(&run).unwrap();
+    foxhound.close().unwrap();
+
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished, "{report:?}");
+    assert_eq!(*observed.lock().unwrap(), expected_gap_parity());
+}

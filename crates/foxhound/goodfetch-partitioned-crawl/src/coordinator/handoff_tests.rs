@@ -25,8 +25,8 @@ use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
-    CallContext, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
-    GroupMembershipHook as _, GroupPeer, GroupRuntimeHandles, Identity, PeerExtensionHandler,
+    CallContext, CallError, Channel, Composition, Dependencies, Engine, GroupHostHandles,
+    GroupMembershipContext, GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler,
     RunIndex,
 };
 use goodfetch_frontier::Url;
@@ -256,6 +256,7 @@ impl GroupPeer for ScriptedPeer {
 struct PartitionSession {
     runtime: CrawlRuntime,
     extensions: BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
+    peer: Arc<dyn GroupPeer>,
     run_file: PathBuf,
     moving_fetches: Arc<Mutex<usize>>,
     moving_fetched_urls: Arc<Mutex<Vec<String>>>,
@@ -269,6 +270,14 @@ impl PartitionSession {
             .get(method)
             .cloned()
             .unwrap_or_else(|| panic!("extension `{method}` not registered"))
+    }
+
+    fn peer_ctx(
+        &self,
+        sender: &str,
+        lead_epoch: LeadEpoch,
+    ) -> goodfetch_engine::PeerExtensionContext {
+        super::test_support::test_ext_ctx_with_peer(sender, lead_epoch, Arc::clone(&self.peer))
     }
 
     async fn abort_run(&mut self, run_id: &RunId) {
@@ -509,15 +518,17 @@ impl AdmissionClient {
         })
         .unwrap();
         self.extensions[super::PEER_PREPARE_MEMBER]
-            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                payload,
+            )
             .await
     }
 
     async fn release(&self, id: &RunId, token: &str) -> Result<Value, CallError> {
         self.extensions[super::PEER_RELEASE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({
                     "run_id": id, "admission": token
                 }),
@@ -887,7 +898,10 @@ async fn member_answer(
 ) -> Result<Value, CallError> {
     if let Some(handler) = client.extensions.get(method) {
         return handler
-            .handle("lead".to_owned(), LeadEpoch::new(1), params)
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                params,
+            )
             .await;
     }
     let reply = client.call(method, params).await;
@@ -1175,7 +1189,7 @@ async fn another_start_cannot_retire_a_running_partitions_forwarder() {
         client.fetched.notified().await;
         let status = |client: &AdmissionClient| {
             client.extensions[super::PEER_FORWARD_STATUS].handle(
-                "lead".to_owned(), LeadEpoch::new(1), json!({"run_id":id})
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({"run_id":id})
             )
         };
         status(&client).await.unwrap();
@@ -1243,8 +1257,7 @@ async fn a_delayed_cleanup_cannot_cancel_another_accepted_preparation() {
         let contender = client.try_prepare(slot, &map, "fresh").await;
         let cleanup = |ticket: &str| {
             client.extensions[super::PEER_UNPREPARE_MEMBER].handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id":id, "admission":ticket}),
             )
         };
@@ -1252,8 +1265,7 @@ async fn a_delayed_cleanup_cannot_cancel_another_accepted_preparation() {
         client.prepare(slot, &map, "fresh").await;
         let wrong_epoch = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(2),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(2)),
                 json!({"run_id":id, "admission":"fresh"}),
             )
             .await
@@ -1261,8 +1273,7 @@ async fn a_delayed_cleanup_cannot_cancel_another_accepted_preparation() {
         assert_eq!(wrong_epoch["removed"], false);
         let wrong_sender = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "another".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("another".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id":id, "admission":"fresh"}),
             )
             .await
@@ -1492,7 +1503,7 @@ async fn delayed_unprepare_and_unregister_cannot_erase_committed_replacement_sta
                         () = release_held_unprepare.notified(), if held_unprepare.is_some() => {
                             forward_status_before = Some(
                                 client.extensions[super::PEER_FORWARD_STATUS]
-                                    .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id":"binding-p1"}))
+                                    .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({"run_id":"binding-p1"}))
                                     .await
                             );
                             let held = held_unprepare.take().unwrap();
@@ -1503,7 +1514,7 @@ async fn delayed_unprepare_and_unregister_cannot_erase_committed_replacement_sta
                         () = check_b_after_start1.notified() => {
                             forward_status_after = Some(
                                 client.extensions[super::PEER_FORWARD_STATUS]
-                                    .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id":"binding-p1"}))
+                                    .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({"run_id":"binding-p1"}))
                                     .await
                             );
                             b_checked_after_start1.notify_one();
@@ -1656,8 +1667,7 @@ async fn failed_start_unregister_refuses_active_replacement_and_live_forwarder()
         initial.start_token = Some("attempt-1".to_owned());
         client.extensions[super::PEER_REGISTER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(&initial).unwrap(),
             )
             .await
@@ -1668,8 +1678,7 @@ async fn failed_start_unregister_refuses_active_replacement_and_live_forwarder()
         // must refuse across Prepared, Waiting, and Released/live-forwarder phases.
         let try_stale_unregister = |client: &AdmissionClient| {
             client.extensions[super::PEER_UNREGISTER].handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({
                     "crawl_id": "binding",
                     "expected_created_at": 42,
@@ -1701,7 +1710,10 @@ async fn failed_start_unregister_refuses_active_replacement_and_live_forwarder()
         );
 
         let fwd = client.extensions[super::PEER_FORWARD_STATUS]
-            .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id": id}))
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                json!({"run_id": id}),
+            )
             .await;
         assert!(
             fwd.is_ok(),
@@ -1784,8 +1796,7 @@ async fn with_state_admission_client_policy<F: Future<Output = ()>>(
             PartitionedCrawlRecord::from_map(RunId::parse("binding").unwrap(), map.clone(), 1);
         extensions[super::PEER_REGISTER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(record).unwrap(),
             )
             .await
@@ -2004,7 +2015,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
         state.cleanup_failed_partition_start(id, &losing_handle, Some(&losing_ticket), &[]);
 
         let fwd = client.extensions[super::PEER_FORWARD_STATUS]
-            .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id": id}))
+            .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({"run_id": id}))
             .await;
         assert!(
             fwd.is_ok(),
@@ -2028,8 +2039,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         // Wrong ticket during Opening must be a no-op.
         let wrong = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id": id, "admission": "wrong"}),
             )
             .await
@@ -2039,8 +2049,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         // Matching ticket during Opening must mark cancelled and return removed=true.
         let cancelled = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id": id, "admission": "t1"}),
             )
             .await
@@ -2052,8 +2061,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         // Second identical unprepare is idempotent (removed=false).
         let second = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id": id, "admission": "t1"}),
             )
             .await
@@ -2105,8 +2113,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         };
         let cancelled3 = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({"run_id": id, "admission": "t3"}),
             )
             .await
@@ -2393,7 +2400,8 @@ where
         Page::html("<html><body>ok</body></html>")
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
-    let (engine, dependencies, extensions) = build_test_engine(&env, &runtime, peer, spec.seed);
+    let (engine, dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::clone(&peer), spec.seed);
     let (network, dialer) = transport::in_memory();
     let run_file = env
         .home()
@@ -2428,8 +2436,7 @@ where
             .expect("prepare_member registered");
         let _ = prepare_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(prepared).unwrap(),
             )
             .await
@@ -2463,6 +2470,7 @@ where
         body(PartitionSession {
             runtime,
             extensions,
+            peer,
             run_file,
             moving_fetches,
             moving_fetched_urls,
@@ -2567,8 +2575,7 @@ async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded
             let raw = session
                 .extension(PEER_DRAIN_DOMAINS)
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    session.peer_ctx("lead", LeadEpoch::new(1)),
                     serde_json::to_value(DrainDomainsRequest {
                         crawl_id,
                         source_run_id: source_run_id.clone(),
@@ -2691,8 +2698,7 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
             let r1: HandoffDomainResponse = serde_json::from_value(
                 handoff_handler
                     .handle(
-                        "worker-a".to_owned(),
-                        LeadEpoch::new(1),
+                        super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                         serde_json::to_value(&handoff_req).unwrap(),
                     )
                     .await
@@ -2705,8 +2711,7 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
             let r2: HandoffDomainResponse = serde_json::from_value(
                 handoff_handler
                     .handle(
-                        "worker-a".to_owned(),
-                        LeadEpoch::new(1),
+                        super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                         serde_json::to_value(&handoff_req).unwrap(),
                     )
                     .await
@@ -2722,8 +2727,7 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
 
             let _ = activate_handler
                 .handle(
-                    "worker-a".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(ActivateDomainRequest {
                         crawl_id,
                         from_member: "worker-a".to_owned(),
@@ -2750,8 +2754,7 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
             let r3: HandoffDomainResponse = serde_json::from_value(
                 handoff_handler
                     .handle(
-                        "worker-a".to_owned(),
-                        LeadEpoch::new(1),
+                        super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                         serde_json::to_value(&handoff_req).unwrap(),
                     )
                     .await
@@ -2902,8 +2905,7 @@ async fn registration_requires_a_bound_store_before_claiming_the_crawl() {
     let handler = super::RegisterHandler(Arc::clone(&state));
     let register = || {
         handler.handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(&record).unwrap(),
         )
     };
@@ -2938,8 +2940,7 @@ async fn unreadable_crawl_state_is_retried_after_repair() {
     let handler = RemoveMemberMapHandler(state);
     let request = || {
         handler.handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"crawl_id": "damaged", "member": "absent", "from_removal_drain": true}),
         )
     };
@@ -3092,13 +3093,26 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
         })
         .await
         .unwrap();
+    let failing_peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        |_, _| {
+            Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "peer unreachable during publication",
+            ))
+        },
+        |_, _| Ok(Value::Null),
+    ));
     let state = Arc::new(State::new(CrawlRuntime::default()));
     state.bind_store(store.clone());
     let handler = RemoveMemberMapHandler(Arc::clone(&state));
     let remove = || {
         handler.handle(
-            "leaving".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx_with_peer(
+                "leaving",
+                LeadEpoch::new(1),
+                Arc::clone(&failing_peer),
+            ),
             json!({"crawl_id": id, "member": "leaving", "from_removal_drain": true}),
         )
     };
@@ -3128,14 +3142,17 @@ async fn remove_on_cold_lead(
     peer: Arc<dyn GroupPeer>,
 ) -> Result<Value, CallError> {
     let (engine, dependencies, extensions) =
-        build_test_engine(env, &CrawlRuntime::default(), peer, 4518);
+        build_test_engine(env, &CrawlRuntime::default(), Arc::clone(&peer), 4518);
     let (network, dialer) = transport::in_memory();
     let request = async {
         let _client = connect_and_hello(dialer).await;
         extensions[crate::handoff::PEER_REMOVE_MEMBER_MAP]
             .handle(
-                "leaving".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx_with_peer(
+                    "leaving",
+                    LeadEpoch::new(1),
+                    Arc::clone(&peer),
+                ),
                 json!({
                     "crawl_id": id,
                     "member": "leaving",
@@ -3332,7 +3349,7 @@ async fn cancelling_publication_cannot_open_an_unfenced_domain() {
                 let map = PartitionMap::new(epoch, vec![PartitionSlot {
                     partition: 0, member: "lead".to_owned(), run_id: run_id.clone(), peer_address: "lead:9671".to_owned(),
                 }]);
-                handler.handle("lead".to_owned(), LeadEpoch::new(1), serde_json::to_value(PublishMapRequest {
+                handler.handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), serde_json::to_value(PublishMapRequest {
                     crawl_id: crawl_id.clone(), map, hold_incoming_domains: holds,
                     hold_incoming_from: BTreeMap::from([("moving.test".to_owned(), "leaving".to_owned())]),
                     target_run_id: Some(run_id.clone()),
@@ -3437,8 +3454,7 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     let handler = super::handoff::PublishMapHandler(Arc::clone(&state));
     let publish = || {
         handler.handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PublishMapRequest {
                 crawl_id: crawl_id.clone(),
                 map: map.clone(),
@@ -3469,8 +3485,7 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     restarted.bind_store(store);
     let reply = RemoveMemberMapHandler(restarted)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"crawl_id": crawl_id, "member": "absent", "from_removal_drain": true}),
         )
         .await
@@ -3572,8 +3587,7 @@ async fn report_failure(
 ) -> Result<Value, CallError> {
     super::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(crate::handoff::ReportIncompleteForwardRequest {
                 crawl_id: crawl_id.clone(),
                 record,
@@ -3666,8 +3680,7 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
     let restored = super::handoff::ForwardStatusHandler(restarted)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"run_id":"retry-incomplete-p0"}),
         )
         .await
@@ -3911,8 +3924,7 @@ async fn recovery_notice_cannot_clear_a_legacy_failure_of_unknown_origin() {
     lead.bind_store(store.clone());
     super::handoff::ForwardRecoveredHandler(lead)
         .handle(
-            "part-0".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("part-0".to_owned(), LeadEpoch::new(1)),
             json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
         )
         .await
@@ -3940,11 +3952,17 @@ async fn record_worker_notice(lead: Arc<State>, notice: Value) {
     let response = if let Some(record) = notice.get("incomplete") {
         payload["record"] = record.clone();
         super::handoff::ReportIncompleteForwardHandler(lead)
-            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                payload,
+            )
             .await
     } else {
         super::handoff::ForwardRecoveredHandler(lead)
-            .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                payload,
+            )
             .await
     };
     assert_eq!(response.unwrap()["ok"], true);
@@ -3982,8 +4000,7 @@ async fn an_older_notice_cannot_revive_links_beside_an_unclassified_failure(
 async fn member_status(source: Arc<State>) -> Value {
     super::handoff::ForwardStatusHandler(source)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"run_id":"pending-p0"}),
         )
         .await
@@ -4179,8 +4196,7 @@ async fn a_later_outbox_drain_preserves_an_unclassified_failure_after_reopen() {
     later.incomplete_forwards[0].message = "One link remains".to_owned();
     super::handoff::ReportIncompleteForwardHandler(Arc::clone(&lead))
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"crawl_id":"pending", "record":later.incomplete_forwards[0],
                 "settlement":later.forwarding_settlements[0]}),
         )
@@ -4192,8 +4208,7 @@ async fn a_later_outbox_drain_preserves_an_unclassified_failure_after_reopen() {
         .unwrap();
     super::handoff::ForwardRecoveredHandler(lead)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"crawl_id":"pending", "settlement":recovered_status(2, 0)["settlement"]}),
         )
         .await
@@ -4626,8 +4641,7 @@ async fn report_during_recovery(
         if writer == RecoveryWriter::Local {
             let ack = extensions[crate::handoff::PEER_FORWARD_RECOVERED]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({"crawl_id":"pending", "settlement":recovered_status(3, 0)["settlement"]}),
                 )
                 .await
@@ -5116,8 +5130,7 @@ async fn a_restored_source_reports_refusals_without_confirming_a_deferred_balanc
     source.bind_store(store);
     let reply = super::handoff::ForwardStatusHandler(source)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             json!({"run_id":"pending-p0"}),
         )
         .await
@@ -5137,7 +5150,10 @@ async fn registration_cannot_supply_a_deferred_forwarding_outcome() {
     let mut payload = json!(pending_crawl());
     payload["forwarding_settlements"][0]["deferred"] = json!("Recovered");
     let reply = super::RegisterHandler(state)
-        .handle("lead".to_owned(), LeadEpoch::new(1), payload)
+        .handle(
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+            payload,
+        )
         .await;
     owner.stop().await;
     assert_eq!(
@@ -5849,8 +5865,7 @@ async fn commit_drained_domain_clears_held_incoming_so_emptied_partition_finishe
             let raw = session
                 .extension(PEER_DRAIN_DOMAINS)
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    session.peer_ctx("lead", LeadEpoch::new(1)),
                     serde_json::to_value(DrainDomainsRequest {
                         crawl_id,
                         source_run_id: source_run_id.clone(),
@@ -5961,8 +5976,7 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
 async fn list_domains_failure(state: Arc<State>) -> CallError {
     ListDomainsHandler(state)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(ListDomainsRequest {
                 crawl_id: RunId::parse("crawl-uninit").unwrap(),
                 run_id: RunId::parse("crawl-uninit-p1").unwrap(),
@@ -5979,7 +5993,7 @@ async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
     assert!(err.details().is_none());
     assert!(
-        err.message().contains("not bound"),
+        err.message().contains("unavailable"),
         "unexpected error message: {}",
         err.message()
     );
@@ -6104,8 +6118,8 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         // Open the raw in-memory transport pipe (ZERO bytes, ZERO `hello`,
         // ZERO Client RPCs) so `Engine::run_attached` runs startup wiring.
         let conn = dialer.connect().await;
-        // Wait for Engine startup wiring (bind_stores + wire_group_handles +
-        // bind_group_runtime_handles) with ZERO Client RPCs.
+        // Wait for Engine startup wiring (wire_group_handles + bind_group_hosts)
+        // with ZERO Client RPCs.
         for _ in 0..100 {
             if state_check.hydrated.initialized() && state_check.handoff_handles().is_some() {
                 break;
@@ -6114,14 +6128,13 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         }
         assert!(
             state_check.handoff_handles().is_some(),
-            "GroupMembershipHook::bind_runtime must bind handles eagerly on Engine startup"
+            "GroupMembershipHook::bind_host must bind handles eagerly on Engine startup"
         );
 
         // 1. partition.list_domains succeeds on 1st attempt.
         let listed_raw = ListDomainsHandler(Arc::clone(&state_check))
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(ListDomainsRequest {
                     crawl_id: crawl_check.clone(),
                     run_id: source_check.clone(),
@@ -6136,8 +6149,7 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         // 2. partition.read_records succeeds on 1st attempt.
         let records_raw = ReadRecordsHandler(Arc::clone(&state_check))
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(super::ReadRecordsRequest {
                     run_id: source_check.clone(),
                     dataset: "pages".to_owned(),
@@ -6156,8 +6168,7 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         // 3. partition.drain_domains succeeds on 1st attempt.
         let drained_raw = DrainDomainsHandler(Arc::clone(&state_check))
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                state_check.test_peer_context("lead", LeadEpoch::new(1)),
                 serde_json::to_value(DrainDomainsRequest {
                     crawl_id: crawl_check.clone(),
                     source_run_id: source_check.clone(),
@@ -6176,8 +6187,7 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         // 4. partition.handoff_domain (offline adopt with refetch_stops) succeeds on 1st attempt.
         let handoff_raw = HandoffDomainHandler(Arc::clone(&state_check))
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(HandoffDomainRequest {
                     crawl_id: crawl_check,
                     from_member: "worker-b".to_owned(),
@@ -6561,8 +6571,7 @@ async fn restart_until_drain(
             // A peer touching a different crawl is the first caller after repair.
             extensions[crate::handoff::PEER_REMOVE_MEMBER_MAP]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({"crawl_id": "recover", "member": "absent", "from_removal_drain": true}),
                 )
                 .await
@@ -6605,8 +6614,11 @@ async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
     } = start_member_addition("publish", "publish-p0", Arc::clone(&peer)).await;
     let removed = RemoveMemberMapHandler(state)
         .handle(
-            "worker-b".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx_with_peer(
+                "worker-b",
+                LeadEpoch::new(1),
+                Arc::clone(&peer),
+            ),
             json!({
                 "crawl_id": crawl_id,
                 "member": "worker-b",
@@ -6638,7 +6650,10 @@ async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
         move |mut session| async move {
             let handler = session.extension(PEER_PUBLISH_MAP);
             handler
-                .handle("lead".to_owned(), LeadEpoch::new(1), request)
+                .handle(
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                    request,
+                )
                 .await
                 .unwrap();
             let admitted = session
@@ -6962,12 +6977,9 @@ async fn losing_both_partitions_waits_for_adoption_on_the_surviving_owner(
             records: BTreeMap::new(),
         },
     };
+    let archive_ctx = state.test_peer_context(empty, LeadEpoch::new(1));
     super::handoff::ArchivePartitionHandler(state)
-        .handle(
-            empty.to_owned(),
-            LeadEpoch::new(1),
-            serde_json::to_value(archive).unwrap(),
-        )
+        .handle(archive_ctx, serde_json::to_value(archive).unwrap())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -7051,8 +7063,7 @@ fn activation_for(handoff: &HandoffDomainRequest) -> ActivateDomainRequest {
 async fn install_on_receiver(handler: &dyn PeerExtensionHandler, handoff: &HandoffDomainRequest) {
     let reply = handler
         .handle(
-            handoff.from_member.clone(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx(handoff.from_member.clone(), LeadEpoch::new(1)),
             serde_json::to_value(handoff).unwrap(),
         )
         .await
@@ -7067,8 +7078,7 @@ async fn receiver_activation(
 ) -> Result<Value, CallError> {
     handler
         .handle(
-            request.from_member.clone(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx(request.from_member.clone(), LeadEpoch::new(1)),
             serde_json::to_value(request).unwrap(),
         )
         .await
@@ -7138,8 +7148,10 @@ async fn a_paused_receiver_declines_activation_until_its_hold_can_be_cleared() {
             let retry = session
                 .extension(PEER_HANDOFF_DOMAIN)
                 .handle(
-                    offline.from_member.clone(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx(
+                        offline.from_member.clone(),
+                        LeadEpoch::new(1),
+                    ),
                     serde_json::to_value(offline).unwrap(),
                 )
                 .await
@@ -7299,8 +7311,7 @@ async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
             };
             super::handoff::PublishMapHandler(Arc::clone(&restarted))
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(publication).unwrap(),
                 )
                 .await
@@ -7318,8 +7329,10 @@ async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
             let receive = super::handoff::HandoffDomainHandler(Arc::clone(&restarted));
             let replay = receive
                 .handle(
-                    request.from_member.clone(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx(
+                        request.from_member.clone(),
+                        LeadEpoch::new(1),
+                    ),
                     serde_json::to_value(&handoff).unwrap(),
                 )
                 .await
@@ -7379,8 +7392,7 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
             let request = activation_for(&handoff);
             let adopted = activate
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(&request).unwrap(),
                 )
                 .await
@@ -7389,8 +7401,10 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
             handoff.map_epoch = 2;
             let stale = receive
                 .handle(
-                    request.from_member.clone(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx(
+                        request.from_member.clone(),
+                        LeadEpoch::new(1),
+                    ),
                     serde_json::to_value(&handoff).unwrap(),
                 )
                 .await
@@ -7405,8 +7419,10 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
                 .push(make_moving_handoff_item("https://moving.test/pending"));
             let superseded = receive
                 .handle(
-                    request.from_member.clone(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx(
+                        request.from_member.clone(),
+                        LeadEpoch::new(1),
+                    ),
                     serde_json::to_value(&handoff).unwrap(),
                 )
                 .await
@@ -7430,8 +7446,7 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
             };
             let reply = activate
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(probe).unwrap(),
                 )
                 .await
@@ -7636,7 +7651,8 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
     let site = MemorySite::new(|_url: &Url| Page::html("<html><body>ok</body></html>"));
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("worker-a"));
-    let (engine, dependencies, extensions) = build_test_engine(&env, &runtime, peer, 99);
+    let (engine, dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::clone(&peer), 99);
     let (network, dialer) = transport::in_memory();
     let home_dir = env.home().to_path_buf();
 
@@ -7705,8 +7721,11 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
             .expect("register registered");
         let _ = reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx_with_peer(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    peer,
+                ),
                 serde_json::to_value(PartitionedCrawlRecord {
                     crawl_id: reg_crawl,
                     map: reg_map,
@@ -7763,8 +7782,7 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
             .expect("prepare_member registered");
         let _ = prep_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(PreparedPartition {
                     crawl_id: valid_crawl,
                     partition: 0,
@@ -7851,8 +7869,9 @@ async fn resolving_a_drained_owner_retries_a_refused_publication_without_advanci
     let handler = ResolveForwardOwnerHandler(Arc::clone(&fixture.state));
     let resolve = || {
         handler.handle(
-            "worker-a".to_owned(),
-            LeadEpoch::new(1),
+            fixture
+                .state
+                .test_peer_context("worker-a", LeadEpoch::new(1)),
             serde_json::to_value(ResolveForwardOwnerRequest {
                 crawl_id: fixture.crawl_id.clone(),
                 domain_key: "alpha.test".to_owned(),
@@ -8081,13 +8100,13 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         None,
         Arc::clone(&owner),
     );
-    state.bind_store(store);
-    state.bind_runtime(Some(GroupRuntimeHandles {
+    state.bind_host(GroupHostHandles::new(
         run_index,
-        clock: Clock::system(),
-        task_starter: TaskStarter::clone(&owner),
-        peer: Some(Arc::downgrade(&peer)),
-    }));
+        Clock::system(),
+        TaskStarter::clone(&owner),
+        Some(Arc::downgrade(&peer)),
+        vec![store],
+    ));
     EndedOwnerResolveFixture {
         env,
         _peer: peer,
@@ -8123,8 +8142,9 @@ async fn an_ended_owner_is_not_replaced_until_the_new_map_is_durable() {
     let handler = ResolveForwardOwnerHandler(Arc::clone(&fixture.state));
     let resolve = || {
         handler.handle(
-            "worker-a".to_owned(),
-            LeadEpoch::new(1),
+            fixture
+                .state
+                .test_peer_context("worker-a", LeadEpoch::new(1)),
             serde_json::to_value(ResolveForwardOwnerRequest {
                 crawl_id: id.clone(),
                 domain_key: "alpha.test".to_owned(),
@@ -8177,7 +8197,7 @@ async fn an_ended_owner_is_not_replaced_until_the_new_map_is_durable() {
 async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_unavailable() {
     let EndedOwnerResolveFixture {
         env: _env,
-        _peer,
+        _peer: peer,
         owner,
         state,
         crawl_id,
@@ -8195,8 +8215,11 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
 
     let raw_fail = handler
         .handle(
-            "worker-a".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx_with_peer(
+                "worker-a".to_owned(),
+                LeadEpoch::new(1),
+                Arc::clone(&peer),
+            ),
             serde_json::to_value(&req).unwrap(),
         )
         .await
@@ -8215,8 +8238,11 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
     *allow_drain.lock() = true;
     let raw_ok = handler
         .handle(
-            "worker-a".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx_with_peer(
+                "worker-a".to_owned(),
+                LeadEpoch::new(1),
+                Arc::clone(&peer),
+            ),
             serde_json::to_value(&req).unwrap(),
         )
         .await
@@ -8737,8 +8763,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         let handler = RemoveMemberMapHandler(Arc::clone(&state));
         handler
             .handle(
-                "worker-b".to_owned(),
-                LeadEpoch::new(1),
+                state.test_peer_context("worker-b", LeadEpoch::new(1)),
                 serde_json::to_value(RemoveMemberMapRequest {
                     crawl_id: crawl_id.clone(),
                     member: "worker-b".to_owned(),
@@ -8878,21 +8903,21 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             let publish_handler = session.extension(PEER_PUBLISH_MAP);
 
             // 1. Withdrawn source with NO prior handoff ack MUST NOT unfence.
+            let activate_withdrawn_req = serde_json::to_value(ActivateDomainRequest {
+                crawl_id: crawl_id.clone(),
+                from_member: "worker-a".to_owned(),
+                from_partition: 0,
+                target_run_id: target_run_id.clone(),
+                member: "worker-b".to_owned(),
+                domain_key: "moving.test".to_owned(),
+                map_epoch: 2,
+                reconcile_withdrawn_source: true,
+            })
+            .unwrap();
             let unacked_resp = activate_handler
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
-                    serde_json::to_value(ActivateDomainRequest {
-                        crawl_id: crawl_id.clone(),
-                        from_member: "worker-a".to_owned(),
-                        from_partition: 0,
-                        target_run_id: target_run_id.clone(),
-                        member: "worker-b".to_owned(),
-                        domain_key: "moving.test".to_owned(),
-                        map_epoch: 2,
-                        reconcile_withdrawn_source: true,
-                    })
-                    .unwrap(),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                    activate_withdrawn_req.clone(),
                 )
                 .await
                 .unwrap();
@@ -8913,8 +8938,7 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             let ack: HandoffDomainResponse = serde_json::from_value(
                 handoff_handler
                     .handle(
-                        "worker-a".to_owned(),
-                        LeadEpoch::new(1),
+                        super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                         serde_json::to_value(empty_handoff_request(
                             crawl_id.clone(),
                             target_run_id.clone(),
@@ -8931,19 +8955,8 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
 
             let acked_resp = activate_handler
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
-                    serde_json::to_value(ActivateDomainRequest {
-                        crawl_id: crawl_id.clone(),
-                        from_member: "worker-a".to_owned(),
-                        from_partition: 0,
-                        target_run_id: target_run_id.clone(),
-                        member: "worker-b".to_owned(),
-                        domain_key: "moving.test".to_owned(),
-                        map_epoch: 2,
-                        reconcile_withdrawn_source: true,
-                    })
-                    .unwrap(),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                    activate_withdrawn_req,
                 )
                 .await
                 .unwrap();
@@ -8977,8 +8990,7 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             );
             publish_handler
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(PublishMapRequest {
                         crawl_id: crawl_id.clone(),
                         map: map_e3,
@@ -8993,8 +9005,7 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
 
             let _ = activate_handler
                 .handle(
-                    "worker-a".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(ActivateDomainRequest {
                         crawl_id: crawl_id.clone(),
                         from_member: "worker-a".to_owned(),
@@ -9019,8 +9030,7 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             // Epoch-3 activation DOES lift the epoch-3 fence.
             let _ = activate_handler
                 .handle(
-                    "worker-c".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("worker-c".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(ActivateDomainRequest {
                         crawl_id,
                         from_member: "worker-c".to_owned(),
@@ -9084,8 +9094,7 @@ async fn call_drain_moving(
     let raw = session
         .extension(PEER_DRAIN_DOMAINS)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            session.peer_ctx("lead", LeadEpoch::new(1)),
             serde_json::to_value(DrainDomainsRequest {
                 crawl_id: crawl_id.clone(),
                 source_run_id: source_run_id.clone(),
@@ -9126,8 +9135,7 @@ async fn publish_single_slot_return_map(
     session
         .extension(PEER_PUBLISH_MAP)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(req).unwrap(),
         )
         .await
@@ -9155,8 +9163,7 @@ async fn activate_moving_from(
     session
         .extension(PEER_ACTIVATE_DOMAIN)
         .handle(
-            from_member.to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx(from_member.to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(req).unwrap(),
         )
         .await
@@ -9369,8 +9376,7 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
             let adopt_raw = session
                 .extension(PEER_HANDOFF_DOMAIN)
                 .handle(
-                    "worker-b".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(HandoffDomainRequest {
                         crawl_id: crawl_id.clone(),
                         from_partition: 1,
@@ -9903,8 +9909,7 @@ async fn install_moving_handoff_from(
     let raw = session
         .extension(PEER_HANDOFF_DOMAIN)
         .handle(
-            from_member.to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx(from_member.to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(HandoffDomainRequest {
                 crawl_id: crawl_id.clone(),
                 from_partition,
@@ -9949,8 +9954,7 @@ async fn publish_single_slot_map_without_holds(
     session
         .extension(PEER_PUBLISH_MAP)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(req).unwrap(),
         )
         .await
@@ -9969,8 +9973,7 @@ async fn reconcile_unacked_withdrawn_move(
     let raw = session
         .extension(PEER_DRAIN_DOMAINS)
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            session.peer_ctx("lead", LeadEpoch::new(1)),
             serde_json::to_value(DrainDomainsRequest {
                 crawl_id: crawl_id.clone(),
                 source_run_id: source_run_id.clone(),
@@ -10531,16 +10534,14 @@ async fn unregister_toctou_with_concurrent_prepare_never_diverges_sqlite_and_mem
                 initial.start_token = Some("attempt-1".to_owned());
                 client.extensions[super::PEER_REGISTER]
                     .handle(
-                        "lead".to_owned(),
-                        LeadEpoch::new(1),
+                        super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                         serde_json::to_value(&initial).unwrap(),
                     )
                     .await
                     .unwrap();
 
                 let mut unreg_fut = client.extensions[super::PEER_UNREGISTER].handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({
                         "crawl_id": "binding",
                         "expected_created_at": 42,
@@ -10747,16 +10748,14 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
             forged_single.start_token = Some("superseded".to_owned());
             client.extensions[super::PEER_REGISTER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(&forged_single).unwrap(),
                 )
                 .await
                 .unwrap();
             let forged_single_res = client.extensions[super::PEER_UNREGISTER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({
                         "crawl_id": "forged-single",
                         "expected_created_at": 10,
@@ -10775,8 +10774,7 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
             r1.start_token = Some("t1".to_owned());
             client.extensions[super::PEER_REGISTER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(&r1).unwrap(),
                 )
                 .await
@@ -10785,16 +10783,14 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
             r2.start_token = Some("t2".to_owned());
             client.extensions[super::PEER_REGISTER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(&r2).unwrap(),
                 )
                 .await
                 .unwrap();
             let forged_multi_res = client.extensions[super::PEER_UNREGISTER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({
                         "crawl_id": "binding",
                         "expected_created_at": 42,
@@ -10820,8 +10816,7 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
     run_member_engine_in(&guard_env, "lead", 1025, None, |client| async move {
         let stale = client.extensions[super::PEER_UNREGISTER]
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 json!({
                     "crawl_id": "binding",
                     "expected_created_at": 42,
@@ -11034,7 +11029,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             );
 
             let fwd = client.extensions[super::PEER_FORWARD_STATUS]
-                .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({ "run_id": id }))
                 .await;
             assert!(fwd.is_ok(), "failed start cleanup must preserve H_resume: {fwd:?}");
             let report = client.call("run.report", json!({ "run_id": id })).await;
@@ -11173,7 +11168,7 @@ async fn non_slot_member_start_on_preexisting_crawl_never_aborts_older_peer_and_
                         call = lead_ext_rx.recv() => {
                             let Some(call) = call else { break; };
                             let resp = extensions[call.method.as_str()]
-                                .handle("worker-c".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("worker-c".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             if call.method == super::PEER_REGISTER {
                                 *lead_register_reply.lock() = resp.as_ref().ok().cloned();
@@ -11499,8 +11494,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             };
             client.extensions[super::PEER_PREPARE_MEMBER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(super::PrepareMemberRequest {
                         prepared,
                         admission: None,
@@ -11518,7 +11512,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             let mut saw_attached = false;
             for _ in 0..10_000 {
                 if client.extensions[super::PEER_FORWARD_STATUS]
-                    .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                    .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({ "run_id": id }))
                     .await
                     .is_ok()
                 {
@@ -11530,7 +11524,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             assert!(saw_attached, "unticketed start never attached its forwarder");
 
             let unprep = client.extensions[super::PEER_UNPREPARE_MEMBER]
-                .handle("lead".to_owned(), LeadEpoch::new(1), json!({ "run_id": id }))
+                .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), json!({ "run_id": id }))
                 .await
                 .unwrap();
             let start_reply = read_rpc_id(&mut client.lines, "unticketed_start").await;
@@ -11563,8 +11557,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             };
             client.extensions[super::PEER_PREPARE_MEMBER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     serde_json::to_value(super::PrepareMemberRequest {
                         prepared: pre_prepared,
                         admission: None,
@@ -11577,8 +11570,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             assert!(pre_ticket.is_none());
             let pre_unprep = client.extensions[super::PEER_UNPREPARE_MEMBER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({ "run_id": pre_id }),
                 )
                 .await
@@ -11697,7 +11689,7 @@ async fn serve_extension_until_done(
             call = rx.recv() => {
                 let Some(call) = call else { break; };
                 let resp = extensions[call.method.as_str()]
-                    .handle(sender.to_owned(), LeadEpoch::new(1), call.params)
+                    .handle(super::test_support::test_ext_ctx(sender.to_owned(), LeadEpoch::new(1)), call.params)
                     .await;
                 let _ = call.answer.send(resp);
             }
@@ -11885,14 +11877,14 @@ async fn delayed_worker_unregister_with_non_lead_failed_start_leaves_no_ghost_ac
                                 continue;
                             }
                             let resp = extensions[call.method.as_str()]
-                                .handle("lead".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             let _ = call.answer.send(resp);
                         }
                         () = release_a_unreg1.notified(), if held_unreg.is_some() => {
                             let held = held_unreg.take().unwrap();
                             let resp = extensions[held.method.as_str()]
-                                .handle("lead".to_owned(), LeadEpoch::new(1), held.params)
+                                .handle(super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)), held.params)
                                 .await;
                             let _ = held.answer.send(resp);
                         }
@@ -12365,7 +12357,7 @@ async fn non_lead_lost_register_reply_with_concurrent_failed_start_leaves_no_gho
                         call = lead_from_first_rx.recv() => {
                             let Some(call) = call else { break; };
                             let resp = extensions[call.method.as_str()]
-                                .handle("worker-a".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             if !dropped_once && call.method == super::PEER_REGISTER {
                                 dropped_once = true;
@@ -12379,7 +12371,7 @@ async fn non_lead_lost_register_reply_with_concurrent_failed_start_leaves_no_gho
                         call = lead_from_second_rx.recv() => {
                             let Some(call) = call else { break; };
                             let resp = extensions[call.method.as_str()]
-                                .handle("worker-b".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             let _ = call.answer.send(resp);
                         }
@@ -12432,7 +12424,7 @@ async fn non_lead_lost_register_reply_with_concurrent_failed_start_leaves_no_gho
                             }
                             let is_reg = call.method == super::PEER_REGISTER;
                             let resp = extensions[call.method.as_str()]
-                                .handle("worker-b".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             let _ = call.answer.send(resp);
                             if is_reg {
@@ -12487,7 +12479,7 @@ async fn non_lead_lost_register_reply_with_concurrent_failed_start_leaves_no_gho
                         call = second_ext_rx.recv() => {
                             let Some(call) = call else { break; };
                             let resp = extensions[call.method.as_str()]
-                                .handle("worker-a".to_owned(), LeadEpoch::new(1), call.params)
+                                .handle(super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)), call.params)
                                 .await;
                             let _ = call.answer.send(resp);
                         }
@@ -13033,7 +13025,7 @@ async fn deposed_lead_register_err_with_local_protected_still_unregisters_new_le
                     call = lead_rx.recv() => {
                         let Some(call) = call else { break; };
                         let resp = extensions[call.method.as_str()]
-                            .handle("old-lead".to_owned(), LeadEpoch::new(2), call.params)
+                            .handle(super::test_support::test_ext_ctx("old-lead".to_owned(), LeadEpoch::new(2)), call.params)
                             .await;
                         if !dropped_once && call.method == super::PEER_REGISTER {
                             dropped_once = true;
@@ -13224,8 +13216,7 @@ async fn prepare_slot_with_held_domains(
     };
     client.extensions[super::PEER_PREPARE_MEMBER]
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(super::PrepareMemberRequest {
                 prepared,
                 admission: admission.map(str::to_owned),
@@ -13312,8 +13303,7 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
             // Cancel while opening and simulate concurrent same-epoch PublishMap on `rebalanced-open.test`.
             let unprep = client.extensions[super::PEER_UNPREPARE_MEMBER]
                 .handle(
-                    "lead".to_owned(),
-                    LeadEpoch::new(1),
+                    super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                     json!({ "run_id": id0, "admission": "cancel-open-tok" }),
                 )
                 .await

@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_crawl::partition::DomainHandoffSnapshot;
-use goodfetch_engine::{CallError, GroupPeer, PeerExtensionAnswer, PeerExtensionHandler, RunIndex};
-use goodfetch_protocol::group::LeadEpoch;
+use goodfetch_engine::{
+    CallError, GroupPeer, PeerExtensionAnswer, PeerExtensionContext, PeerExtensionHandler, RunIndex,
+};
 use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
@@ -43,12 +44,7 @@ use crate::store::{ActivatedHandoffKey, PublicationSource};
 pub(in crate::coordinator) struct PublishMapHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for PublishMapHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: PublishMapRequest = serde_json::from_value(payload).map_err(|error| {
@@ -110,12 +106,7 @@ impl PeerExtensionHandler for PublishMapHandler {
 pub(in crate::coordinator) struct DrainDomainsHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for DrainDomainsHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: DrainDomainsRequest = serde_json::from_value(payload).map_err(|error| {
@@ -124,19 +115,11 @@ impl PeerExtensionHandler for DrainDomainsHandler {
                     format!("invalid `partition.drain_domains` payload: {error}"),
                 )
             })?;
-            let Some((peer, run_index, clock)) = state.handoff_handles() else {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "Partitioned crawl runtime handles are not bound for `partition.drain_domains` on `{}`",
-                        req.source_run_id
-                    ),
-                ));
-            };
+            let host = state.host()?;
             let handed_off = if req.reconcile_withdrawn_target {
                 reconcile_withdrawn_target_moves(
                     &state,
-                    &run_index,
+                    &host.run_index,
                     &req.crawl_id,
                     &req.source_run_id,
                     req.map_epoch,
@@ -146,9 +129,9 @@ impl PeerExtensionHandler for DrainDomainsHandler {
             } else {
                 execute_domain_handoffs(
                     &state,
-                    &peer,
-                    &run_index,
-                    &clock,
+                    &context.peer,
+                    &host.run_index,
+                    &host.clock,
                     &req.crawl_id,
                     &req.source_run_id,
                     req.source_partition,
@@ -171,27 +154,18 @@ async fn install_offline_adopted_domain(
     target_run_id: &RunId,
     snapshot: DomainHandoffSnapshot,
 ) -> Result<bool, CallError> {
-    let Some(folder) = state.resolve_run_folder(target_run_id).await else {
-        if state.per_major().is_none() {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "Partitioned crawl host handles are not bound for offline adopt into Partition `{target_run_id}`"
-                ),
-            ));
-        }
-        return Ok(false);
-    };
+    let host = state.host()?;
+    let folder = state.resolve_run_folder_for(&host, target_run_id).await;
     let run_file = folder.join(RUN_FILE);
-    let per_major = state.per_major();
-    let clock = state.clock();
     for attempt in 0..50_u32 {
         let target_path = run_file.clone();
-        let target_per_major = per_major.clone();
+        let target_per_major = host.per_major.clone();
         let snap = snapshot.clone();
-        match state
-            .run_blocking(move || {
-                install_ended_domain_snapshot(&target_path, target_per_major.as_deref(), &snap)
+        match host
+            .task_starter
+            .blocking_threads()
+            .run(move || {
+                install_ended_domain_snapshot(&target_path, Some(&target_per_major), &snap)
             })
             .await
         {
@@ -199,10 +173,7 @@ async fn install_offline_adopted_domain(
             Err(EndedSourceError::NotEnded {
                 lifecycle: Lifecycle::Running,
             }) if attempt + 1 < 50 && !state.runtime.is_live(target_run_id).await => {
-                let Some(clock) = clock else {
-                    return Ok(false);
-                };
-                clock.sleep(Duration::from_millis(20)).await;
+                host.clock.sleep(Duration::from_millis(20)).await;
             }
             Err(EndedSourceError::NotEnded { .. } | EndedSourceError::FencedDomain(_)) => {
                 return Ok(false);
@@ -277,12 +248,7 @@ fn decline_handoff(req: &HandoffDomainRequest, reason: &str) -> Value {
 }
 
 impl PeerExtensionHandler for HandoffDomainHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: HandoffDomainRequest = serde_json::from_value(payload).map_err(|error| {
@@ -421,12 +387,7 @@ async fn handle_handoff_domain(
 pub(in crate::coordinator) struct ActivateDomainHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for ActivateDomainHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ActivateDomainRequest = serde_json::from_value(payload).map_err(|error| {
@@ -478,12 +439,7 @@ impl PeerExtensionHandler for ActivateDomainHandler {
 pub(in crate::coordinator) struct RemoveMemberMapHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for RemoveMemberMapHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: RemoveMemberMapRequest = serde_json::from_value(payload).map_err(|error| {
@@ -510,7 +466,7 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
             }
             let updated_record = remove_member(
                 &state,
-                state.peer().as_ref(),
+                &context.peer,
                 &req.crawl_id,
                 &req.member,
                 req.moving_domains,
@@ -531,12 +487,7 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
 pub(in crate::coordinator) struct ListDomainsHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for ListDomainsHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ListDomainsRequest = serde_json::from_value(payload).map_err(|error| {
@@ -556,12 +507,7 @@ impl PeerExtensionHandler for ListDomainsHandler {
 pub(in crate::coordinator) struct ArchivePartitionHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for ArchivePartitionHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ArchivePartitionRequest =
@@ -585,21 +531,20 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
                     }
                 })
                 .await?;
-            if let Some(peer) = state.peer() {
-                publish_assignment(&state, Some(&peer), &updated.crawl_id, &updated.map).await?;
-                wake_or_spawn_added_handoff_reconciler(&state, &updated.crawl_id, None);
-                let (map, record_json) = registration_payload(updated);
-                for slot in &map.slots {
-                    if slot.member != peer.member_name() {
-                        let _ = peer
-                            .call_member_extension(
-                                slot.member.clone(),
-                                slot.peer_address.clone(),
-                                PEER_REGISTER.to_owned(),
-                                record_json.clone(),
-                            )
-                            .await;
-                    }
+            let peer = &context.peer;
+            publish_assignment(&state, peer, &updated.crawl_id, &updated.map).await?;
+            wake_or_spawn_added_handoff_reconciler(&state, &updated.crawl_id, None);
+            let (map, record_json) = registration_payload(updated);
+            for slot in &map.slots {
+                if slot.member != peer.member_name() {
+                    let _ = peer
+                        .call_member_extension(
+                            slot.member.clone(),
+                            slot.peer_address.clone(),
+                            PEER_REGISTER.to_owned(),
+                            record_json.clone(),
+                        )
+                        .await;
                 }
             }
             Ok(json!({ "ok": true }))
@@ -664,12 +609,7 @@ async fn commit_domain_override_at_epoch(
 }
 
 impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: RerouteAdoptedDomainRequest =
@@ -680,13 +620,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     )
                 })?;
             state.hydrate().await?;
-            let Some(peer) = state.peer() else {
-                return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
-                    map: None,
-                    target: None,
-                })
-                .expect("invariant: RerouteAdoptedDomainResponse encodes"));
-            };
+            let peer = &context.peer;
             // Re-read the authoritative record after remote `is_partition_slot_live`
             // RPCs and require strict epoch progression (`base_epoch -> base_epoch + 1`)
             // under lock, retrying on concurrent membership changes so no slot,
@@ -708,7 +642,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     .collect();
                 let mut chosen: Option<PartitionSlot> = None;
                 for slot in candidates {
-                    if is_partition_slot_live(&state, &peer, &slot).await {
+                    if is_partition_slot_live(&state, peer, &slot).await {
                         chosen = Some(slot);
                         break;
                     }
@@ -734,7 +668,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     // retry against the updated map.
                     continue;
                 };
-                publish_assignment(&state, Some(&peer), &req.crawl_id, &new_map).await?;
+                publish_assignment(&state, peer, &req.crawl_id, &new_map).await?;
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
                     map: Some(new_map),
                     target: Some(target),
@@ -821,7 +755,7 @@ async fn commit_and_broadcast_drained_owner(
         return Ok(None);
     }
     let new_map = updated.map;
-    publish_assignment(state, Some(peer), crawl_id, &new_map).await?;
+    publish_assignment(state, peer, crawl_id, &new_map).await?;
     state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
     Ok(Some(ResolveForwardOwnerResponse {
         map: Some(new_map),
@@ -958,7 +892,7 @@ async fn resolve_forward_owner_inner(
         let base_epoch = snapshot.map.map_epoch;
         let current_owner = snapshot.map.owner_of(&req.domain_key).clone();
         if is_partition_slot_live(state, peer, &current_owner).await {
-            publish_assignment(state, Some(peer), &req.crawl_id, &snapshot.map).await?;
+            publish_assignment(state, peer, &req.crawl_id, &snapshot.map).await?;
             state.clear_pending_ended_owner_handoff(&req.crawl_id, &req.domain_key);
             return Ok(ResolveForwardOwnerResponse {
                 map: Some(snapshot.map),
@@ -1003,12 +937,7 @@ async fn resolve_forward_owner_inner(
 }
 
 impl PeerExtensionHandler for ResolveForwardOwnerHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ResolveForwardOwnerRequest =
@@ -1019,16 +948,7 @@ impl PeerExtensionHandler for ResolveForwardOwnerHandler {
                     )
                 })?;
             state.hydrate().await?;
-            let Some(peer) = state.peer() else {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "Partitioned crawl peer handle is not bound for `partition.resolve_owner` on `{}`",
-                        req.crawl_id
-                    ),
-                ));
-            };
-            let resp = resolve_forward_owner_inner(&state, &peer, req).await?;
+            let resp = resolve_forward_owner_inner(&state, &context.peer, req).await?;
             Ok(serde_json::to_value(resp).expect("invariant: ResolveForwardOwnerResponse encodes"))
         })
     }
@@ -1039,12 +959,7 @@ pub(in crate::coordinator) struct ReportIncompleteForwardHandler(
 );
 
 impl PeerExtensionHandler for ReportIncompleteForwardHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ReportIncompleteForwardRequest =
@@ -1067,12 +982,7 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
 pub(in crate::coordinator) struct ForwardRecoveredHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for ForwardRecoveredHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: crate::handoff::ForwardRecoveredRequest = serde_json::from_value(payload)
@@ -1095,12 +1005,7 @@ impl PeerExtensionHandler for ForwardRecoveredHandler {
 pub(in crate::coordinator) struct ForwardStatusHandler(pub(in crate::coordinator) Arc<State>);
 
 impl PeerExtensionHandler for ForwardStatusHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ForwardStatusRequest = serde_json::from_value(payload).map_err(|error| {

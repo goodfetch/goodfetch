@@ -42,6 +42,7 @@ mod map;
 mod outcomes;
 pub mod partition;
 mod policy;
+mod preflight;
 mod progress;
 mod push;
 mod quality_compare;

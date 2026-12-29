@@ -28,7 +28,8 @@ use tokio_util::task::TaskTracker;
 use tokio_util::time::delay_queue;
 
 use super::admission::{
-    ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, connection_closed_error,
+    ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, QueueTicket,
+    connection_closed_error,
 };
 use super::sequence::{CallOutcome, SequenceAction, SequenceCollector};
 use super::{
@@ -45,7 +46,7 @@ struct QueuedCall {
 }
 
 impl QueuedCall {
-    fn disarm_timer(&mut self, deadlines: &mut Deadlines<i64>) {
+    fn disarm_timer(&mut self, deadlines: &mut Deadlines<QueueTicket>) {
         deadlines.stop(self.delay_key.take());
     }
 }
@@ -92,8 +93,9 @@ pub(super) struct Actor {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     in_flight: InFlightCap,
-    queued: BTreeMap<i64, QueuedCall>,
-    deadlines: Deadlines<i64>,
+    queued: BTreeMap<QueueTicket, QueuedCall>,
+    queued_by_id: BTreeMap<i64, QueueTicket>,
+    deadlines: Deadlines<QueueTicket>,
     active: BTreeMap<i64, ActiveCall>,
     subscription_id: Option<i64>,
     subscription_attempted: bool,
@@ -116,6 +118,7 @@ impl Actor {
             shutdown,
             in_flight: InFlightCap::Uncapped,
             queued: BTreeMap::new(),
+            queued_by_id: BTreeMap::new(),
             deadlines: Deadlines::new(),
             active: BTreeMap::new(),
             subscription_id: None,
@@ -130,7 +133,7 @@ impl Actor {
         mut write_half: W,
         writes: WriteQueue,
         writer_rx: QueuedLines,
-        hello_tx: oneshot::Sender<HelloOutcome>,
+        mut hello_tx: oneshot::Sender<HelloOutcome>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -140,14 +143,28 @@ impl Actor {
         let hello_params = build_hello_params(&self.config);
         let hello_value =
             serde_json::to_value(&hello_params).expect("invariant: HelloParams serializes");
-        if let Err(err) = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value).await
-        {
+        let wrote = tokio::select! {
+            result = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value) => result,
+            () = hello_tx.closed() => {
+                let _ = self.admission.mark_closed_and_drain();
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        };
+        if let Err(err) = wrote {
             let _ = self.admission.mark_closed_and_drain();
             let _ = hello_tx.send(Err(EngineLinkError::Transport(err)));
             return;
         }
 
-        let hello_outcome = await_hello(&mut lines, HELLO_ID).await;
+        let hello_outcome = tokio::select! {
+            outcome = await_hello(&mut lines, HELLO_ID) => outcome,
+            () = hello_tx.closed() => {
+                let _ = self.admission.mark_closed_and_drain();
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        };
         let hello = match hello_outcome {
             Ok(result) => result,
             Err(err) => {
@@ -218,8 +235,8 @@ impl Actor {
                     }
                 }
                 expired = self.deadlines.next_expired(), if !self.deadlines.is_empty() => {
-                    if let Some(id) = expired {
-                        self.expire_queued(id);
+                    if let Some(ticket) = expired {
+                        self.expire_queued(ticket);
                     }
                 }
                 line = lines.next_line() => {
@@ -263,12 +280,22 @@ impl Actor {
         while let Some(event) = batch.pop_front() {
             match event {
                 ActorEvent::Submit(submit) => {
-                    let id = submit.id;
+                    let ticket = submit.ticket;
                     let deadline = submit
                         .deadline
-                        .and_then(|deadline| self.deadlines.resolve(deadline, now()));
+                        .and_then(|submitted| self.deadlines.resolve_submitted(submitted));
+                    if let Some(active_deadline) = deadline.as_ref() {
+                        let current = now();
+                        if active_deadline.is_expired(current) {
+                            let err = active_deadline
+                                .expired_error(current, WaitedFor::CALLS_IN_FLIGHT)
+                                .to_error_object();
+                            submit.call.fail(err);
+                            continue;
+                        }
+                    }
                     self.queued.insert(
-                        id,
+                        ticket,
                         QueuedCall {
                             call: submit.call,
                             cancellable: submit.meta.cancellable,
@@ -276,15 +303,16 @@ impl Actor {
                             delay_key: None,
                         },
                     );
+                    self.queued_by_id.insert(ticket.id, ticket);
                     if !self.drain_queue(writes) {
                         return false;
                     }
                     // Arm timer only if the call remained queued after drain.
-                    if let Some(queued) = self.queued.get_mut(&id)
+                    if let Some(queued) = self.queued.get_mut(&ticket)
                         && queued.delay_key.is_none()
                         && let Some(active_deadline) = queued.deadline.as_ref()
                     {
-                        queued.delay_key = self.deadlines.arm_resolved(id, active_deadline);
+                        queued.delay_key = self.deadlines.arm_resolved(ticket, active_deadline);
                     }
                 }
                 ActorEvent::Cancel { id, reply } => self.handle_cancel(id, reply, writes),
@@ -295,7 +323,9 @@ impl Actor {
     }
 
     fn handle_cancel(&mut self, id: i64, reply: CancelReply, writes: &WriteQueue) {
-        if let Some(mut queued) = self.queued.remove(&id) {
+        if let Some(ticket) = self.queued_by_id.remove(&id)
+            && let Some(mut queued) = self.queued.remove(&ticket)
+        {
             queued.disarm_timer(&mut self.deadlines);
             queued.call.cancel(reply);
             return;
@@ -322,10 +352,11 @@ impl Actor {
         }
     }
 
-    fn expire_queued(&mut self, id: i64) {
-        let Some(queued) = self.queued.remove(&id) else {
+    fn expire_queued(&mut self, ticket: QueueTicket) {
+        let Some(queued) = self.queued.remove(&ticket) else {
             return;
         };
+        self.queued_by_id.remove(&ticket.id);
         let Some(deadline) = queued.deadline else {
             return;
         };
@@ -337,11 +368,12 @@ impl Actor {
 
     fn drain_queue(&mut self, writes: &WriteQueue) -> bool {
         loop {
-            let Some((&id, front)) = self.queued.first_key_value() else {
+            let Some((&ticket, front)) = self.queued.first_key_value() else {
                 return true;
             };
             if front.call.reply.is_closed() {
-                if let Some((_, mut cancelled)) = self.queued.pop_first() {
+                if let Some((removed_ticket, mut cancelled)) = self.queued.pop_first() {
+                    self.queued_by_id.remove(&removed_ticket.id);
                     cancelled.disarm_timer(&mut self.deadlines);
                     // Withdraw unsent: drop Frame + Permit + progress, send NO $/cancel.
                     drop(cancelled);
@@ -359,7 +391,8 @@ impl Actor {
                         .to_error_object()
                 });
             if let Some(err) = expired_err {
-                if let Some(mut expired) = self.queued.remove(&id) {
+                if let Some(mut expired) = self.queued.remove(&ticket) {
+                    self.queued_by_id.remove(&ticket.id);
                     expired.disarm_timer(&mut self.deadlines);
                     expired.call.fail(err);
                 }
@@ -381,11 +414,12 @@ impl Actor {
                     continue;
                 }
             }
-            let Some((_, mut queued)) = self.queued.pop_first() else {
+            let Some((popped_ticket, mut queued)) = self.queued.pop_first() else {
                 return true;
             };
+            self.queued_by_id.remove(&popped_ticket.id);
             queued.disarm_timer(&mut self.deadlines);
-            if !self.dispatch_queued(id, queued, current, writes) {
+            if !self.dispatch_queued(popped_ticket.id, queued, current, writes) {
                 return false;
             }
         }
@@ -460,6 +494,7 @@ impl Actor {
 
     fn fail_all_remaining(&mut self, message: &str) {
         self.deadlines.clear();
+        self.queued_by_id.clear();
         for (_, active) in std::mem::take(&mut self.active) {
             let sequence_items_received = active
                 .sequence
@@ -829,53 +864,7 @@ mod tests {
     }
 
     async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, EngLines, EngWrite) {
-        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
-        let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
-        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
-        let mut eng_lines = BufReader::new(eng_r).lines();
-
-        let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
-        let (writes, writer_rx) = write_queue();
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(bounds, Unwritten::new(), writes.unwritten(), wake_tx, 3);
-        let (hello_tx, hello_rx) = oneshot::channel();
-        let config = EngineLinkConfig {
-            product: Product::Foxhound,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
-        let actor = Actor::new(
-            config,
-            Arc::clone(&admission),
-            wake_rx,
-            tasks.clone(),
-            CancellationToken::new(),
-        );
-        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
-
-        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
-            panic!("expected hello");
-        };
-        send_msg(
-            &mut eng_w,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": hello.id,
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.1.0",
-                    "engine_instance": "01actortest00000000000",
-                    "max_calls_in_flight": 4
-                }
-            }),
-        )
-        .await;
-        let _ = hello_rx.await.unwrap().expect("hello ok");
-        (admission, eng_lines, eng_w)
+        start_actor_with_cap(tasks, 4, Vec::new()).await
     }
 
     async fn submit_records_cap_one(
@@ -989,6 +978,441 @@ mod tests {
             assert_eq!(outcome2["count"], 1);
             assert_eq!(outcome2["last"], 1);
             assert_eq!(outcome2["truncated"], true);
+
+            admission.close();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    async fn start_actor_with_cap(
+        tasks: &TaskTracker,
+        cap: u64,
+        timeouts: Vec<Value>,
+    ) -> (Arc<Admission>, EngLines, EngWrite) {
+        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+        let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
+        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
+        let mut eng_lines = BufReader::new(eng_r).lines();
+
+        let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
+        let (writes, writer_rx) = write_queue();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(
+            bounds,
+            Unwritten::new(),
+            writes.unwritten(),
+            wake_tx,
+            3,
+            tokio::runtime::Handle::current(),
+        );
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let config = EngineLinkConfig {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
+        };
+        let actor = Actor::new(
+            config,
+            Arc::clone(&admission),
+            wake_rx,
+            tasks.clone(),
+            CancellationToken::new(),
+        );
+        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
+
+        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
+            panic!("expected hello");
+        };
+        send_msg(
+            &mut eng_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello.id,
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "foxhound",
+                    "product_version": "0.1.0",
+                    "engine_instance": "01actortest00000000000",
+                    "max_calls_in_flight": cap,
+                    "timeouts": timeouts,
+                }
+            }),
+        )
+        .await;
+        let _ = hello_rx.await.unwrap().expect("hello ok");
+        (admission, eng_lines, eng_w)
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test verifies Admission::submit from a non-Tokio OS thread"
+    )]
+    fn inbox_wait_counts_toward_expiry_and_wire_timeout_subtraction() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime builds");
+        rt.block_on(async {
+            let tasks = TaskTracker::new();
+            let (admission, mut eng_lines, mut eng_w) = start_actor_with_cap(
+                &tasks,
+                4,
+                vec![json!({
+                    "key": "timeout.navigation",
+                    "value": 300,
+                    "layer": "default",
+                })],
+            )
+            .await;
+
+            // Submit both calls synchronously without yielding to the actor, then advance 350 ms
+            // while both wait in Admission's inbox.
+            let (_id_def, rx_def) = admission
+                .submit(
+                    "page.goto",
+                    json!({"page": "p1", "url": "https://example.com/default"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: Some("timeout.navigation"),
+                    },
+                    None,
+                    None,
+                )
+                .expect("default submit");
+
+            let (id_exp, rx_exp) = admission
+                .submit(
+                    "page.goto",
+                    json!({"page": "p1", "url": "https://example.com/explicit", "timeout": 500})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: Some("timeout.navigation"),
+                    },
+                    None,
+                    None,
+                )
+                .expect("explicit submit");
+
+            // Advance 350 ms BEFORE yielding to the actor task.
+            tokio::time::advance(std::time::Duration::from_millis(350)).await;
+
+            let err_def = rx_def
+                .await
+                .unwrap()
+                .expect_err("default-timeout call expired in inbox");
+            assert_eq!(err_def.error.data.code, "deadline_exceeded");
+            assert_eq!(err_def.error.data.details["waited_for"], "calls_in_flight");
+
+            let Message::Request(req_exp) = read_msg(&mut eng_lines).await else {
+                panic!("expected explicit page.goto request");
+            };
+            assert_eq!(req_exp.id, RequestId::Number(id_exp));
+            assert_eq!(
+                req_exp.params.as_ref().unwrap()["timeout"],
+                150,
+                "explicit wire timeout must subtract 350ms inbox wait"
+            );
+            send_msg(
+                &mut eng_w,
+                &json!({"jsonrpc": "2.0", "id": id_exp, "result": {}}),
+            )
+            .await;
+            assert!(rx_exp.await.unwrap().is_ok());
+
+            // 1 ms floor on 499.6 ms inbox wait + non-Tokio OS thread timed submit.
+            let adm_bg = Arc::clone(&admission);
+            let (id_floor, rx_floor) = std::thread::spawn(move || {
+                adm_bg
+                    .submit(
+                        "page.goto",
+                        json!({"page": "p1", "url": "https://example.com/floor", "timeout": 500})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                        TraceContext::default(),
+                        CallMeta {
+                            cancellable: true,
+                            timeout_setting: Some("timeout.navigation"),
+                        },
+                        None,
+                        None,
+                    )
+                    .expect("non-Tokio submit succeeds without panicking")
+            })
+            .join()
+            .expect("non-Tokio thread must not panic");
+            tokio::time::advance(std::time::Duration::from_micros(499_600)).await;
+            let Message::Request(req_floor) = read_msg(&mut eng_lines).await else {
+                panic!("expected floored page.goto");
+            };
+            assert_eq!(req_floor.id, RequestId::Number(id_floor));
+            assert_eq!(req_floor.params.as_ref().unwrap()["timeout"], 1);
+            send_msg(
+                &mut eng_w,
+                &json!({"jsonrpc": "2.0", "id": id_floor, "result": {}}),
+            )
+            .await;
+            assert!(rx_floor.await.unwrap().is_ok());
+
+            admission.close();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn out_of_order_commit_submission_dispatches_in_commit_time_fifo_on_saturated_path() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime builds");
+        rt.block_on(async {
+            let tasks = TaskTracker::new();
+
+            // 1) Free-slot path (`cap = 4`): higher ID committed first dispatches first.
+            {
+                let (admission, mut eng_lines, mut eng_w) =
+                    start_actor_with_cap(&tasks, 4, Vec::new()).await;
+                let (id_low, permit_low) = admission.reserve_slot().expect("reserve low");
+                let (id_high, permit_high) = admission.reserve_slot().expect("reserve high");
+                assert!(id_low < id_high);
+                let enc_high = goodfetch_rpc_client::wire::encode_line(
+                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
+                        id_high,
+                        "engine.info",
+                        &json!({"which": "free_high"}),
+                    ),
+                )
+                .unwrap();
+                let enc_low = goodfetch_rpc_client::wire::encode_line(
+                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
+                        id_low,
+                        "engine.info",
+                        &json!({"which": "free_low"}),
+                    ),
+                )
+                .unwrap();
+                let (_, rx_high) = admission
+                    .commit_submission(
+                        id_high,
+                        permit_high,
+                        enc_high,
+                        CallMeta::default(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("commit high first");
+                let (_, rx_low) = admission
+                    .commit_submission(
+                        id_low,
+                        permit_low,
+                        enc_low,
+                        CallMeta::default(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("commit low second");
+
+                let Message::Request(r1) = read_msg(&mut eng_lines).await else {
+                    panic!("expected free-slot first");
+                };
+                let Message::Request(r2) = read_msg(&mut eng_lines).await else {
+                    panic!("expected free-slot second");
+                };
+                assert_eq!(r1.id, RequestId::Number(id_high));
+                assert_eq!(r2.id, RequestId::Number(id_low));
+                send_msg(
+                    &mut eng_w,
+                    &json!({"jsonrpc": "2.0", "id": id_high, "result": {}}),
+                )
+                .await;
+                send_msg(
+                    &mut eng_w,
+                    &json!({"jsonrpc": "2.0", "id": id_low, "result": {}}),
+                )
+                .await;
+                assert!(rx_high.await.unwrap().is_ok());
+                assert!(rx_low.await.unwrap().is_ok());
+                admission.close();
+            }
+
+            // 2) Saturated path (`cap = 1`): FIFO dispatch, queued cancellation, and queued expiry.
+            let (admission, mut eng_lines, mut eng_w) =
+                start_actor_with_cap(&tasks, 1, Vec::new()).await;
+
+            // Occupy the single max_calls_in_flight=1 slot.
+            let (blocker_id, blocker_rx) = admission
+                .submit(
+                    "engine.info",
+                    Map::new(),
+                    TraceContext::default(),
+                    CallMeta::default(),
+                    None,
+                    None,
+                )
+                .expect("blocker submit");
+            let Message::Request(blocker_req) = read_msg(&mut eng_lines).await else {
+                panic!("expected blocker");
+            };
+            assert_eq!(blocker_req.id, RequestId::Number(blocker_id));
+
+            // Reserve 4 slots in ascending ID order, commit in out-of-order commit sequence:
+            //   order 1: id_cancel (highest ID, will be cancelled while queued)
+            //   order 2: id_expire (3rd ID, 100ms timeout, will expire while queued)
+            //   order 3: id_high   (2nd ID, must dispatch before id_low)
+            //   order 4: id_low    (1st ID, dispatches last)
+            let (id_low, permit_low) = admission.reserve_slot().unwrap();
+            let (id_high, permit_high) = admission.reserve_slot().unwrap();
+            let (id_expire, permit_expire) = admission.reserve_slot().unwrap();
+            let (id_cancel, permit_cancel) = admission.reserve_slot().unwrap();
+            assert!(id_low < id_high && id_high < id_expire && id_expire < id_cancel);
+
+            let encode = |id: i64, tag: &str| {
+                goodfetch_rpc_client::wire::encode_line(
+                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
+                        id,
+                        "engine.info",
+                        &json!({"tag": tag}),
+                    ),
+                )
+                .unwrap()
+            };
+
+            let (_, rx_cancel) = admission
+                .commit_submission(
+                    id_cancel,
+                    permit_cancel,
+                    encode(id_cancel, "cancel"),
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: None,
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (_, rx_expire) = admission
+                .commit_submission(
+                    id_expire,
+                    permit_expire,
+                    encode(id_expire, "expire"),
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: Some("timeout.navigation"),
+                    },
+                    Some(goodfetch_rpc_client::deadline::Deadline::ExplicitEngine {
+                        setting: "timeout.navigation",
+                        after: std::time::Duration::from_millis(100),
+                    }),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (_, rx_high) = admission
+                .commit_submission(
+                    id_high,
+                    permit_high,
+                    encode(id_high, "high"),
+                    CallMeta::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (_, rx_low) = admission
+                .commit_submission(
+                    id_low,
+                    permit_low,
+                    encode(id_low, "low"),
+                    CallMeta::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            // Let the paused-clock current_thread runtime poll the actor task to idle
+            // (draining inbox into Actor.queued and arming id_expire's 100 ms timer)
+            // before advancing virtual time by 1 ms.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+            // Cancel id_cancel while queued in Actor.queued (must not write a frame or $/cancel).
+            admission.cancel(id_cancel, CancelReply::AwaitTerminal);
+            let cancel_err = rx_cancel
+                .await
+                .unwrap()
+                .expect_err("queued out-of-order cancel must fail unsent");
+            assert_eq!(cancel_err.error.data.code, "call_cancelled");
+
+            // Expire id_expire while queued in Actor.queued.
+            tokio::time::advance(std::time::Duration::from_millis(110)).await;
+            let expire_err = rx_expire
+                .await
+                .unwrap()
+                .expect_err("queued out-of-order deadline must expire unsent");
+            assert_eq!(expire_err.error.data.code, "deadline_exceeded");
+            assert_eq!(
+                expire_err.error.data.details["waited_for"],
+                "calls_in_flight"
+            );
+
+            // Release blocker: remaining calls must dispatch in commit-time FIFO (id_high then id_low).
+            send_msg(
+                &mut eng_w,
+                &json!({"jsonrpc": "2.0", "id": blocker_id, "result": {}}),
+            )
+            .await;
+            assert!(blocker_rx.await.unwrap().is_ok());
+
+            let Message::Request(first_queued) = read_msg(&mut eng_lines).await else {
+                panic!("expected first queued request");
+            };
+            assert_eq!(
+                first_queued.id,
+                RequestId::Number(id_high),
+                "higher request ID committed earlier must dispatch before lower request ID"
+            );
+            send_msg(
+                &mut eng_w,
+                &json!({"jsonrpc": "2.0", "id": id_high, "result": {}}),
+            )
+            .await;
+            assert!(rx_high.await.unwrap().is_ok());
+
+            let Message::Request(second_queued) = read_msg(&mut eng_lines).await else {
+                panic!("expected second queued request");
+            };
+            assert_eq!(second_queued.id, RequestId::Number(id_low));
+            send_msg(
+                &mut eng_w,
+                &json!({"jsonrpc": "2.0", "id": id_low, "result": {}}),
+            )
+            .await;
+            assert!(rx_low.await.unwrap().is_ok());
 
             admission.close();
             tasks.close();

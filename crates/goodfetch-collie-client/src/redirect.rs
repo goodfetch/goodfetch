@@ -319,6 +319,7 @@ impl Redirector {
                     reply: reply_tx,
                     notified: None,
                     on_sent: None,
+                    dispatched: None,
                     streams_itself: false,
                     resend,
                 },
@@ -352,6 +353,7 @@ impl Redirector {
             reply: reply_tx,
             notified: Some(notified),
             on_sent: None,
+            dispatched: None,
             streams_itself: true,
             resend: true,
         });

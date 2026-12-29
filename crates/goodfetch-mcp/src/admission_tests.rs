@@ -2537,3 +2537,83 @@ fn empty_delay_queue_resets_wheel_after_multi_year_uptime() {
         harness.shutdown().await;
     });
 }
+
+#[test]
+fn direct_link_inbox_wait_counts_toward_expiry_and_wire_subtraction() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 64 * 1024, EngineLinkBounds::default(), Some(4)).await;
+        let nav_meta = CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        };
+
+        // Start two timed calls on free slots and poll each once so Admission stamps `admitted_at`
+        // and enqueues into Admission's inbox before the actor task runs.
+        let link_expired = link.clone();
+        let mut expired_fut = Box::pin(async move {
+            link_expired
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", "https://example.com/inbox-expired", Some(json!(200)))
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        assert!(poll_once(&mut expired_fut).await.is_none());
+
+        let link_sub = link.clone();
+        let mut sub_fut = Box::pin(async move {
+            link_sub
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", "https://example.com/inbox-sub", Some(json!(500)))
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        assert!(poll_once(&mut sub_fut).await.is_none());
+
+        // Advance paused clock 250 ms BEFORE yielding to the actor task.
+        tokio::time::advance(Duration::from_millis(250)).await;
+
+        let expired_err = expired_fut
+            .await
+            .expect_err("200 ms call expired in inbox before actor drained it");
+        assert_eq!(expired_err.data.code, "deadline_exceeded");
+        assert_eq!(expired_err.data.details["waited_for"], "calls_in_flight");
+
+        let sub_req = engine.read_request().await;
+        assert_eq!(sub_req.method, "page.goto");
+        assert_eq!(
+            sub_req.params.as_ref().unwrap()["url"],
+            "https://example.com/inbox-sub"
+        );
+        assert_eq!(
+            sub_req.params.as_ref().unwrap()["timeout"],
+            250,
+            "500 ms call must subtract 250 ms inbox wait on immediate dispatch"
+        );
+        engine.reply_ok(&sub_req.id, json!({})).await;
+        assert!(sub_fut.await.is_ok());
+
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}

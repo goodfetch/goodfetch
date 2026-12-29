@@ -116,10 +116,10 @@ mod websub;
 
 pub use attempt::count_hook_wire_message;
 pub(crate) use attempt::{
-    hook_raised_failure, invalid_hook_change_failure, run_hand_over, status_failure,
-    unexpected_ending_failure, validate_before_request_headers,
+    SavedDocument, SingleAskDrain, SingleHandlerArgs, SingleHookArgs, SingleHookPageContext,
+    execute_single_handler, execute_single_hook, run_hand_over,
 };
-pub(crate) use failure::{AttemptFailure, reported_block};
+pub(crate) use fetching::{SingleAttemptHandOverArgs, single_attempt_hand_over};
 pub(crate) use open::{Launch, OpenedCrawl, drive, resume};
 pub(crate) use websub::check_websub_listener;
 

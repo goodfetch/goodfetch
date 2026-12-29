@@ -58,11 +58,11 @@ pub(super) use navigated::{
 };
 use support::{
     RecordTierArgs, after_fetch, before_fetch, build_handle_params, check_browser_reached_page,
-    escalated_unhandled, judged_with, light_browser_unsent_auto, light_redirects_lesson,
-    map_browser_open_error, note_redirects, read_by_browser, record_tier, refused_type,
+    escalated_unhandled, light_browser_unsent_auto, light_redirects_lesson, map_browser_open_error,
+    note_redirects, read_by_browser, record_tier, refused_type,
 };
 pub(super) use support::{
-    address_check, check_browser_start, judged, reached_through_trap, record_block,
+    address_check, check_browser_start, judged, judged_with, reached_through_trap, record_block,
 };
 
 /// The tier a sample's cheaper run takes: `http`, chosen by no one.

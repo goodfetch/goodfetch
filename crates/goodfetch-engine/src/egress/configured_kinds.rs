@@ -52,6 +52,10 @@ pub enum ConfiguredKind {
     /// A first-party built-in Sink destination (`s3`, `gcs`, `azure_blob`,
     /// ADR 0017 and ADR 0026).
     Sink,
+    /// A two-factor `code_sources.<name>` outbound endpoint (`gmail`,
+    /// `microsoft_graph`, `endpoint`, `twilio`, `imap`; ADR 0017, 2026-12-28
+    /// amendment).
+    CodeSource,
     /// A URL a Plugin's settings hold, which it reaches through `net.fetch`
     /// (ADR 0033): its vendor's API, a vault, a Sink's destination.
     PluginEndpoint,
@@ -105,7 +109,7 @@ impl ConfiguredKindClass {
 /// gives; one from a Recipe or a run is an address a page can reach, since
 /// every Plugin is treated as third-party (ADR 0033), which `plugin_gate`
 /// decides.
-pub const CONFIGURED_KINDS: [ConfiguredKindClass; 12] = [
+pub const CONFIGURED_KINDS: [ConfiguredKindClass; 13] = [
     ConfiguredKindClass {
         kind: ConfiguredKind::ModelProvider,
         name: "Model provider",
@@ -160,6 +164,11 @@ pub const CONFIGURED_KINDS: [ConfiguredKindClass; 12] = [
         kind: ConfiguredKind::Sink,
         name: "Sink",
         operator_layers: &SettingsLayer::ALL,
+    },
+    ConfiguredKindClass {
+        kind: ConfiguredKind::CodeSource,
+        name: "Code source",
+        operator_layers: CONFIGURATION,
     },
     ConfiguredKindClass {
         kind: ConfiguredKind::PluginEndpoint,

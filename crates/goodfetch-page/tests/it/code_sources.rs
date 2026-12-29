@@ -22,11 +22,15 @@
 )]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
+use goodfetch_engine::endpoint::{Authorities, Exposure};
+use goodfetch_engine::ops::Ops;
 use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
@@ -35,6 +39,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 
 use crate::handler_page::{dependencies, proving_ground_settings, real_collie_engine};
 
@@ -49,11 +54,23 @@ fn real_runtime() -> tokio::runtime::Runtime {
         .expect("invariant: the runtime starts")
 }
 
+fn write_user_config(env: &TestEnv, settings: Value) {
+    let config_dir = env.home().join("0.0");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let doc = json!({
+        "version": "0.1",
+        "settings": settings,
+    });
+    let text = toml::to_string(&doc).expect("serialize configuration.toml");
+    std::fs::write(config_dir.join("configuration.toml"), text).unwrap();
+}
+
 struct Harness {
     writer: ConnectionWriter,
     lines: tokio::io::Lines<BufReader<ConnectionReader>>,
     proving_ground: Option<ProvingGround>,
     engine_task: tokio::task::JoinHandle<()>,
+    shutdown: Option<CancellationToken>,
     next_id: u64,
     ahead: BTreeMap<u64, Value>,
 }
@@ -99,6 +116,7 @@ impl Harness {
             lines: BufReader::new(reader).lines(),
             proving_ground,
             engine_task,
+            shutdown: None,
             next_id: 1,
             ahead: BTreeMap::new(),
         };
@@ -114,6 +132,77 @@ impl Harness {
             )
             .await;
         assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        harness
+    }
+
+    async fn start_exposed_daemon(env: &TestEnv, env_vars: BTreeMap<String, String>) -> Self {
+        const TOKEN: &str = "exposed-code-source-test-token-0123456789abcdef0123456789abcdef";
+        let proving_ground =
+            Some(ProvingGround::start(env, 734).expect("the Proving ground starts"));
+        let cache = browser_cache(env).expect("Chrome for Testing is installed");
+        let mut deps = dependencies(env.home(), &cache, Clock::system());
+        for (k, v) in env_vars {
+            deps.environment.insert(k.into(), v.into());
+        }
+        let (network, dialer) = transport::in_memory();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let (listener, endpoint) = Network::InMemory(network)
+            .listen(&env.home().join("exposed-daemon.sock"))
+            .expect("invariant: in-memory daemon listener starts");
+        let shutdown = CancellationToken::new();
+        let options = DaemonOptions {
+            token: TOKEN.to_owned(),
+            endpoint,
+            pid: 1,
+            idle_timeout: Duration::from_secs(60),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(NoHandover),
+            drain: Drain {
+                asked: Some(shutdown.clone()),
+                grace: Duration::from_secs(5),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: Some(Exposure::from(Authorities::loopback(addr))),
+            accounts: None,
+            live_view: None,
+            http_listener: None,
+        };
+        let eng = real_collie_engine(RecordingGate::new());
+        let engine_task = tokio::spawn(async move {
+            let _ = eng.run_daemon(listener, deps, options).await;
+        });
+        let (reader, writer) = dialer
+            .connect()
+            .await
+            .expect("invariant: the exposed daemon listens")
+            .split();
+        let mut harness = Self {
+            writer,
+            lines: BufReader::new(reader).lines(),
+            proving_ground,
+            engine_task,
+            shutdown: Some(shutdown),
+            next_id: 1,
+            ahead: BTreeMap::new(),
+        };
+        let hello = harness
+            .call(
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "collie",
+                    "product_version": "0.0.0",
+                    "token": TOKEN,
+                }),
+            )
+            .await;
+        assert!(
+            hello.get("result").is_some(),
+            "exposed daemon hello failed: {hello}"
+        );
         harness
     }
 
@@ -137,6 +226,23 @@ impl Harness {
         let merged = self.settings_with_pg(map);
         self.call("run.start", json!({ "run_id": RUN, "settings": merged }))
             .await
+    }
+
+    async fn start_run_with_project(&mut self, settings: Value, project_settings: Value) -> Value {
+        let map = settings.as_object().cloned().unwrap_or_default();
+        let merged = self.settings_with_pg(map);
+        self.call(
+            "run.start",
+            json!({
+                "run_id": RUN,
+                "settings": merged,
+                "project": {
+                    "path": "goodfetch.toml",
+                    "settings": project_settings,
+                }
+            }),
+        )
+        .await
     }
 
     async fn open_otp_page(&mut self) -> String {
@@ -233,6 +339,9 @@ impl Harness {
         let _ = self.writer.shutdown().await;
         drop(self.writer);
         drop(self.lines);
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown.cancel();
+        }
         let _ = self.engine_task.await;
         if let Some(pg) = self.proving_ground.take() {
             let _ = pg.stop();
@@ -450,10 +559,12 @@ async fn run_one_time_code_scenario(
     code_source_cfg: Value,
     expected_code: &str,
 ) {
+    // Outbound loopback stand-in servers live in UserConfiguration so the
+    // entry is classified as OperatorConfigured (ADR 0017, #5216).
+    write_user_config(env, json!({ "code_sources": { "inbox": code_source_cfg } }));
     let mut h = Harness::start(env, env_vars).await;
     let started = h
         .start_run(json!({
-            "code_sources": { "inbox": code_source_cfg },
             "secrets": {
                 "placeholders": {
                     "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
@@ -959,16 +1070,21 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
         // Case A: session.recovery.human_pause = false -> secret_unavailable (no_code)
         {
             let env = TestEnv::new();
-            let mut h = Harness::start(&env, BTreeMap::new()).await;
-            let _ = h
-                .start_run(json!({
+            write_user_config(
+                &env,
+                json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
                             "from": "noreply@login.test",
                             "window": 150
                         }
-                    },
+                    }
+                }),
+            );
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .start_run(json!({
                     "secrets": {
                         "placeholders": {
                             "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
@@ -998,16 +1114,21 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
         // Case B: session.recovery.human_pause = true (default) -> raises Human pause
         {
             let env = TestEnv::new();
-            let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
-            let _ = h
-                .start_run(json!({
+            write_user_config(
+                &env,
+                json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
                             "from": "noreply@login.test",
                             "window": 150
                         }
-                    },
+                    }
+                }),
+            );
+            let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
+            let _ = h
+                .start_run(json!({
                     "secrets": {
                         "placeholders": {
                             "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
@@ -1086,16 +1207,21 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
         // maps deadline_exceeded to secret_unavailable (no_code).
         {
             let env = TestEnv::new();
-            let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
-            let _ = h
-                .start_run(json!({
+            write_user_config(
+                &env,
+                json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
                             "from": "noreply@login.test",
                             "window": 80
                         }
-                    },
+                    }
+                }),
+            );
+            let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
+            let _ = h
+                .start_run(json!({
                     "secrets": {
                         "placeholders": {
                             "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
@@ -1190,16 +1316,21 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
         // 1. Without tls.trusted_cas -> TLS verification refuses the self-signed cert.
         {
             let env = TestEnv::new();
-            let mut h = Harness::start(&env, BTreeMap::new()).await;
-            let _ = h
-                .start_run(json!({
+            write_user_config(
+                &env,
+                json!({
                     "code_sources": {
                         "tls_box": {
                             "kind": { "type": "endpoint", "url": url },
                             "from": "auth@login.test",
                             "window": 5_000
                         }
-                    },
+                    }
+                }),
+            );
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .start_run(json!({
                     "secrets": {
                         "placeholders": {
                             "otp": { "code_source": "tls_box", "domains": [OTP_DOMAIN] }
@@ -1231,26 +1362,26 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
             let env = TestEnv::new();
             let ca_path = env.home().join("code-source-ca.pem");
             std::fs::write(&ca_path, &cert_pem).unwrap();
-            let config_dir = env.home().join("0.0");
-            std::fs::create_dir_all(&config_dir).unwrap();
-            std::fs::write(
-                config_dir.join("configuration.toml"),
-                format!(
-                    "version = \"0.1\"\n\n[settings.tls.trusted_cas]\n\"localhost\" = [\"{}\"]\n",
-                    ca_path.display().to_string().replace('\\', "\\\\")
-                ),
-            )
-            .unwrap();
-            let mut h = Harness::start(&env, BTreeMap::new()).await;
-            let _ = h
-                .start_run(json!({
+            write_user_config(
+                &env,
+                json!({
+                    "tls": {
+                        "trusted_cas": {
+                            "localhost": [ca_path.display().to_string()]
+                        }
+                    },
                     "code_sources": {
                         "tls_box": {
                             "kind": { "type": "endpoint", "url": url },
                             "from": "auth@login.test",
                             "window": 5_000
                         }
-                    },
+                    }
+                }),
+            );
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .start_run(json!({
                     "secrets": {
                         "placeholders": {
                             "otp": { "code_source": "tls_box", "domains": [OTP_DOMAIN] }
@@ -1426,5 +1557,433 @@ fn model_client_cannot_set_code_sources() {
             "expected setting_locked for model client setting code_sources: {reply}"
         );
         h.close().await;
+    });
+}
+
+/// Per-entry effective-layer egress enforcement (ADR 0017, #5216):
+/// - `Run`-layer outbound `code_sources` (HTTP and IMAP) unconditionally refuse
+///   loopback targets directly as `egress_refused` (never `secret_unavailable`
+///   and never converting into a Human pause);
+/// - `ProjectConfiguration` entries sent to an Exposed Daemon unconditionally
+///   refuse loopback targets as `egress_refused`;
+/// - local `ProjectConfiguration` entries on a local engine succeed.
+///
+/// Covers: `story:5-85`, `setting:code_sources`, `error:egress_refused`
+#[test]
+fn run_layer_and_exposed_daemon_project_config_refuse_loopback_as_egress_refused() {
+    real_runtime().block_on(async {
+        let (base, http_server) = spawn_http_server(move |_method, _path, _headers, _body| {
+            (
+                200,
+                json!({
+                    "messages": [{
+                        "id": "ep-egress-1",
+                        "from": "auth@login.test",
+                        "body": "Project code 445566",
+                        "received_at": now_ts().to_string()
+                    }]
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let (imap_port, imap_server) = spawn_imap_server(
+            "alice@login.test",
+            "imap-pass-secret",
+            vec![(
+                7,
+                "auth@login.test".to_owned(),
+                String::new(),
+                "IMAP code 778899".to_owned(),
+            )],
+        )
+        .await;
+
+        // 1. Run-layer HTTP endpoint and IMAP refuse loopback with egress_refused
+        //    directly (even with default human_pause = true and no_private_endpoints = false).
+        {
+            let env = TestEnv::new();
+            let vars = BTreeMap::from([
+                ("IMAP_USER".to_owned(), "alice@login.test".to_owned()),
+                ("IMAP_PASS".to_owned(), "imap-pass-secret".to_owned()),
+            ]);
+            let mut h = Harness::start(&env, vars).await;
+            let started = h
+                .start_run(json!({
+                    "code_sources": {
+                        "run_ep": {
+                            "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                            "window": 1_000
+                        },
+                        "run_imap": {
+                            "kind": {
+                                "type": "imap",
+                                "host": "127.0.0.1",
+                                "port": imap_port,
+                                "username": "env:IMAP_USER",
+                                "password": "env:IMAP_PASS",
+                                "mailbox": "INBOX",
+                                "tls": false
+                            },
+                            "window": 1_000
+                        }
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp_http": { "code_source": "run_ep", "domains": [OTP_DOMAIN] },
+                            "otp_imap": { "code_source": "run_imap", "domains": [OTP_DOMAIN] }
+                        }
+                    }
+                }))
+                .await;
+            assert!(started.get("result").is_some(), "run.start failed: {started}");
+            let page_id = h.open_otp_page().await;
+
+            for secret in ["otp_http", "otp_imap"] {
+                let reply = h
+                    .call(
+                        "locator.fill",
+                        json!({
+                            "locator": { "page_id": page_id, "selector": "#otp" },
+                            "value": "",
+                            "secret": secret
+                        }),
+                    )
+                    .await;
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("egress_refused"),
+                    "Run-layer {secret} must surface egress_refused directly: {reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"]["rule"],
+                    json!("private_address"),
+                    "Run-layer {secret} must report private_address rule: {reply}"
+                );
+            }
+            h.finish().await;
+        }
+
+        // 2. ProjectConfiguration sent to an Exposed Daemon refuses loopback as egress_refused.
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start_exposed_daemon(&env, BTreeMap::new()).await;
+            let started = h
+                .start_run_with_project(
+                    json!({
+                        "secrets": {
+                            "placeholders": {
+                                "otp": { "code_source": "proj_ep", "domains": [OTP_DOMAIN] }
+                            }
+                        }
+                    }),
+                    json!({
+                        "code_sources": {
+                            "proj_ep": {
+                                "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                                "from": "auth@login.test",
+                                "window": 1_000
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(
+                started.get("result").is_some(),
+                "exposed daemon run.start failed: {started}"
+            );
+            let page_id = h.open_otp_page().await;
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["data"]["code"],
+                json!("egress_refused"),
+                "Exposed-Daemon ProjectConfiguration must refuse loopback as egress_refused: {reply}"
+            );
+            assert_eq!(
+                reply["error"]["data"]["rule"],
+                json!("private_address"),
+                "Exposed-Daemon ProjectConfiguration must report private_address: {reply}"
+            );
+            h.finish().await;
+        }
+
+        // 3. Local ProjectConfiguration on a local engine succeeds.
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let started = h
+                .start_run_with_project(
+                    json!({
+                        "secrets": {
+                            "placeholders": {
+                                "otp": { "code_source": "proj_ep", "domains": [OTP_DOMAIN] }
+                            }
+                        },
+                        "session": { "recovery": { "human_pause": false } }
+                    }),
+                    json!({
+                        "code_sources": {
+                            "proj_ep": {
+                                "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                                "from": "auth@login.test",
+                                "window": 1_500
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(
+                started.get("result").is_some(),
+                "local project run.start failed: {started}"
+            );
+            let page_id = h.open_otp_page().await;
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert!(
+                reply.get("result").is_some(),
+                "local ProjectConfiguration code source must succeed: {reply}"
+            );
+            assert_eq!(h.read_otp_value(&page_id).await, "445566");
+            h.finish().await;
+        }
+
+        http_server.abort();
+        imap_server.abort();
+    });
+}
+
+/// Outbound `code_sources` through `CodeSourceEndpoint` honor `network.resolve`,
+/// `tls.trusted_cas`, and `tls.client_certificates` (mTLS), and are not blocked
+/// by a restrictive page `egress.allowed_domains` allowlist (ADR 0017, #5216).
+///
+/// Covers: `story:5-85`, `setting:code_sources`, `setting:network.resolve`, `setting:tls.trusted_cas`, `setting:tls.client_certificates`
+#[test]
+fn code_source_honors_resolve_mtls_and_ignores_page_domain_policy() {
+    real_runtime().block_on(async {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let mut server_params =
+            rcgen::CertificateParams::new(vec!["mtls-codes.proving.test".to_owned()]).unwrap();
+        server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["client.proving.test".to_owned()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+        let client_cert_pem = client_cert.pem();
+        let client_key_pem = client_key.serialize_pem();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                ca_cert.der().to_vec(),
+            ))
+            .unwrap();
+        let provider = Arc::new(goodfetch_test_support::ring_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(
+                        server_cert.der().to_vec(),
+                    )],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()),
+                    ),
+                )
+                .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut req_buf = [0u8; 2048];
+                    let _ = tls.read(&mut req_buf).await;
+                    let body = json!({
+                        "messages": [{
+                            "id": "mtls-msg-1",
+                            "from": "auth@login.test",
+                            "text": "Your mTLS code is 924815",
+                            "received_at": now_ts().to_string(),
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("https://mtls-codes.proving.test:{port}/codes");
+
+        // 1. Without tls.client_certificates -> mTLS handshake fails as secret_unavailable (provider_failed).
+        {
+            let env = TestEnv::new();
+            let ca_path = env.home().join("mtls-ca.pem");
+            std::fs::write(&ca_path, &ca_pem).unwrap();
+            write_user_config(
+                &env,
+                json!({
+                    "tls": {
+                        "trusted_cas": {
+                            "mtls-codes.proving.test": [ca_path.display().to_string()]
+                        }
+                    },
+                    "code_sources": {
+                        "mtls_box": {
+                            "kind": { "type": "endpoint", "url": url },
+                            "from": "auth@login.test",
+                            "window": 2_000
+                        }
+                    }
+                }),
+            );
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let started = h
+                .start_run(json!({
+                    "network": {
+                        "resolve": { "mtls-codes.proving.test": ["127.0.0.1"] }
+                    },
+                    "egress": { "allowed_domains": [OTP_DOMAIN] },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "mtls_box", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": { "recovery": { "human_pause": false } }
+                }))
+                .await;
+            assert!(started.get("result").is_some(), "run.start failed: {started}");
+            let page_id = h.open_otp_page().await;
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(reply["error"]["data"]["code"], json!("secret_unavailable"));
+            assert_eq!(reply["error"]["data"]["failure"], json!("provider_failed"));
+            h.finish().await;
+        }
+
+        // 2. With network.resolve + tls.trusted_cas + tls.client_certificates and a
+        //    restrictive page egress.allowed_domains excluding mtls-codes.proving.test -> succeeds.
+        {
+            let env = TestEnv::new();
+            let ca_path = env.home().join("mtls-ca.pem");
+            let client_cert_path = env.home().join("mtls-client.pem");
+            std::fs::write(&ca_path, &ca_pem).unwrap();
+            std::fs::write(&client_cert_path, &client_cert_pem).unwrap();
+            write_user_config(
+                &env,
+                json!({
+                    "tls": {
+                        "trusted_cas": {
+                            "mtls-codes.proving.test": [ca_path.display().to_string()]
+                        },
+                        "client_certificates": {
+                            "mtls-codes.proving.test": {
+                                "certificate": client_cert_path.display().to_string(),
+                                "key": "env:MTLS_CLIENT_KEY"
+                            }
+                        }
+                    },
+                    "code_sources": {
+                        "mtls_box": {
+                            "kind": { "type": "endpoint", "url": url },
+                            "from": "auth@login.test",
+                            "window": 5_000
+                        }
+                    }
+                }),
+            );
+            let vars = BTreeMap::from([("MTLS_CLIENT_KEY".to_owned(), client_key_pem)]);
+            let mut h = Harness::start(&env, vars).await;
+            let started = h
+                .start_run(json!({
+                    "network": {
+                        "resolve": { "mtls-codes.proving.test": ["127.0.0.1"] }
+                    },
+                    "egress": { "allowed_domains": [OTP_DOMAIN] },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "mtls_box", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": { "recovery": { "human_pause": false } }
+                }))
+                .await;
+            assert!(started.get("result").is_some(), "run.start failed: {started}");
+            let page_id = h.open_otp_page().await;
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert!(
+                reply.get("result").is_some(),
+                "expected mTLS code_source to succeed under restrictive page allowed_domains: {reply}"
+            );
+            assert_eq!(h.read_otp_value(&page_id).await, "924815");
+            h.finish().await;
+        }
+
+        server.abort();
     });
 }

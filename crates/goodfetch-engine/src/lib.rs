@@ -27,6 +27,7 @@ pub mod checkpoint_storage;
 pub mod children;
 pub mod client;
 pub mod clock;
+pub mod code_source_endpoint;
 mod composition;
 mod config;
 pub mod control_state;

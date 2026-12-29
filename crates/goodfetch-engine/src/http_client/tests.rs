@@ -45,7 +45,7 @@ impl Destination {
 
 /// Each module that calls the HTTP client, with the kind of destination it
 /// connects to. A module that starts calling it joins here, with its kind.
-const CALLERS: [(&str, Destination); 8] = [
+const CALLERS: [(&str, Destination); 9] = [
     ("pinned_download", Destination::PinnedDownload),
     // A Plugin's OCI artifact, every byte pinned by its index's digest.
     ("plugin_install", Destination::PinnedDownload),
@@ -65,6 +65,10 @@ const CALLERS: [(&str, Destination); 8] = [
     (
         "object_storage",
         Destination::ConfiguredMany(&[ConfiguredKind::CheckpointStorage, ConfiguredKind::Sink]),
+    ),
+    (
+        "code_source_endpoint",
+        Destination::Configured(ConfiguredKind::CodeSource),
     ),
     // A Plugin's `net.fetch` (ADR 0033): a Plugin endpoint, or a destination
     // judged as a page's under the run's own egress policy.

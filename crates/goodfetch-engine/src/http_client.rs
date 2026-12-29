@@ -566,6 +566,31 @@ impl EndpointSettings {
         }
     }
 
+    /// Switches this endpoint to `policy` while staying under
+    /// [`Gate::Endpoint`] (never applying a page's `domain_policy`, ADR 0017).
+    pub(crate) fn with_policy(mut self, policy: EndpointPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Strict fail-closed settings without a resolved settings snapshot:
+    /// refuses all private/loopback/link-local/metadata endpoints and trusts
+    /// only default roots.
+    pub(crate) fn strict(clock: Clock, blocking: BlockingThreads) -> Self {
+        Self {
+            policy: EndpointPolicy::new(true),
+            page_policy: None,
+            resolve: HostMapping::default(),
+            trusted_cas: TrustedCas::default(),
+            cached_trust: Arc::new(tokio::sync::OnceCell::new()),
+            client_certificates: ClientCertificates::default(),
+            blocking,
+            clock,
+            delays: Delays::default(),
+            max_body_size: goodfetch_protocol::response_limits::DEFAULT_MAX_BODY_SIZE,
+        }
+    }
+
     /// Switches this endpoint to the `PageReachable` egress class under
     /// `policy`, used when the endpoint URL itself was supplied by a Run or
     /// Recipe layer (ADRs 0017 and 0043).

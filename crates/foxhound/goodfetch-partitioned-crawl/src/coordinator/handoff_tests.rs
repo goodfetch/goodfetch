@@ -7651,7 +7651,8 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
     let site = MemorySite::new(|_url: &Url| Page::html("<html><body>ok</body></html>"));
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("worker-a"));
-    let (engine, dependencies, extensions) = build_test_engine(&env, &runtime, peer, 99);
+    let (engine, dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::clone(&peer), 99);
     let (network, dialer) = transport::in_memory();
     let home_dir = env.home().to_path_buf();
 
@@ -7720,7 +7721,11 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
             .expect("register registered");
         let _ = reg_handler
             .handle(
-                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                super::test_support::test_ext_ctx_with_peer(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    peer,
+                ),
                 serde_json::to_value(PartitionedCrawlRecord {
                     crawl_id: reg_crawl,
                     map: reg_map,
@@ -8192,7 +8197,7 @@ async fn an_ended_owner_is_not_replaced_until_the_new_map_is_durable() {
 async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_unavailable() {
     let EndedOwnerResolveFixture {
         env: _env,
-        _peer,
+        _peer: peer,
         owner,
         state,
         crawl_id,
@@ -8210,7 +8215,11 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
 
     let raw_fail = handler
         .handle(
-            super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
+            super::test_support::test_ext_ctx_with_peer(
+                "worker-a".to_owned(),
+                LeadEpoch::new(1),
+                Arc::clone(&peer),
+            ),
             serde_json::to_value(&req).unwrap(),
         )
         .await
@@ -8229,7 +8238,11 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
     *allow_drain.lock() = true;
     let raw_ok = handler
         .handle(
-            super::test_support::test_ext_ctx("worker-a".to_owned(), LeadEpoch::new(1)),
+            super::test_support::test_ext_ctx_with_peer(
+                "worker-a".to_owned(),
+                LeadEpoch::new(1),
+                Arc::clone(&peer),
+            ),
             serde_json::to_value(&req).unwrap(),
         )
         .await

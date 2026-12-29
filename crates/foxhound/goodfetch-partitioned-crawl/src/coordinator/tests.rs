@@ -2177,8 +2177,14 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         |_, _| Ok(json!({ "ok": true })),
     ));
     let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-    let (engine, dependencies) =
-        build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::paused(fixed_wall), 73);
+    let (engine, dependencies) = build_coordinator_test_engine(
+        &env,
+        &runtime,
+        &state,
+        Arc::clone(&peer),
+        Clock::paused(fixed_wall),
+        73,
+    );
     let (network, dialer) = transport::in_memory();
 
     // Cold-worker registration BEFORE any `CallContext` has warmed `state.peer()`.
@@ -2204,7 +2210,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
 
     reg_handler
         .handle(
-            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+            test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
             serde_json::to_value(&cold_record).unwrap(),
         )
         .await
@@ -2298,7 +2304,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&colliding_hydrated).unwrap(),
             )
             .await
@@ -2380,7 +2386,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&hist_record).unwrap(),
             )
             .await
@@ -2443,7 +2449,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
             .unwrap();
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&arch_broadcast).unwrap(),
             )
             .await
@@ -2481,7 +2487,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&take_record).unwrap(),
             )
             .await
@@ -2556,7 +2562,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&unprep_record).unwrap(),
             )
             .await
@@ -2615,7 +2621,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&unreg_record).unwrap(),
             )
             .await

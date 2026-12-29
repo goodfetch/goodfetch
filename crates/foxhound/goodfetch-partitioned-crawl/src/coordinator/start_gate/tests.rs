@@ -11,15 +11,25 @@ use rstest::rstest;
 
 use super::{
     AdmittedOutcome, AttachOutcome, DropOpeningOutcome, GateDecision, GateEffect, GateEvent,
-    GateState, PartitionStartGate, TicketMode, UnprepareOutcome, transition,
+    GateState, PartitionStartGate, StartWaiter, TicketMode, UnprepareOutcome, transition,
 };
 use crate::coordinator::{PREPARED_TTL, PreparedPartition, StartTicket};
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 
+impl StartWaiter {
+    pub(crate) fn has_ticket(&self, ticket: &StartTicket) -> bool {
+        self.gate.matches_ticket(Some(ticket))
+    }
+
+    pub(crate) fn subscribe_decision(&self) -> tokio::sync::watch::Receiver<GateDecision> {
+        self.gate.subscribe_decision()
+    }
+}
+
 #[test]
 fn start_gate_matches_state_then_event_with_no_wildcard() {
     assert_eq!(
-        goodfetch_test_support::refused_matches(include_str!("../start_gate.rs")),
+        goodfetch_test_support::refused_matches(include_str!("table.rs")),
         Vec::<&str>::new()
     );
 }

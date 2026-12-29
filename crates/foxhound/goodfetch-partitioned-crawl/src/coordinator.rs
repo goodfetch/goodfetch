@@ -290,7 +290,7 @@ enum ForwarderFor {
     /// `PartitionStartOptions::start_resume_attach`.
     StartResume(Option<StartTicket>),
     /// Standalone `run.resume`, `run.retry_failed`, auto-resume, or raw
-    /// `crawl.start`: never inherits `StartPhase::Opening`'s `StartTicket`.
+    /// `crawl.start`: never inherits an opening `PartitionStartGate`'s `StartTicket`.
     StandaloneResume,
 }
 
@@ -1428,8 +1428,8 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
         // On `run.resume` for an individual Partition Run, reject while a
         // prepared `crawl.start` is opening the same Run ID; otherwise cache
         // any explicit `domain_keys` overrides from `RunResumeParams` and let
-        // `prepare_resume_partition` / `register_resume_context_observer`
-        // resolve durability from `Resolved` once the resume driver runs (#4478, #5141).
+        // `prepare_resume_partition` resolve durability from `Resolved` once
+        // the resume driver runs (#4478, #5141, #5205).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
         {

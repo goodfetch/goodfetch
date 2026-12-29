@@ -290,11 +290,6 @@ impl ForwarderHandle {
         *self.start_waiter.lock() = None;
     }
 
-    #[cfg(test)]
-    pub(super) fn start_waiter(&self) -> Option<StartWaiter> {
-        self.start_waiter.lock().clone()
-    }
-
     pub(super) fn attached_seq(&self) -> u64 {
         self.attached_seq.load(Ordering::Acquire)
     }
@@ -2190,6 +2185,12 @@ mod tests {
         inline_store, observing_owner,
     };
     use crate::rendezvous::PartitionSlot;
+
+    impl ForwarderHandle {
+        pub(crate) fn start_waiter(&self) -> Option<StartWaiter> {
+            self.start_waiter.lock().clone()
+        }
+    }
 
     fn test_handle() -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
         idle_forwarder(
@@ -6416,9 +6417,9 @@ mod tests {
     /// Regression for R4c Defect 2: when a waiting Partition's `wait_for_start`
     /// exits with `Some(StopReason)` (e.g., cancelled or aborted before
     /// release), `LivePartitionRouter::wait_for_start` must call
-    /// `self.handle.cancel()` BEFORE clearing `admission = None` so both
-    /// `stop_tx` and `admission.decision` transition to `Cancelled` before
-    /// `admission` clears (eliminating the `blocks_failed_start_removal` TOCTOU).
+    /// `self.handle.cancel()` BEFORE clearing `start_waiter = None` so both
+    /// `stop_tx` and the gate decision transition to `Cancelled` before
+    /// `start_waiter` clears (eliminating the `blocks_failed_start_as_forwarder` TOCTOU).
     #[tokio::test(start_paused = true)]
     async fn wait_for_start_cancels_admission_and_forwarder_before_clearing_admission() {
         use super::super::handoff_tests::{admission_params, with_state_admission_client};

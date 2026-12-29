@@ -2648,3 +2648,60 @@ fn coming_admit_routes_whole_transferred_request_through_partition_router() {
     assert!(captured[1].request.is_seed);
     assert_eq!(captured[1].request.depth, 0);
 }
+
+#[test]
+fn read_domain_scope_seeds_exports_seeds_for_custom_opaque_domain_key() {
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_frontier::ScopeSeed;
+
+    let (conn, inv) = open_handoff_purge_fixture();
+    for stmt in crate::labels::TABLES.statements {
+        conn.execute_batch(stmt).unwrap();
+    }
+    inv.record(&conn).unwrap();
+    let mut pos = super::Positions::of(&conn).unwrap();
+
+    let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+    inv.frontier()
+        .widen_initial_seed(&conn, &policy, "https://shop.example.test/seed")
+        .unwrap();
+
+    let parsed = goodfetch_frontier::Url::parse("https://shop.example.test/item").unwrap();
+    let get = HttpMethod::parse("GET").unwrap();
+    let id = super::admission::add(
+        &conn,
+        &mut pos,
+        &parsed,
+        Adding {
+            method: &get,
+            headers: None,
+            secret_headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            attempts: 0,
+            retried_from: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'custom-shop' WHERE id = ?1",
+        [id.as_str()],
+    )
+    .unwrap();
+
+    let seeds = crate::partition::read_domain_scope_seeds(&conn, "custom-shop").unwrap();
+    assert_eq!(
+        seeds,
+        vec![ScopeSeed {
+            host: "shop.example.test".to_owned(),
+            port: 0,
+            scheme: "https".to_owned(),
+            domain: "example.test".to_owned(),
+        }]
+    );
+}

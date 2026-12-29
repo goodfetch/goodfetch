@@ -188,14 +188,6 @@ impl CrawlRuntime {
         }
     }
 
-    pub(crate) fn crawls(&self) -> &Crawls {
-        &self.crawls
-    }
-
-    pub(crate) fn redeclared(&self) -> &Redeclared {
-        &self.redeclared
-    }
-
     /// Synchronously installs the driver's opening barrier and spawns
     /// `drive_resumed_crawl` with any explicitly bound redeclarations (#5205).
     pub(crate) fn spawn_resumed_crawl(
@@ -863,9 +855,18 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let reading = runtime.clone();
     let batching = runtime.clone();
     let serving = crawls.clone();
+    let retry_spawner = runtime.clone();
+    let retry_runtime = retry::RetryRuntime::new(
+        crawls.clone(),
+        runtime.redeclared.clone(),
+        Arc::new(move |run, context, settings, bound| {
+            retry_spawner.spawn_resumed_crawl(run, context, settings, bound);
+        }),
+    );
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
-    let [batch_append, batch_deliver, batch_snapshot, batch_retry] = batch::handlers(runtime);
+    let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
+        batch::handlers(&retry_runtime);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -913,7 +914,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
         .with_handler(read_failed_requests)
-        .with_handler(retry::handler(runtime.clone()))
+        .with_handler(retry::handler(retry_runtime))
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_handler(crate::quality_compare::handler())

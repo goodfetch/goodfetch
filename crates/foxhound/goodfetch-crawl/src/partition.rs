@@ -560,11 +560,15 @@ pub struct DomainHandoffSnapshot {
 }
 
 /// Reads every `scope_seeds` row belonging to `domain_key` if the table exists
-/// (returns empty on minimal offline schemas without `scope_seeds`).
+/// (returns empty on minimal offline schemas without `scope_seeds`). Also
+/// inspects `work_items` rows assigned to `domain_key` so custom opaque
+/// `crawl.domain_keys` mappings export their hosts' and registrable domains'
+/// `scope_seeds` rows alongside direct `domain`/`host` matches.
 ///
 /// # Errors
 ///
-/// Returns a database error if SQLite cannot query `scope_seeds`.
+/// Returns a database error if SQLite cannot query `scope_seeds` or
+/// `work_items`.
 pub fn read_domain_scope_seeds(
     connection: &Connection,
     domain_key: &str,
@@ -572,7 +576,28 @@ pub fn read_domain_scope_seeds(
     if !has_table(connection, "scope_seeds")? {
         return Ok(Vec::new());
     }
-    goodfetch_frontier::Scope::read_domain_seeds(connection, domain_key)
+    let mut lookup_keys = BTreeSet::from([domain_key.to_owned()]);
+    if has_table(connection, "work_items")? {
+        let mut stmt = connection
+            .prepare_cached("SELECT DISTINCT url FROM work_items WHERE domain_key = ?1")?;
+        let urls = stmt.query_map([domain_key], |row| row.get::<_, String>(0))?;
+        for url in urls {
+            let url = url?;
+            if let Ok(parsed) = goodfetch_frontier::Url::parse(&url)
+                && let Some(seed) = ScopeSeed::of_url(&parsed)
+            {
+                lookup_keys.insert(seed.host);
+                lookup_keys.insert(seed.domain);
+            }
+        }
+    }
+    let mut seeds = BTreeSet::new();
+    for key in &lookup_keys {
+        seeds.extend(goodfetch_frontier::Scope::read_domain_seeds(
+            connection, key,
+        )?);
+    }
+    Ok(seeds.into_iter().collect())
 }
 
 /// Reads recorded minimal qualifying-document identity digests scoped to

@@ -670,19 +670,6 @@ impl RunState {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn owned(
-        admission: Admission,
-        pool: SessionPool,
-        choices: TierChoices,
-        opening: Opening,
-        stored: Stored,
-        owner: goodfetch_engine::sync::StateOwner,
-    ) -> Self {
-        Self::try_owned(admission, pool, choices, opening, stored, owner)
-            .expect("test RunState uses fresh Invariants")
-    }
-
     /// Configures the Run's pending-analysis byte budget from `pending`.
     pub(crate) fn configure_analysis_budget(&mut self, pending: PendingBytes) {
         self.analysis_budget = AnalysisBudget::of(

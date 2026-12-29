@@ -587,13 +587,21 @@ impl RunState {
             .await
             .err();
         self.fences.clear_draining_out(domains);
-        let unfence_result = self
-            .refill_and_unfence_admission(unfence_admission, now_ms, refill_revisits)
-            .await;
-        let woke = unfence_result.is_ok() && !unfence_admission.is_empty();
-        let result = match (sqlite_error, unfence_result) {
-            (Some(error), _) => Err(error),
-            (None, result) => result,
+        let mut fill_error = None;
+        for key in unfence_admission {
+            if let Err(error) = self.fill(Some(key), now_ms, refill_revisits).await
+                && fill_error.is_none()
+            {
+                fill_error = Some(error);
+            }
+        }
+        for key in unfence_admission {
+            self.admission.unfence_key(key);
+        }
+        let woke = !unfence_admission.is_empty();
+        let result = match (sqlite_error, fill_error) {
+            (Some(error), _) | (None, Some(error)) => Err(error),
+            (None, None) => Ok(()),
         };
         (result, woke)
     }

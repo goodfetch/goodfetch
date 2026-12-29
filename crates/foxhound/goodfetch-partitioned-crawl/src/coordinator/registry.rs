@@ -1198,6 +1198,40 @@ impl State {
         UnregisterOutcome::Deleted
     }
 
+    fn detach_matching_start_forwarder(
+        registry: &mut CrawlRegistry,
+        part_run_id: &RunId,
+        handle: &Arc<ForwarderHandle>,
+        ticket: Option<&StartTicket>,
+    ) -> Option<Arc<ForwarderHandle>> {
+        let entry_attached = registry
+            .prepared
+            .get(part_run_id)
+            .filter(|entry| entry.gate.matches_ticket(ticket))
+            .and_then(|entry| entry.attached.clone());
+        let gate_matches = ticket.is_some()
+            && registry
+                .forwarder_gates
+                .get(part_run_id)
+                .is_some_and(|gate| gate.matches_ticket(ticket));
+        let matches = registry
+            .active_forwarders
+            .get(part_run_id)
+            .is_some_and(|current| {
+                Arc::ptr_eq(current, handle)
+                    || entry_attached
+                        .as_ref()
+                        .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                    || gate_matches
+            });
+        if matches {
+            registry.forwarder_gates.remove(part_run_id);
+            registry.active_forwarders.remove(part_run_id)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn cleanup_failed_partition_start(
         &self,
         part_run_id: &RunId,
@@ -1207,32 +1241,12 @@ impl State {
     ) {
         let detached = {
             let mut registry = self.registry.write();
-            let entry_attached = registry
-                .prepared
-                .get(part_run_id)
-                .filter(|entry| entry.gate.matches_ticket(failed_ticket))
-                .and_then(|entry| entry.attached.clone());
-            let gate_matches = failed_ticket.is_some()
-                && registry
-                    .forwarder_gates
-                    .get(part_run_id)
-                    .is_some_and(|gate| gate.matches_ticket(failed_ticket));
-            let matches = registry
-                .active_forwarders
-                .get(part_run_id)
-                .is_some_and(|current| {
-                    Arc::ptr_eq(current, failed_handle)
-                        || entry_attached
-                            .as_ref()
-                            .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                        || gate_matches
-                });
-            let detached = if matches {
-                registry.forwarder_gates.remove(part_run_id);
-                registry.active_forwarders.remove(part_run_id)
-            } else {
-                None
-            };
+            let detached = Self::detach_matching_start_forwarder(
+                &mut registry,
+                part_run_id,
+                failed_handle,
+                failed_ticket,
+            );
             if !inserted_held_domains.is_empty() {
                 registry
                     .handoffs
@@ -1255,32 +1269,12 @@ impl State {
     ) {
         let detached = {
             let mut registry = self.registry.write();
-            let entry_attached = registry
-                .prepared
-                .get(part_run_id)
-                .filter(|entry| entry.gate.matches_ticket(ticket))
-                .and_then(|entry| entry.attached.clone());
-            let gate_matches = ticket.is_some()
-                && registry
-                    .forwarder_gates
-                    .get(part_run_id)
-                    .is_some_and(|gate| gate.matches_ticket(ticket));
-            let matches = registry
-                .active_forwarders
-                .get(part_run_id)
-                .is_some_and(|current| {
-                    Arc::ptr_eq(current, attached_handle)
-                        || entry_attached
-                            .as_ref()
-                            .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                        || gate_matches
-                });
-            if matches {
-                registry.forwarder_gates.remove(part_run_id);
-                registry.active_forwarders.remove(part_run_id)
-            } else {
-                None
-            }
+            Self::detach_matching_start_forwarder(
+                &mut registry,
+                part_run_id,
+                attached_handle,
+                ticket,
+            )
         };
         if let Some(current) = detached {
             current.cancel();

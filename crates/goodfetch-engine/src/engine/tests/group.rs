@@ -161,6 +161,8 @@ struct HookLog {
     runtime_peer_present: Mutex<Vec<bool>>,
     last_peer: Mutex<Option<Weak<dyn GroupPeer>>>,
     observed_peers: Mutex<Vec<Weak<dyn GroupPeer>>>,
+    prepared_resumes: Mutex<Vec<(RunId, crate::ResumePurpose)>>,
+    fail_prepare_resume_for: Mutex<Option<RunId>>,
 }
 
 impl HookLog {
@@ -169,6 +171,7 @@ impl HookLog {
         self.runtime_peer_present.lock().clear();
         *self.last_peer.lock() = None;
         self.observed_peers.lock().clear();
+        self.prepared_resumes.lock().clear();
     }
 }
 
@@ -177,11 +180,31 @@ struct RecordingMembershipHook(Arc<HookLog>);
 impl GroupMembershipHook for RecordingMembershipHook {
     fn prepare_resume(
         &self,
-        _run_id: &RunId,
+        run_id: &RunId,
         _settings: &Resolved,
-        _purpose: crate::ResumePurpose,
+        purpose: crate::ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
-        Box::pin(async { Ok(()) })
+        self.0
+            .prepared_resumes
+            .lock()
+            .push((run_id.clone(), purpose));
+        let should_fail = self
+            .0
+            .fail_prepare_resume_for
+            .lock()
+            .as_ref()
+            .is_some_and(|target| target == run_id);
+        Box::pin(async move {
+            if should_fail {
+                Err(CallError::new(
+                    &goodfetch_protocol::run::RUN_BUSY,
+                    "simulated startup resume preparation failure",
+                    &(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -714,4 +737,180 @@ fn daemon_group_shutdown_breaks_all_runtime_reference_cycles_across_init_and_res
         .expect("boot 2 captured runtime refs");
     boot2_refs.assert_all_dropped("boot 2 (group::resume)");
     assert_hook_peers_dropped(&hook_log, "boot 2 (group::resume)");
+}
+
+/// Verifies that Daemon startup `Peering::resume_assigned_runs` invokes
+/// `GroupMembershipHook::prepare_resume` with `ResumePurpose::Standalone` for
+/// each assigned Run it resumes and pauses any Run whose `prepare_resume` hook
+/// fails (spec `#5199`, ticket `#5205`).
+#[test]
+fn startup_resume_assigned_runs_invokes_prepare_resume_standalone_and_pauses_on_failure() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::run::{RunKind, Tags};
+
+    use crate::runs::{EndedBy, Start, Started};
+
+    const START_ASSIGNED_RUN: Operation = Operation {
+        name: "test.start_assigned_run",
+        description: "Starts a detached test Run under the given run_id.",
+        ..INSPECT_DAEMON_GROUP
+    };
+
+    let build_engine = |hook_log: Arc<HookLog>| -> Engine {
+        let hook = Arc::new(RecordingMembershipHook(hook_log));
+        let contribution = Contribution::new("startup-auto-resume-test")
+            .with_group_membership_hook(hook)
+            .with_handler(Handler::new(
+                &START_ASSIGNED_RUN,
+                |params: Value, context: CallContext| async move {
+                    let id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                    let Started::New(_) = context
+                        .runs()
+                        .start(Start {
+                            run_id: Some(id.clone()),
+                            tags: Tags::default(),
+                            kind: RunKind::Collie,
+                            needs: Product::Collie,
+                            inputs: BTreeMap::new(),
+                            ended_by: EndedBy::Driver,
+                            initialize: None,
+                            policy_version: None,
+                            weakened: Vec::new(),
+                            binding: None,
+                            clean_up_digest: None,
+                            checkpoint_interval: None,
+                            timeout: None,
+                            settings: None,
+                            detached: true,
+                        })
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected fresh Run for `{id}`");
+                    };
+                    Ok::<Value, CallError>(json!({ "run_id": id.as_str() }))
+                },
+            ));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: version(),
+            channel: Channel::Homebrew,
+        };
+        let composition = Composition::default()
+            .with(crate::contribution())
+            .with(crate::group::contribution())
+            .with(contribution);
+        Engine::new(identity, &composition).unwrap()
+    };
+
+    let env = TestEnv::new();
+    let hook_log = Arc::new(HookLog::default());
+    let ok_id = RunId::parse("startup-resume-ok").unwrap();
+    let fail_id = RunId::parse("startup-resume-fail").unwrap();
+
+    // Boot 1: form the Daemon group, start two Runs assigned to `lead`, pause
+    // both so their run files and Run index rows stay resumable, and stop.
+    let boot1 = build_engine(Arc::clone(&hook_log));
+    let (boot1_end, ()) = daemon(&boot1, &env, the_pick(), |dialer| {
+        let ok_id = ok_id.clone();
+        let fail_id = fail_id.clone();
+        async move {
+            let mut client = daemon_opened(&dialer, cli_hello()).await;
+            let formed = call(
+                &mut client,
+                1,
+                "group.init",
+                json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
+            )
+            .await;
+            assert!(formed.get("result").is_some(), "group.init: {formed}");
+            for (req_id, run_id) in [(2, &ok_id), (3, &fail_id)] {
+                let started = call(
+                    &mut client,
+                    req_id,
+                    START_ASSIGNED_RUN.name,
+                    json!({ "run_id": run_id.as_str() }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "start {run_id}: {started}");
+                let paused = call(
+                    &mut client,
+                    req_id + 10,
+                    "run.pause",
+                    json!({ "run_id": run_id.as_str() }),
+                )
+                .await;
+                assert!(paused.get("result").is_some(), "pause {run_id}: {paused}");
+            }
+            let stopped = call(&mut client, 20, "daemon.stop", json!({})).await;
+            assert!(stopped.get("result").is_some(), "boot 1 stop: {stopped}");
+        }
+    });
+    assert!(matches!(boot1_end, DaemonEnd::Stopped), "{boot1_end:?}");
+    drop(boot1);
+
+    // Mark both stopped Runs as still assigned to `lead` in `run-index.sqlite`
+    // (as after an abrupt Daemon restart) so `Peering::resume_assigned_runs`
+    // picks them up on Boot 2.
+    {
+        let owner_json = serde_json::to_string(&RunOwner::GroupMember("lead".to_owned())).unwrap();
+        let index_path = crate::home::Home::new(env.home().to_owned())
+            .per_major(&version())
+            .join("run-index.sqlite");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test assigns stopped Runs to the Lead Daemon in run-index.sqlite before restart"
+        )]
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute("UPDATE runs SET owner = ?1", [&owner_json])
+            .unwrap();
+    }
+
+    // Boot 2: fail `prepare_resume` for `fail_id` while succeeding for `ok_id`.
+    hook_log.clear();
+    *hook_log.fail_prepare_resume_for.lock() = Some(fail_id.clone());
+    let boot2 = build_engine(Arc::clone(&hook_log));
+    let (boot2_end, (ok_status, fail_status)) = daemon(&boot2, &env, the_pick(), |dialer| {
+        let ok_id = ok_id.clone();
+        let fail_id = fail_id.clone();
+        async move {
+            let mut client = daemon_opened(&dialer, cli_hello()).await;
+            let listed = call(&mut client, 1, "run.list", json!({})).await;
+            let rows = listed["result"]["runs"]
+                .as_array()
+                .expect("run.list returns runs array");
+            let lifecycle_of = |target: &RunId| -> String {
+                rows.iter()
+                    .find(|row| row["run_id"] == target.as_str())
+                    .and_then(|row| row["lifecycle"].as_str())
+                    .unwrap_or_else(|| panic!("missing `{target}` in {listed}"))
+                    .to_owned()
+            };
+            let ok_lifecycle = lifecycle_of(&ok_id);
+            let fail_lifecycle = lifecycle_of(&fail_id);
+            let stopped = call(&mut client, 2, "daemon.stop", json!({})).await;
+            assert!(stopped.get("result").is_some(), "boot 2 stop: {stopped}");
+            (ok_lifecycle, fail_lifecycle)
+        }
+    });
+    assert!(matches!(boot2_end, DaemonEnd::Stopped), "{boot2_end:?}");
+
+    let prepared = hook_log.prepared_resumes.lock().clone();
+    assert!(
+        prepared.contains(&(ok_id, crate::ResumePurpose::Standalone)),
+        "expected prepare_resume(Standalone) for ok_id, got {prepared:?}"
+    );
+    assert!(
+        prepared.contains(&(fail_id, crate::ResumePurpose::Standalone)),
+        "expected prepare_resume(Standalone) for fail_id, got {prepared:?}"
+    );
+    assert_eq!(
+        ok_status, "running",
+        "ok_id must stay running after startup resume"
+    );
+    assert_eq!(
+        fail_status, "stopped",
+        "fail_id must be paused when prepare_resume fails on startup"
+    );
 }

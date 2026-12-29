@@ -261,6 +261,7 @@ struct PartitionSession {
     peer: Arc<dyn GroupPeer>,
     run_file: PathBuf,
     moving_fetches: Arc<Mutex<usize>>,
+    moving_fetch_notify: Arc<tokio::sync::Notify>,
     moving_fetched_urls: Arc<Mutex<Vec<String>>>,
     writer: transport::ConnectionWriter,
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
@@ -303,6 +304,20 @@ impl PartitionSession {
             .admit_forwarded(run_id, vec![forwarded_seed(url)])
             .await
             .unwrap();
+    }
+
+    async fn wait_for_moving_fetch(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.moving_fetch_notify.notified();
+                if *self.moving_fetches.lock() > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -1906,6 +1921,42 @@ fn standalone_resume_params(id: &RunId) -> Value {
     })
 }
 
+fn attach_ticketed_opening_forwarder(
+    state: &Arc<State>,
+    id: &RunId,
+    map: &PartitionMap,
+    peer: &Arc<dyn GroupPeer>,
+    ctx: &goodfetch_engine::CallContext,
+    ticket: &super::StartTicket,
+    opening: &mut super::registry::OpeningPartition,
+) -> (
+    Arc<dyn goodfetch_crawl::partition::PartitionRouter>,
+    Arc<super::forwarder::ForwarderHandle>,
+) {
+    let (router, attached) = state
+        .attach_forwarder(
+            super::forwarder::ForwarderTarget {
+                crawl_id: RunId::parse("binding").unwrap(),
+                local_partition: 0,
+                local_run_id: id.clone(),
+                map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                run_folder: None,
+                durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+            },
+            Arc::clone(peer),
+            ctx,
+            &super::ForwarderFor::Start {
+                ticket: Some(ticket.clone()),
+                max_replaceable_seq: state.forwarder_seq(),
+            },
+        )
+        .expect("ticketed opening attaches forwarder");
+    opening.record_attached(&attached);
+    (router, attached)
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
     with_state_admission_client(|mut client, state, map, ctx| async move {
@@ -1919,27 +1970,8 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let (_, ticket, mut opening) = state.take_prepared(id, Some("abandoned")).unwrap();
         let ticket = ticket.expect("ticketed start");
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-        let (_router, attached) = state
-            .attach_forwarder(
-                super::forwarder::ForwarderTarget {
-                    crawl_id: RunId::parse("binding").unwrap(),
-                    local_partition: 0,
-                    local_run_id: id.clone(),
-                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
-                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
-                    run_folder: None,
-                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
-                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                },
-                Arc::clone(&peer),
-                &ctx,
-                &super::ForwarderFor::Start {
-                    ticket: Some(ticket.clone()),
-                    max_replaceable_seq: state.forwarder_seq(),
-                },
-            )
-            .expect("ticketed opening attaches forwarder");
-        opening.record_attached(&attached);
+        let (_router, attached) =
+            attach_ticketed_opening_forwarder(&state, id, &map, &peer, &ctx, &ticket, &mut opening);
         let decision_rx = attached
             .start_waiter()
             .expect("ticketed start attaches StartWaiter")
@@ -2011,7 +2043,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let report = client.call("run.report", json!({"run_id": id})).await;
         assert_eq!(
             report["result"]["usage"]["requests"], 2,
-            "standalone run.resume stole orphaned StartAdmission instead of finishing request #2: {report}"
+            "standalone run.resume stole orphaned StartWaiter instead of finishing request #2: {report}"
         );
     })
     .await;
@@ -2038,7 +2070,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
             .await;
         assert_eq!(
             raced["error"]["data"]["code"], "run_busy",
-            "run.resume must be rejected with run_busy while StartPhase::Opening holds run_id: {raced}"
+            "run.resume must be rejected with run_busy while PartitionStartGate opening holds run_id: {raced}"
         );
         let record = state.get_known(&RunId::parse("binding").unwrap()).unwrap();
         assert_ne!(
@@ -2117,7 +2149,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
             .unwrap();
         assert_eq!(
             cancelled["removed"], true,
-            "unprepare_member during StartPhase::Opening must cancel and return removed=true: {cancelled}"
+            "unprepare_member during OpeningCancellable must cancel and return removed=true: {cancelled}"
         );
         // Second identical unprepare is idempotent (removed=false).
         let second = client.extensions[super::PEER_UNPREPARE_MEMBER]
@@ -2161,27 +2193,15 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let (_, ticket3, mut opening3) = state.take_prepared(id, Some("t3")).unwrap();
         let ticket3 = ticket3.expect("ticketed start");
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-        let (_router3, attached) = state
-            .attach_forwarder(
-                super::forwarder::ForwarderTarget {
-                    crawl_id: RunId::parse("binding").unwrap(),
-                    local_partition: 0,
-                    local_run_id: id.clone(),
-                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
-                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
-                    run_folder: None,
-                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
-                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                },
-                Arc::clone(&peer),
-                &ctx,
-                &super::ForwarderFor::Start {
-                    ticket: Some(ticket3.clone()),
-                    max_replaceable_seq: state.forwarder_seq(),
-                },
-            )
-            .expect("ticketed opening attaches forwarder");
-        opening3.record_attached(&attached);
+        let (_router3, attached) = attach_ticketed_opening_forwarder(
+            &state,
+            id,
+            &map,
+            &peer,
+            &ctx,
+            &ticket3,
+            &mut opening3,
+        );
         let decision_rx3 = attached
             .start_waiter()
             .expect("attached start waiter present")
@@ -2480,6 +2500,8 @@ where
     let env = TestEnv::new();
     let moving_fetches = Arc::new(Mutex::new(0_usize));
     let moving_fetches_site = Arc::clone(&moving_fetches);
+    let moving_fetch_notify = Arc::new(tokio::sync::Notify::new());
+    let moving_fetch_notify_site = Arc::clone(&moving_fetch_notify);
     let moving_fetched_urls = Arc::new(Mutex::new(Vec::<String>::new()));
     let moving_fetched_urls_site = Arc::clone(&moving_fetched_urls);
     let site = MemorySite::new(move |url: &Url| {
@@ -2488,6 +2510,7 @@ where
             moving_fetched_urls_site
                 .lock()
                 .push(url.as_str().to_owned());
+            moving_fetch_notify_site.notify_waiters();
         }
         Page::html("<html><body>ok</body></html>")
     });
@@ -2565,6 +2588,7 @@ where
             peer,
             run_file,
             moving_fetches,
+            moving_fetch_notify,
             moving_fetched_urls,
             writer,
             lines,
@@ -6132,14 +6156,7 @@ async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consi
                     .rollback_drained_domains(&run_id, vec!["moving.test".to_owned()]),
             )
             .await;
-            let mut fetched = false;
-            for _ in 0..40_u32 {
-                if *session.moving_fetches.lock() > 0 {
-                    fetched = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
+            let fetched = session.wait_for_moving_fetch().await;
             assert!(
                 fetched,
                 "dropped rollback_drained_domains must still wake delivery to fetch moving.test"
@@ -6164,19 +6181,23 @@ async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consi
             )
             .await;
 
-            let mut finished = false;
-            for _ in 0..40_u32 {
-                if !session.runtime.is_live(&run_id).await {
-                    finished = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
+            let finished = tokio::time::timeout(
+                Duration::from_secs(5),
+                send_rpc(
+                    &mut session.writer,
+                    &mut session.lines,
+                    "report",
+                    "run.report",
+                    json!({ "run_id": run_id.as_str() }),
+                ),
+            )
+            .await
+            .is_ok();
             if !finished {
                 session.abort_run(&run_id).await;
             }
             assert!(
-                finished,
+                finished && !session.runtime.is_live(&run_id).await,
                 "dropped commit_drained_domain must still wake delivery so emptied Partition finishes"
             );
         },
@@ -11072,9 +11093,9 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
 }
 
 /// Regression for R4 Case 3 (B2 Dir A + Dir B): standalone `run.resume` racing
-/// `StartPhase::Opening` never inherits `StartTicket` (task-local provenance),
-/// survives failed-start cleanup, and finishes cleanly; `ForwarderFor::Start`
-/// refuses to displace a newer `StandaloneResume` forwarder.
+/// an opening `PartitionStartGate` never inherits `StartTicket`, survives
+/// failed-start cleanup, and finishes cleanly; `ForwarderFor::Start` refuses
+/// to displace a newer `StandaloneResume` forwarder.
 #[tokio::test]
 async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_by_start() {
     with_state_admission_client_policy(
@@ -11160,27 +11181,15 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 .expect("t1 still prepared when run.resume cleared guard");
             let ticket = ticket.expect("ticketed start");
             let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-            let (_router, h_start) = state
-                .attach_forwarder(
-                    super::forwarder::ForwarderTarget {
-                        crawl_id: RunId::parse("binding").unwrap(),
-                        local_partition: 0,
-                        local_run_id: id.clone(),
-                        map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
-                        domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
-                        run_folder: None,
-                        durability: super::forwarder::ForwardDurabilityPolicy::default(),
-                        delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                    },
-                    Arc::clone(&peer),
-                    &ctx,
-                    &super::ForwarderFor::Start {
-                        ticket: Some(ticket.clone()),
-                        max_replaceable_seq: state.forwarder_seq(),
-                    },
-                )
-                .expect("ticketed Opening attaches H_start");
-            opening.record_attached(&h_start);
+            let (_router, h_start) = attach_ticketed_opening_forwarder(
+                &state,
+                id,
+                &map,
+                &peer,
+                &ctx,
+                &ticket,
+                &mut opening,
+            );
 
             let resume_reply = read_rpc_id(&mut client.lines, "raced_resume").await;
             assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");
@@ -11686,8 +11695,8 @@ async fn superseded_named_start_never_aborts_winning_replacement_on_older_peer()
     );
 }
 
-/// Regression for R4 Case 6 (B4 + A3): unticketed `StartPhase::Opening`
-/// transitions to `UnheldLaunched` on `attach_forwarder` so post-attach
+/// Regression for R4 Case 6 (B4 + A3): unticketed `GateState::OpeningCancellable`
+/// transitions to `OpeningUnheldLaunched` on `attach_forwarder` so post-attach
 /// `unprepare_member(None)` returns `removed: false` and `crawl.start` returns
 /// `Ok(new)` instead of misclassifying a live Run as `RUN_BUSY`; unsettled
 /// `OpeningPartition::drop` reclaims its cancellable forwarder from
@@ -13982,9 +13991,12 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
     let target_run_id = RunId::parse("handoff-whole-5203-p0").unwrap();
     let retry_fetches = Arc::new(Mutex::new(0_usize));
     let retry_fetches_site = Arc::clone(&retry_fetches);
+    let retry_fetch_notify = Arc::new(tokio::sync::Notify::new());
+    let retry_fetch_notify_site = Arc::clone(&retry_fetch_notify);
     let site = MemorySite::new(move |url: &Url| {
         if url.as_str() == "https://moving.test/retry-me" {
             *retry_fetches_site.lock() += 1;
+            retry_fetch_notify_site.notify_waiters();
             return Page::new(500, "text/plain", "boom");
         }
         Page::html("<html><body>ok</body></html>")
@@ -14134,21 +14146,34 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
             .await
             .unwrap();
 
-        // Wait for the handed-off item to settle after consuming its final attempt.
-        for _ in 0..100 {
-            let status: Option<String> = Connection::open(&run_file).ok().and_then(|c| {
-                c.query_row(
-                    "SELECT status FROM work_items WHERE url = 'https://moving.test/retry-me'",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-            });
-            if status.as_deref() == Some("failed") {
-                break;
+        // Wait for the handed-off item to be fetched and settle as `failed`
+        // without wall-clock sleeps (notify on fetch, then flush & check).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = retry_fetch_notify.notified();
+                if *retry_fetches.lock() > 0 {
+                    break;
+                }
+                notified.await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            loop {
+                let _ = runtime.flush_run_state(&target_run_id).await;
+                let status: Option<String> = Connection::open(&run_file).ok().and_then(|c| {
+                    c.query_row(
+                        "SELECT status FROM work_items WHERE url = 'https://moving.test/retry-me'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+                if status.as_deref() == Some("failed") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("handed-off item must settle as failed within 5s");
         assert_eq!(
             *retry_fetches.lock(),
             1,

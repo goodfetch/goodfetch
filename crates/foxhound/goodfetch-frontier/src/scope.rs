@@ -41,7 +41,7 @@ use crate::unwritten::UnwrittenVisits;
 
 /// One `scope_seeds` row exported or installed during Partition domain handoff
 /// (ADR 0054, ADR 0093).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ScopeSeed {
     /// Compared host (without one leading `www.`).
     pub host: String,
@@ -51,6 +51,21 @@ pub struct ScopeSeed {
     pub scheme: String,
     /// Registrable domain under the Public Suffix List.
     pub domain: String,
+}
+
+impl ScopeSeed {
+    /// Extracts the `scope_seeds` measures (`host`, `port`, `scheme`, `domain`)
+    /// of `url`, returning `None` when `url` has no host.
+    #[must_use]
+    pub fn of_url(url: &Url) -> Option<Self> {
+        let measures = Measures::of(url)?;
+        Some(Self {
+            host: measures.host,
+            port: measures.port,
+            scheme: measures.scheme.to_owned(),
+            domain: measures.domain,
+        })
+    }
 }
 
 /// The scope's strategy and patterns, one row, and the measures of the

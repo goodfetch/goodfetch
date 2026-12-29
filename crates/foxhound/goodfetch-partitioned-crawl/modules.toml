@@ -32,3 +32,6 @@ store = []
 [submodules."coordinator::handoff"]
 handlers = ["membership"]
 membership = []
+
+[submodules."coordinator::start_gate"]
+table = []

@@ -437,7 +437,7 @@ class AsyncAttemptRun(AttemptRunBase):
         """
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is called, read with `async for`.
 
@@ -446,18 +446,22 @@ class AsyncAttemptRun(AttemptRunBase):
         handled, and ends once it has read them: unlike the program's own
         Run value's `records`, it never waits for a Record to come, since the
         Run does not end while the attempt holds it, and the attempt's own
-        Records commit only once its handler returns (ADR 0103). Each
-        Record's `value` is the Dataset's own type; a Record its model
-        refuses ends the read with `RecordInvalidError` naming its `number`,
-        once the Records before it are read. A Dataset the crawl does not
-        declare fails with `dataset_unknown`.
+        Records commit only once its handler returns (ADR 0103). Unread
+        erased or expired committed Records raise `dataset_gap`; passing
+        `fresh=True` starts a fresh read of currently retained Records
+        through the committed bound (combining `fresh=True` with `after`
+        fails with `invalid_params`). Each Record's `value` is the Dataset's
+        own type; a Record its model refuses ends the read with
+        `RecordInvalidError` naming its `number`, once the Records before it
+        are read. A Dataset the crawl does not declare fails with
+        `dataset_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
         Leaving an `async with` block, `aclose()` or releasing it cancel the
         read at once.
         """
-        return self._reads.records(dataset, after)
+        return self._reads.records(dataset, after, fresh=fresh)
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -616,7 +620,7 @@ class AttemptRun(AttemptRunBase):
         """
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> ReadSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is called, read with `for`.
 
@@ -625,18 +629,22 @@ class AttemptRun(AttemptRunBase):
         handled, and ends once it has read them: unlike the program's own
         Run value's `records`, it never waits for a Record to come, since the
         Run does not end while the attempt holds it, and the attempt's own
-        Records commit only once its handler returns (ADR 0103). Each
-        Record's `value` is the Dataset's own type; a Record its model
-        refuses ends the read with `RecordInvalidError` naming its `number`,
-        once the Records before it are read. A Dataset the crawl does not
-        declare fails with `dataset_unknown`.
+        Records commit only once its handler returns (ADR 0103). Unread
+        erased or expired committed Records raise `dataset_gap`; passing
+        `fresh=True` starts a fresh read of currently retained Records
+        through the committed bound (combining `fresh=True` with `after`
+        fails with `invalid_params`). Each Record's `value` is the Dataset's
+        own type; a Record its model refuses ends the read with
+        `RecordInvalidError` naming its `number`, once the Records before it
+        are read. A Dataset the crawl does not declare fails with
+        `dataset_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
         Leaving a `with` block, `close()` or releasing it cancel the read at
         once.
         """
-        return self._reads.records(dataset, after)
+        return self._reads.records(dataset, after, fresh=fresh)
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None

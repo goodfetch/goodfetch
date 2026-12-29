@@ -31,6 +31,7 @@ from goodfetch_foxhound import (
 )
 from goodfetch_foxhound.crawl import crawl_hooks, crawl_origin
 from goodfetch_foxhound.generated.errors import (
+    DatasetGapError,
     LabelUnknownError,
     RecordInvalidError,
 )
@@ -38,6 +39,7 @@ from goodfetch_foxhound.testing import async_connect_over, connect_over
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_foxhound.generated.models import MatchedLink
 
@@ -588,8 +590,8 @@ async def test_async_and_sync_context_and_attempt_run_parity() -> None:
         ]
         sync_observed["add_seeds"] = streamed
 
-    with connect_over(sync_engine) as fh:
-        sync_run = fh.start_crawl(
+    with connect_over(sync_engine) as sync_fh:
+        sync_run = sync_fh.start_crawl(
             sync_crawl,
             seeds=[seed("https://shop.test/start", sync_item, _PagePayload(rank=1))],
         )
@@ -769,8 +771,8 @@ async def test_enqueue_links_validates_patterns_before_reading_links() -> None:
                 exclude=[bad_pattern],
             )
 
-    with connect_over(sync_engine) as fh:
-        sync_run = fh.start_crawl(
+    with connect_over(sync_engine) as sync_fh:
+        sync_run = sync_fh.start_crawl(
             sync_crawl,
             seeds=[seed("https://shop.test/start", sync_item, _PagePayload(rank=1))],
         )
@@ -780,3 +782,362 @@ async def test_enqueue_links_validates_patterns_before_reading_links() -> None:
     assert "error" not in sync_engine.handler_reply, sync_engine.handler_reply
     assert [m for m, _ in sync_engine.calls if m.startswith("crawl_request.")] == []
     assert sync_payload_calls == []
+
+
+class _CommittedRecordsEngine(_CoreParityEngine):
+    """Fake engine scripting `dataset.page` snapshot + `run.records` streaming."""
+
+    def __init__(
+        self,
+        *,
+        through: int = 3,
+        gap_unless_fresh: bool = False,
+        invalid_second: bool = False,
+        hold_after_first: bool = False,
+    ) -> None:
+        super().__init__()
+        self._through = through
+        self._gap_unless_fresh = gap_unless_fresh
+        self._invalid_second = invalid_second
+        self._hold_after_first = hold_after_first
+        self._pending_stream: tuple[object, dict[str, object]] | None = None
+        self.credits_granted: list[int] = []
+        self.cancelled_ids: list[object] = []
+
+    def _record(self, number: int, value: dict[str, object]) -> dict[str, object]:
+        return {
+            "number": number,
+            "value": value,
+            "crawl_request_id": f"req-{number}",
+            "url": f"https://shop.test/item/{number}",
+            "committed_at": "2026-12-28T00:00:00Z",
+            "wall": False,
+        }
+
+    async def _dispatch(self, frame: dict[str, object]) -> None:
+        method = frame.get("method")
+        req_id = frame.get("id")
+        params = cast("dict[str, object]", frame.get("params") or {})
+        if method == "dataset.page":
+            self.calls.append((str(method), params))
+            await self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"records": [], "through": self._through},
+                }
+            )
+            return
+        if method == "run.records":
+            self.calls.append((str(method), params))
+            self._pending_stream = (req_id, params)
+            return
+        if method == "$/credit" and self._pending_stream is not None:
+            stream_id, stream_params = self._pending_stream
+            if params.get("id") == stream_id:
+                self.credits_granted.append(cast("int", params["credits"]))
+                self._pending_stream = None
+                if self._gap_unless_fresh and not stream_params.get("fresh"):
+                    await self._emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": stream_id,
+                            "error": {
+                                "code": -32000,
+                                "message": "record expired",
+                                "data": {
+                                    "code": "dataset_gap",
+                                    "group": "state",
+                                    "retryable": False,
+                                    "dataset": "products",
+                                    "after": 1,
+                                    "next_retained": 3,
+                                },
+                            },
+                        }
+                    )
+                    return
+                await self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "$/record",
+                        "params": {
+                            "id": stream_id,
+                            "record": self._record(1, {"id": "p-1", "price": 10}),
+                        },
+                    }
+                )
+                if self._hold_after_first:
+                    return
+                second_value: dict[str, object] = (
+                    {"id": "p-2", "price": "not-an-int"}
+                    if self._invalid_second
+                    else {"id": "p-3", "price": 30}
+                )
+                await self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "$/record",
+                        "params": {
+                            "id": stream_id,
+                            "record": self._record(
+                                2 if self._invalid_second else 3, second_value
+                            ),
+                        },
+                    }
+                )
+                await self._emit(
+                    {"jsonrpc": "2.0", "id": stream_id, "result": {"count": 2}}
+                )
+                return
+        if method == "$/cancel":
+            cancel_id = params.get("id")
+            self.cancelled_ids.append(cancel_id)
+            await self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": cancel_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "cancelled",
+                        "data": {
+                            "code": "call_cancelled",
+                            "group": "caller",
+                            "retryable": False,
+                        },
+                    },
+                }
+            )
+            return
+        await super()._dispatch(frame)
+
+
+@pytest.mark.anyio
+async def test_attempt_run_records_streams_committed_with_gap_and_fresh() -> None:
+    """Async and sync `ctx.run.records` snap `dataset.page` and stream `run.records`."""
+    async_engine = _CommittedRecordsEngine(through=3, gap_unless_fresh=True)
+    async_crawl = AsyncCrawl()
+    async_item = async_crawl.label("item", payload=_PagePayload)
+    async_products = async_crawl.dataset("products", schema=_ProductRecord, key=["id"])
+    async_seen: dict[str, object] = {}
+
+    @async_crawl.handle(async_item)
+    async def handle_async(ctx: AsyncCrawlContext[_PagePayload]) -> None:
+        try:
+            async with ctx.run.records(async_products) as stream:
+                async_seen["gap_items"] = [rec.number async for rec in stream]
+        except DatasetGapError as error:
+            async_seen["gap_error"] = error.code
+        async with ctx.run.records(async_products, fresh=True) as fresh_stream:
+            async_seen["fresh"] = [
+                (rec.number, rec.value.id, rec.value.price)
+                async for rec in fresh_stream
+            ]
+
+    async with async_connect_over(async_engine) as fh:
+        run = await fh.start_crawl(
+            async_crawl,
+            seeds=[seed("https://shop.test/start", async_item, _PagePayload(rank=1))],
+        )
+        await run.finish()
+
+    assert async_engine.handler_reply is not None
+    assert "error" not in async_engine.handler_reply, async_engine.handler_reply
+    assert async_seen == {
+        "gap_error": "dataset_gap",
+        "fresh": [(1, "p-1", 10), (3, "p-3", 30)],
+    }
+    assert [m for m, _ in async_engine.calls[1:]] == [
+        "dataset.page",
+        "run.records",
+        "dataset.page",
+        "run.records",
+    ]
+    assert async_engine.calls[1][1] == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "columns": [],
+        "limit": 1,
+    }
+    assert async_engine.calls[2][1] == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "through": 3,
+    }
+    assert async_engine.calls[4][1] == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "fresh": True,
+        "through": 3,
+    }
+    assert len(async_engine.credits_granted) == 2
+
+    sync_engine = _CommittedRecordsEngine(through=3, gap_unless_fresh=True)
+    sync_crawl = Crawl()
+    sync_item = sync_crawl.label("item", payload=_PagePayload)
+    sync_products = sync_crawl.dataset("products", schema=_ProductRecord, key=["id"])
+    sync_seen: dict[str, object] = {}
+
+    @sync_crawl.handle(sync_item)
+    def handle_sync(ctx: CrawlContext[_PagePayload]) -> None:
+        try:
+            with ctx.run.records(sync_products) as stream:
+                sync_seen["gap_items"] = [rec.number for rec in stream]
+        except DatasetGapError as error:
+            sync_seen["gap_error"] = error.code
+        with ctx.run.records(sync_products, fresh=True) as fresh_stream:
+            sync_seen["fresh"] = [
+                (rec.number, rec.value.id, rec.value.price) for rec in fresh_stream
+            ]
+
+    with connect_over(sync_engine) as sync_fh:
+        sync_run = sync_fh.start_crawl(
+            sync_crawl,
+            seeds=[seed("https://shop.test/start", sync_item, _PagePayload(rank=1))],
+        )
+        sync_run.finish()
+
+    assert sync_engine.handler_reply is not None
+    assert "error" not in sync_engine.handler_reply, sync_engine.handler_reply
+    assert sync_seen == {
+        "gap_error": "dataset_gap",
+        "fresh": [(1, "p-1", 10), (3, "p-3", 30)],
+    }
+    assert [m for m, _ in sync_engine.calls[1:]] == [
+        "dataset.page",
+        "run.records",
+        "dataset.page",
+        "run.records",
+    ]
+    assert sync_engine.calls[4][1] == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "fresh": True,
+        "through": 3,
+    }
+    assert len(sync_engine.credits_granted) == 2
+
+
+@pytest.mark.anyio
+async def test_attempt_run_records_invalid_order_cancel_and_reconnect() -> None:
+    """Leading Records precede `RecordInvalidError`, close cancels, reconnect bounds."""
+    invalid_engine = _CommittedRecordsEngine(through=2, invalid_second=True)
+    crawl_a = AsyncCrawl()
+    item_a = crawl_a.label("item", payload=_PagePayload)
+    products_a = crawl_a.dataset("products", schema=_ProductRecord, key=["id"])
+    leading: list[tuple[int, str]] = []
+    caught: list[int | None] = []
+
+    @crawl_a.handle(item_a)
+    async def handle_invalid(ctx: AsyncCrawlContext[_PagePayload]) -> None:
+        try:
+            async with ctx.run.records(products_a) as stream:
+                first = await anext(stream)
+                leading.append((first.number, first.value.id))
+                await anext(stream)
+        except RecordInvalidError as error:
+            details = error.typed_details
+            caught.append(None if details is None else details.number)
+
+    async with async_connect_over(invalid_engine) as fh:
+        run = await fh.start_crawl(
+            crawl_a,
+            seeds=[seed("https://shop.test/start", item_a, _PagePayload(rank=1))],
+        )
+        await run.finish()
+
+    assert invalid_engine.handler_reply is not None
+    assert "error" not in invalid_engine.handler_reply, invalid_engine.handler_reply
+    assert leading == [(1, "p-1")]
+    assert caught == [2]
+
+    cancel_engine = _CommittedRecordsEngine(through=5, hold_after_first=True)
+    crawl_b = AsyncCrawl()
+    item_b = crawl_b.label("item", payload=_PagePayload)
+    products_b = crawl_b.dataset("products", schema=_ProductRecord, key=["id"])
+    first_only: list[int] = []
+
+    @crawl_b.handle(item_b)
+    async def handle_cancel(ctx: AsyncCrawlContext[_PagePayload]) -> None:
+        async with ctx.run.records(products_b) as stream:
+            async for rec in stream:
+                first_only.append(rec.number)
+                break
+
+    async with async_connect_over(cancel_engine) as fh:
+        run = await fh.start_crawl(
+            crawl_b,
+            seeds=[seed("https://shop.test/start", item_b, _PagePayload(rank=1))],
+        )
+        await run.finish()
+
+    assert cancel_engine.handler_reply is not None
+    assert "error" not in cancel_engine.handler_reply, cancel_engine.handler_reply
+    assert first_only == [1]
+    assert len(cancel_engine.cancelled_ids) == 1
+
+    import goodfetch_foxhound.crawl_run as crawl_run_mod
+    from goodfetch_collie_client.listeners import Order
+
+    assert not hasattr(crawl_run_mod, "_CommittedPage")
+    assert not hasattr(crawl_run_mod, "_CommittedRecords")
+
+    captured_resume: list[ResumableStream] = []
+
+    class _FakeStreams:
+        async def stream(
+            self,
+            method: str,
+            params: object,
+            notified: object,
+            *,
+            sent: object = None,
+            resume: ResumableStream | None = None,
+        ) -> object:
+            del params, notified
+            if callable(sent):
+                sent(1 if method == "dataset.page" else 2)
+            if method == "dataset.page":
+                return {"records": [], "through": 4}
+            if resume is not None:
+                captured_resume.append(resume)
+            return {"count": 0}
+
+        async def notify(self, method: str, params: object) -> None:
+            del method, params
+
+    reading: crawl_run_mod.CommittedRecordsReading[object] = (
+        crawl_run_mod.CommittedRecordsReading(
+            _FakeStreams(),
+            {"run_id": "parity-run", "dataset": "products", "columns": [], "limit": 1},
+            {"run_id": "parity-run", "dataset": "products", "fresh": True},
+            lambda _m, _p: None,
+            Order(),
+        )
+    )
+    await reading.run()
+    assert len(captured_resume) == 1
+    resumer = captured_resume[0]
+    resumer.granted(64)
+    assert resumer.resumed() == (
+        {
+            "run_id": "parity-run",
+            "dataset": "products",
+            "fresh": True,
+            "through": 4,
+        },
+        64,
+    )
+    resumer.notified(
+        "$/record",
+        {"record": {"number": 1}},
+    )
+    assert resumer.resumed() == (
+        {
+            "run_id": "parity-run",
+            "dataset": "products",
+            "through": 4,
+            "after": 1,
+        },
+        63,
+    )

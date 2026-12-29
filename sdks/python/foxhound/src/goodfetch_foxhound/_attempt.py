@@ -362,11 +362,11 @@ class _AttemptReads:
         return crawl_run_internals(self._run).crawl
 
     def records(
-        self, dataset: Dataset[R], after: int | None
+        self, dataset: Dataset[R], after: int | None, *, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
         return crawl_run_internals(self._run).committed_records(
-            self._run, dataset, after
+            self._run, dataset, after, fresh=fresh
         )
 
     def rejected_records(
@@ -410,12 +410,14 @@ class _ThreadedReads:
         return self._reads.crawl
 
     def records(
-        self, dataset: Dataset[R], after: int | None
+        self, dataset: Dataset[R], after: int | None, *, fresh: bool = False
     ) -> Sequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
         reads = self._reads
         return open_sequence(
-            self._loop, "run.records", lambda: reads.records(dataset, after)
+            self._loop,
+            "run.records",
+            lambda: reads.records(dataset, after, fresh=fresh),
         )
 
     def rejected_records(

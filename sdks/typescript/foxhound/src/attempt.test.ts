@@ -18,7 +18,7 @@ import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { ActiveAttempts, AttemptRunner } from "./attempt.ts";
 import { Crawl } from "./crawl.ts";
-import { crawlRunHost, type CrawlReadHost } from "./crawl-reads.ts";
+import { crawlRunHost, readCrawlRecords, type CrawlReadHost } from "./crawl-reads.ts";
 import {
   AttemptEndedError,
   HandlerFailedError,
@@ -370,6 +370,181 @@ describe("crawl handler attempts", () => {
       const error = expectInstance(thrown, ClosedError);
       expect(error.code).toBe("closed");
       expect(harness.messages).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test.for([
+    { requested: 10, committed: 3, expectedThrough: 3, fresh: undefined },
+    { requested: 2, committed: 5, expectedThrough: 2, fresh: undefined },
+    { requested: undefined, committed: 4, expectedThrough: 4, fresh: true },
+  ] as const)(
+    "snapshots dataset.page and clamps ctx.run.records through=$requested against committed=$committed",
+    async ({ requested, committed, expectedThrough, fresh }) => {
+      const crawl = new Crawl();
+      const page = crawl.label("page");
+      const items = crawl.dataset("items");
+      crawl.handle(page, async (ctx) => {
+        const collected: number[] = [];
+        for await (const record of ctx.run.records(items, {
+          ...(requested === undefined ? {} : { through: requested }),
+          ...(fresh === undefined ? {} : { fresh }),
+        })) {
+          collected.push(record.number);
+        }
+        expect(collected).toEqual([]);
+      });
+      const harness = await openAttemptHarness(crawl, {
+        onRequest: (method) => {
+          if (method === "dataset.page") {
+            return {
+              kind: "reply",
+              result: { records: [], through: committed },
+            };
+          }
+          if (method === "run.records") {
+            return { kind: "reply", result: { count: 0 } };
+          }
+          return undefined;
+        },
+      });
+      try {
+        await harness.runner.handleRequest(makeHandlerRequest(), new AbortController().signal);
+
+        expect(harness.messages.map((message) => message.method)).toEqual([
+          "dataset.page",
+          "run.records",
+          "$/credit",
+        ]);
+        expect(harness.messages[0]?.params).toEqual({
+          run_id: "run-direct",
+          dataset: "items",
+          columns: [],
+          limit: 1,
+        });
+        expect(harness.messages[1]?.params).toEqual({
+          run_id: "run-direct",
+          dataset: "items",
+          through: expectedThrough,
+          ...(fresh ? { fresh: true } : {}),
+        });
+      } finally {
+        await harness.close();
+      }
+    },
+  );
+
+  test("forwards explicit through unchanged on follows reads without snapshotting dataset.page", async () => {
+    const crawl = new Crawl();
+    const items = crawl.dataset("items");
+    const harness = await openAttemptHarness(crawl, {
+      onRequest: (method) =>
+        method === "run.records" ? { kind: "reply", result: { count: 0 } } : undefined,
+    });
+    try {
+      const crawlHost: CrawlReadHost = {
+        connection: harness.connection,
+        calls: harness.connection.caller<FoxhoundOperationTypes>(foxhoundWire),
+      };
+      const collected: number[] = [];
+      for await (const record of readCrawlRecords(
+        crawlHost,
+        "run-direct",
+        () => undefined,
+        items,
+        { through: 10 },
+        "follows",
+      )) {
+        collected.push(record.number);
+      }
+      expect(collected).toEqual([]);
+
+      expect(harness.messages.map((message) => message.method)).toEqual([
+        "run.records",
+        "$/credit",
+      ]);
+      expect(harness.messages[0]?.params).toEqual({
+        run_id: "run-direct",
+        dataset: "items",
+        through: 10,
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("preserves clamped through on committed reconnect params before and after Record 1", async () => {
+    const crawl = new Crawl();
+    const items = crawl.dataset("items");
+    let capturedResume: (() => { readonly params: unknown; readonly credits: number }) | undefined;
+    let capturedNotified: ((method: string, params: unknown) => void) | undefined;
+    const harness = await openAttemptHarness(crawl, {
+      onRequest: (method) =>
+        method === "dataset.page"
+          ? { kind: "reply", result: { records: [], through: 3 } }
+          : undefined,
+    });
+    try {
+      const baseConnection = harness.connection;
+      const wrappedStream: ClientConnection["stream"] = (method, params, options) => {
+        if (method === "run.records") {
+          capturedResume = options.resume;
+          capturedNotified = options.notified;
+          return {
+            result: Promise.resolve({ count: 0 }),
+            grant: () => undefined,
+          };
+        }
+        return baseConnection.stream(method, params, options);
+      };
+      const wrappedConnection = new Proxy(baseConnection, {
+        get(target, prop, receiver) {
+          if (prop === "stream") return wrappedStream;
+          const value: unknown = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const crawlHost: CrawlReadHost = {
+        connection: wrappedConnection,
+        calls: baseConnection.caller<FoxhoundOperationTypes>(foxhoundWire),
+      };
+      const collected: number[] = [];
+      for await (const record of readCrawlRecords(
+        crawlHost,
+        "run-direct",
+        () => undefined,
+        items,
+        { through: 10, fresh: true },
+        "committed",
+      )) {
+        collected.push(record.number);
+      }
+      expect(collected).toEqual([]);
+
+      expect(capturedResume).toBeDefined();
+      expect(capturedResume?.().params).toEqual({
+        run_id: "run-direct",
+        dataset: "items",
+        through: 3,
+        fresh: true,
+      });
+      capturedNotified?.("$/record", {
+        record: {
+          number: 1,
+          value: {},
+          crawl_request_id: "req-1",
+          url: "https://shop.test/1",
+          committed_at: "2026-12-28T00:00:00Z",
+          wall: false,
+        },
+      });
+      expect(capturedResume?.().params).toEqual({
+        run_id: "run-direct",
+        dataset: "items",
+        through: 3,
+        after: 1,
+      });
     } finally {
       await harness.close();
     }

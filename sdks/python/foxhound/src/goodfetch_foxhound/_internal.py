@@ -40,7 +40,13 @@ class CommittedRecordsFn(Protocol):
     """Unbound callback reading committed Dataset records for an attempt."""
 
     def __call__(
-        self, run: AsyncCrawlRun, /, dataset: Dataset[R], after: int | None
+        self,
+        run: AsyncCrawlRun,
+        /,
+        dataset: Dataset[R],
+        after: int | None,
+        *,
+        fresh: bool = False,
     ) -> AsyncSequence[DatasetRecord[R]]:
         """Returns the committed records of `dataset` after `after`."""
         ...

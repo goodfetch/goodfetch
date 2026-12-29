@@ -257,7 +257,7 @@ export function readCrawlRecords<I extends object, O>(
     });
   return new Sequence({
     open: (opened) =>
-      reach === "follows" || options.through !== undefined
+      reach === "follows"
         ? send(opened, params)
         : sentAfter(
             async () => {
@@ -266,7 +266,9 @@ export function readCrawlRecords<I extends object, O>(
                 { runId, dataset: dataset.name, columns: [], limit: 1 },
                 { signal: opened.signal },
               );
-              return page.through;
+              return options.through === undefined
+                ? page.through
+                : Math.min(options.through, page.through);
             },
             (through) => send(opened, { ...params, through }),
           ),

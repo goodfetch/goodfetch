@@ -156,23 +156,33 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     syncSeq: 0,
     appliedSeq: 0,
     pendingSheets: 0,
+    pendingPrehide: 0,
   };
+  const hasPrehideState = () =>
+    hiding.prehide !== "" ||
+    hiding.appliedPrehide !== "" ||
+    hiding.pending !== "" ||
+    hiding.pendingPrehide > 0;
   let syncing = Promise.resolve(true);
   const sync = () => {
-    const text = [hiding.prehide, ...hiding.rules.values()].filter(Boolean).join("\n");
+    const prehideText = hiding.prehide;
+    const text = [prehideText, ...hiding.rules.values()].filter(Boolean).join("\n");
     if (text === hiding.synced && hiding.pendingSheets === 0) return Promise.resolve(true);
     if (text === hiding.synced) return syncing;
     hiding.syncSeq += 1;
     const seq = hiding.syncSeq;
     hiding.synced = text;
     hiding.pendingSheets += 1;
+    if (prehideText !== "") hiding.pendingPrehide += 1;
     const sent = request({ kind: "sheet", text }).then(
       (applied) => {
         hiding.pendingSheets -= 1;
+        if (prehideText !== "") hiding.pendingPrehide -= 1;
         const ok = applied !== false;
         if (ok && seq > hiding.appliedSeq) {
           hiding.appliedSeq = seq;
           hiding.applied = text;
+          hiding.appliedPrehide = prehideText;
         } else if (!ok && seq === hiding.syncSeq) {
           hiding.synced = null;
         }
@@ -183,6 +193,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       },
       () => {
         hiding.pendingSheets -= 1;
+        if (prehideText !== "") hiding.pendingPrehide -= 1;
         if (seq === hiding.syncSeq) hiding.synced = null;
         if (hiding.pendingSheets === 0 && hiding.synced === null) {
           hiding.synced = hiding.applied;
@@ -234,11 +245,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       const rule = `${selector} { ${hidingStyle("opacity")} }`;
       hiding.prehide = rule;
       const done = sync().then((ok) => {
-        if (ok) {
-          if (hiding.prehide === rule) hiding.appliedPrehide = rule;
-        } else if (hiding.prehide === rule) {
-          hiding.prehide = hiding.appliedPrehide;
-        }
+        if (!ok && hiding.prehide === rule) hiding.prehide = hiding.appliedPrehide;
         return ok;
       });
       syncing = Promise.all([syncing, done]).then(
@@ -250,7 +257,6 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   const unprehide = () => {
     hiding.pending = "";
     hiding.prehide = "";
-    hiding.appliedPrehide = "";
     return sync();
   };
 
@@ -266,7 +272,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   const clickNow = async (element) => {
     if (controlHeld) return "paused";
     if (!(element instanceof Element) || !element.isConnected) return false;
-    if (hiding.prehide !== "" || hiding.pending !== "") await unprehide();
+    if (hasPrehideState()) await unprehide();
     let target = element;
     for (let attempt = 0; attempt < 2 && target !== null; attempt += 1) {
       if (controlHeld) return "paused";
@@ -409,6 +415,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         if (found.length === 0 || !this.live()) return false;
         let landed = false;
         for (const element of all ? found : found.slice(0, 1)) {
+          if (!this.live()) return false;
           const result = await trusted(element, () => {
             if (this.live()) {
               state.pausedByControl = true;
@@ -521,9 +528,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         settle(generation);
       }
     };
+    const passPaused = () => state.pausedByControl || state.clickPaused || state.sheetBlocked;
     const fallBack = () => {
       if (generation !== passes) return;
-      if (state.pausedByControl) {
+      if (passPaused()) {
         finishPaused();
         return;
       }
@@ -567,13 +575,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
             await settlePending();
             if (generation !== passes) return;
             acting = false;
-            if (
-              controlHeld ||
-              resumePassPending ||
-              state.pausedByControl ||
-              state.clickPaused ||
-              state.sheetBlocked
-            ) {
+            if (controlHeld || resumePassPending || passPaused()) {
               finishPaused();
               return;
             }
@@ -585,10 +587,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           await settlePending();
           if (generation !== passes) return;
           acting = false;
-          if (
-            (message.isCosmetic && state.sheetBlocked) ||
-            (!message.isCosmetic && state.clickPaused)
-          ) {
+          if (passPaused()) {
             finishPaused();
             return;
           }
@@ -1017,7 +1016,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     controlHeld = next;
     if (next) {
       document.addEventListener("click", onPersonClick, true);
-      if (hiding.prehide !== "" || hiding.appliedPrehide !== "" || hiding.pending !== "") {
+      if (hasPrehideState()) {
         hiding.rules.clear();
         void unprehide();
       }

@@ -606,7 +606,8 @@ function makeHarness({ readable = false, top = true, withReject = false, inputRe
       if (type === "click" && capture) listeners.delete(fn);
     },
     createElement: () => ({ matches: () => true, querySelector: () => null }),
-    querySelector: (sel) => (sel === "#cmp" ? dialog : null),
+    querySelector: (sel) =>
+      sel === "#cmp" || sel === "#cmp1" || sel === "#cmp2" ? dialog : null,
     querySelectorAll: (sel) =>
       prompts.filter((p) => p.dialog.id !== "" && sel === `#${p.dialog.id}`).map((p) => p.dialog),
     elementFromPoint: () => (readable ? null : dialog),
@@ -627,7 +628,10 @@ function makeHarness({ readable = false, top = true, withReject = false, inputRe
   };
 
   class BaseDomActions {
-    elementSelector() { return []; }
+    elementSelector(sel) {
+      if (sel === ".multi") return [acceptBtn, firstPrompt.rejectBtn].filter(Boolean);
+      return [];
+    }
     elementExists() { return true; }
     setStyle() { return true; }
   }
@@ -1278,6 +1282,241 @@ function assertEq(actual, expected, label) {
     );
     assertEq(h2.api.setControl(false, 2), "unchanged", "case16b release resumes pass");
     assertEq(h2.initConfigs.length, 2, "case16b pass starts once control resolves");
+  }
+
+  // 17. R9 B1: unprehide() must never eagerly wipe hiding.appliedPrehide before sync() succeeds,
+  //     and sync() must track appliedPrehide / pendingPrehide so standard prehide -> hide ->
+  //     undoPrehide (b-cookie / cookieyes) and concurrent/in-flight prehides always clear
+  //     opacity: 0; pointer-events: none on setControl(true) and before clickNow().
+  {
+    // 17a: In-order doOptOut() flow (prehide true -> hide -> undoPrehide -> both blocked -> setControl(true)).
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case17a start");
+    h.domActions().prehide("#cmp");
+    const s1 = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(s1.length, 1, "case17a prehide sheet sent");
+    h.api.answer(s1[0].id, true);
+    await h.flush();
+    h.domActions().hide("#cmp", "display");
+    h.domActions().undoPrehide();
+    const sBefore = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sBefore.length, 3, "case17a hide + undoPrehide sheets sent");
+    h.api.answer(sBefore[1].id, false);
+    h.api.answer(sBefore[2].id, false);
+    await h.flush();
+    assertEq(h.api.setControl(true, 2), "paused", "case17a setControl(true)");
+    const sAfter = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sAfter.length, 4, "case17a setControl(true) must send clearing Sheet");
+    assertEq(sAfter[3].text, "", "case17a clearing Sheet must be empty");
+
+    // 17b: setControl(true) arrives BEFORE blocked hide/undoPrehide sheets answer.
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case17b start");
+    h2.domActions().prehide("#cmp");
+    const s2Init = h2.sent.filter((m) => m.kind === "sheet");
+    h2.api.answer(s2Init[0].id, true);
+    await h2.flush();
+    h2.domActions().hide("#cmp", "display");
+    h2.domActions().undoPrehide();
+    const s2Before = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2Before.length, 3, "case17b three sheets before setControl");
+    assertEq(h2.api.setControl(true, 2), "paused", "case17b setControl(true) mid-flight");
+    const s2After = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2After.length, 4, "case17b sends clearing Sheet immediately mid-flight");
+    assertEq(s2After[3].text, "", "case17b clearing Sheet text is empty");
+    h2.api.answer(s2After[3].id, true);
+    h2.api.answer(s2Before[1].id, false);
+    h2.api.answer(s2Before[2].id, false);
+    await h2.flush();
+    // Stale prehide already cleared: releasing & re-taking control must not resend extra sheet.
+    assertEq(h2.api.setControl(false, 3), "resumed", "case17b release");
+    assertEq(h2.api.setControl(true, 4), "paused", "case17b re-takeover");
+    assertEq(h2.sent.filter((m) => m.kind === "sheet").length, 4, "case17b no redundant clear");
+
+    // 17c: Concurrent prehide race (req2 false before req1 true) clears on setControl(true)
+    //      and clears before clickNow() on fast-release without setControl(true).
+    const h3 = makeHarness();
+    assertEq(h3.api.start("__bind", true, false, 1), "started", "case17c start");
+    h3.domActions().prehide("#cmp1");
+    h3.domActions().prehide("#cmp2");
+    const s3 = h3.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3.length, 2, "case17c two concurrent prehide sheets");
+    h3.api.answer(s3[1].id, false);
+    h3.api.answer(s3[0].id, true);
+    await h3.flush();
+    assertEq(h3.api.setControl(true, 2), "paused", "case17c setControl(true)");
+    const s3After = h3.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3After.length, 3, "case17c setControl(true) clears applied prehide #1");
+    assertEq(s3After[2].text, "", "case17c clearing Sheet is empty");
+
+    const h3Click = makeHarness();
+    assertEq(h3Click.api.start("__bind", true, false, 1), "started", "case17c-click start");
+    h3Click.domActions().prehide("#cmp1");
+    h3Click.domActions().prehide("#cmp2");
+    const s3c = h3Click.sent.filter((m) => m.kind === "sheet");
+    h3Click.api.answer(s3c[1].id, false);
+    h3Click.api.answer(s3c[0].id, true);
+    await h3Click.flush();
+    const clickPromise = h3Click.domActions().clickElement(h3Click.firstPrompt.acceptBtn);
+    await h3Click.flush();
+    const s3cAfter = h3Click.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3cAfter.length, 3, "case17c-click clickNow clears applied prehide before clicking");
+    assertEq(s3cAfter[2].text, "", "case17c-click clearing Sheet is empty");
+    assertEq(
+      h3Click.sent.some((m) => m.kind === "click"),
+      false,
+      "case17c-click waits for unprehide clear before sending click",
+    );
+    h3Click.api.answer(s3cAfter[2].id, true);
+    await h3Click.flush();
+    const clickSent = h3Click.sent.find((m) => m.kind === "click");
+    if (!clickSent) throw new Error("case17c-click missing click after unprehide");
+    h3Click.api.answer(clickSent.id, true);
+    assertEq(await clickPromise, true, "case17c-click completes click after clear");
+
+    // 17d: In-flight prehide + hide + undoPrehide where req2/req3 fail while req1 is still in flight.
+    const h4 = makeHarness();
+    assertEq(h4.api.start("__bind", true, false, 1), "started", "case17d start");
+    h4.domActions().prehide("#cmp1");
+    h4.domActions().hide("#cmp", "display");
+    h4.domActions().undoPrehide();
+    const s4 = h4.sent.filter((m) => m.kind === "sheet");
+    assertEq(s4.length, 3, "case17d three sheets sent");
+    h4.api.answer(s4[1].id, false);
+    h4.api.answer(s4[2].id, false);
+    await h4.flush();
+    assertEq(h4.api.setControl(true, 2), "paused", "case17d setControl(true) while req1 in flight");
+    const s4After = h4.sent.filter((m) => m.kind === "sheet");
+    assertEq(s4After.length, 4, "case17d pendingPrehide triggers clearing Sheet");
+    assertEq(s4After[3].text, "", "case17d clearing Sheet text is empty");
+  }
+
+  // 18. R9 B2: autoconsentDone must suppress false Outcome(Refused)/Hidden and preserve
+  //     resumePassPending/pausedPendingControl on ANY control pause flag (sheetBlocked,
+  //     clickPaused, pausedByControl) regardless of message.isCosmetic.
+  {
+    // 18a: Non-cosmetic rule (cookieyes pattern: isCosmetic: false) taking hide + undoPrehide
+    //      branch when control blocks sheets before setControl(true).
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case18a start");
+    h.domActions().prehide("#cmp");
+    const s0 = h.sent.filter((m) => m.kind === "sheet");
+    h.api.answer(s0[0].id, true);
+    await h.flush();
+    h.emit({ type: "popupFound", cmp: "cookieyes" });
+    h.domActions().hide("#cmp-wall", "display");
+    h.domActions().undoPrehide();
+    h.emit({ type: "autoconsentDone", cmp: "cookieyes", isCosmetic: false });
+    const sheets = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets.length, 3, "case18a prehide + hide + undoPrehide sheets");
+    h.api.answer(sheets[1].id, false);
+    h.api.answer(sheets[2].id, false);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case18a non-cosmetic blocked hide must never emit false Outcome(Refused)",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case18a must wait for control transition before settling",
+    );
+    assertEq(h.api.setControl(true, 2), "paused", "case18a setControl(true)");
+    const sheetsAfter = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheetsAfter.length, 4, "case18a setControl(true) clears stranded prehide");
+    assertEq(sheetsAfter[3].text, "", "case18a clearing Sheet is empty");
+    assertEq(h.sent.some((m) => m.kind === "settled"), true, "case18a settles on setControl(true)");
+    assertEq(h.api.setControl(false, 3), "resumed", "case18a release starts retry pass");
+    assertEq(h.initConfigs.length, 2, "case18a retry pass started");
+
+    // 18a-resume: Non-cosmetic blocked hide where control is taken & released while acting.
+    const hRes = makeHarness();
+    assertEq(hRes.api.start("__bind", true, false, 1), "started", "case18a-res start");
+    hRes.emit({ type: "popupFound", cmp: "cookieyes" });
+    hRes.domActions().hide("#cmp-wall", "display");
+    hRes.emit({ type: "autoconsentDone", cmp: "cookieyes", isCosmetic: false });
+    const sRes = hRes.sent.find((m) => m.kind === "sheet");
+    assertEq(hRes.api.setControl(true, 2), "paused", "case18a-res setControl(true)");
+    assertEq(hRes.api.setControl(false, 3), "resumed", "case18a-res release while acting");
+    hRes.api.answer(sRes.id, false);
+    await hRes.flush();
+    assertEq(hRes.sent.some((m) => m.kind === "outcome"), false, "case18a-res no false Refused");
+    assertEq(hRes.sent.some((m) => m.kind === "settled"), false, "case18a-res no premature settled");
+    assertEq(hRes.initConfigs.length, 2, "case18a-res preserves resumePassPending and retries");
+
+    // 18b: Paused main-world eval followed by autoconsentDone (isCosmetic: false).
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case18b start");
+    h2.emit({ type: "popupFound", cmp: "eval-cmp" });
+    h2.emit({ type: "eval", id: 91, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
+    await h2.flush();
+    const evalMsg = h2.sent.find((m) => m.kind === "eval");
+    h2.api.answer(evalMsg.id, "paused");
+    await h2.flush();
+    h2.emit({ type: "autoconsentDone", cmp: "eval-cmp", isCosmetic: false });
+    await h2.flush();
+    assertEq(
+      h2.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case18b paused eval + autoconsentDone must never emit false Outcome(Refused)",
+    );
+    assertEq(
+      h2.sent.some((m) => m.kind === "settled"),
+      false,
+      "case18b waits for control transition",
+    );
+    assertEq(h2.api.setControl(false, 2), "unchanged", "case18b fast-release retries pass");
+    assertEq(h2.initConfigs.length, 2, "case18b retry pass started");
+
+    // 18c: Cosmetic rule (isCosmetic: true) with paused click followed by autoconsentDone.
+    const h3 = makeHarness();
+    assertEq(h3.api.start("__bind", true, false, 1), "started", "case18c start");
+    h3.emit({ type: "popupFound", cmp: "cosmetic-click" });
+    const clickP = h3.domActions().clickElement(h3.firstPrompt.acceptBtn);
+    await h3.flush();
+    const clickMsg = h3.sent.find((m) => m.kind === "click");
+    h3.api.answer(clickMsg.id, "paused");
+    await clickP;
+    h3.emit({ type: "autoconsentDone", cmp: "cosmetic-click", isCosmetic: true });
+    await h3.flush();
+    assertEq(
+      h3.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case18c cosmetic paused click + autoconsentDone must never emit false Outcome(Hidden)",
+    );
+    assertEq(
+      h3.sent.some((m) => m.kind === "settled"),
+      false,
+      "case18c waits for control transition",
+    );
+    assertEq(h3.api.setControl(false, 2), "unchanged", "case18c fast-release retries pass");
+    assertEq(h3.initConfigs.length, 2, "case18c retry pass started");
+  }
+
+  // 19. R9 N1: GuardActions.click(selector, true) must re-check this.live() across iterations
+  //     so a superseded pass never clicks subsequent elements after its first click resolves.
+  {
+    const h = makeHarness({ withReject: true });
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case19 start");
+    const staleDom = h.domActions();
+    const clickAll = staleDom.click(".multi", true);
+    await h.flush();
+    const clicksBefore = h.sent.filter((m) => m.kind === "click");
+    assertEq(clicksBefore.length, 1, "case19 first element click in flight");
+    // Supersede pass 1 by restarting via a control release cycle while click 1 is in flight.
+    assertEq(h.api.setControl(true, 2), "paused", "case19 setControl(true)");
+    assertEq(h.api.setControl(false, 3), "resumed", "case19 setControl(false) starts pass 2");
+    assertEq(h.initConfigs.length, 2, "case19 pass 2 superseded pass 1");
+    h.api.answer(clicksBefore[0].id, true);
+    const result = await clickAll;
+    await h.flush();
+    assertEq(result, false, "case19 stale multi-click stops once superseded");
+    assertEq(
+      h.sent.filter((m) => m.kind === "click").length,
+      1,
+      "case19 second element must never be clicked by superseded pass",
+    );
   }
 })().catch((err) => {
   console.error(err);

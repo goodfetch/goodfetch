@@ -169,7 +169,7 @@ impl PeerServicesView for LoopbackPeerServices {
 
 impl From<LoopbackPeerServices> for PeerServices {
     fn from(services: LoopbackPeerServices) -> Self {
-        Self::from_view(Arc::new(services))
+        Self(Arc::new(services))
     }
 }
 

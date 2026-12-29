@@ -247,6 +247,7 @@ async fn spawn_member(
         )
         .unwrap(),
     );
+    peering.set_self_peer(Arc::downgrade(&peering));
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     PeerNode {

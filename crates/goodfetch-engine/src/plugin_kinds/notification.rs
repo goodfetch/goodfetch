@@ -162,6 +162,11 @@ impl SdkNotificationChannel {
         }
     }
 
+    /// Calls `notification.send` on the SDK Connection as an Effect-class call.
+    ///
+    /// Honors `options.deadline` and `options.uncertain` (the fields populated
+    /// by `NotificationDriver::deliver`); `options.cancel` and
+    /// `options.enclosing` are intentionally unused for Notification delivery.
     async fn call_client(
         &self,
         params: &NotificationSendParams,

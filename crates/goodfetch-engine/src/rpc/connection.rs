@@ -3712,7 +3712,7 @@ mod tests {
                     runs,
                     events,
                     engine_ctx,
-                    super::DaemonDispatchSlot::new(),
+                    super::DaemonDispatchSlot::default(),
                 );
                 let crawl_bytes = dispatcher.dispatch(forwarded_call(100, "crawl.start", r#"{"run_id":"r-collie-fwd"}"#)).await;
                 let query_bytes = dispatcher.dispatch(forwarded_call(101, "dataset.query", r#"{"sql":"SELECT 1","runs":["r-collie-fwd"]}"#)).await;
@@ -4072,7 +4072,7 @@ mod tests {
                     attempt_stagings: Arc::from([]),
                     http_records_operation: None,
                 });
-                let daemon_dispatch = super::DaemonDispatchSlot::new();
+                let daemon_dispatch = super::DaemonDispatchSlot::default();
                 let dispatcher = local_dispatcher(
                     dispatch,
                     runs,

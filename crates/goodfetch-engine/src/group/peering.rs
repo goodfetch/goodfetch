@@ -208,13 +208,9 @@ impl PeerServicesView for PeerHost {
 /// Engine services shared with the peer listener: production always carries a
 /// complete typed [`PeerHost`].
 #[derive(Clone)]
-pub(super) struct PeerServices(Arc<dyn PeerServicesView>);
+pub(super) struct PeerServices(pub(super) Arc<dyn PeerServicesView>);
 
 impl PeerServices {
-    pub(super) fn from_view(view: Arc<dyn PeerServicesView>) -> Self {
-        Self(view)
-    }
-
     pub(super) fn engine(&self) -> Option<&EngineContext> {
         self.0.engine()
     }

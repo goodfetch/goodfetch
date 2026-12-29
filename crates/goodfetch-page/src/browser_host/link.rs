@@ -380,6 +380,9 @@ impl BrowserHostLink {
                 remote.drop_lends_for_link_through(self, TransportGeneration(u64::MAX));
                 return (None, dropped_lends);
             }
+            if self.tracker.is_closed() {
+                return (None, Vec::new());
+            }
             let (generation, previous) =
                 calls.attach_transport(outgoing.clone(), transport_shutdown.clone());
             let (retired, dropped_lends, cleared_pauses) = if generation.0 > 1 {
@@ -406,7 +409,7 @@ impl BrowserHostLink {
         if let Some(retired) = retired {
             remote.drop_lends_for_link_through(self, retired);
         }
-        if self.shutdown.is_cancelled() {
+        if self.shutdown.is_cancelled() || self.tracker.is_closed() {
             let _ = self.calls.lock().detach_generation(generation);
             transport_shutdown.cancel();
             return (None, dropped_lends);
@@ -447,17 +450,14 @@ impl BrowserHostLink {
     pub(super) fn mark_generation_ready(&self, generation: TransportGeneration) -> bool {
         let ready = {
             let mut calls = self.calls.lock();
-            !self.shutdown.is_cancelled() && calls.mark_generation_ready(generation)
+            !self.shutdown.is_cancelled()
+                && !self.tracker.is_closed()
+                && calls.mark_generation_ready(generation)
         };
         if ready {
             self.transport_ready.notify_waiters();
         }
         ready
-    }
-
-    pub(super) fn has_ready_transport(&self) -> bool {
-        let calls = self.calls.lock();
-        !self.shutdown.is_cancelled() && calls.transport.as_ref().is_some_and(|t| t.ready)
     }
 
     pub(super) fn active_generation(&self) -> Option<TransportGeneration> {
@@ -504,7 +504,7 @@ impl BrowserHostLink {
         generation: TransportGeneration,
     ) -> Option<mpsc::Sender<Outbound>> {
         let calls = self.calls.lock();
-        if self.shutdown.is_cancelled() {
+        if self.shutdown.is_cancelled() || self.tracker.is_closed() {
             return None;
         }
         calls
@@ -638,7 +638,7 @@ impl BrowserHostLink {
         let (reply_tx, _reply_rx) = oneshot::channel();
         let (outgoing, shutdown) = {
             let mut calls = self.calls.lock();
-            if self.shutdown.is_cancelled() {
+            if self.shutdown.is_cancelled() || self.tracker.is_closed() {
                 return false;
             }
             let Some(active) = calls

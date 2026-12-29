@@ -201,7 +201,7 @@ enum EnqueueMode {
         expected_generation: Option<TransportGeneration>,
     },
     /// Connection setup RPC (`hello`, `run.start`): pinned to `generation` even
-    /// while `!ready` or `tracker.is_offline()`.
+    /// while `!ready` or `tracker.is_offline()`, rejecting once `tracker.is_closed()`.
     Setup { generation: TransportGeneration },
     /// Teardown RPC (`run.finish`) sent by `finish_and_close` after
     /// `tracker.close()` on an already-ready transport before `shutdown.cancel()`.
@@ -374,10 +374,16 @@ impl BrowserHostLink {
                         })
                     }
                 }
-                EnqueueMode::Setup { generation } => calls
-                    .transport
-                    .as_ref()
-                    .filter(|active| active.generation == generation),
+                EnqueueMode::Setup { generation } => {
+                    if self.tracker.is_closed() {
+                        None
+                    } else {
+                        calls
+                            .transport
+                            .as_ref()
+                            .filter(|active| active.generation == generation)
+                    }
+                }
                 EnqueueMode::Teardown => calls.transport.as_ref().filter(|active| active.ready),
             };
             let Some(active) = active else {

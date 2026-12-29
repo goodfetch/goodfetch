@@ -4962,3 +4962,285 @@ fn late_page_lend_mid_finish_and_close_reconciles_unconfirmed_and_shutdown_retir
         );
     });
 }
+
+/// Regression for R8 B1: a personal reconnect arriving during `finish_and_close()`
+/// (after `tracker.close()` and before `shutdown.cancel()`) must never replace
+/// `gen1`, abort an in-flight `run.finish`, or admit `gen2` onto a `Closed`
+/// Session; and if `tracker.close()` fires after `gen2` attaches, every setup
+/// step (`setup_outgoing_for_generation`, `EnqueueMode::Setup`,
+/// `start_event_bridge`, `mark_generation_ready`) refuses the `Closed` Session.
+///
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+#[test]
+fn personal_reconnect_and_setup_rejected_while_finish_and_close_in_flight() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+    use goodfetch_protocol::run::RUN_FINISH;
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    run_with_context(|run, context| async move {
+        let negotiated =
+            NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+
+        // --- Subcase A: reconnect during in-flight `finish_and_close()` on gen1 ---
+        let (remote, link, peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        link.tracker.mark_opened().await;
+
+        let saw_finish = Arc::new(tokio::sync::Notify::new());
+        let allow_finish_reply = Arc::new(tokio::sync::Notify::new());
+        let finish_replied = Arc::new(AtomicBool::new(false));
+        let saw_bg = Arc::clone(&saw_finish);
+        let allow_bg = Arc::clone(&allow_finish_reply);
+        let replied_bg = Arc::clone(&finish_replied);
+        let peer_tasks = tokio_util::task::TaskTracker::new();
+        peer_tasks.spawn(async move {
+            let (reader, mut writer) = peer1.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                if msg["method"] == json!(RUN_FINISH.name) {
+                    saw_bg.notify_one();
+                    allow_bg.notified().await;
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                        msg["id"]
+                    );
+                    if writer.write_all(reply.as_bytes()).await.is_ok()
+                        && writer.flush().await.is_ok()
+                    {
+                        replied_bg.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+        });
+        peer_tasks.close();
+
+        let close_link = Arc::clone(&link);
+        tokio::join!(close_link.finish_and_close(), async {
+            saw_finish.notified().await;
+            assert!(link.tracker.is_closed());
+            assert!(!link.shutdown.is_cancelled());
+            assert!(link.calls.lock().is_generation_ready(gen1));
+
+            // Incoming personal reconnect during `RUN_FINISH` must return early,
+            // close peer2 without writing `run.start`, and leave gen1 intact.
+            let (peer2, link2) = in_memory_pair().await;
+            let (mut peer2_reader, _peer2_writer) = peer2.split();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                link.handle_personal_reconnect(
+                    AcceptedPersonalHost {
+                        connection: link2,
+                        negotiated,
+                    },
+                    Arc::clone(&remote),
+                ),
+            )
+            .await
+            .expect("handle_personal_reconnect must return immediately when tracker is Closed");
+
+            let mut buf2 = [0_u8; 64];
+            let read2 = tokio::time::timeout(Duration::from_secs(1), peer2_reader.read(&mut buf2))
+                .await
+                .expect("peer2 must close promptly when reconnect is rejected")
+                .expect("peer2 read");
+            assert_eq!(
+                read2, 0,
+                "rejected reconnect must close peer2 without writing any setup frames"
+            );
+            {
+                let calls = link.calls.lock();
+                assert_eq!(
+                    calls.next_generation, 1,
+                    "rejected reconnect during finish_and_close must not advance next_generation"
+                );
+                assert!(
+                    calls.is_generation_ready(gen1),
+                    "rejected reconnect during finish_and_close must keep gen1 ready for RUN_FINISH"
+                );
+            }
+
+            // Direct `attach_connection` while `tracker.is_closed()` must also refuse
+            // without disturbing gen1 or advancing `next_generation`.
+            let (peer3, link3) = in_memory_pair().await;
+            let (mut peer3_reader, _peer3_writer) = peer3.split();
+            let (attached3, dropped3) = link.attach_connection(link3, Arc::clone(&remote));
+            assert!(attached3.is_none());
+            assert!(dropped3.is_empty());
+            let mut buf3 = [0_u8; 64];
+            let read3 = tokio::time::timeout(Duration::from_secs(1), peer3_reader.read(&mut buf3))
+                .await
+                .expect("peer3 must close promptly")
+                .expect("peer3 read");
+            assert_eq!(read3, 0);
+            {
+                let calls = link.calls.lock();
+                assert_eq!(calls.next_generation, 1);
+                assert!(calls.is_generation_ready(gen1));
+            }
+
+            allow_finish_reply.notify_one();
+        });
+        peer_tasks.wait().await;
+        assert!(
+            finish_replied.load(Ordering::SeqCst),
+            "in-flight RUN_FINISH on gen1 must complete cleanly without being aborted by reconnect"
+        );
+        assert_eq!(link.tracker.state().await, SessionState::Closed);
+        assert!(!run.progress.is_paused());
+
+        // --- Subcase B: `tracker.close()` fires after gen2 attached, mid-setup ---
+        let (remote_b, link_b, _peer_b1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        link_b.tracker.mark_opened().await;
+        let (peer_b2, link_b2) = in_memory_pair().await;
+        let (mut peer_b2_reader, _peer_b2_writer) = peer_b2.split();
+        let (gen2, _) = link_b.attach_connection(link_b2, Arc::clone(&remote_b));
+        let gen2 = gen2.expect("gen2 attached while Open");
+        assert_eq!(gen2, TransportGeneration(2));
+
+        remote_b
+            .lock_state()
+            .blocking_off_domains
+            .entry(link_b.run_id.clone())
+            .or_default()
+            .insert("blocked.example".to_owned());
+
+        // Now close the tracker before setup runs while `!shutdown.is_cancelled()`.
+        link_b.tracker.close().await;
+        assert!(link_b.tracker.is_closed());
+        assert!(!link_b.shutdown.is_cancelled());
+
+        // `setup_outgoing_for_generation` refuses Closed -> nothing written for blocking-off seed.
+        link_b.seed_blocking_off_to_host(gen2, &remote_b).await;
+        // `EnqueueMode::Setup` refuses Closed -> `start_remote_run` fails without writing.
+        assert!(
+            link_b.start_remote_run(gen2).await.is_err(),
+            "EnqueueMode::Setup must reject start_remote_run when tracker is Closed"
+        );
+        // `start_event_bridge` refuses Closed -> returns false without writing `events.subscribe`.
+        assert!(
+            !link_b.start_event_bridge(gen2, Arc::clone(&remote_b)),
+            "start_event_bridge must return false when tracker is Closed"
+        );
+        // `mark_generation_ready` refuses Closed -> returns false and leaves gen2 unready.
+        assert!(
+            !link_b.mark_generation_ready(gen2),
+            "mark_generation_ready must return false when tracker is Closed"
+        );
+        assert!(!link_b.calls.lock().is_generation_ready(gen2));
+        assert!(link_b.active_generation().is_none());
+
+        link_b.shutdown().await;
+        let mut buf_b2 = [0_u8; 64];
+        let read_b2 =
+            tokio::time::timeout(Duration::from_secs(1), peer_b2_reader.read(&mut buf_b2))
+                .await
+                .expect("peer_b2 closes on shutdown")
+                .expect("peer_b2 read");
+        assert_eq!(
+            read_b2, 0,
+            "zero setup frames may be written to gen2 once tracker is Closed"
+        );
+    });
+}
+
+/// Regression for R8 B2: a late `$/human_pause_started` notification arriving
+/// during `finish_and_close()` (after `tracker.close()` clears mirrored pauses
+/// and while `RUN_FINISH` is still in flight on ready `gen1`) must never
+/// re-install a pause or re-pause `run.progress`.
+///
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+#[test]
+fn late_mirrored_pause_started_mid_finish_and_close_does_not_repause_progress() {
+    use goodfetch_engine::runs::HUMAN_PAUSE_STARTED_NOTIFICATION;
+    use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin, RUN_FINISH};
+
+    run_with_context(|run, context| async move {
+        let (remote, link, peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        link.tracker.mark_opened().await;
+
+        let make_pause_frame = |pause_id: u64, reason: &str| {
+            let pause = HumanPause {
+                session: "s-b2".to_owned(),
+                page: "p-b2".to_owned(),
+                reason: Some(reason.to_owned()),
+                until: None,
+                raised_by: PauseOrigin::Engine {
+                    step: EngineStep::BrowserOffline,
+                },
+                since: std::time::SystemTime::from(link.clock.timestamp()),
+                deadline: None,
+            };
+            wire::notification_line(
+                HUMAN_PAUSE_STARTED_NOTIFICATION,
+                &json!({ "pause_id": pause_id, "pause": pause }),
+            )
+        };
+
+        let wire_pause = make_pause_frame(42, "late wire pause during finish_and_close");
+        let direct_pause = make_pause_frame(43, "late dispatched pause during finish_and_close");
+
+        let saw_finish = Arc::new(tokio::sync::Notify::new());
+        let allow_finish_reply = Arc::new(tokio::sync::Notify::new());
+        let saw_bg = Arc::clone(&saw_finish);
+        let allow_bg = Arc::clone(&allow_finish_reply);
+        let peer_tasks = tokio_util::task::TaskTracker::new();
+        peer_tasks.spawn(async move {
+            let (reader, mut writer) = peer1.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                if msg["method"] == json!(RUN_FINISH.name) {
+                    let _ = writer.write_all(&wire_pause).await;
+                    let _ = writer.flush().await;
+                    saw_bg.notify_one();
+                    allow_bg.notified().await;
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                        msg["id"]
+                    );
+                    let _ = writer.write_all(reply.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    break;
+                }
+            }
+        });
+        peer_tasks.close();
+
+        let close_link = Arc::clone(&link);
+        tokio::join!(close_link.finish_and_close(), async {
+            saw_finish.notified().await;
+            assert!(link.tracker.is_closed());
+            assert!(!link.shutdown.is_cancelled());
+            assert!(link.calls.lock().is_generation_ready(gen1));
+
+            // Dispatch a late `$/human_pause_started` frame on ready `gen1` right
+            // inside the `tracker.is_closed() && !shutdown.is_cancelled()` window.
+            let (out1, _out1_rx) = mpsc::channel::<Outbound>(8);
+            let reader1 = test_link_reader(&link, &remote, gen1, out1);
+            reader1.dispatch(direct_pause).await;
+
+            assert!(
+                link.mirrored_pauses.lock().is_empty(),
+                "late $/human_pause_started during finish_and_close must not insert into mirrored_pauses"
+            );
+            assert!(
+                !run.progress.is_paused(),
+                "late $/human_pause_started during finish_and_close must not re-pause run.progress"
+            );
+
+            allow_finish_reply.notify_one();
+        });
+        peer_tasks.wait().await;
+        assert!(link.mirrored_pauses.lock().is_empty());
+        assert!(!run.progress.is_paused());
+    });
+}

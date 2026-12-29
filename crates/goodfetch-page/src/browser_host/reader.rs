@@ -389,7 +389,10 @@ impl LinkReader {
         if let Some(link) = self.link.upgrade() {
             let replaced = {
                 let calls = link.calls.lock();
-                if !link.shutdown.is_cancelled() && calls.is_generation_ready(self.generation) {
+                if !link.shutdown.is_cancelled()
+                    && !link.tracker.is_closed()
+                    && calls.is_generation_ready(self.generation)
+                {
                     let mut pauses = link.mirrored_pauses.lock();
                     if pauses.contains_key(&pause_id) || pauses.len() < MAX_MIRRORED_PAUSES_PER_LINK
                     {

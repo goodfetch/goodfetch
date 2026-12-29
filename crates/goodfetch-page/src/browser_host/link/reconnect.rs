@@ -154,6 +154,7 @@ impl BrowserHostLink {
             .ensure_offline_with_pause_if(
                 || {
                     !self.shutdown.is_cancelled()
+                        && !self.tracker.is_closed()
                         && !self.calls.lock().has_newer_generation(generation)
                 },
                 || Some(self.raise_offline_pause(session)),
@@ -172,6 +173,9 @@ impl BrowserHostLink {
         accepted: AcceptedPersonalHost,
         remote: Arc<RemoteSessions>,
     ) {
+        if self.shutdown.is_cancelled() || self.tracker.is_closed() {
+            return;
+        }
         let (generation, dropped) =
             self.attach_connection(accepted.connection, Arc::clone(&remote));
         if !dropped.is_empty() {
@@ -180,7 +184,7 @@ impl BrowserHostLink {
         let Some(generation) = generation else {
             return;
         };
-        if !self.is_generation_active(generation) {
+        if self.tracker.is_closed() || !self.is_generation_active(generation) {
             self.reject_failed_reconnect(generation, &remote).await;
             return;
         }
@@ -211,7 +215,9 @@ impl BrowserHostLink {
         let _ = self
             .tracker
             .on_host_back_if(true, || {
-                !self.shutdown.is_cancelled() && self.calls.lock().is_generation_ready(generation)
+                !self.shutdown.is_cancelled()
+                    && !self.tracker.is_closed()
+                    && self.calls.lock().is_generation_ready(generation)
             })
             .await;
         self.transport_ready.notify_waiters();
@@ -249,7 +255,7 @@ impl BrowserHostLink {
                         HostBackOutcome::BrowserQuit => return Err(browser_quit()),
                     }
                 }
-                if self.has_ready_transport() {
+                if self.active_generation().is_some() {
                     return Ok(());
                 }
                 tokio::select! {

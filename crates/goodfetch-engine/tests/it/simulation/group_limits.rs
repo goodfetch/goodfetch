@@ -190,14 +190,15 @@ fn execute_on_lead(world: &World, ts: Timestamp, request: LeadRequest) -> LeadAn
                 epoch,
                 folder: world.ledger_path.parent().unwrap().to_path_buf(),
             };
-            match ledger.take_slice_direct(
+            match ledger.take_slice_direct_with_thresholds(
                 &world.limit,
                 &holder,
                 ts,
                 SliceSizing::default(),
                 needing,
+                &[],
             ) {
-                Ok(slice) => LeadAnswer::Slice {
+                Ok((slice, _)) => LeadAnswer::Slice {
                     slice: slice.map(|s| WireSlice {
                         id: s.id,
                         size: s.size,

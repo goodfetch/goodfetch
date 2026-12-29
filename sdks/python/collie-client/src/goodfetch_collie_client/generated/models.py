@@ -497,6 +497,63 @@ class Asked(RootModel[Literal[True]]):
     """
 
 
+class AttachCutReason(StrEnum):
+    """
+    Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    lease_lost = "lease_lost"
+    """The work item's lease ran out before its attempt ended."""
+    lease_released = "lease_released"
+    """The work item's attempt ended and released its lease."""
+    unconfirmed = "unconfirmed"
+    """
+    The attach's cut could not be confirmed against the lease (for example,
+    a Browser host's link dropped or its fail-safe timer expired, or the
+    engine crashed while the attach was open).
+    """
+    closed = "closed"
+    """Closed explicitly by `cdp_endpoint.close` or normal listener shutdown."""
+    browser_close = "browser_close"
+    """The browser hosting the lent page closed or received `Browser.close`."""
+    client_disconnected = "client_disconnected"
+    """The CDP client disconnected from the lending endpoint."""
+    page_closed = "page_closed"
+    """The lent page closed."""
+
+
+class AttachEndReason(StrEnum):
+    """Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003)."""
+
+    lease_lost = "lease_lost"
+    """The work item's lease ran out before its attempt ended."""
+    lease_released = "lease_released"
+    """The work item's attempt ended and released its lease."""
+    unconfirmed = "unconfirmed"
+    """
+    The attach's cut could not be confirmed against the lease (for example,
+    a Browser host's link dropped or its fail-safe timer expired, or the
+    engine crashed while the attach was open).
+    """
+
+
+class AttachEndedDetails(BaseModel):
+    """
+    What `attach_ended` details: why the raw CDP attach ended and, when bound
+    to a crawl work item, its ID (ADR 0003).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: AttachEndReason
+    """Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."""
+    work_item_id: str | None = None
+    """The crawl work item whose lease bounded this attach, if any."""
+
+
 class AttestationFailureReason(StrEnum):
     """
     Why a Plugin artifact's provenance attestation was refused (ADR 0033,
@@ -3062,6 +3119,20 @@ class GridPosition(BaseModel):
     """0-based expanded grid row index."""
 
 
+class GroupBackupParams(BaseModel):
+    """
+    What `group.backup` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    destination: str | None = None
+    """Destination path, directory, or object-storage URL; defaults to group.backup.destination."""
+
+
 class GroupInitParams(BaseModel):
     """
     What `group.init` takes: the Lead Daemon's Group member name and where
@@ -3096,24 +3167,17 @@ class GroupJoinParams(BaseModel):
         extra="forbid",
     )
     authority_key: str
-    """
-    The SHA-256 of the group's certificate authority's public key, as
-    `group token` answered it: `sha256/` and its standard base64.
-    """
+    """Pinned group CA public key SHA-256 (sha256/...)."""
+    kubernetes_token_file: str | None = None
+    """Projected Kubernetes `ServiceAccount` token file path."""
     lead: str
-    """The `host:port` of the Lead Daemon's peer listener."""
+    """Lead Daemon peer host:port."""
     name: str
-    """
-    The Group member name this Daemon takes: one lowercase DNS label,
-    such as its host's or pod's name.
-    """
+    """Lowercase DNS label for this Group member."""
     peer_address: str
-    """
-    The `host:port` its own peer listener takes, which the other Group
-    members dial; port 0 takes a free one, which the answer names.
-    """
-    token: str
-    """The join token `group token` minted on the Lead Daemon."""
+    """Peer listener host:port (port 0 chooses a free port)."""
+    token: str | None = None
+    """Join token from group token; omit on Kubernetes."""
 
 
 class GroupLeadParams(BaseModel):
@@ -3207,6 +3271,26 @@ class GroupMemberRevoked(BaseModel):
     """The Group member name removed."""
     revocation_list: Annotated[int, Field(ge=0)]
     """The number of the revocation list that revokes its certificates."""
+
+
+class GroupPromoteParams(BaseModel):
+    """
+    What `group.promote` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    confirm: bool | None = False
+    """Confirm lead epoch by hand when no majority is reachable."""
+    former_lead_force_deleted: bool | None = False
+    """Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period."""
+    former_lead_stopped: bool | None = False
+    """Confirm the former Lead Daemon is stopped or demoted."""
+    from_backup: str
+    """Path or object-storage URL of the Group backup."""
 
 
 class GroupRevokeParams(BaseModel):
@@ -7001,6 +7085,34 @@ class RangeUnit(StrEnum):
 
     utf8_bytes = "utf8_bytes"
     """Half-open UTF-8 byte offsets."""
+
+
+class RawCdpAttachView(BaseModel):
+    """
+    One raw CDP attach recorded in a Run's state (ADR 0003).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attach_id: str
+    """The attach's endpoint ID (`cdp_endpoint_id`)."""
+    cut_reason: AttachCutReason | None = None
+    """
+    Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
+    `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
+    `None` while still open under a live writer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    page_id: str
+    """The lent page ID."""
+    session_id: str
+    """The lent page's Session ID."""
+    work_item_id: str | None = None
+    """The crawl work item ID whose lease bounded this attach, if any."""
 
 
 class Reached(BaseModel):
@@ -13732,6 +13844,75 @@ class GotoParams(BaseModel):
     """
 
 
+class GroupBackupTaken(BaseModel):
+    """
+    What `group.backup` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    audit_head_hash: str | None = None
+    """Audit log head hash captured in this Group backup, if non-empty."""
+    audit_head_sequence: Annotated[int | None, Field(ge=0)] = None
+    """Audit log head sequence captured in this Group backup, if non-empty."""
+    backup_id: str
+    """Unique identifier of this Group backup."""
+    created_at: PointInTime
+    """When the Group backup was taken, in RFC 3339, UTC."""
+    lead_epoch: LeadEpoch
+    """Lead epoch of the Lead Daemon that wrote this Group backup."""
+    location: str
+    """Path or object-storage URL where the Group backup was written."""
+    sha256: str
+    """Lowercase hex SHA-256 of the written Group backup file."""
+    size: Annotated[int, Field(ge=0)]
+    """Size of the written Group backup file in bytes."""
+
+
+class GroupDemoteParams(BaseModel):
+    """
+    What `group.demote` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    lead_epoch: LeadEpoch | None = None
+    """
+    Higher lead epoch to record on demotion.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    new_lead_address: str | None = None
+    """Replacement Lead Daemon peer address."""
+    new_lead_name: str | None = None
+    """Replacement Lead Daemon name."""
+
+
+class GroupDemoted(BaseModel):
+    """
+    What `group.demote` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    lead_epoch: LeadEpoch
+    """The highest lead epoch now recorded on this Group member."""
+    name: str
+    """This Group member's name."""
+    was_lead: bool
+    """Whether this Daemon was acting as Lead Daemon before `group.demote`."""
+
+
 class GroupFormed(BaseModel):
     """
     What `group.init` answers.
@@ -13798,6 +13979,37 @@ class GroupLeadStatus(BaseModel):
     """The Lead Daemon's Group member name."""
     warning: str | None = None
     """The warning ADR 0055 requires after hand confirmation."""
+
+
+class GroupPromoted(BaseModel):
+    """
+    What `group.promote` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backup_id: str
+    """The `backup_id` of the Group backup that was restored."""
+    confirmed: bool
+    """Whether this Lead Daemon has confirmed its new lead epoch."""
+    confirmed_by_operator: bool
+    """Whether confirmation came from hand `--confirm` rather than a majority."""
+    lead_epoch: LeadEpoch
+    """The new, strictly higher lead epoch taken by this Lead Daemon."""
+    name: str
+    """The newly promoted Lead Daemon's Group member name."""
+    re_reported_members: list[str] | None = []
+    """Group members whose re-report has been applied."""
+    re_reporting_complete: bool
+    """
+    Whether all expected Group members have finished re-reporting so Slice
+    grants are unblocked.
+    """
+    warning: str | None = None
+    """Warning emitted when confirmed by hand without a majority (ADR 0055)."""
 
 
 class HelloParams(BaseModel):
@@ -19657,6 +19869,12 @@ class RunProgress(BaseModel):
     """
     Its place among the Run's progress values, which only goes up:
     `run.progress`'s `after` takes it.
+    """
+    raw_cdp_attaches: list[RawCdpAttachView] | None = None
+    """
+    Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+    writer holds the Run's lock, any attach with no recorded cut is shown
+    with `cut_reason = Some("unconfirmed")` without writing.
     """
     run_id: RunId
     """The Run's ID."""

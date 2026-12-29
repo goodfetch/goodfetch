@@ -69,6 +69,68 @@ pub struct SessionReservedDetails {
     pub session_id: SessionId,
 }
 
+/// Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachEndReason {
+    /// The work item's lease ran out before its attempt ended.
+    LeaseLost,
+    /// The work item's attempt ended and released its lease.
+    LeaseReleased,
+    /// The attach's cut could not be confirmed against the lease (for example,
+    /// a Browser host's link dropped or its fail-safe timer expired, or the
+    /// engine crashed while the attach was open).
+    Unconfirmed,
+}
+
+impl AttachEndReason {
+    /// Wire and Audit log string form of this cut reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeaseLost => "lease_lost",
+            Self::LeaseReleased => "lease_released",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+pub use crate::run::AttachCutReason;
+
+impl From<AttachEndReason> for AttachCutReason {
+    fn from(reason: AttachEndReason) -> Self {
+        match reason {
+            AttachEndReason::LeaseLost => Self::LeaseLost,
+            AttachEndReason::LeaseReleased => Self::LeaseReleased,
+            AttachEndReason::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
+/// What `attach_ended` details: why the raw CDP attach ended and, when bound
+/// to a crawl work item, its ID (ADR 0003).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachEndedDetails {
+    /// Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: AttachEndReason,
+    /// The crawl work item whose lease bounded this attach, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub work_item_id: Option<String>,
+}
+
+/// A lease-bound raw CDP attach ended because its work item's lease ended or
+/// could no longer be confirmed (ADRs 0003, 0087 and 0089).
+pub const ATTACH_ENDED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "attach_ended",
+    description: "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// A Session is already reserved for another attach (ADR 0089).
 pub const SESSION_RESERVED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "session_reserved",

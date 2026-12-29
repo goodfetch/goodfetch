@@ -18,7 +18,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
 use super::{
@@ -34,7 +33,7 @@ pub(super) type ReverseCancelMap =
 /// Monotonic counter identifying one attached transport connection on a
 /// [`BrowserHostLink`], so EOF or writer exit on an older transport never
 /// detaches or clears calls belonging to a reconnected transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct TransportGeneration(pub(super) u64);
 
 /// Active transport half of a [`BrowserHostLink`], replaced in place when a
@@ -43,6 +42,9 @@ pub(super) struct ActiveTransport {
     pub(super) generation: TransportGeneration,
     pub(super) outgoing: mpsc::Sender<Outbound>,
     pub(super) transport_shutdown: CancellationToken,
+    /// `false` until handshake/setup (`hello`, `run.start`, `events.subscribe`)
+    /// completes on this generation so program calls never touch an unready peer.
+    pub(super) ready: bool,
 }
 
 /// One in-flight remote JSON-RPC call tracked under [`LinkCalls`].
@@ -80,6 +82,7 @@ impl LinkCalls {
             generation,
             outgoing,
             transport_shutdown,
+            ready: false,
         });
         if let Some(ref prev) = previous {
             self.clear_generation(prev.generation);
@@ -166,6 +169,43 @@ impl LinkCalls {
     pub(super) fn has_newer_generation(&self, generation: TransportGeneration) -> bool {
         self.next_generation > generation.0
     }
+
+    pub(super) fn is_generation_active(&self, generation: TransportGeneration) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|active| active.generation == generation)
+    }
+
+    pub(super) fn mark_generation_ready(&mut self, generation: TransportGeneration) -> bool {
+        if let Some(active) = self.transport.as_mut()
+            && active.generation == generation
+        {
+            active.ready = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_generation_ready(&self, generation: TransportGeneration) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|active| active.generation == generation && active.ready)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnqueueMode {
+    /// Ordinary program call: requires a ready transport on an online, open Session.
+    Program {
+        expected_generation: Option<TransportGeneration>,
+    },
+    /// Connection setup RPC (`hello`, `run.start`): pinned to `generation` even
+    /// while `!ready` or `tracker.is_offline()`, rejecting once `tracker.is_closed()`.
+    Setup { generation: TransportGeneration },
+    /// Teardown RPC (`run.finish`) sent by `finish_and_close` after
+    /// `tracker.close()` on an already-ready transport before `shutdown.cancel()`.
+    Teardown,
 }
 
 /// One message queued synchronously in strict arrival order onto a Browser host
@@ -235,6 +275,7 @@ impl Drop for CancelOnDrop {
 /// Handle returned by synchronously enqueueing one outbound JSON-RPC call.
 pub(super) struct EnqueuedCall {
     pub(super) id: RequestId,
+    pub(super) generation: TransportGeneration,
     pub(super) span: tracing::Span,
     pub(super) outgoing: mpsc::Sender<Outbound>,
     pub(super) reply_rx: ReplyReceiver,
@@ -248,10 +289,46 @@ impl BrowserHostLink {
     pub(super) fn enqueue_call(
         self: &Arc<Self>,
         method: &'static str,
+        params: Value,
+        with_trace: bool,
+        handler: Option<(RequestId, Client)>,
+        streaming: bool,
+    ) -> Result<EnqueuedCall, CallError> {
+        self.enqueue_call_for_generation(method, params, with_trace, handler, streaming, None)
+    }
+
+    /// Like [`Self::enqueue_call`], optionally pinning enqueue atomically to
+    /// `expected_generation` under `self.calls.lock()` so a stale lend close
+    /// never crosses onto a reconnected transport generation.
+    pub(super) fn enqueue_call_for_generation(
+        self: &Arc<Self>,
+        method: &'static str,
+        params: Value,
+        with_trace: bool,
+        handler: Option<(RequestId, Client)>,
+        streaming: bool,
+        expected_generation: Option<TransportGeneration>,
+    ) -> Result<EnqueuedCall, CallError> {
+        self.enqueue_call_with_mode(
+            method,
+            params,
+            with_trace,
+            handler,
+            streaming,
+            EnqueueMode::Program {
+                expected_generation,
+            },
+        )
+    }
+
+    fn enqueue_call_with_mode(
+        self: &Arc<Self>,
+        method: &'static str,
         mut params: Value,
         with_trace: bool,
         handler: Option<(RequestId, Client)>,
         streaming: bool,
+        mode: EnqueueMode,
     ) -> Result<EnqueuedCall, CallError> {
         if let Some(negotiated) = self.negotiated.get() {
             negotiated.check_call(method, &params)?;
@@ -276,9 +353,40 @@ impl BrowserHostLink {
         } else {
             (None, None)
         };
-        let outgoing = {
+        let (outgoing, generation) = {
             let mut calls = self.calls.lock();
-            let Some(active) = calls.transport.as_ref() else {
+            if self.shutdown.is_cancelled() {
+                return Err(unreachable_error(
+                    "the Browser host connection closed before the request was sent",
+                ));
+            }
+            let active = match mode {
+                EnqueueMode::Program {
+                    expected_generation,
+                } => {
+                    if self.tracker.is_offline() || self.tracker.is_closed() {
+                        None
+                    } else {
+                        calls.transport.as_ref().filter(|active| {
+                            active.ready
+                                && expected_generation
+                                    .is_none_or(|expected| active.generation == expected)
+                        })
+                    }
+                }
+                EnqueueMode::Setup { generation } => {
+                    if self.tracker.is_closed() {
+                        None
+                    } else {
+                        calls
+                            .transport
+                            .as_ref()
+                            .filter(|active| active.generation == generation)
+                    }
+                }
+                EnqueueMode::Teardown => calls.transport.as_ref().filter(|active| active.ready),
+            };
+            let Some(active) = active else {
                 return Err(unreachable_error(
                     "the Browser host connection closed before the request was sent",
                 ));
@@ -298,7 +406,7 @@ impl BrowserHostLink {
                     "the Browser host connection closed or backpressured before the request was sent",
                 ));
             }
-            outgoing
+            (outgoing, generation)
         };
         let cancel_on_drop = CancelOnDrop {
             state: Some(CancelOnDropState {
@@ -309,6 +417,7 @@ impl BrowserHostLink {
         };
         Ok(EnqueuedCall {
             id,
+            generation,
             span,
             outgoing,
             reply_rx,
@@ -488,6 +597,7 @@ impl BrowserHostLink {
             mut reply_rx,
             stream_rx,
             mut cancel_on_drop,
+            ..
         } = enqueued;
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
         let stream = context.stream();
@@ -710,41 +820,68 @@ impl BrowserHostLink {
         self.await_call(enqueued, cancel, with_trace).await
     }
 
+    /// Sends one JSON-RPC request pinned atomically to `generation`, failing
+    /// without enqueueing if `generation` is no longer active or the link is
+    /// shutting down.
+    pub(super) async fn call_for_generation(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        method: &'static str,
+        params: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, CallError> {
+        let enqueued =
+            self.enqueue_call_for_generation(method, params, true, None, false, Some(generation))?;
+        self.await_call(enqueued, cancel, true).await
+    }
+
+    /// Sends one connection-setup JSON-RPC request (`hello` or `run.start`)
+    /// pinned atomically to `generation` while the transport is still `!ready`
+    /// or `Offline`.
+    pub(super) async fn call_setup_for_generation(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        method: &'static str,
+        params: Value,
+        with_trace: bool,
+    ) -> Result<Value, CallError> {
+        let enqueued = self.enqueue_call_with_mode(
+            method,
+            params,
+            with_trace,
+            None,
+            false,
+            EnqueueMode::Setup { generation },
+        )?;
+        self.await_call(enqueued, CancellationToken::new(), with_trace)
+            .await
+    }
+
     /// Finishes the remote Run and closes the connection so a listening
     /// Browser host wipes its profile and exits.
     pub(crate) async fn finish_and_close(self: &Arc<Self>) {
-        self.tracker.set_lifecycle(SessionState::Closed).await;
-        self.page_permits.lock().clear();
-        self.mirrored_pauses.lock().clear();
-        let _ = self
-            .call_raw(
-                RUN_FINISH.name,
-                json!({ "run_id": self.run_id }),
-                CancellationToken::new(),
-                false,
-            )
-            .await;
-        self.shutdown().await;
-    }
-
-    pub(super) async fn shutdown(&self) {
-        self.shutdown.cancel();
-        for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
-            cancel.cancel();
-        }
-        let previous = {
-            let mut calls = self.calls.lock();
-            let previous = calls.transport.take();
-            if let Some(ref prev) = previous {
-                calls.clear_generation(prev.generation);
-            }
-            previous
+        self.tracker.close().await;
+        self.transport_ready.notify_waiters();
+        let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
+        drop(dropped_permits);
+        let cleared_pauses = {
+            let _calls = self.calls.lock();
+            std::mem::take(&mut *self.mirrored_pauses.lock())
         };
-        if let Some(t) = previous {
-            t.transport_shutdown.cancel();
+        drop(cleared_pauses);
+        if let Ok(enqueued) = self.enqueue_call_with_mode(
+            RUN_FINISH.name,
+            json!({ "run_id": self.run_id }),
+            false,
+            None,
+            false,
+            EnqueueMode::Teardown,
+        ) {
+            let _ = self
+                .await_call(enqueued, CancellationToken::new(), false)
+                .await;
         }
-        self.owner.stop().await;
-        self.mirrored_pauses.lock().clear();
+        self.shutdown().await;
     }
 
     /// Translates and routes over this link the pages `batch` announces, then

@@ -3230,12 +3230,15 @@ Calls the catalog's `group` operations
 Usage: goodfetch-foxhound group [OPTIONS] <COMMAND>
 
 Commands:
-  init    Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits
-  token   Mints a join token on the Lead Daemon: 32 bytes of the OS generator, which one Daemon presents once with `group join` within 30 minutes, together with the SHA-256 of the authority's public key it pins. The group store keeps only the token's SHA-256, so the answer is the one place it shows. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`
-  join    Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`
-  leave   Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
-  revoke  Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`
-  lead    Reports whether this Lead Daemon has confirmed its lead epoch, and under `--confirm` confirms it by hand when no majority of its last-known Group members can be reached (ADR 0055). Hand confirmation warns that the former Lead Daemon must not restart with its lead configuration. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; one fenced off by a higher lead epoch with `lead_epoch_stale`
+  init     Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits
+  token    Mints a join token on the Lead Daemon: 32 bytes of the OS generator, which one Daemon presents once with `group join` within 30 minutes, together with the SHA-256 of the authority's public key it pins. The group store keeps only the token's SHA-256, so the answer is the one place it shows. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`
+  join     Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key
+  leave    Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
+  revoke   Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`
+  lead     Reports whether this Lead Daemon has confirmed its lead epoch, and under `--confirm` confirms it by hand when no majority of its last-known Group members can be reached (ADR 0055). Hand confirmation warns that the former Lead Daemon must not restart with its lead configuration. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; one fenced off by a higher lead epoch with `lead_epoch_stale`
+  backup   Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members
+  promote  Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports
+  demote   Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -3268,21 +3271,33 @@ Options:
   -h, --help          Print help
 
 $ goodfetch-foxhound group join --help
-Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`
+Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key
 
-Usage: goodfetch-foxhound group join [OPTIONS] --authority-key <AUTHORITY_KEY> --lead <LEAD> --name <NAME> --peer-address <PEER_ADDRESS> --token <TOKEN>
+Usage: goodfetch-foxhound group join [OPTIONS] --authority-key <AUTHORITY_KEY> --lead <LEAD> --name <NAME> --peer-address <PEER_ADDRESS>
 
 Options:
-      --authority-key <AUTHORITY_KEY>  The SHA-256 of the group's certificate authority's public key, as `group token` answered it: `sha256/` and its standard base64
-      --lead <LEAD>                    The `host:port` of the Lead Daemon's peer listener
-      --name <NAME>                    The Group member name this Daemon takes: one lowercase DNS label, such as its host's or pod's name
-      --peer-address <PEER_ADDRESS>    The `host:port` its own peer listener takes, which the other Group members dial; port 0 takes a free one, which the answer names
-      --token <TOKEN>                  The join token `group token` minted on the Lead Daemon
-      --json                           Prints the result as JSON
-      --attached                       Runs the call on an Attached engine in this process, even when a Daemon runs
-      --color <WHEN>                   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --daemon                         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                           Print help
+      --authority-key <AUTHORITY_KEY>
+          Pinned group CA public key SHA-256 (sha256/...)
+      --kubernetes-token-file <KUBERNETES_TOKEN_FILE>
+          Projected Kubernetes `ServiceAccount` token file path
+      --lead <LEAD>
+          Lead Daemon peer host:port
+      --name <NAME>
+          Lowercase DNS label for this Group member
+      --peer-address <PEER_ADDRESS>
+          Peer listener host:port (port 0 chooses a free port)
+      --token <TOKEN>
+          Join token from group token; omit on Kubernetes
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json
+          Prints the result as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
 
 $ goodfetch-foxhound group leave --help
 Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
@@ -3321,6 +3336,58 @@ Options:
       --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
+
+$ goodfetch-foxhound group backup --help
+Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members
+
+Usage: goodfetch-foxhound group backup [OPTIONS]
+
+Options:
+      --destination <DESTINATION>  Destination path, directory, or object-storage URL; defaults to group.backup.destination
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                       Print help
+
+$ goodfetch-foxhound group promote --help
+Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports
+
+Usage: goodfetch-foxhound group promote [OPTIONS] --from-backup <FROM_BACKUP>
+
+Options:
+      --confirm                    Confirm lead epoch by hand when no majority is reachable
+      --former-lead-force-deleted  Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period
+      --former-lead-stopped        Confirm the former Lead Daemon is stopped or demoted
+      --from-backup <FROM_BACKUP>  Path or object-storage URL of the Group backup
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                       Print help
+
+$ goodfetch-foxhound group demote --help
+Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon
+
+Usage: goodfetch-foxhound group demote [OPTIONS]
+
+Options:
+      --lead-epoch <LEAD_EPOCH>
+          Higher lead epoch to record on demotion
+      --new-lead-address <NEW_LEAD_ADDRESS>
+          Replacement Lead Daemon peer address
+      --new-lead-name <NEW_LEAD_NAME>
+          Replacement Lead Daemon name
+      --json
+          Prints the result as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help
+          Print help
 
 $ goodfetch-foxhound crawl --help
 Calls the catalog's `crawl` operations

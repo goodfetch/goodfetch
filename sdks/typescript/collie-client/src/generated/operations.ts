@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
 import { wireOperationNames } from "../wire.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -167,13 +167,25 @@ export interface CollieOperationTypes {
    */
   "file_chooser.set_files": { params: FileChooserSetFilesParams; result: Acted };
   /**
+   * Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members.
+   *
+   * @experimental
+   */
+  "group.backup": { params: GroupBackupParams; result: GroupBackupTaken };
+  /**
+   * Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon.
+   *
+   * @experimental
+   */
+  "group.demote": { params: GroupDemoteParams; result: GroupDemoted };
+  /**
    * Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.
    *
    * @experimental
    */
   "group.init": { params: GroupInitParams; result: GroupFormed };
   /**
-   * Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.
+   * Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key.
    *
    * @experimental
    */
@@ -190,6 +202,12 @@ export interface CollieOperationTypes {
    * @experimental
    */
   "group.leave": { params: GroupLeaveParams; result: GroupLeft };
+  /**
+   * Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports.
+   *
+   * @experimental
+   */
+  "group.promote": { params: GroupPromoteParams; result: GroupPromoted };
   /**
    * Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`.
    *
@@ -1080,10 +1098,13 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "engine.info": STABLE,
   "events.subscribe": EXPERIMENTAL,
   "file_chooser.set_files": EXPERIMENTAL,
+  "group.backup": EXPERIMENTAL,
+  "group.demote": EXPERIMENTAL,
   "group.init": EXPERIMENTAL,
   "group.join": EXPERIMENTAL,
   "group.lead": EXPERIMENTAL,
   "group.leave": EXPERIMENTAL,
+  "group.promote": EXPERIMENTAL,
   "group.revoke": EXPERIMENTAL,
   "group.token": EXPERIMENTAL,
   "identity.delete": EXPERIMENTAL,
@@ -1262,10 +1283,13 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "engine.info": "read",
   "events.subscribe": "read",
   "file_chooser.set_files": "effect",
+  "group.backup": "effect",
+  "group.demote": "effect",
   "group.init": "effect",
   "group.join": "effect",
   "group.lead": "effect",
   "group.leave": "effect",
+  "group.promote": "effect",
   "group.revoke": "effect",
   "group.token": "effect",
   "identity.delete": "effect",
@@ -1684,6 +1708,26 @@ export class CollieOperations {
   }
 
   /**
+   * Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members.
+   *
+   * @experimental
+   */
+  groupBackup(params: GroupBackupParams): Promise<GroupBackupTaken> {
+    warnExperimental("group.backup");
+    return this.#caller.call("group.backup", params, {});
+  }
+
+  /**
+   * Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon.
+   *
+   * @experimental
+   */
+  groupDemote(params: GroupDemoteParams): Promise<GroupDemoted> {
+    warnExperimental("group.demote");
+    return this.#caller.call("group.demote", params, {});
+  }
+
+  /**
    * Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.
    *
    * @experimental
@@ -1694,7 +1738,7 @@ export class CollieOperations {
   }
 
   /**
-   * Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.
+   * Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key.
    *
    * @experimental
    */
@@ -1721,6 +1765,16 @@ export class CollieOperations {
   groupLeave(params: GroupLeaveParams): Promise<GroupLeft> {
     warnExperimental("group.leave");
     return this.#caller.call("group.leave", params, {});
+  }
+
+  /**
+   * Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports.
+   *
+   * @experimental
+   */
+  groupPromote(params: GroupPromoteParams): Promise<GroupPromoted> {
+    warnExperimental("group.promote");
+    return this.#caller.call("group.promote", params, {});
   }
 
   /**

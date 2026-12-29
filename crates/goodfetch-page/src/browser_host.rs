@@ -34,20 +34,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::governor::Permit;
+use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation};
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::runs::RunParts;
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{Answered, CallContext, CallError, Guard};
-use goodfetch_protocol::catalog::{Operation, SettingScope};
+use goodfetch_protocol::catalog::{Operation, Product, SettingScope};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::browser_host::{BROWSER_HOST, BrowserHostSetting};
 use goodfetch_protocol::page::cdp_session::PAGE_NEW_CDP_SESSION;
-use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::lend::{AttachCutReason, CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE};
-use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, RUN_NEW_PAGE};
+use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageAttempt, RUN_NEW_PAGE, SessionId};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
@@ -57,9 +58,11 @@ use goodfetch_sync::AtomicUsize;
 use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Closed, closed};
-use crate::sessions::lifecycle::SessionState;
+use crate::page_value::PageOpening;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
 pub(crate) use link::BrowserHostLink;
@@ -99,10 +102,66 @@ pub(super) const MAX_REMOTE_EPHEMERAL_IDS: usize = 4096;
 /// `route_already_handled` / `dialog_already_handled` replies.
 pub(super) const MAX_HANDLED_EPHEMERAL_IDS: usize = 4096;
 
+struct PendingRemoteLendGuard(
+    Option<(
+        Arc<RemoteSessions>,
+        u64,
+        calls::TransportGeneration,
+        String,
+        String,
+    )>,
+);
+
+impl PendingRemoteLendGuard {
+    fn arm(
+        remote: &Arc<RemoteSessions>,
+        link_id: u64,
+        generation: calls::TransportGeneration,
+        local_eid: String,
+        remote_eid: String,
+    ) -> Self {
+        Self(Some((
+            Arc::clone(remote),
+            link_id,
+            generation,
+            local_eid,
+            remote_eid,
+        )))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingRemoteLendGuard {
+    fn drop(&mut self) {
+        let Some((remote, link_id, generation, local_eid, remote_eid)) = self.0.take() else {
+            return;
+        };
+        let Some(mut state) = remote.state.lock_on_drop() else {
+            return;
+        };
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            state.lends.entry(local_eid.clone())
+            && entry.get().0.link_id == link_id
+            && entry.get().1 == generation
+        {
+            entry.remove();
+        }
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            state.remote_lends.entry((link_id, remote_eid, generation))
+            && entry.get() == &local_eid
+        {
+            entry.remove();
+        }
+    }
+}
+
 impl RemoteSessions {
     #[expect(
         clippy::too_many_arguments,
-        reason = "completes a forwarded Browser host call with its routing key, permit, and response context"
+        reason = "completes a forwarded Browser host call with its routing key, permit, attach reservation, and response context"
     )]
     async fn finish_forwarded(
         self: Arc<Self>,
@@ -113,87 +172,263 @@ impl RemoteSessions {
         is_streaming: bool,
         run_before_unload: bool,
         page_permit: Option<Permit>,
+        page_attempt: Option<PageAttempt>,
+        lent_page_id: Option<String>,
+        attach_reservation: Option<AttachReservation>,
+        attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
+        mut pending_grant: Option<remote_sessions::PendingAttachGrant>,
         context: CallContext,
     ) -> Result<Answered, CallError> {
-        let mut result = if is_streaming {
-            link.await_streaming(enqueued, &context, &self).await?
+        let generation = enqueued.generation;
+        let call_result = if is_streaming {
+            link.await_streaming(enqueued, &context, &self).await
         } else {
             link.await_call(enqueued, context.child_cancellation(), true)
-                .await?
+                .await
+        };
+        let mut result = match call_result {
+            Ok(result) => {
+                if let Some(ref mut grant) = pending_grant {
+                    grant.disarm();
+                }
+                result
+            }
+            Err(error) => {
+                if let Some(grant) = pending_grant.take() {
+                    grant.revoke().await;
+                }
+                return Err(error);
+            }
         };
 
-        self.record_forwarded_result(
+        let (newly_opened_page, lent_ids) = self.record_forwarded_result(
             operation,
             &key,
             &link,
+            generation,
             run_before_unload,
             page_permit,
             &mut result,
         );
+        if let Some(page_id) = newly_opened_page {
+            self.bind_lease_if_handler_page(
+                &link,
+                &page_id,
+                PageOpening::from_attempt(page_attempt.as_ref()),
+            );
+        }
 
         if operation.name == PAGE_LEND.name {
-            link.tracker.set_lifecycle(SessionState::Lent).await;
+            self.finish_page_lend(
+                &link,
+                generation,
+                lent_ids,
+                lent_page_id,
+                attach_reservation,
+                attach_signal_rx,
+            )
+            .await?;
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
-            link.tracker.set_lifecycle(SessionState::Open).await;
+            Self::finish_cdp_endpoint_close(&link, generation, &key).await;
         }
 
         if operation.name == SESSION_CLOSE.name
             && let RouteKey::Session(ref sid) = key
         {
-            {
-                let mut state = self.lock_state();
-                let state = &mut *state;
-                state.sessions.remove(sid);
-                state
-                    .closed_sessions
-                    .insert(sid.clone(), link.run_id.clone());
-                if let Some(links) = state.run_links.get_mut(&link.run_id) {
-                    links.retain(|l| !Arc::ptr_eq(l, &link));
-                }
-                state.pages.retain(|pid, (l, _)| {
-                    if Arc::ptr_eq(l, &link) {
-                        state.closed_pages.insert(pid.clone(), link.run_id.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state
-                    .cdp_sessions
-                    .retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
-                if let Some(DefaultSession::Open(default_link)) =
-                    state.default_sessions.get(&link.run_id)
-                    && Arc::ptr_eq(default_link, &link)
-                {
-                    state
-                        .default_sessions
-                        .insert(link.run_id.clone(), DefaultSession::Closed(sid.clone()));
-                }
-            }
-            if let Some(position) = session_position(sid)
-                && let Err(error) = link
-                    .run_state
-                    .write(move |connection| {
-                        crate::sessions::mark_session_closed(connection, position)
-                    })
-                    .await
-            {
-                tracing::warn!(
-                    run_id = %link.run_id,
-                    session_id = %sid.0,
-                    %error,
-                    "remote Session close could not be persisted to run state"
-                );
-            }
-            link.finish_and_close().await;
-            self.lock_state()
-                .prune_remote_maps(&BTreeSet::from([link.link_id]));
+            self.finish_session_close(&link, sid).await;
         }
 
         Answered::encode(&context, &result)
+    }
+
+    async fn finish_page_lend(
+        self: &Arc<Self>,
+        link: &Arc<BrowserHostLink>,
+        generation: calls::TransportGeneration,
+        lent_ids: Option<remote_sessions::InternedLend>,
+        lent_page_id: Option<String>,
+        attach_reservation: Option<AttachReservation>,
+        attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
+    ) -> Result<(), CallError> {
+        let mut pending_lend = lent_ids.as_ref().and_then(|lent| {
+            lent.mapped.then(|| {
+                PendingRemoteLendGuard::arm(
+                    self,
+                    link.link_id,
+                    generation,
+                    lent.local_eid.clone(),
+                    lent.remote_eid.clone(),
+                )
+            })
+        });
+        if let Some(ref res) = attach_reservation
+            && let Some(commit) = res.take_commit()
+            && let Err(error) = commit.await
+        {
+            drop(pending_lend);
+            if let Some(ref lent) = lent_ids {
+                {
+                    let calls = link.calls.lock();
+                    let mut lends = link.lends.lock();
+                    if calls.is_generation_ready(generation)
+                        && !lends.is_generation_lost(generation)
+                        && !link.shutdown.is_cancelled()
+                        && !link.tracker.is_closed()
+                        && !link.tracker.is_offline()
+                    {
+                        lends.mark_closed(lent.remote_eid.clone());
+                    }
+                }
+                let close_params = json!({ "cdp_endpoint_id": lent.remote_eid });
+                let _ = link
+                    .call_for_generation(
+                        generation,
+                        CDP_ENDPOINT_CLOSE.name,
+                        close_params,
+                        CancellationToken::new(),
+                    )
+                    .await;
+            }
+            return Err(CallError::new(
+                &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
+                format!("Could not commit lent Session reservation: {error}"),
+                &json!({}),
+            ));
+        }
+        let registered = if let Some(lent) = lent_ids {
+            let pid = lent_page_id.unwrap_or_default();
+            let registered = link
+                .register_remote_lend(
+                    lent.local_eid,
+                    lent.remote_eid,
+                    pid,
+                    attach_reservation,
+                    attach_signal_rx,
+                    generation,
+                )
+                .await;
+            if registered {
+                if let Some(ref mut guard) = pending_lend {
+                    guard.disarm();
+                }
+            } else {
+                drop(pending_lend);
+            }
+            registered
+        } else {
+            false
+        };
+        if registered {
+            link.tracker
+                .begin_lent_if(|| {
+                    let calls = link.calls.lock();
+                    let lends = link.lends.lock();
+                    !link.shutdown.is_cancelled()
+                        && !link.tracker.is_closed()
+                        && !link.tracker.is_offline()
+                        && calls.is_generation_ready(generation)
+                        && !lends.is_generation_lost(generation)
+                        && !lends.open.is_empty()
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn finish_cdp_endpoint_close(
+        link: &Arc<BrowserHostLink>,
+        generation: calls::TransportGeneration,
+        key: &RouteKey,
+    ) {
+        let removed = if let RouteKey::Lend(eid) = key {
+            let calls = link.calls.lock();
+            let mut lends = link.lends.lock();
+            if calls.is_generation_ready(generation) && !lends.is_generation_lost(generation) {
+                let open = lends.open.remove(&eid.0);
+                if let Some(ref open) = open {
+                    lends.mark_closed(open.remote_cdp_endpoint_id.clone());
+                }
+                open
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        link.tracker
+            .end_lent_if(|| {
+                let calls = link.calls.lock();
+                let lends = link.lends.lock();
+                !link.shutdown.is_cancelled()
+                    && calls.is_generation_ready(generation)
+                    && !lends.is_generation_lost(generation)
+                    && lends.open.is_empty()
+            })
+            .await;
+        if let Some(open) = removed {
+            open.stop_forwarder.cancel();
+            link.record_remote_attach_cut(
+                &open.cdp_endpoint_id,
+                &open.page_id,
+                &open.session_id,
+                open.work_item_id.as_deref(),
+                AttachCutReason::Closed,
+            )
+            .await;
+        }
+    }
+
+    async fn finish_session_close(&self, link: &Arc<BrowserHostLink>, sid: &SessionId) {
+        {
+            let mut state = self.lock_state();
+            let state = &mut *state;
+            state.sessions.remove(sid);
+            state
+                .closed_sessions
+                .insert(sid.clone(), link.run_id.clone());
+            if let Some(links) = state.run_links.get_mut(&link.run_id) {
+                links.retain(|l| !Arc::ptr_eq(l, link));
+            }
+            state.pages.retain(|pid, (l, _)| {
+                if Arc::ptr_eq(l, link) {
+                    state.closed_pages.insert(pid.clone(), link.run_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            state
+                .page_leases
+                .retain(|pid, _| state.pages.contains_key(pid));
+            state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.cdp_sessions.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.lends.retain(|_, (l, _, _)| !Arc::ptr_eq(l, link));
+            if let Some(DefaultSession::Open(default_link)) =
+                state.default_sessions.get(&link.run_id)
+                && Arc::ptr_eq(default_link, link)
+            {
+                state
+                    .default_sessions
+                    .insert(link.run_id.clone(), DefaultSession::Closed(sid.clone()));
+            }
+        }
+        if let Some(position) = session_position(sid)
+            && let Err(error) = link
+                .run_state
+                .write(move |connection| crate::sessions::mark_session_closed(connection, position))
+                .await
+        {
+            tracing::warn!(
+                run_id = %link.run_id,
+                session_id = %sid.0,
+                %error,
+                "remote Session close could not be persisted to run state"
+            );
+        }
+        link.finish_and_close().await;
+        self.lock_state()
+            .prune_remote_maps(&BTreeSet::from([link.link_id]));
     }
 }
 
@@ -298,6 +533,9 @@ pub(super) fn forwardable_settings(settings: Option<&RunSettings>) -> Map<String
     let resolved = settings.resolved();
     let mut nested = Map::new();
     for module in goodfetch_protocol::entries::MODULES {
+        if Product::of_module(module.defined_in) != Product::Collie {
+            continue;
+        }
         for setting in module.settings {
             if setting.name == BROWSER_HOST.name {
                 continue;
@@ -469,6 +707,9 @@ pub(crate) async fn maybe_open_remote(
 
     let params_value = serde_json::to_value(params)
         .map_err(|error| CallError::protocol(ProtocolFailure::InternalError, error.to_string()))?;
+    let page_attempt: Option<PageAttempt> = params_value
+        .get("attempt")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     if let Some(saved_identity) = params_value.get("saved_identity").and_then(Value::as_str) {
         *link.allowed_saved_identity.lock() = Some(saved_identity.to_owned());
     }
@@ -491,7 +732,11 @@ pub(crate) async fn maybe_open_remote(
         }
     };
     let (new_position, local_page) = remote
-        .register_and_translate_opened(&mut result, &link)
+        .register_and_translate_opened(
+            &mut result,
+            &link,
+            PageOpening::from_attempt(page_attempt.as_ref()),
+        )
         .await;
     if let Some(local_pid) = local_page {
         link.store_page_permit(local_pid, permit);

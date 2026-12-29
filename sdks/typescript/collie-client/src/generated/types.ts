@@ -370,6 +370,23 @@ export type ProductVersion = string;
  */
 export type Asked = true;
 /**
+ * Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachCutReason".
+ */
+export type AttachCutReason =
+  "lease_lost" | "lease_released" | "unconfirmed" | "closed" | "browser_close" | "client_disconnected" | "page_closed";
+/**
+ * Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachEndReason".
+ */
+export type AttachEndReason = "lease_lost" | "lease_released" | "unconfirmed";
+/**
  * Why a Plugin artifact's provenance attestation was refused (ADR 0033,
  * issue 916).
  *
@@ -4216,6 +4233,23 @@ export interface ArtifactUnavailableOfflineDetails {
    * installed Plugins that use it.
    */
   pinnedBy: Pinner[];
+}
+/**
+ * What `attach_ended` details: why the raw CDP attach ended and, when bound
+ * to a crawl work item, its ID (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachEndedDetails".
+ */
+export interface AttachEndedDetails {
+  /**
+   * Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`).
+   */
+  reason: AttachEndReason;
+  /**
+   * The crawl work item whose lease bounded this attach, if any.
+   */
+  workItemId?: string | null;
 }
 /**
  * What `audit.export` takes: nothing.
@@ -9451,6 +9485,106 @@ export interface GotoParams {
   waitUntil?: WaitUntil | null;
 }
 /**
+ * What `group.backup` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupBackupParams".
+ */
+export interface GroupBackupParams {
+  /**
+   * Destination path, directory, or object-storage URL; defaults to group.backup.destination.
+   */
+  destination?: string | null;
+}
+/**
+ * What `group.backup` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupBackupTaken".
+ */
+export interface GroupBackupTaken {
+  /**
+   * Audit log head hash captured in this Group backup, if non-empty.
+   */
+  auditHeadHash?: string | null;
+  /**
+   * Audit log head sequence captured in this Group backup, if non-empty.
+   */
+  auditHeadSequence?: number | null;
+  /**
+   * Unique identifier of this Group backup.
+   */
+  backupId: string;
+  /**
+   * When the Group backup was taken, in RFC 3339, UTC.
+   */
+  createdAt: PointInTime;
+  /**
+   * Lead epoch of the Lead Daemon that wrote this Group backup.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * Path or object-storage URL where the Group backup was written.
+   */
+  location: string;
+  /**
+   * Lowercase hex SHA-256 of the written Group backup file.
+   */
+  sha256: string;
+  /**
+   * Size of the written Group backup file in bytes.
+   */
+  size: number;
+}
+/**
+ * What `group.demote` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupDemoteParams".
+ */
+export interface GroupDemoteParams {
+  /**
+   * Higher lead epoch to record on demotion.
+   */
+  leadEpoch?: LeadEpoch | null;
+  /**
+   * Replacement Lead Daemon peer address.
+   */
+  newLeadAddress?: string | null;
+  /**
+   * Replacement Lead Daemon name.
+   */
+  newLeadName?: string | null;
+}
+/**
+ * What `group.demote` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupDemoted".
+ */
+export interface GroupDemoted {
+  /**
+   * The highest lead epoch now recorded on this Group member.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * This Group member's name.
+   */
+  name: string;
+  /**
+   * Whether this Daemon was acting as Lead Daemon before `group.demote`.
+   */
+  wasLead: boolean;
+}
+/**
  * What `group.init` answers.
  *
  * @experimental
@@ -9504,28 +9638,29 @@ export interface GroupInitParams {
  */
 export interface GroupJoinParams {
   /**
-   * The SHA-256 of the group's certificate authority's public key, as
-   * `group token` answered it: `sha256/` and its standard base64.
+   * Pinned group CA public key SHA-256 (sha256/...).
    */
   authorityKey: string;
   /**
-   * The `host:port` of the Lead Daemon's peer listener.
+   * Projected Kubernetes `ServiceAccount` token file path.
+   */
+  kubernetesTokenFile?: string | null;
+  /**
+   * Lead Daemon peer host:port.
    */
   lead: string;
   /**
-   * The Group member name this Daemon takes: one lowercase DNS label,
-   * such as its host's or pod's name.
+   * Lowercase DNS label for this Group member.
    */
   name: string;
   /**
-   * The `host:port` its own peer listener takes, which the other Group
-   * members dial; port 0 takes a free one, which the answer names.
+   * Peer listener host:port (port 0 chooses a free port).
    */
   peerAddress: string;
   /**
-   * The join token `group token` minted on the Lead Daemon.
+   * Join token from group token; omit on Kubernetes.
    */
-  token: string;
+  token?: string | null;
 }
 /**
  * What `group.join` answers.
@@ -9674,6 +9809,75 @@ export interface GroupMemberRevoked {
    * The number of the revocation list that revokes its certificates.
    */
   revocationList: number;
+}
+/**
+ * What `group.promote` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupPromoteParams".
+ */
+export interface GroupPromoteParams {
+  /**
+   * Confirm lead epoch by hand when no majority is reachable.
+   */
+  confirm?: boolean;
+  /**
+   * Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period.
+   */
+  formerLeadForceDeleted?: boolean;
+  /**
+   * Confirm the former Lead Daemon is stopped or demoted.
+   */
+  formerLeadStopped?: boolean;
+  /**
+   * Path or object-storage URL of the Group backup.
+   */
+  fromBackup: string;
+}
+/**
+ * What `group.promote` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupPromoted".
+ */
+export interface GroupPromoted {
+  /**
+   * The `backup_id` of the Group backup that was restored.
+   */
+  backupId: string;
+  /**
+   * Whether this Lead Daemon has confirmed its new lead epoch.
+   */
+  confirmed: boolean;
+  /**
+   * Whether confirmation came from hand `--confirm` rather than a majority.
+   */
+  confirmedByOperator: boolean;
+  /**
+   * The new, strictly higher lead epoch taken by this Lead Daemon.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * The newly promoted Lead Daemon's Group member name.
+   */
+  name: string;
+  /**
+   * Group members whose re-report has been applied.
+   */
+  reReportedMembers?: string[];
+  /**
+   * Whether all expected Group members have finished re-reporting so Slice
+   * grants are unblocked.
+   */
+  reReportingComplete: boolean;
+  /**
+   * Warning emitted when confirmed by hand without a majority (ADR 0055).
+   */
+  warning?: string | null;
 }
 /**
  * What `group.revoke` takes.
@@ -15727,6 +15931,38 @@ export interface PublicSigningKey {
   x: string;
 }
 /**
+ * One raw CDP attach recorded in a Run's state (ADR 0003).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RawCdpAttachView".
+ */
+export interface RawCdpAttachView {
+  /**
+   * The attach's endpoint ID (`cdp_endpoint_id`).
+   */
+  attachId: string;
+  /**
+   * Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
+   * `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
+   * `None` while still open under a live writer.
+   */
+  cutReason?: AttachCutReason | null;
+  /**
+   * The lent page ID.
+   */
+  pageId: string;
+  /**
+   * The lent page's Session ID.
+   */
+  sessionId: string;
+  /**
+   * The crawl work item ID whose lease bounded this attach, if any.
+   */
+  workItemId?: string | null;
+}
+/**
  * What `page.wait_for_url`, `page.wait_for_load_state` and
  * `locator.wait_for` answer once the state they waited for came.
  *
@@ -17203,6 +17439,12 @@ export interface RunProgress {
    * `run.progress`'s `after` takes it.
    */
   position: number;
+  /**
+   * Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+   * writer holds the Run's lock, any attach with no recorded cut is shown
+   * with `cut_reason = Some("unconfirmed")` without writing.
+   */
+  rawCDPAttaches?: RawCdpAttachView[];
   /**
    * The Run's ID.
    */

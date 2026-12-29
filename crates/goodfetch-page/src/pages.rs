@@ -385,7 +385,15 @@ fn build_contribution_and_pages(
     let interception = Interception::with_blocks(Arc::clone(&blocks));
     let dialogs = Dialogs::default();
     let approvals = Approvals::default();
-    let remote = Arc::new(RemoteSessions::default());
+    let remote_handler_pages = Arc::clone(&handler_pages);
+    let remote = Arc::new(RemoteSessions::new(Arc::new(
+        move |run_id, session_id, opening| {
+            remote_handler_pages
+                .value(run_id, session_id, opening)
+                .lease()
+                .cloned()
+        },
+    )));
     let identity_pins = pins.clone();
     let pages = Pages {
         sessions: Sessions::new(
@@ -410,7 +418,7 @@ fn build_contribution_and_pages(
     };
     let watched = pages.sessions.watched();
     watched.set_pause_answering(Arc::new(pages.pauses.clone()));
-    let contribution = with_page_handlers(
+    let contribution = register_handlers(
         Contribution::new("page")
             .with_run_of_call(Arc::new(PageRuns {
                 sessions: pages.sessions.clone(),
@@ -434,30 +442,9 @@ fn build_contribution_and_pages(
             .with_report_part(Arc::new(blocked::ReportPart))
             .with_report_part(Arc::new(pages.sessions.recovery_report_part())),
         &pages,
+        identity_pins,
+        &remote,
     );
-    let contribution = with_page_read_handlers(contribution, &pages);
-    let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, &pages);
-    let contribution =
-        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, &remote);
-    let contribution = with_save_identity_handler(contribution, &pages.sessions);
-    let contribution = storage::with_storage_handlers(contribution, &pages);
-    let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
-    let contribution = locator_actions::with_locator_handlers(contribution, &pages);
-    let contribution = input::with_input_handlers(contribution, &pages);
-    let contribution = with_event_handlers(contribution, &pages);
-    let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
-    let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
-    let contribution = with_function_handlers(contribution, &pages);
-    let contribution = waits::with_wait_handlers(contribution, &pages);
-    let contribution = pause::with_pause_handlers(contribution, &pages);
-    let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
-    let contribution = lend::with_lend_handlers(contribution, &pages);
-    let contribution = borrow::with_borrow_handlers(contribution, &pages);
-    let contribution = uploads::with_upload_handlers(contribution, &pages);
-    let contribution =
-        identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
-    let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
-    let contribution = with_request_handler(contribution, &pages);
     pages.product.opened(Arc::new(Opener {
         pages: pages.clone(),
     }));
@@ -480,6 +467,38 @@ fn build_contribution_and_pages(
     (contribution, pages)
 }
 
+fn register_handlers(
+    contribution: Contribution,
+    pages: &Pages,
+    identity_pins: Vec<PinnedArtifact>,
+    remote: &Arc<RemoteSessions>,
+) -> Contribution {
+    let contribution = with_page_handlers(contribution, pages);
+    let contribution = with_page_read_handlers(contribution, pages);
+    let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, pages);
+    let contribution =
+        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, remote);
+    let contribution = with_save_identity_handler(contribution, &pages.sessions);
+    let contribution = storage::with_storage_handlers(contribution, pages);
+    let contribution = recovery_ladder::with_recovery_handlers(contribution, pages);
+    let contribution = locator_actions::with_locator_handlers(contribution, pages);
+    let contribution = input::with_input_handlers(contribution, pages);
+    let contribution = with_event_handlers(contribution, pages);
+    let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
+    let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
+    let contribution = with_function_handlers(contribution, pages);
+    let contribution = waits::with_wait_handlers(contribution, pages);
+    let contribution = pause::with_pause_handlers(contribution, pages);
+    let contribution = cdp_session::with_cdp_session_handlers(contribution, pages);
+    let contribution = lend::with_lend_handlers(contribution, pages);
+    let contribution = borrow::with_borrow_handlers(contribution, pages);
+    let contribution = uploads::with_upload_handlers(contribution, pages);
+    let contribution =
+        identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
+    let contribution = scroll_collect::with_scroll_collect_handler(contribution, pages);
+    with_request_handler(contribution, pages)
+}
+
 /// What ends a call on a handler's page at its handler's end (ADR 0080):
 /// the enclosing call a served page's Product names, else the one a browser
 /// page's lease names; a call on a page no call encloses, as on every page
@@ -488,7 +507,13 @@ fn build_contribution_and_pages(
 /// Product whose pages a call may enclose is given it.
 fn enclosing_handler(pages: &Pages) -> Enclose {
     let found_in = Arc::new((pages.sessions.clone(), Arc::clone(&pages.product)));
-    Enclose::new(move |_, params, context, answer| {
+    Enclose::new(move |operation, params, context, answer| {
+        // `page.lend` waits against the requesting work item's lease itself
+        // and fails with `attach_ended` + the lease's reason if the lease ends
+        // first, never `deadline_exceeded` from `timeout.handler` (ADR 0003).
+        if operation.name == goodfetch_protocol::page::lend::PAGE_LEND.name {
+            return answer;
+        }
         let Some(page_id) = params.page() else {
             return answer;
         };
@@ -1978,7 +2003,10 @@ impl BrowserPages for Opener {
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
             }
-            self.pages.sessions.release_pool_page(page_id, options);
+            self.pages
+                .sessions
+                .release_pool_page(page_id, options)
+                .await;
         })
     }
 

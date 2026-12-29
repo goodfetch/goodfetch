@@ -28,14 +28,18 @@ use std::time::Duration;
 
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use goodfetch_engine::CallError;
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::endpoint::{self, Authorities};
+use goodfetch_engine::lease::AttachLeaseSignal;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::lend::{AttachCutReason, AttachEndReason};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
@@ -269,14 +273,14 @@ pub fn fuzz_lent_cdp_frame(data: &[u8]) {
 #[derive(Clone)]
 pub(crate) struct LendHandle {
     shutdown: CancellationToken,
-    close_reason: Arc<crate::sync::Mutex<Option<&'static str>>>,
+    close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
     done: watch::Receiver<bool>,
 }
 
 impl LendHandle {
     /// Stops the lending listener, disconnects any active library, and waits
     /// until detach cleanup, state/fingerprint re-apply, and Provenance finish.
-    pub(crate) async fn close_and_wait(&self, reason: &'static str) {
+    pub(crate) async fn close_and_wait(&self, reason: AttachCutReason) {
         {
             let mut slot = self.close_reason.lock();
             if slot.is_none() {
@@ -318,9 +322,9 @@ impl LendEndpoint {
     }
 }
 
-/// Async callback invoked with the lend end reason once detach cleanup finishes.
+/// Async callback invoked with the [`AttachCutReason`] once detach cleanup finishes.
 pub(crate) type DetachedCallback =
-    Arc<dyn Fn(&'static str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+    Arc<dyn Fn(AttachCutReason) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Zero-argument async callback used for lend target lifecycle events.
 pub(crate) type AsyncCallback =
@@ -332,6 +336,11 @@ pub(crate) struct LendStart {
     pub(crate) page_id: PageId,
     pub(crate) page: OpenPage,
     pub(crate) shared_host: bool,
+    /// Crawl work item ID whose lease bounds this attach, if any (ADR 0003).
+    pub(crate) work_item_id: Option<String>,
+    /// Live lease updates (initial remaining time, renewals, and termination)
+    /// handed to this lending endpoint (ADR 0003).
+    pub(crate) lease_signal: Option<watch::Receiver<AttachLeaseSignal>>,
     /// Callback awaited once after all client CDP sessions are detached,
     /// library-created targets are closed, and the listener is revoked, before
     /// `Browser.close` or `cdp_endpoint.close` returns (ADR 0089; #921).
@@ -344,6 +353,121 @@ pub(crate) struct LendStart {
     /// target itself via `Target.closeTarget` so the program's `Page` reports
     /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
     pub(crate) on_lent_target_closed: AsyncCallback,
+}
+
+/// Tracks a lease-bound attach's live termination signal and monotonic
+/// fail-safe deadline (refreshed on each renewal, ADR 0003).
+struct LeaseGuard {
+    clock: Clock,
+    lease: Option<Arc<dyn goodfetch_engine::lease::LeaseCheck>>,
+    signal: Option<watch::Receiver<AttachLeaseSignal>>,
+    deadline: Option<tokio::time::Instant>,
+    work_item_id: Option<String>,
+}
+
+impl LeaseGuard {
+    fn new(
+        clock: Clock,
+        lease: Option<Arc<dyn goodfetch_engine::lease::LeaseCheck>>,
+        signal: Option<watch::Receiver<AttachLeaseSignal>>,
+        work_item_id: Option<String>,
+    ) -> Self {
+        let deadline = signal.as_ref().and_then(|rx| match *rx.borrow() {
+            AttachLeaseSignal::Active { remaining } => Some(clock.now() + remaining),
+            AttachLeaseSignal::Ended(_) => None,
+        });
+        Self {
+            clock,
+            lease,
+            signal,
+            deadline,
+            work_item_id,
+        }
+    }
+
+    /// Resolves a fail-safe deadline expiry: in the local engine relay (where
+    /// `self.lease` is present), consults the authoritative lease directly so
+    /// an expiry reports `lease_lost`/`lease_released`; on a remote Browser
+    /// host (where `self.lease` is `None`), reports `unconfirmed` (ADR 0003).
+    fn deadline_reason(&self) -> AttachEndReason {
+        if let Some(lease) = &self.lease
+            && let Err(ended) = lease.check()
+        {
+            return ended.as_attach_reason();
+        }
+        AttachEndReason::Unconfirmed
+    }
+
+    /// Checks whether the lease has already ended or its fail-safe deadline
+    /// elapsed.
+    fn check_now(&mut self) -> Option<AttachEndReason> {
+        if let Some(rx) = &mut self.signal {
+            match *rx.borrow_and_update() {
+                AttachLeaseSignal::Ended(reason) => return Some(reason),
+                AttachLeaseSignal::Active { remaining } => {
+                    if self.deadline.is_none() {
+                        self.deadline = Some(self.clock.now() + remaining);
+                    }
+                }
+            }
+        }
+        if let Some(deadline) = self.deadline
+            && self.clock.now() >= deadline
+        {
+            return Some(self.deadline_reason());
+        }
+        None
+    }
+
+    /// Waits until the lease ends (`lease_lost` / `lease_released` /
+    /// `unconfirmed`) or the monotonic fail-safe timer expires (`unconfirmed`
+    /// on a Browser host, or the authoritative lease reason in the local relay).
+    /// Never resolves for an unleased attach.
+    async fn ended(&mut self) -> AttachEndReason {
+        if let Some(reason) = self.check_now() {
+            return reason;
+        }
+        let Some(rx) = &mut self.signal else {
+            return std::future::pending().await;
+        };
+        loop {
+            let sleep_fut = async {
+                match self.deadline {
+                    Some(until) => self.clock.sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return self.deadline_reason();
+                    }
+                    match *rx.borrow_and_update() {
+                        AttachLeaseSignal::Active { remaining } => {
+                            let next = self.clock.now() + remaining;
+                            self.deadline = Some(self.deadline.map_or(next, |prev| prev.max(next)));
+                        }
+                        AttachLeaseSignal::Ended(reason) => return reason,
+                    }
+                }
+                () = sleep_fut => {
+                    if let AttachLeaseSignal::Ended(reason) = *rx.borrow_and_update() {
+                        return reason;
+                    }
+                    if let Some(lease) = &self.lease {
+                        if let Err(ended) = lease.check() {
+                            return ended.as_attach_reason();
+                        }
+                        // Local relay: lease was renewed or expires momentarily; wait for signal.
+                        self.deadline = None;
+                        continue;
+                    }
+                    return AttachEndReason::Unconfirmed;
+                }
+            }
+        }
+    }
 }
 
 /// Opens a loopback WebSocket lending listener bound to port 0 (ADRs 0059,
@@ -388,7 +512,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
 
     let shutdown = CancellationToken::new();
     let task_shutdown = shutdown.clone();
-    let close_reason: Arc<crate::sync::Mutex<Option<&'static str>>> =
+    let close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>> =
         Arc::new(crate::sync::Mutex::new(None));
     let task_close_reason = Arc::clone(&close_reason);
     let (done_tx, done_rx) = watch::channel(false);
@@ -399,11 +523,18 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     let on_detached = Arc::clone(&params.on_detached);
     let on_target_detached = Arc::clone(&params.on_target_detached);
     let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
+    let mut lease_guard = LeaseGuard::new(
+        page.clock,
+        page.lease(),
+        params.lease_signal,
+        params.work_item_id,
+    );
 
     let owner = page.owner.clone();
     owner.spawn_task(async move {
         let mut ended_connection = None;
         let mut ended_by_page = false;
+        let mut lease_ended_before_accept = None;
         let page_ended = page.life.wait_ended();
         tokio::pin!(page_ended);
         loop {
@@ -411,6 +542,10 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 biased;
                 () = task_shutdown.cancelled() => break,
                 () = page.owner.cancelled() => break,
+                reason = lease_guard.ended() => {
+                    lease_ended_before_accept = Some(AttachCutReason::from(reason));
+                    break;
+                }
                 _ = &mut page_ended => {
                     ended_by_page = true;
                     break;
@@ -467,6 +602,10 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 biased;
                 () = task_shutdown.cancelled() => break,
                 () = page.owner.cancelled() => break,
+                reason = lease_guard.ended() => {
+                    lease_ended_before_accept = Some(AttachCutReason::from(reason));
+                    break;
+                }
                 _ = &mut page_ended => {
                     ended_by_page = true;
                     break;
@@ -505,6 +644,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     &page_id,
                     &endpoint_id,
                     shared_host,
+                    &mut lease_guard,
                     task_shutdown.clone(),
                     Arc::clone(&task_close_reason),
                     Arc::clone(&on_target_detached),
@@ -539,15 +679,23 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             drop(ended);
         } else {
             let _teardown_guard = page.lend_teardown.begin();
-            let reason = task_close_reason.lock().unwrap_or_else(|| {
-                if task_shutdown.is_cancelled() {
-                    "closed"
-                } else if ended_by_page {
-                    "page_closed"
-                } else {
-                    "listener_stopped"
-                }
-            });
+            let reason = if let Some(lease_reason) = lease_ended_before_accept {
+                lease_reason
+            } else if let Some(lease_reason) = lease_guard.check_now().or_else(|| {
+                page.lease()
+                    .and_then(|l| l.check().err())
+                    .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
+            }) {
+                AttachCutReason::from(lease_reason)
+            } else {
+                task_close_reason.lock().unwrap_or_else(|| {
+                    if ended_by_page {
+                        AttachCutReason::PageClosed
+                    } else {
+                        AttachCutReason::Closed
+                    }
+                })
+            };
             task_shutdown.cancel();
             (on_detached)(reason).await;
         }
@@ -569,7 +717,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
 /// only observes `Browser.close` `{}` or WebSocket EOF after cleanup,
 /// Fingerprint re-apply, and `Session` `Lent -> Open` have completed.
 struct ConnectionEnded<S> {
-    reason: &'static str,
+    reason: AttachCutReason,
     pending_close_reply: Option<(Value, Option<String>)>,
     ws_tx: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     _ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
@@ -588,7 +736,7 @@ struct SessionEventMsg {
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "single select loop multiplexing WebSocket commands, browser events, target events, and shutdown cleanup"
+    reason = "single select loop multiplexing WebSocket commands, browser events, target events, lease fencing, and shutdown cleanup"
 )]
 async fn serve_connection<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
@@ -596,8 +744,9 @@ async fn serve_connection<S>(
     page_id: &PageId,
     endpoint_id: &str,
     shared_host: bool,
+    lease_guard: &mut LeaseGuard,
     shutdown: CancellationToken,
-    close_reason: Arc<crate::sync::Mutex<Option<&'static str>>>,
+    close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
     on_target_detached: AsyncCallback,
     on_lent_target_closed: AsyncCallback,
 ) -> ConnectionEnded<S>
@@ -636,13 +785,29 @@ where
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                break close_reason.lock().unwrap_or("closed");
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                }
+                break reason;
+            }
+            reason = lease_guard.ended() => {
+                let _ = send_ws_close(&mut ws_tx, reason).await;
+                break AttachCutReason::from(reason);
             }
             () = page.owner.cancelled() => {
-                break close_reason.lock().unwrap_or("closed");
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                }
+                break reason;
             }
             _ = &mut page_ended => {
-                break close_reason.lock().unwrap_or("page_closed");
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::PageClosed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                }
+                break reason;
             }
             Some(msg) = event_rx.recv() => {
                 if !client_sessions.contains_key(&msg.session_id) {
@@ -671,12 +836,12 @@ where
                     "params": msg.params,
                 });
                 if send_ws_json(&mut ws_tx, &frame).await.is_err() {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 }
             }
             next = browser_events.next() => {
                 let Some(event) = next else {
-                    break "browser_closed";
+                    break AttachCutReason::BrowserClose;
                 };
                 if handle_browser_event(
                     &event.method,
@@ -699,18 +864,18 @@ where
                 .await
                 .is_err()
                 {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 }
             }
             incoming = ws_rx.next() => {
                 let Some(Ok(message)) = incoming else {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 };
                 match message {
-                    Message::Close(_) => break "client_disconnected",
+                    Message::Close(_) => break AttachCutReason::ClientDisconnected,
                     Message::Ping(payload) => {
                         if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                            break "client_disconnected";
+                            break AttachCutReason::ClientDisconnected;
                         }
                     }
                     Message::Text(text) => {
@@ -725,17 +890,27 @@ where
                         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
                         // Check handler lease before every command (ADR 0003).
-                        if let Some(lease) = page.lease()
-                            && lease.check().is_err()
-                        {
-                            let _ = send_ws_error(
+                        if let Some(reason) = lease_guard.check_now() {
+                            break cut_ws_on_lease_end(
                                 &mut ws_tx,
                                 &id,
                                 session_id,
-                                "attach_ended: work item lease expired",
+                                reason,
+                                lease_guard.work_item_id.as_deref(),
                             )
                             .await;
-                            break "attach_ended";
+                        }
+                        if let Some(lease) = page.lease()
+                            && let Err(ended) = lease.check()
+                        {
+                            break cut_ws_on_lease_end(
+                                &mut ws_tx,
+                                &id,
+                                session_id,
+                                ended.as_attach_reason(),
+                                lease_guard.work_item_id.as_deref(),
+                            )
+                            .await;
                         }
 
                         // Verify session_id belongs to this client's visible targets.
@@ -752,7 +927,7 @@ where
                             .await
                             .is_err()
                             {
-                                break "client_disconnected";
+                                break AttachCutReason::ClientDisconnected;
                             }
                             continue;
                         }
@@ -766,11 +941,11 @@ where
                                 // so the caller's very next action never races
                                 // re-apply (#921).
                                 pending_close_reply = Some((id, session_id.map(str::to_owned)));
-                                break "browser_close";
+                                break AttachCutReason::BrowserClose;
                             }
                             CommandDecision::NoOp => {
                                 if send_ws_result(&mut ws_tx, &id, session_id, json!({})).await.is_err() {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::Refuse(reason) => {
@@ -784,7 +959,7 @@ where
                                 .await
                                 .is_err()
                                 {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::RescopeContext => {
@@ -794,11 +969,18 @@ where
                                 {
                                     obj.insert("browserContextId".to_owned(), Value::String(ctx_id.clone()));
                                 }
-                                if forward_raw(driver, &mut ws_tx, &id, session_id, method, rescoped)
-                                    .await
-                                    .is_err()
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    rescoped,
+                                )
+                                .await
                                 {
-                                    break "client_disconnected";
+                                    break cut;
                                 }
                             }
                             CommandDecision::HandleTargets => {
@@ -820,21 +1002,34 @@ where
                                     on_target_detached: &on_target_detached,
                                     on_lent_target_closed: &on_lent_target_closed,
                                 };
-                                if handle_target_command(
-                                    driver,
-                                    page,
-                                    page_id,
-                                    &mut ws_tx,
-                                    &id,
-                                    session_id,
-                                    method,
-                                    params,
-                                    &mut state,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break "client_disconnected";
+                                let outcome = tokio::select! {
+                                    biased;
+                                    reason = lease_guard.ended() => Err(reason),
+                                    res = handle_target_command(
+                                        driver,
+                                        page,
+                                        page_id,
+                                        &mut ws_tx,
+                                        &id,
+                                        session_id,
+                                        method,
+                                        params,
+                                        &mut state,
+                                    ) => Ok(res),
+                                };
+                                match outcome {
+                                    Err(reason) => {
+                                        break cut_ws_on_lease_end(
+                                            &mut ws_tx,
+                                            &id,
+                                            session_id,
+                                            reason,
+                                            lease_guard.work_item_id.as_deref(),
+                                        )
+                                        .await;
+                                    }
+                                    Ok(Err(())) => break AttachCutReason::ClientDisconnected,
+                                    Ok(Ok(())) => {}
                                 }
                             }
                             CommandDecision::CheckHistory => {
@@ -843,14 +1038,30 @@ where
                                 };
                                 let history_check = match session_id {
                                     Some(sid) => {
-                                        check_shared_host_history(
-                                            driver,
-                                            RawCdpTarget::Session(sid),
-                                            method,
-                                            &params,
-                                            &call,
-                                        )
-                                        .await
+                                        let outcome = tokio::select! {
+                                            biased;
+                                            reason = lease_guard.ended() => Err(reason),
+                                            res = check_shared_host_history(
+                                                driver,
+                                                RawCdpTarget::Session(sid),
+                                                method,
+                                                &params,
+                                                &call,
+                                            ) => Ok(res),
+                                        };
+                                        match outcome {
+                                            Err(reason) => {
+                                                break cut_ws_on_lease_end(
+                                                    &mut ws_tx,
+                                                    &id,
+                                                    session_id,
+                                                    reason,
+                                                    lease_guard.work_item_id.as_deref(),
+                                                )
+                                                .await;
+                                            }
+                                            Ok(res) => res,
+                                        }
                                     }
                                     None => Err(
                                         "browser-level command is not allowed on a Lent page endpoint",
@@ -867,15 +1078,22 @@ where
                                     .await
                                     .is_err()
                                     {
-                                        break "client_disconnected";
+                                        break AttachCutReason::ClientDisconnected;
                                     }
                                     continue;
                                 }
-                                if forward_raw(driver, &mut ws_tx, &id, session_id, method, params)
-                                    .await
-                                    .is_err()
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    params,
+                                )
+                                .await
                                 {
-                                    break "client_disconnected";
+                                    break cut;
                                 }
                             }
                             CommandDecision::Pass => {
@@ -886,11 +1104,18 @@ where
                                         runtime_enabled.remove(sid);
                                     }
                                 }
-                                if forward_raw(driver, &mut ws_tx, &id, session_id, method, params)
-                                    .await
-                                    .is_err()
+                                if let Err(cut) = forward_raw_while_leased(
+                                    driver,
+                                    &mut ws_tx,
+                                    lease_guard,
+                                    &id,
+                                    session_id,
+                                    method,
+                                    params,
+                                )
+                                .await
                                 {
-                                    break "client_disconnected";
+                                    break cut;
                                 }
                             }
                         }
@@ -2324,6 +2549,51 @@ fn spawn_session_forwarder(
     });
 }
 
+async fn cut_ws_on_lease_end<S>(
+    ws_tx: &mut S,
+    id: &Value,
+    session_id: Option<&str>,
+    reason: AttachEndReason,
+    work_item_id: Option<&str>,
+) -> AttachCutReason
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = send_attach_ended_error(ws_tx, id, session_id, reason, work_item_id).await;
+    let _ = send_ws_close(ws_tx, reason).await;
+    AttachCutReason::from(reason)
+}
+
+async fn forward_raw_while_leased<S>(
+    driver: &PageDriver,
+    ws_tx: &mut S,
+    lease_guard: &mut LeaseGuard,
+    id: &Value,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<(), AttachCutReason>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        reason = lease_guard.ended() => {
+            Err(cut_ws_on_lease_end(
+                ws_tx,
+                id,
+                session_id,
+                reason,
+                lease_guard.work_item_id.as_deref(),
+            )
+            .await)
+        }
+        res = forward_raw(driver, ws_tx, id, session_id, method, params) => {
+            res.map_err(|()| AttachCutReason::ClientDisconnected)
+        }
+    }
+}
+
 async fn forward_raw<S>(
     driver: &PageDriver,
     ws_tx: &mut S,
@@ -2385,6 +2655,81 @@ where
         json!({ "code": CDP_REFUSED_CODE, "message": message }),
     );
     send_ws_json(ws_tx, &Value::Object(obj)).await
+}
+
+async fn send_attach_ended_error<S>(
+    ws_tx: &mut S,
+    id: &Value,
+    session_id: Option<&str>,
+    reason: AttachEndReason,
+    work_item_id: Option<&str>,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut data = Map::new();
+    data.insert("code".to_owned(), json!("attach_ended"));
+    data.insert("reason".to_owned(), json!(reason.as_str()));
+    if let Some(wid) = work_item_id {
+        data.insert("work_item_id".to_owned(), json!(wid));
+    }
+    let mut obj = Map::new();
+    obj.insert("id".to_owned(), id.clone());
+    if let Some(sid) = session_id {
+        obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
+    }
+    obj.insert(
+        "error".to_owned(),
+        json!({
+            "code": CDP_REFUSED_CODE,
+            "message": format!("attach_ended: {}", reason.as_str()),
+            "data": Value::Object(data),
+        }),
+    );
+    send_ws_json(ws_tx, &Value::Object(obj)).await
+}
+
+fn resolve_cut_reason(
+    lease_guard: &mut LeaseGuard,
+    page: &OpenPage,
+    close_reason: &crate::sync::Mutex<Option<AttachCutReason>>,
+    default: AttachCutReason,
+) -> AttachCutReason {
+    lease_guard
+        .check_now()
+        .or_else(|| {
+            page.lease()
+                .and_then(|l| l.check().err())
+                .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
+        })
+        .map(AttachCutReason::from)
+        .or_else(|| *close_reason.lock())
+        .unwrap_or(default)
+}
+
+const fn attach_end_reason(reason: AttachCutReason) -> Option<AttachEndReason> {
+    match reason {
+        AttachCutReason::LeaseLost => Some(AttachEndReason::LeaseLost),
+        AttachCutReason::LeaseReleased => Some(AttachEndReason::LeaseReleased),
+        AttachCutReason::Unconfirmed => Some(AttachEndReason::Unconfirmed),
+        AttachCutReason::Closed
+        | AttachCutReason::BrowserClose
+        | AttachCutReason::ClientDisconnected
+        | AttachCutReason::PageClosed => None,
+    }
+}
+
+async fn send_ws_close<S>(ws_tx: &mut S, reason: AttachEndReason) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    ws_tx
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: Utf8Bytes::from_static(reason.as_str()),
+        })))
+        .await
+        .map_err(|_| ())
 }
 
 async fn send_ws_json<S>(ws_tx: &mut S, value: &Value) -> Result<(), ()>

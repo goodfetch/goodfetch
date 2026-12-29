@@ -250,6 +250,11 @@ prefix = "crawl.trap_links."
 [[area]]
 number = 3
 kind = "error"
+prefix = "attach_ended"
+
+[[area]]
+number = 3
+kind = "error"
 prefix = "body_not_found"
 
 [[area]]

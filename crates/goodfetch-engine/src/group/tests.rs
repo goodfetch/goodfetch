@@ -279,3 +279,281 @@ fn each_fabricated_hello_gets_its_generated_reply(
 mod peer_framing {
     goodfetch_test_support::fuzz_replay!(super::super::fuzz_peer_framing, "fuzz/peer_framing");
 }
+
+/// Runs `probe` inside a real attached engine's handler (where
+/// `peering::running(engine)` is `None`) with `group::contribution()`
+/// registered so `group-store.sqlite` is attached, returning the handler's JSON
+/// result.
+fn run_without_peering_probe<F, Fut>(env: &goodfetch_test_support::TestEnv, probe: F) -> Value
+where
+    F: FnOnce(crate::engine_context::EngineContext) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, crate::call_error::CallError>> + Send + 'static,
+{
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Reach, Stability, schema_of,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::composition::{CallContext, Composition, Contribution, Handler};
+    use crate::engine::{Dependencies, Engine};
+    use crate::entropy::Entropy;
+    use crate::home::{Home, RunStateLocation};
+    use crate::run_state::RunStateOptions;
+    use crate::sync::Mutex;
+    use crate::tasks::BlockingPolicy;
+    use crate::transport::{self, Network};
+
+    const PROBE: Operation = Operation {
+        name: "test.protected_gate_probe",
+        description: "Probes group protected-control-state gates.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: true,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    let probe = Arc::new(Mutex::new(Some(probe)));
+    let contribution = Contribution::new("test_protected_gate").with_handler(Handler::new(
+        &PROBE,
+        move |_: Value, ctx: CallContext| {
+            let probe = Arc::clone(&probe);
+            async move {
+                let run = probe
+                    .lock()
+                    .take()
+                    .expect("probe handler is called once per test case");
+                run(ctx.engine().clone()).await
+            }
+        },
+    ));
+    let engine = Engine::new(
+        identity(Product::Collie),
+        &Composition::default()
+            .with(super::contribution())
+            .with(contribution),
+    )
+    .unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let deps = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: crate::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: crate::clock::Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: crate::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let talk = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let open = line(&json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "sdk_typescript",
+                    "needs": "collie",
+                    "product_version": "0.4.0",
+                },
+            }));
+            writer.write_all(&open).await.unwrap();
+            let hello_reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(hello_reply.get("result").is_some(), "{hello_reply}");
+
+            let call = line(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": PROBE.name,
+                "params": {},
+            }));
+            writer.write_all(&call).await.unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            writer.shutdown().await.unwrap();
+            reply
+        };
+        let (served, reply) =
+            tokio::join!(engine.run_attached(Network::InMemory(network), deps), talk);
+        served.unwrap();
+        reply
+    })
+}
+
+/// Regression for rev-B2: `require_protected_action_allowed` and
+/// `publish_protected_control_store` allow genuinely standalone Daemons, return
+/// `not_lead_daemon` when `peering::running` is `None` while `engine.in_group()`
+/// is true or `group-store.sqlite` records membership, and fail closed if
+/// `group-store.sqlite` cannot be read.
+///
+/// Covers: `story:3-113`, `error:not_lead_daemon`
+#[test]
+fn protected_control_state_gates_fail_closed_when_peering_is_not_running() {
+    use std::time::Duration;
+
+    use goodfetch_protocol::group::NOT_LEAD_DAEMON;
+    use tokio_util::sync::CancellationToken;
+
+    use super::identity::KeptIdentity;
+    use super::{
+        GroupAuthority, GroupMemberName, STORE_OPERATOR_POLICY, publish_protected_control_store,
+        require_protected_action_allowed, store,
+    };
+
+    let sample_policy = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 42000\n";
+
+    // 1. Standalone engine (not in group, empty store): both succeed.
+    let env_standalone = goodfetch_test_support::TestEnv::new();
+    let standalone = run_without_peering_probe(&env_standalone, move |engine| async move {
+        assert!(super::peering::running(&engine).is_none());
+        let cancel = CancellationToken::new();
+        let deadline = engine.clock().now() + Duration::from_secs(1);
+        let req_ok = require_protected_action_allowed(&engine).await.is_ok();
+        let pub_is_none = publish_protected_control_store(
+            &engine,
+            STORE_OPERATOR_POLICY,
+            Some(sample_policy.to_owned()),
+            deadline,
+            &cancel,
+        )
+        .await
+        .is_ok_and(|snap| snap.is_none());
+        Ok(json!({ "req_ok": req_ok, "pub_is_none": pub_is_none }))
+    });
+    assert_eq!(
+        standalone["result"],
+        json!({ "req_ok": true, "pub_is_none": true }),
+        "{standalone}"
+    );
+
+    // 2. `peering::running` is `None` but `engine.in_group()` is true: both
+    //    refuse with `not_lead_daemon`.
+    let env_flag = goodfetch_test_support::TestEnv::new();
+    let by_flag = run_without_peering_probe(&env_flag, move |engine| async move {
+        assert!(super::peering::running(&engine).is_none());
+        engine.set_group_member(Some("worker-a".to_owned()));
+        let cancel = CancellationToken::new();
+        let deadline = engine.clock().now() + Duration::from_secs(1);
+        let req_code = require_protected_action_allowed(&engine)
+            .await
+            .err()
+            .map(|err| err.code().to_owned());
+        let pub_code = publish_protected_control_store(
+            &engine,
+            STORE_OPERATOR_POLICY,
+            Some(sample_policy.to_owned()),
+            deadline,
+            &cancel,
+        )
+        .await
+        .err()
+        .map(|err| err.code().to_owned());
+        Ok(json!({ "req_code": req_code, "pub_code": pub_code }))
+    });
+    assert_eq!(
+        by_flag["result"],
+        json!({
+            "req_code": NOT_LEAD_DAEMON.name,
+            "pub_code": NOT_LEAD_DAEMON.name,
+        }),
+        "{by_flag}"
+    );
+
+    // 3. `peering::running` is `None` and `engine.in_group()` is false, but
+    //    `group-store.sqlite` records group membership: both refuse with
+    //    `not_lead_daemon`.
+    let env_store = goodfetch_test_support::TestEnv::new();
+    let by_store = run_without_peering_probe(&env_store, move |engine| async move {
+        assert!(super::peering::running(&engine).is_none());
+        assert!(!engine.in_group());
+        let group_store = engine
+            .user_store(&store::STORE)
+            .expect("group store registered");
+        let now = engine.clock().wall();
+        let mut authority = GroupAuthority::create(now).unwrap();
+        let kept = KeptIdentity::lead(
+            &mut authority,
+            &GroupMemberName::new("lead").unwrap(),
+            "127.0.0.1:0".to_owned(),
+            now,
+        )
+        .unwrap();
+        let _ = store::form(group_store, authority.kept(), kept, now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let deadline = engine.clock().now() + Duration::from_secs(1);
+        let req_code = require_protected_action_allowed(&engine)
+            .await
+            .err()
+            .map(|err| err.code().to_owned());
+        let pub_code = publish_protected_control_store(
+            &engine,
+            STORE_OPERATOR_POLICY,
+            Some(sample_policy.to_owned()),
+            deadline,
+            &cancel,
+        )
+        .await
+        .err()
+        .map(|err| err.code().to_owned());
+        Ok(json!({ "req_code": req_code, "pub_code": pub_code }))
+    });
+    assert_eq!(
+        by_store["result"],
+        json!({
+            "req_code": NOT_LEAD_DAEMON.name,
+            "pub_code": NOT_LEAD_DAEMON.name,
+        }),
+        "{by_store}"
+    );
+
+    // 4. Unreadable/corrupt `group-store.sqlite`: both fail closed instead of
+    //    treating the engine as standalone.
+    let env_corrupt = goodfetch_test_support::TestEnv::new();
+    let store_path = goodfetch_protocol::home::per_major(
+        env_corrupt.home(),
+        &ProductVersion::parse("0.4.0").unwrap(),
+    )
+    .join(store::STORE.file());
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    std::fs::write(&store_path, b"not a valid sqlite database").unwrap();
+    let corrupt = run_without_peering_probe(&env_corrupt, move |engine| async move {
+        assert!(super::peering::running(&engine).is_none());
+        let cancel = CancellationToken::new();
+        let deadline = engine.clock().now() + Duration::from_secs(1);
+        let req_err = require_protected_action_allowed(&engine).await.is_err();
+        let pub_err = publish_protected_control_store(
+            &engine,
+            STORE_OPERATOR_POLICY,
+            Some(sample_policy.to_owned()),
+            deadline,
+            &cancel,
+        )
+        .await
+        .is_err();
+        Ok(json!({ "req_err": req_err, "pub_err": pub_err }))
+    });
+    assert_eq!(
+        corrupt["result"],
+        json!({ "req_err": true, "pub_err": true }),
+        "{corrupt}"
+    );
+}

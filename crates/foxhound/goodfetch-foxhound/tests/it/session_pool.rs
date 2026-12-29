@@ -19,6 +19,8 @@
     reason = "the test's handler takes its time on its own thread, as a slow handler does (ADR 0060)"
 )]
 
+mod raw_cdp_lease;
+
 use std::io::{Read as _, Write as _};
 use std::time::Duration;
 

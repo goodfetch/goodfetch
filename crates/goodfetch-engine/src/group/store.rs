@@ -11,6 +11,16 @@
 //! A Group backup carries the authority's key wrapped by the Secret
 //! provider's key-encryption key (ADR 0055); this file is never one.
 
+mod backup;
+
+pub(crate) use backup::{
+    PromotionRecovery, PromotionRestore, RecoveryPersistAction, SwitchLeadOutcome,
+    advance_member_watermark, commit_promotion_recovery_step, demote_to_member,
+    identity_with_epochs, load_promotion_recovery, load_retained_state, next_ledger_sequence,
+    record_retained_charges_at, record_retained_slice_at, record_retained_writeback,
+    restore_from_promotion, snapshot_for_backup, switch_lead, trim_retained_to_watermark,
+};
+
 use std::time::SystemTime;
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -56,6 +66,13 @@ const TABLES: &[&str] = &[
     "certificates",
     "replicated_stores",
     "pending_erasures",
+    "ledger_sequences",
+    "retained_slices",
+    "retained_charges",
+    "retained_writebacks",
+    "backup_watermarks",
+    "member_watermarks",
+    "promotion_recovery",
 ];
 
 /// The statements that make them.
@@ -69,7 +86,8 @@ const STATEMENTS: &[&str] = &[
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS lead_epoch (
         only INTEGER PRIMARY KEY CHECK (only = 1),
-        highest INTEGER NOT NULL
+        highest INTEGER NOT NULL,
+        bound INTEGER NOT NULL DEFAULT 0
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS join_tokens (
         digest TEXT PRIMARY KEY,
@@ -101,6 +119,7 @@ const STATEMENTS: &[&str] = &[
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS replicated_stores (
         store TEXT PRIMARY KEY,
+        lead_epoch INTEGER NOT NULL DEFAULT 0,
         version INTEGER NOT NULL,
         content TEXT
     ) STRICT",
@@ -108,6 +127,48 @@ const STATEMENTS: &[&str] = &[
         member TEXT NOT NULL,
         target TEXT NOT NULL,
         PRIMARY KEY (member, target)
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS ledger_sequences (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_slices (
+        sequence INTEGER PRIMARY KEY,
+        payload TEXT NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_charges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sequence INTEGER NOT NULL,
+        slice_id INTEGER NOT NULL,
+        charged INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS retained_writebacks (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        payload TEXT NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS backup_watermarks (
+        only INTEGER PRIMARY KEY CHECK (only = 1),
+        backup_id TEXT NOT NULL,
+        audit_sequence INTEGER NOT NULL,
+        ledger_sequence INTEGER NOT NULL,
+        writeback_sequence INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS member_watermarks (
+        member TEXT PRIMARY KEY,
+        audit_sequence INTEGER NOT NULL,
+        ledger_sequence INTEGER NOT NULL,
+        writeback_sequence INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS promotion_recovery (
+        only INTEGER PRIMARY KEY CHECK (only = 1),
+        lead_epoch INTEGER NOT NULL,
+        backup_epoch INTEGER NOT NULL,
+        backup_id TEXT NOT NULL,
+        previous_members TEXT NOT NULL,
+        recovered_from TEXT NOT NULL,
+        previous_recorded TEXT NOT NULL,
+        expected_re_report TEXT NOT NULL,
+        reported_re_report TEXT NOT NULL
     ) STRICT",
 ];
 
@@ -198,30 +259,9 @@ pub(crate) async fn is_in_a_group(store: &UserStore) -> Result<bool, UserStoreEr
 pub(crate) async fn identity(
     store: &UserStore,
 ) -> Result<Option<(KeptIdentity, LeadEpoch)>, UserStoreError> {
-    store
-        .read(None, |connection| {
-            let Some(identity) = kept_identity(connection)? else {
-                return Ok(None);
-            };
-            let highest: Option<i64> = connection
-                .prepare_cached("SELECT highest FROM lead_epoch")?
-                .query_row([], |row| row.get(0))
-                .optional()?;
-            highest
-                .map(|highest| {
-                    u64::try_from(highest)
-                        .map(|highest| (identity, LeadEpoch::new(highest)))
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                Type::Integer,
-                                Box::new(error),
-                            )
-                        })
-                })
-                .transpose()
-        })
-        .await
+    Ok(identity_with_epochs(store)
+        .await?
+        .map(|(identity, highest, _)| (identity, highest)))
 }
 
 /// A Group member recorded in the Lead Daemon's `members` table.
@@ -386,6 +426,30 @@ pub(crate) async fn admit(
         .await
 }
 
+/// Admits a Kubernetes `StatefulSet` pod verified via `TokenReview` without
+/// touching or storing any join token (ADR 0055, issue 247).
+pub(crate) async fn admit_kubernetes(
+    store: &UserStore,
+    joining: Joining,
+    now: SystemTime,
+) -> Result<Admission, UserStoreError> {
+    store
+        .write(move |connection| {
+            if kept_authority(connection)?.is_none() {
+                return Ok(Admission::NotLead);
+            }
+            connection
+                .prepare_cached(
+                    "INSERT INTO members (name, peer_address, joined_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (name) DO UPDATE SET peer_address = excluded.peer_address",
+                )?
+                .execute(params![joining.name, joining.peer_address, StoredTime(now)])?;
+            record_certificate(connection, &joining.name, &joining.certificate, now)?;
+            Ok(Admission::Admitted)
+        })
+        .await
+}
+
 /// Whether a lead epoch is recorded, which forming or joining a group does.
 fn in_a_group(connection: &Connection) -> rusqlite::Result<bool> {
     connection
@@ -418,7 +482,7 @@ fn enter(
             StoredTime(identity.renew_at),
         ])?;
     connection
-        .prepare_cached("INSERT INTO lead_epoch (only, highest) VALUES (1, ?1)")?
+        .prepare_cached("INSERT INTO lead_epoch (only, highest, bound) VALUES (1, ?1, ?1)")?
         .execute([stored(lead_epoch.get())?])?;
     Ok(())
 }
@@ -737,59 +801,71 @@ fn decoded(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<u8>> 
 }
 
 /// Loads every persisted read-mostly control-state snapshot held in the group
-/// store (ADR 0055).
+/// store together with its authoring/reconciled `lead_epoch` (ADR 0055).
 ///
 /// # Errors
 ///
 /// The store's, or a row this version cannot read.
-pub(crate) async fn load_replicated_stores(
+pub(crate) async fn load_replicated_stores_with_epoch(
     store: &UserStore,
-) -> Result<Vec<StoredReplicatedStore>, UserStoreError> {
+) -> Result<Vec<(LeadEpoch, StoredReplicatedStore)>, UserStoreError> {
     store
         .read(Vec::new(), |connection| {
             connection
                 .prepare_cached(
-                    "SELECT store, version, content FROM replicated_stores ORDER BY store",
+                    "SELECT store, lead_epoch, version, content FROM replicated_stores ORDER BY store",
                 )?
                 .query_map([], |row| {
-                    let version = u64::try_from(row.get::<_, i64>(1)?).map_err(|error| {
+                    let lead_epoch = u64::try_from(row.get::<_, i64>(1)?).map_err(|error| {
                         rusqlite::Error::FromSqlConversionFailure(1, Type::Integer, Box::new(error))
                     })?;
-                    Ok(StoredReplicatedStore {
-                        store: row.get(0)?,
-                        version,
-                        content: row.get(2)?,
-                    })
+                    let version = u64::try_from(row.get::<_, i64>(2)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(2, Type::Integer, Box::new(error))
+                    })?;
+                    Ok((
+                        LeadEpoch::new(lead_epoch),
+                        StoredReplicatedStore {
+                            store: row.get(0)?,
+                            version,
+                            content: row.get(3)?,
+                        },
+                    ))
                 })?
                 .collect()
         })
         .await
 }
 
-/// Persists `snapshot` in `replicated_stores` if and only if its version is
-/// strictly greater than the version already stored for `snapshot.store`.
+/// Persists `snapshot` at `lead_epoch` in `replicated_stores` if and only if
+/// `(lead_epoch, snapshot.version)` is strictly greater than the
+/// `(lead_epoch, version)` already stored for `snapshot.store`.
 /// Returns `true` when the row was inserted or updated.
 ///
 /// # Errors
 ///
 /// The store's, after which nothing changed.
-pub(crate) async fn save_replicated_store(
+pub(crate) async fn save_replicated_store_at_epoch(
     store: &UserStore,
+    lead_epoch: LeadEpoch,
     snapshot: ControlStateSnapshot,
 ) -> Result<bool, UserStoreError> {
     store
         .write(move |connection| {
             let changed = connection
                 .prepare_cached(
-                    "INSERT INTO replicated_stores (store, version, content)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO replicated_stores (store, lead_epoch, version, content)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(store) DO UPDATE SET
+                         lead_epoch = excluded.lead_epoch,
                          version = excluded.version,
                          content = excluded.content
-                     WHERE excluded.version > replicated_stores.version",
+                     WHERE excluded.lead_epoch > replicated_stores.lead_epoch
+                        OR (excluded.lead_epoch = replicated_stores.lead_epoch
+                            AND excluded.version > replicated_stores.version)",
                 )?
                 .execute(params![
                     snapshot.store,
+                    stored(lead_epoch.get())?,
                     stored(snapshot.version)?,
                     snapshot.content,
                 ])?;

@@ -80,7 +80,7 @@ use url::Url;
 
 use super::provenance::page_response;
 use super::selected_doc;
-use super::served::{Served as ServedState, ServedPage};
+use super::served::{BrowserRead, PageCall, Served as ServedState, ServedPage};
 use crate::gate::HandOver;
 use crate::served_calls::{Row, Verdict, verdict};
 use markup::{Shown, shown};
@@ -93,9 +93,10 @@ pub(super) mod replayed;
 mod request;
 pub(in crate::tiers) mod secrets;
 
-/// The answer to the call `operation`, its params `params`, on the served
-/// page `page_id`; `None` for a page no tier serves, a call the page crate
-/// answers from the document, or params that do not read, which the call's
+/// The answer to the call `operation`, its params `params`, on the tracked
+/// page `page_id` (served document, live `light_browser`, or browser-read
+/// page); `None` for an untracked page, a call `goodfetch-page` answers from
+/// the document or CDP session, or params that do not read, which the call's
 /// handler refuses.
 pub(super) fn answer(
     tiers: &Arc<ServedState>,
@@ -103,12 +104,47 @@ pub(super) fn answer(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    match answer_light(tiers, page_id, operation, params) {
-        LightAnswer::Served(served) => return Some(served),
-        LightAnswer::Forward => return None,
-        LightAnswer::NotLight => {}
+    let body_request_id = if operation == RESPONSE_BODY.name {
+        read::<ResponseBodyParams>(params).map(|params| params.request_id.as_str())
+    } else {
+        None
+    };
+    match tiers.page_call(page_id, body_request_id)? {
+        PageCall::Document(page) => answer_document(tiers, page_id, page, operation, params),
+        PageCall::Light {
+            choice,
+            escalated,
+            http,
+            hand_over,
+            stored_body,
+            browser,
+        } => {
+            if let Some(browser) = browser
+                && let Some(served) = answer_browser(tiers, page_id, browser, operation, params)
+            {
+                return Some(served);
+            }
+            answer_light(
+                tiers,
+                page_id,
+                (choice, escalated, http, hand_over, stored_body),
+                operation,
+                params,
+            )
+        }
+        PageCall::Browser(browser) => answer_browser(tiers, page_id, browser, operation, params),
     }
-    let page = tiers.served_page(page_id)?;
+}
+
+/// Serves a call on a document-tier page (`http`, `browser_fetch`,
+/// `discovered_api`, or in-memory `light_browser`).
+fn answer_document(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> Option<Served> {
     if operation == PAGE_FORMATS.name && page.selected_doc().is_some() {
         if let Some(call) = page.escalated() {
             return Some(ready(Err(tiers.unserved(page_id, call, false))));
@@ -322,23 +358,19 @@ pub(super) fn body(
     })
 }
 
-/// The answer to the call `operation`, its params `params`, on the browser
-/// page `page_id` while it holds no document, its response read at the
-/// interception (ADR 0119): a call that reads, waits on or acts on the
-/// document fails at once with `response_not_document`, and
-/// `response.body` of its response reads the bytes kept; `None` for any
-/// other call or page, which the page crate answers.
-pub(super) fn on_browser(
+/// The answer to the call `operation`, its params `params`, on a browser or
+/// `light_browser` page carrying `browser` read state (non-document response,
+/// replaced main-document body, or kept responses; ADRs 0104, 0110, 0119).
+/// Returns `None` for any other call, which falls through to `answer_light`
+/// (on `light_browser`) or `goodfetch-page`.
+fn answer_browser(
     tiers: &ServedState,
     page_id: &PageId,
+    browser: BrowserRead,
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let super::served::BrowserPageState {
-        not_document: held_not_document,
-        replaced_body,
-        kept_responses,
-    } = tiers.browser_page_state(page_id)?;
+    let (held_not_document, replaced_body, kept_responses) = browser.into_call_parts();
     if operation == PAGE_CLOSE.name
         && let Some(close) = read::<PageCloseParams>(params)
     {
@@ -689,56 +721,40 @@ fn check_served_gate(
     }
 }
 
-/// How [`answer_light`] disposes of a call.
-enum LightAnswer {
-    /// `page_id` is not a live `light_browser` page.
-    NotLight,
-    /// `page_id` is a live `light_browser` page and `goodfetch-page` should
-    /// serve the call directly on Lightpanda's CDP session.
-    Forward,
-    /// `answer_light` answered, refused, or escalated the call itself.
-    Served(Served),
-}
-
 /// Handles calls on a live `light_browser` CDP page (`lightpanda serve`,
-/// issue 1653): returns [`LightAnswer::NotLight`] for pages that are not live
-/// light pages, [`LightAnswer::Forward`] to let `goodfetch-page` serve the
-/// call directly on Lightpanda's CDP session, or [`LightAnswer::Served`] when
-/// the call is refused/escalated (`Layout`, `Gesture`) or served via the
-/// Session's HTTP transport (`page.request` and its `response.body`, avoiding
-/// opening a second target in Lightpanda).
+/// issue 1653): returns `None` to let `goodfetch-page` serve the call directly
+/// on Lightpanda's CDP session, or `Some(Served)` when the call is
+/// refused/escalated (`Layout`, `Gesture`) or served via the Session's HTTP
+/// transport (`page.request` and its `response.body`, avoiding opening a
+/// second target in Lightpanda).
 fn answer_light(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
+    (choice, escalated, http, hand_over, stored_body): (
+        crate::choice::TierChoice,
+        Option<&'static str>,
+        super::http_tier::HttpTier,
+        Arc<HandOver>,
+        Option<goodfetch_protocol::page::BodyHandle>,
+    ),
     operation: &'static str,
     params: ReadParams<'_>,
-) -> LightAnswer {
-    let body_request_id = if operation == RESPONSE_BODY.name {
-        read::<ResponseBodyParams>(params).map(|params| params.request_id.as_str())
-    } else {
-        None
-    };
-    let Some(state) = tiers.light_page_call(page_id, body_request_id) else {
-        return LightAnswer::NotLight;
-    };
-    if let Some(call) = state.escalated() {
-        return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, call))));
+) -> Option<Served> {
+    if let Some(call) = escalated {
+        return Some(ready(Err(tiers.unserved_light(page_id, call))));
     }
-    let forced = state.choice().forced.is_some();
-    match verdict(operation, &state.choice().tier, forced) {
+    let forced = choice.forced.is_some();
+    match verdict(operation, &choice.tier, forced) {
         Some(Verdict::Serve(_)) => {}
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
-            return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, operation))));
+            return Some(ready(Err(tiers.unserved_light(page_id, operation))));
         }
     }
     if operation == PAGE_REQUEST.name {
-        let Some(params) = read::<PageRequestParams>(params).cloned() else {
-            return LightAnswer::Forward;
-        };
-        let (hand_over, http) = state.into_request_parts();
+        let params = read::<PageRequestParams>(params)?.clone();
         let tiers = Arc::clone(tiers);
         let page_id = page_id.clone();
-        return LightAnswer::Served(Box::pin(async move {
+        return Some(Box::pin(async move {
             let run = Arc::clone(hand_over.run());
             let fetched = sent_with(&run, &hand_over, &http, &params).await?;
             let request_id = tiers.next_light_request(&page_id)?;
@@ -757,13 +773,13 @@ fn answer_light(
             Ok(encoded(&response))
         }));
     }
-    if let Some(body) = state.into_stored_body() {
-        return LightAnswer::Served(ready(Ok(encoded(&body))));
+    if let Some(body) = stored_body {
+        return Some(ready(Ok(encoded(&body))));
     }
     // Serve every other allowed row (`Read`, `Question`, `StateWait`,
     // `NetworkWait`, `Script`, `Navigation`, `Lifecycle`, and network
     // `response.body`) live on Lightpanda through `goodfetch-page`.
-    LightAnswer::Forward
+    None
 }
 
 /// Whether the lease of `hand_over`, the attempt a served page belongs

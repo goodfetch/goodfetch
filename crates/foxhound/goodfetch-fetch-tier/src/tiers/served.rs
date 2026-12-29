@@ -2,11 +2,11 @@
 //! state, and `discovered_api` replay cursor (ADRs 0020, 0093, 0110, 0119,
 //! 0143 and 0148).
 //!
-//! Size: one concern — [`Served`] and the per-attempt / per-page tables it
-//! locks together (`Pages`, `AttemptKey`, `AttemptPages`, `ServedPage`,
-//! `LightPage`, `BrowserRead`, and `ReplayCursor`), kept in one module so
-//! every table invariant, lock-on-drop reclamation path, and encapsulated
-//! mutation stays under one owner.
+//! Size: one concern — [`Served`] and the single-lock per-attempt / per-page
+//! tables it owns (`Tables`, `PageState`, `AttemptKey`, `AttemptPages`,
+//! `ServedPage`, `LightPage`, `BrowserRead`, and `ReplayCursor`), kept in one
+//! module so every table invariant, lock-on-drop reclamation path, and
+//! encapsulated mutation stays under one owner.
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,9 +69,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// in-memory test/benchmark transport override.
 #[derive(Default)]
 pub(in crate::tiers) struct Served {
-    pages: Mutex<Pages>,
-    /// Live crawl attempts keyed by `(RunId, crawl_request_id, lease_epoch)`.
-    handed: Mutex<BTreeMap<AttemptKey, AttemptEntry>>,
+    /// Single table lock guarding live crawl attempts and unified per-`PageId`
+    /// state across served document pages, live `light_browser` pages, and
+    /// browser-read tracking entries.
+    tables: Mutex<Tables>,
     /// How the browser tier opens Collie's pages, which the page crate
     /// hands over once the engine is composed.
     browser: OnceLock<Arc<dyn BrowserPages>>,
@@ -84,11 +85,6 @@ pub(in crate::tiers) struct Served {
     /// run (ADR 0020), and one running `lightpanda serve` per Session (issue
     /// 1653).
     light: LightBrowser,
-    /// Live Lightpanda CDP pages open in `goodfetch-page` (issue 1653),
-    /// guarded here so `Layout` and `Gesture` calls escalate or return
-    /// `browser_required` and `page.request` runs through the Session's HTTP
-    /// transport without opening a second target in Lightpanda.
-    light_pages: Mutex<BTreeMap<PageId, LightPage>>,
     /// What every Run's HTTP tier sends its hops with in place of reqwest:
     /// the fetch tiers' test seam (ADR 0129's primitive), which a
     /// benchmark fills with pages served from memory (ADR 0134); `None` in
@@ -158,7 +154,7 @@ pub(super) fn light_session_id(pooled: &SessionId) -> SessionId {
 
 /// What the document reader learned of one browser page's documents.
 #[derive(Clone, Default)]
-struct BrowserRead {
+pub(in crate::tiers) struct BrowserRead {
     /// The type of its crawl request's own document, when its Label does
     /// not take it: its request ends `skipped`.
     refused: Option<String>,
@@ -177,6 +173,32 @@ struct BrowserRead {
     /// Kept responses collected for this browser page's attempt, so
     /// `response.body` serves them (ADRs 0110 and 0121).
     kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+}
+
+impl BrowserRead {
+    pub(in crate::tiers) fn into_call_parts(
+        self,
+    ) -> (
+        Option<NotDocument>,
+        Option<ReplacedBody>,
+        Option<(KeptResponses, Arc<BrowserRun>)>,
+    ) {
+        (self.not_document, self.replaced_body, self.kept_responses)
+    }
+
+    fn belongs_to_run(&self, run_id: &RunId) -> bool {
+        self.kept_responses
+            .as_ref()
+            .is_some_and(|(_, run)| run.identity.id() == run_id)
+            || self
+                .not_document
+                .as_ref()
+                .is_some_and(|doc| doc.run.identity.id() == run_id)
+            || self
+                .replaced_body
+                .as_ref()
+                .is_some_and(|replaced| replaced.run.identity.id() == run_id)
+    }
 }
 
 /// A main-document response body replaced by an `after_response` Hook on a
@@ -289,38 +311,22 @@ impl NotDocument {
     }
 }
 
-/// Snapshot of a live `light_browser` page needed to dispatch one call.
-pub(in crate::tiers) struct LightCallState {
-    choice: TierChoice,
-    escalated: Option<&'static str>,
-    http: HttpTier,
-    hand_over: Arc<HandOver>,
-    stored_body: Option<BodyHandle>,
-}
-
-impl LightCallState {
-    pub(in crate::tiers) fn escalated(&self) -> Option<&'static str> {
-        self.escalated
-    }
-
-    pub(in crate::tiers) fn choice(&self) -> &TierChoice {
-        &self.choice
-    }
-
-    pub(in crate::tiers) fn into_request_parts(self) -> (Arc<HandOver>, HttpTier) {
-        (self.hand_over, self.http)
-    }
-
-    pub(in crate::tiers) fn into_stored_body(self) -> Option<BodyHandle> {
-        self.stored_body
-    }
-}
-
-/// Snapshot of a browser page's non-document, replaced-body, and kept-response state.
-pub(in crate::tiers) struct BrowserPageState {
-    pub(in crate::tiers) not_document: Option<NotDocument>,
-    pub(in crate::tiers) replaced_body: Option<ReplacedBody>,
-    pub(in crate::tiers) kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+/// Unified call-dispatch snapshot for one tracked page in [`Served`].
+pub(in crate::tiers) enum PageCall {
+    /// A served document-tier page (`http`, `browser_fetch`, `discovered_api`,
+    /// or in-memory `light_browser`).
+    Document(Arc<ServedPage>),
+    /// A live `light_browser` page, optionally carrying browser-read state.
+    Light {
+        choice: TierChoice,
+        escalated: Option<&'static str>,
+        http: HttpTier,
+        hand_over: Arc<HandOver>,
+        stored_body: Option<BodyHandle>,
+        browser: Option<BrowserRead>,
+    },
+    /// A browser-tier page carrying recorded browser-read state.
+    Browser(BrowserRead),
 }
 
 /// Next step yielded by [`ReplayCursor::next_call`].
@@ -514,11 +520,12 @@ impl Served {
         lookup: BorrowedAttemptKey<'_>,
         hand_over: Arc<HandOver>,
     ) -> Option<(AttemptKey, u64)> {
-        let mut handed = lock(&self.handed);
-        let key = handed
+        let mut tables = lock(&self.tables);
+        let key = tables
+            .attempts
             .get_key_value(lookup.as_lookup())
             .map(|(key, _)| key.clone())?;
-        let slot = handed.get_mut(&key)?;
+        let slot = tables.attempts.get_mut(&key)?;
         let token = slot.next_own_token;
         slot.next_own_token += 1;
         slot.own_hand_overs.push((token, hand_over));
@@ -526,8 +533,8 @@ impl Served {
     }
 
     fn unregister_own_hand_over_on_drop(&self, key: &AttemptKey, token: u64) {
-        if let Some(mut handed) = self.handed.lock_on_drop()
-            && let Some(entry) = handed.get_mut(key)
+        if let Some(mut tables) = self.tables.lock_on_drop()
+            && let Some(entry) = tables.attempts.get_mut(key)
         {
             entry.own_hand_overs.retain(|(active, _)| *active != token);
         }
@@ -540,17 +547,15 @@ impl Served {
         let key = AttemptKey::from_hand_over(&hand_over);
         let run = Arc::clone(hand_over.run());
         let attempt_bytes = hand_over.attempt_bytes.clone();
-        lock(&self.handed).insert(
+        lock(&self.tables).attempts.insert(
             key.clone(),
             AttemptEntry {
                 hand_over,
                 next_own_token: 0,
                 own_hand_overs: Vec::new(),
+                owned_pages: BTreeSet::new(),
             },
         );
-        lock(&self.pages)
-            .by_attempt
-            .insert(key.clone(), OwnedPages::default());
         AttemptPages {
             served: Arc::clone(self),
             key,
@@ -561,45 +566,56 @@ impl Served {
 
     /// Live entry counts across [`Served`]'s per-attempt and per-page tables.
     pub(super) fn table_counts(&self) -> TableCounts {
-        let handed = lock(&self.handed).len();
-        let (
-            by_attempt,
-            open,
-            links,
-            use_signals,
-            encodings,
-            browser,
-            own_browser_owners,
-            replays,
-            pending_bytes,
-        ) = {
-            let pages = lock(&self.pages);
-            (
-                pages.by_attempt.len(),
-                pages.open.len(),
-                pages.links.len(),
-                pages.use_signals.len(),
-                pages.encodings.len(),
-                pages.browser.len(),
-                pages.own_browser_owners.len(),
-                pages.replays.len(),
-                pages.pending_bytes.len(),
-            )
+        let tables = lock(&self.tables);
+        let mut counts = TableCounts {
+            handed: tables.attempts.len(),
+            by_attempt: tables.attempts.len(),
+            ..TableCounts::default()
         };
-        let light_pages = lock(&self.light_pages).len();
-        TableCounts {
-            handed,
-            by_attempt,
-            open,
-            links,
-            use_signals,
-            encodings,
-            browser,
-            own_browser_owners,
-            replays,
-            pending_bytes,
-            light_pages,
+        for state in tables.pages.values() {
+            match state {
+                PageState::Document(doc) => {
+                    counts.open += 1;
+                    counts.encodings += 1;
+                    if !doc.links.is_empty() {
+                        counts.links += 1;
+                    }
+                    if doc.use_signals != UseSignals::default() {
+                        counts.use_signals += 1;
+                    }
+                    if doc.replay.is_some() {
+                        counts.replays += 1;
+                    }
+                    if doc.pending_bytes.is_some() {
+                        counts.pending_bytes += 1;
+                    }
+                }
+                PageState::Light(entry) => {
+                    counts.light_pages += 1;
+                    if entry.browser.is_some() {
+                        counts.browser += 1;
+                    }
+                    if entry.own_browser {
+                        counts.own_browser_owners += 1;
+                    }
+                    if entry.pending_bytes.is_some() {
+                        counts.pending_bytes += 1;
+                    }
+                }
+                PageState::Browser(entry) => {
+                    if entry.read.is_some() {
+                        counts.browser += 1;
+                    }
+                    if entry.own_browser {
+                        counts.own_browser_owners += 1;
+                    }
+                    if entry.pending_bytes.is_some() {
+                        counts.pending_bytes += 1;
+                    }
+                }
+            }
         }
+        counts
     }
 
     /// Inserts a newly opened document-tier page and binds it to its owning
@@ -633,9 +649,9 @@ impl Served {
             classified,
             response,
         } = opened.into_parts();
-        let mut pages = lock(&self.pages);
-        pages.next += 1;
-        let page_id = PageId(format!("document-{}", pages.next));
+        let mut tables = lock(&self.tables);
+        tables.next += 1;
+        let page_id = PageId(format!("document-{}", tables.next));
         let request_id = format!("{}-response", page_id.0);
         let mut response = match response {
             Some(mut response) => {
@@ -669,46 +685,51 @@ impl Served {
                 &document.run,
             )
         });
-        pages.open.insert(
+        let page = Arc::new(ServedPage {
+            history: vec![document.url.as_str().to_owned()],
+            at: 0,
+            document,
+            status,
+            http: tier.clone(),
+            choice: choice.clone(),
+            escalated,
+            requests: 0,
+            bodies: BTreeMap::new(),
+            not_document,
+            selected_doc,
+            read,
+            untouched,
+            classified,
+            own: Some((response, body)),
+            certificate_exception,
+            origin,
+            observed_at,
+            forwarded,
+            hand_over: Arc::clone(hand_over),
+            redirects: redirects.into(),
+            pending_cache: deferred_cache,
+        });
+        tables.pages.insert(
             page_id.clone(),
-            Arc::new(ServedPage {
-                history: vec![document.url.as_str().to_owned()],
-                at: 0,
-                document,
-                status,
-                http: tier.clone(),
-                choice: choice.clone(),
-                escalated,
-                requests: 0,
-                bodies: BTreeMap::new(),
-                not_document,
-                selected_doc,
-                read,
-                untouched,
-                classified,
-                own: Some((response, body)),
-                certificate_exception,
-                origin,
-                observed_at,
-                forwarded,
-                hand_over: Arc::clone(hand_over),
-                redirects: redirects.into(),
-                pending_cache: deferred_cache,
+            PageState::Document(DocumentPage {
+                page,
+                links,
+                use_signals,
+                encoding,
+                replay: None,
+                pending_bytes: body_guard,
             }),
         );
-        pages.record_opened(&page_id, encoding, links, use_signals);
-        if let Some(guard) = body_guard {
-            pages.pending_bytes.insert(page_id.clone(), guard);
-        }
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
-        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
-            owned.served.insert(page_id.clone());
+        if let Some(attempt) = tables.attempts.get_mut(lookup.as_lookup()) {
+            attempt.owned_pages.insert(page_id.clone());
         }
         page_id
     }
 
     /// Registers a newly opened `light_browser` page and links it to its
-    /// owning attempt.
+    /// owning attempt, preserving any browser-read or ownership state already
+    /// recorded on `page_id`.
     pub(super) fn register_light_page(
         &self,
         page_id: &PageId,
@@ -717,28 +738,79 @@ impl Served {
         hand_over: &Arc<HandOver>,
         live: Option<LiveLightSession>,
     ) {
-        lock(&self.light_pages).insert(
-            page_id.clone(),
-            LightPage {
-                choice: choice.clone(),
-                escalated: None,
-                http,
-                hand_over: Arc::clone(hand_over),
-                bodies: BTreeMap::new(),
-                requests: 0,
-                live,
-            },
-        );
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
-        if let Some(owned) = lock(&self.pages).by_attempt.get_mut(lookup.as_lookup()) {
-            owned.light.insert(page_id.clone());
-        }
+        let light = Box::new(LightPage {
+            choice: choice.clone(),
+            escalated: None,
+            http,
+            hand_over: Arc::clone(hand_over),
+            bodies: BTreeMap::new(),
+            requests: 0,
+            live,
+        });
+        let replaced = {
+            let mut tables = lock(&self.tables);
+            let owner = tables
+                .attempts
+                .get_key_value(lookup.as_lookup())
+                .map(|(key, _)| key.clone());
+            if let Some(key) = &owner
+                && let Some(attempt) = tables.attempts.get_mut(key)
+            {
+                attempt.owned_pages.insert(page_id.clone());
+            }
+            match tables.pages.remove(page_id) {
+                Some(PageState::Browser(entry)) => {
+                    tables.pages.insert(
+                        page_id.clone(),
+                        PageState::Light(LightEntry {
+                            light,
+                            browser: entry.read,
+                            own_browser: entry.own_browser,
+                            owner: owner.or(entry.owner),
+                            pending_bytes: entry.pending_bytes,
+                        }),
+                    );
+                    None
+                }
+                Some(PageState::Light(mut entry)) => {
+                    let old = std::mem::replace(&mut entry.light, light);
+                    if entry.owner.is_none() {
+                        entry.owner = owner;
+                    }
+                    tables
+                        .pages
+                        .insert(page_id.clone(), PageState::Light(entry));
+                    Some(PageState::Light(LightEntry {
+                        light: old,
+                        browser: None,
+                        own_browser: false,
+                        owner: None,
+                        pending_bytes: None,
+                    }))
+                }
+                old @ (Some(PageState::Document(_)) | None) => {
+                    tables.pages.insert(
+                        page_id.clone(),
+                        PageState::Light(LightEntry {
+                            light,
+                            browser: None,
+                            own_browser: false,
+                            owner,
+                            pending_bytes: None,
+                        }),
+                    );
+                    old
+                }
+            }
+        };
+        drop(replaced);
     }
 
     /// Attaches `live` to an early-registered `light_browser` page (preserving
-    /// any `escalated`, `bodies`, or `requests` state recorded during a
-    /// `before_navigation` hook), or inserts a fresh `LightPage` when
-    /// `open_light` had no `before_navigate` hook.
+    /// any `escalated`, `bodies`, `requests`, or browser-read state recorded
+    /// during `before_navigation` / navigation), or promotes / inserts a fresh
+    /// `LightPage` when `open_light` had no `before_navigate` hook.
     pub(super) fn finish_light_page(
         &self,
         page_id: &PageId,
@@ -747,15 +819,25 @@ impl Served {
         hand_over: &Arc<HandOver>,
         live: Option<LiveLightSession>,
     ) {
-        {
-            let mut pages = lock(&self.light_pages);
-            if let Some(existing) = pages.get_mut(page_id) {
-                existing.live = live;
-                return;
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        let dropped = {
+            let mut tables = lock(&self.tables);
+            let owner = tables
+                .attempts
+                .get_key_value(lookup.as_lookup())
+                .map(|(key, _)| key.clone());
+            if let Some(key) = &owner
+                && let Some(attempt) = tables.attempts.get_mut(key)
+            {
+                attempt.owned_pages.insert(page_id.clone());
             }
-            pages.insert(
-                page_id.clone(),
-                LightPage {
+            if let Some(PageState::Light(entry)) = tables.pages.get_mut(page_id) {
+                if entry.owner.is_none() {
+                    entry.owner = owner;
+                }
+                (std::mem::replace(&mut entry.light.live, live), None)
+            } else {
+                let light = Box::new(LightPage {
                     choice: choice.clone(),
                     escalated: None,
                     http,
@@ -763,39 +845,80 @@ impl Served {
                     bodies: BTreeMap::new(),
                     requests: 0,
                     live,
-                },
-            );
-        }
-        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
-        if let Some(owned) = lock(&self.pages).by_attempt.get_mut(lookup.as_lookup()) {
-            owned.light.insert(page_id.clone());
-        }
+                });
+                let (entry, stale) = match tables.pages.remove(page_id) {
+                    Some(PageState::Browser(browser)) => (
+                        LightEntry {
+                            light,
+                            browser: browser.read,
+                            own_browser: browser.own_browser,
+                            owner: owner.or(browser.owner),
+                            pending_bytes: browser.pending_bytes,
+                        },
+                        None,
+                    ),
+                    stale @ (Some(PageState::Document(_) | PageState::Light(_)) | None) => (
+                        LightEntry {
+                            light,
+                            browser: None,
+                            own_browser: false,
+                            owner,
+                            pending_bytes: None,
+                        },
+                        stale,
+                    ),
+                };
+                tables
+                    .pages
+                    .insert(page_id.clone(), PageState::Light(entry));
+                (None, stale)
+            }
+        };
+        drop(dropped);
     }
 
-    /// Removes an early-registered `light_browser` page from `light_pages` and
-    /// its owning attempt's `light` set when `open_light` fails, panics, or is
-    /// cancelled (ADR 0148: uses `lock_on_drop` for drop safety).
+    /// Removes an early-registered `light_browser` page from `tables` and its
+    /// owning attempt when `open_light` fails, panics, or is cancelled
+    /// (ADR 0148: uses `lock_on_drop` for drop safety).
     pub(super) fn unregister_light_page_on_drop(
         &self,
         lookup: BorrowedAttemptKey<'_>,
         page_id: &PageId,
     ) {
-        let removed = self
-            .light_pages
-            .lock_on_drop()
-            .and_then(|mut light_pages| light_pages.remove(page_id));
-        if let Some(mut pages) = self.pages.lock_on_drop()
-            && let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup())
-        {
-            owned.light.remove(page_id);
+        let removed = if let Some(mut tables) = self.tables.lock_on_drop() {
+            let removed = if matches!(tables.pages.get(page_id), Some(PageState::Light(_))) {
+                tables.pages.remove(page_id)
+            } else {
+                None
+            };
+            if let Some(attempt) = tables.attempts.get_mut(lookup.as_lookup()) {
+                attempt.owned_pages.remove(page_id);
+            }
+            if let Some(owner) = removed.as_ref().and_then(PageState::owner)
+                && let Some(attempt) = tables.attempts.get_mut(owner)
+            {
+                attempt.owned_pages.remove(page_id);
+            }
+            removed
+        } else {
+            None
+        };
+        if let Some(PageState::Light(entry)) = removed {
+            if let Some(browser) = entry.browser
+                && let Some((kept, _)) = browser.kept_responses
+            {
+                kept.end();
+            }
+            drop(entry.light);
         }
-        drop(removed);
     }
 
     pub(super) fn light_escalated(&self, page_id: &PageId) -> Option<&'static str> {
-        lock(&self.light_pages)
+        lock(&self.tables)
+            .pages
             .get(page_id)
-            .and_then(|page| page.escalated)
+            .and_then(PageState::as_light)
+            .and_then(|entry| entry.light.escalated)
     }
 
     pub(super) fn light_exception(
@@ -808,9 +931,11 @@ impl Served {
             return None;
         }
         let host = parsed.host_str()?;
-        let pages = lock(&self.light_pages);
-        let page = pages.get(page_id)?;
-        page.live
+        let tables = lock(&self.tables);
+        let entry = tables.pages.get(page_id)?.as_light()?;
+        entry
+            .light
+            .live
             .as_ref()?
             .session
             .exception(host)
@@ -818,13 +943,50 @@ impl Served {
             .map(mark)
     }
 
-    pub(super) fn take_light_page(&self, page_id: &PageId) -> Option<LightPage> {
-        lock(&self.light_pages).remove(page_id)
+    /// Atomically removes a browser or `light_browser` page from `tables` and
+    /// its owning attempt, ending any kept-responses collector outside the
+    /// lock and returning any held [`LightPage`] so the caller drops it after
+    /// closing the CDP target.
+    pub(super) fn take_browser_or_light(&self, page_id: &PageId) -> Option<LightPage> {
+        let removed = {
+            let mut tables = lock(&self.tables);
+            if !matches!(
+                tables.pages.get(page_id),
+                Some(PageState::Browser(_) | PageState::Light(_))
+            ) {
+                return None;
+            }
+            let state = tables.pages.remove(page_id);
+            if let Some(owner) = state.as_ref().and_then(PageState::owner)
+                && let Some(attempt) = tables.attempts.get_mut(owner)
+            {
+                attempt.owned_pages.remove(page_id);
+            }
+            state
+        };
+        match removed {
+            Some(PageState::Light(entry)) => {
+                if let Some(browser) = entry.browser
+                    && let Some((kept, _)) = browser.kept_responses
+                {
+                    kept.end();
+                }
+                Some(*entry.light)
+            }
+            Some(PageState::Browser(entry)) => {
+                if let Some(read) = entry.read
+                    && let Some((kept, _)) = read.kept_responses
+                {
+                    kept.end();
+                }
+                None
+            }
+            Some(PageState::Document(_)) | None => None,
+        }
     }
 
     pub(super) fn release_light(&self, page_id: &PageId) {
-        self.detach_browser_page(page_id);
-        let Some(held) = lock(&self.light_pages).remove(page_id) else {
+        let Some(held) = self.take_browser_or_light(page_id) else {
             return;
         };
         if let Some(pages) = self.browser.get()
@@ -844,8 +1006,9 @@ impl Served {
     }
 
     pub(super) fn facts(&self, page_id: &PageId) -> Option<PageFacts> {
-        let pages = lock(&self.pages);
-        let page = pages.open.get(page_id)?;
+        let tables = lock(&self.tables);
+        let doc = tables.pages.get(page_id)?.as_document()?;
+        let page = &doc.page;
         Some(PageFacts {
             response: page.own.as_ref().map(|(response, _)| response.clone()),
             not_document: page.not_document.clone(),
@@ -853,7 +1016,7 @@ impl Served {
             certificate_exception: page.certificate_exception.clone(),
             origin: page.origin.clone(),
             forwarded: page.forwarded,
-            use_signals: pages.use_signals.get(page_id).cloned().unwrap_or_default(),
+            use_signals: doc.use_signals.clone(),
             escalated: page.escalated,
             removed_fields: page.document.removed_fields.load(),
             signature: page.untouched.signed().map(|(signature, _)| signature),
@@ -862,10 +1025,11 @@ impl Served {
     }
 
     pub(super) fn page_links(&self, page_id: &PageId) -> crate::headers::Headers {
-        lock(&self.pages)
-            .links
+        lock(&self.tables)
+            .pages
             .get(page_id)
-            .cloned()
+            .and_then(PageState::as_document)
+            .map(|doc| doc.links.clone())
             .unwrap_or_default()
     }
 
@@ -873,19 +1037,13 @@ impl Served {
         &self,
         page_id: &PageId,
     ) -> Option<(Arc<ServedDocument>, &'static Encoding, Arc<untouched::Read>)> {
-        let pages = lock(&self.pages);
-        pages.open.get(page_id).map(|page| {
-            let encoding = pages
-                .encodings
-                .get(page_id)
-                .copied()
-                .unwrap_or(encoding_rs::UTF_8);
-            (
-                Arc::clone(&page.document),
-                encoding,
-                Arc::clone(&page.untouched),
-            )
-        })
+        let tables = lock(&self.tables);
+        let doc = tables.pages.get(page_id)?.as_document()?;
+        Some((
+            Arc::clone(&doc.page.document),
+            doc.encoding,
+            Arc::clone(&doc.page.untouched),
+        ))
     }
 
     pub(super) fn open_for_fields(
@@ -896,21 +1054,25 @@ impl Served {
         Arc<untouched::Read>,
         Option<std::time::SystemTime>,
     )> {
-        let pages = lock(&self.pages);
-        pages.open.get(page_id).map(|page| {
-            (
-                Arc::clone(&page.document),
-                Arc::clone(&page.untouched),
-                page.observed_at,
-            )
-        })
+        let tables = lock(&self.tables);
+        let doc = tables.pages.get(page_id)?.as_document()?;
+        Some((
+            Arc::clone(&doc.page.document),
+            Arc::clone(&doc.page.untouched),
+            doc.page.observed_at,
+        ))
     }
 
     pub(super) fn replay_on(&self, page_id: &PageId, plan: Plan) {
-        let mut pages = lock(&self.pages);
-        let Some(page) = pages.open.get(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(doc) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+        else {
             return;
         };
+        let page = &doc.page;
         let kept = page.hand_over.kept_config.as_ref().map(|config| {
             let kept = KeptResponses::new(
                 page.hand_over.crawl_request.clone(),
@@ -927,23 +1089,26 @@ impl Served {
             ReplayCursor::new(initial),
             page.hand_over.run().identity.owner().state_owner(),
         ));
-        pages.replays.insert(
-            page_id.clone(),
-            Replaying {
-                plan,
-                waiters: Vec::new(),
-                kept,
-                cursor,
-            },
-        );
+        doc.replay = Some(Box::new(Replaying {
+            plan,
+            waiters: Vec::new(),
+            kept,
+            cursor,
+        }));
     }
 
     pub(super) fn is_served_page(&self, page_id: &PageId) -> bool {
-        lock(&self.pages).open.contains_key(page_id)
+        lock(&self.tables)
+            .pages
+            .get(page_id)
+            .is_some_and(|state| matches!(state, PageState::Document(_)))
     }
 
     pub(super) fn is_light_page(&self, page_id: &PageId) -> bool {
-        lock(&self.light_pages).contains_key(page_id)
+        lock(&self.tables)
+            .pages
+            .get(page_id)
+            .is_some_and(|state| matches!(state, PageState::Light(_)))
     }
 
     pub(super) fn record_own_browser_page(
@@ -952,30 +1117,67 @@ impl Served {
         page_id: &PageId,
         hand_over: &HandOver,
     ) {
-        let mut pages = lock(&self.pages);
-        let owner_key = pages
-            .by_attempt
+        let mut tables = lock(&self.tables);
+        let Some(owner_key) = tables
+            .attempts
             .get_key_value(lookup.as_lookup())
-            .map(|(key, _)| key.clone());
-        if let (Some(key), Some(owned)) = (owner_key, pages.by_attempt.get_mut(lookup.as_lookup()))
-        {
-            owned.own_browser.insert(page_id.clone());
-            if let Some(kept) = &hand_over.kept_responses {
-                owned.browser.insert(page_id.clone());
-                pages
-                    .browser
-                    .entry(page_id.clone())
-                    .or_default()
-                    .kept_responses = Some((kept.clone(), Arc::clone(hand_over.run())));
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if let Some(attempt) = tables.attempts.get_mut(&owner_key) {
+            attempt.owned_pages.insert(page_id.clone());
+        }
+        let kept = hand_over
+            .kept_responses()
+            .map(|kept| (kept.clone(), Arc::clone(hand_over.run())));
+        match tables.pages.get_mut(page_id) {
+            Some(PageState::Light(entry)) => {
+                entry.own_browser = true;
+                entry.owner = Some(owner_key);
+                if let Some(kept) = kept {
+                    entry
+                        .browser
+                        .get_or_insert_with(|| Box::new(BrowserRead::default()))
+                        .kept_responses = Some(kept);
+                }
             }
-            pages.own_browser_owners.insert(page_id.clone(), key);
+            Some(PageState::Browser(entry)) => {
+                entry.own_browser = true;
+                entry.owner = Some(owner_key);
+                if let Some(kept) = kept {
+                    entry
+                        .read
+                        .get_or_insert_with(|| Box::new(BrowserRead::default()))
+                        .kept_responses = Some(kept);
+                }
+            }
+            Some(PageState::Document(_)) => {}
+            None => {
+                let read = kept.map(|kept| {
+                    Box::new(BrowserRead {
+                        kept_responses: Some(kept),
+                        ..BrowserRead::default()
+                    })
+                });
+                tables.pages.insert(
+                    page_id.clone(),
+                    PageState::Browser(BrowserEntry {
+                        read,
+                        own_browser: true,
+                        owner: Some(owner_key),
+                        pending_bytes: None,
+                    }),
+                );
+            }
         }
     }
 
     pub(super) fn browser_refused(&self, page_id: &PageId) -> Option<String> {
-        lock(&self.pages)
-            .browser
+        lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::browser_read)
             .and_then(|read| read.refused.clone())
     }
 
@@ -984,9 +1186,10 @@ impl Served {
         page_id: &PageId,
         encoding: Option<&str>,
     ) -> Option<EncodingProvenance> {
-        let own = lock(&self.pages)
-            .browser
+        let own = lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::browser_read)
             .and_then(|read| read.own);
         let encoding = encoding
             .map(str::to_owned)
@@ -998,16 +1201,18 @@ impl Served {
     }
 
     pub(super) fn browser_ended_at(&self, page_id: &PageId) -> Option<String> {
-        lock(&self.pages)
-            .browser
+        lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::browser_read)
             .and_then(|read| read.ended_at.clone())
     }
 
     pub(super) fn browser_kept_responses(&self, page_id: &PageId) -> Option<KeptResponses> {
-        lock(&self.pages)
-            .browser
+        lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::browser_read)
             .and_then(|read| read.kept_responses.as_ref().map(|(kept, _)| kept.clone()))
     }
 
@@ -1021,8 +1226,8 @@ impl Served {
         own: bool,
     ) -> Option<Arc<HandOver>> {
         let lookup = BorrowedAttemptKey::from_attempt(run, attempt);
-        let handed = lock(&self.handed);
-        let entry = handed.get(lookup.as_lookup())?;
+        let tables = lock(&self.tables);
+        let entry = tables.attempts.get(lookup.as_lookup())?;
         if own && let Some((_, own_hand_over)) = entry.own_hand_overs.last() {
             return Some(Arc::clone(own_hand_over));
         }
@@ -1030,21 +1235,24 @@ impl Served {
     }
 
     pub(super) fn document(&self, page_id: &PageId) -> Option<Arc<ServedDocument>> {
-        lock(&self.pages)
-            .open
+        lock(&self.tables)
+            .pages
             .get(page_id)
-            .map(|page| Arc::clone(&page.document))
+            .and_then(PageState::as_document)
+            .map(|doc| Arc::clone(&doc.page.document))
     }
 
     pub(super) fn enclosing(&self, page_id: &PageId) -> Option<Enclosing> {
-        let hand_over = lock(&self.pages)
-            .open
+        let hand_over = lock(&self.tables)
+            .pages
             .get(page_id)
-            .map(|page| Arc::clone(&page.hand_over))?;
+            .and_then(PageState::as_document)
+            .map(|doc| Arc::clone(&doc.page.hand_over))?;
         hand_over.lease.enclosing()
     }
 
-    /// Updates a browser page's learned state while its owning attempt is live.
+    /// Updates a browser or `light_browser` page's learned state while its
+    /// owning attempt is live.
     fn learn_browser(
         &self,
         hand_over: &HandOver,
@@ -1052,12 +1260,53 @@ impl Served {
         change: impl FnOnce(&mut BrowserRead),
     ) {
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
-        let mut pages = lock(&self.pages);
-        let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) else {
+        let mut tables = lock(&self.tables);
+        let Some(owner_key) = tables
+            .attempts
+            .get_key_value(lookup.as_lookup())
+            .map(|(key, _)| key.clone())
+        else {
             return;
         };
-        owned.browser.insert(page_id.clone());
-        change(pages.browser.entry(page_id.clone()).or_default());
+        if let Some(attempt) = tables.attempts.get_mut(&owner_key) {
+            attempt.owned_pages.insert(page_id.clone());
+        }
+        match tables.pages.get_mut(page_id) {
+            Some(PageState::Light(entry)) => {
+                if entry.owner.is_none() {
+                    entry.owner = Some(owner_key);
+                }
+                change(
+                    entry
+                        .browser
+                        .get_or_insert_with(|| Box::new(BrowserRead::default())),
+                );
+            }
+            Some(PageState::Browser(entry)) => {
+                if entry.owner.is_none() {
+                    entry.owner = Some(owner_key);
+                }
+                change(
+                    entry
+                        .read
+                        .get_or_insert_with(|| Box::new(BrowserRead::default())),
+                );
+            }
+            Some(PageState::Document(_)) => {}
+            None => {
+                let mut read = BrowserRead::default();
+                change(&mut read);
+                tables.pages.insert(
+                    page_id.clone(),
+                    PageState::Browser(BrowserEntry {
+                        read: Some(Box::new(read)),
+                        own_browser: false,
+                        owner: Some(owner_key),
+                        pending_bytes: None,
+                    }),
+                );
+            }
+        }
     }
 
     pub(super) fn learn_browser_ended_at(&self, hand_over: &HandOver, page_id: &PageId, url: &str) {
@@ -1089,18 +1338,18 @@ impl Served {
     }
 
     /// Returns the cached [`SelectedDocument`] for `page_id` on either a served
-    /// document-tier page or a live browser page, when this page holds the
-    /// crawl request's own explicitly-selected non-HTML document response.
+    /// document-tier page or a live browser/`light_browser` page, when this
+    /// page holds the crawl request's own explicitly-selected non-HTML
+    /// document response.
     pub(super) fn selected_doc(&self, page_id: &PageId) -> Option<SelectedDocument> {
-        let pages = lock(&self.pages);
-        if let Some(page) = pages.open.get(page_id) {
-            return page.selected_doc.clone();
+        let tables = lock(&self.tables);
+        match tables.pages.get(page_id)? {
+            PageState::Document(doc) => doc.page.selected_doc.clone(),
+            state => state
+                .browser_read()
+                .and_then(|read| read.not_document.as_ref())
+                .and_then(|doc| doc.selected_doc.clone()),
         }
-        pages
-            .browser
-            .get(page_id)
-            .and_then(|read| read.not_document.as_ref())
-            .and_then(|doc| doc.selected_doc.clone())
     }
 
     /// Returns the crawl request's own raw response bytes, forced encoding (if
@@ -1109,30 +1358,40 @@ impl Served {
         &self,
         page_id: &PageId,
     ) -> Option<(Bytes, Option<&'static Encoding>, CountedWork)> {
-        let pages = lock(&self.pages);
-        if let Some(page) = pages.open.get(page_id) {
-            let (_, body) = page.own.as_ref()?;
-            return Some((
-                body.clone(),
-                page.hand_over.encoding,
-                page.document.run.identity.metrics().counted_work().clone(),
-            ));
+        let tables = lock(&self.tables);
+        match tables.pages.get(page_id)? {
+            PageState::Document(doc) => {
+                let (_, body) = doc.page.own.as_ref()?;
+                Some((
+                    body.clone(),
+                    doc.page.hand_over.encoding,
+                    doc.page
+                        .document
+                        .run
+                        .identity
+                        .metrics()
+                        .counted_work()
+                        .clone(),
+                ))
+            }
+            state => {
+                let browser = state.browser_read()?;
+                if let Some(doc) = &browser.not_document {
+                    return Some((
+                        doc.body.clone(),
+                        doc.forced_encoding,
+                        doc.run.identity.metrics().counted_work().clone(),
+                    ));
+                }
+                browser.replaced_body.as_ref().map(|replaced| {
+                    (
+                        replaced.body.clone(),
+                        None,
+                        replaced.run.identity.metrics().counted_work().clone(),
+                    )
+                })
+            }
         }
-        let browser = pages.browser.get(page_id)?;
-        if let Some(doc) = &browser.not_document {
-            return Some((
-                doc.body.clone(),
-                doc.forced_encoding,
-                doc.run.identity.metrics().counted_work().clone(),
-            ));
-        }
-        browser.replaced_body.as_ref().map(|replaced| {
-            (
-                replaced.body.clone(),
-                None,
-                replaced.run.identity.metrics().counted_work().clone(),
-            )
-        })
     }
 
     pub(super) fn clear_browser_not_document(&self, hand_over: &HandOver, page_id: &PageId) {
@@ -1149,38 +1408,105 @@ impl Served {
         guard: PendingBytesGuard,
     ) {
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
-        let mut pages = lock(&self.pages);
-        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
-            owned.browser.insert(page_id.clone());
-            let read = pages.browser.entry(page_id.clone()).or_default();
-            read.not_document = None;
-            read.own = found;
-            pages.pending_bytes.insert(page_id.clone(), guard);
-        }
+        let dropped_guard = {
+            let mut tables = lock(&self.tables);
+            let Some(owner_key) = tables
+                .attempts
+                .get_key_value(lookup.as_lookup())
+                .map(|(key, _)| key.clone())
+            else {
+                drop(tables);
+                drop(guard);
+                return;
+            };
+            if let Some(attempt) = tables.attempts.get_mut(&owner_key) {
+                attempt.owned_pages.insert(page_id.clone());
+            }
+            match tables.pages.get_mut(page_id) {
+                Some(PageState::Light(entry)) => {
+                    if entry.owner.is_none() {
+                        entry.owner = Some(owner_key);
+                    }
+                    let read = entry
+                        .browser
+                        .get_or_insert_with(|| Box::new(BrowserRead::default()));
+                    read.not_document = None;
+                    read.own = found;
+                    entry.pending_bytes.replace(guard)
+                }
+                Some(PageState::Browser(entry)) => {
+                    if entry.owner.is_none() {
+                        entry.owner = Some(owner_key);
+                    }
+                    let read = entry
+                        .read
+                        .get_or_insert_with(|| Box::new(BrowserRead::default()));
+                    read.not_document = None;
+                    read.own = found;
+                    entry.pending_bytes.replace(guard)
+                }
+                Some(PageState::Document(_)) => Some(guard),
+                None => {
+                    tables.pages.insert(
+                        page_id.clone(),
+                        PageState::Browser(BrowserEntry {
+                            read: Some(Box::new(BrowserRead {
+                                own: found,
+                                ..BrowserRead::default()
+                            })),
+                            own_browser: false,
+                            owner: Some(owner_key),
+                            pending_bytes: Some(guard),
+                        }),
+                    );
+                    None
+                }
+            }
+        };
+        drop(dropped_guard);
     }
 
-    /// The served page `page_id`, while it is open.
+    /// The served document-tier page `page_id`, while it is open.
     pub(in crate::tiers) fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
-        lock(&self.pages).open.get(page_id).map(Arc::clone)
+        lock(&self.tables)
+            .pages
+            .get(page_id)
+            .and_then(PageState::as_document)
+            .map(|doc| Arc::clone(&doc.page))
     }
 
-    /// Closes the served page `page_id`, answering what it held as it closed.
+    /// Closes the served document-tier page `page_id`, answering what it held
+    /// as it closed.
     pub(in crate::tiers) fn close(&self, page_id: &PageId) -> Option<PageFacts> {
-        let mut pages = lock(&self.pages);
-        pages.links.remove(page_id);
-        pages.encodings.remove(page_id);
-        if let Some(replaying) = pages.replays.remove(page_id)
+        let removed = {
+            let mut tables = lock(&self.tables);
+            if !matches!(tables.pages.get(page_id), Some(PageState::Document(_))) {
+                return None;
+            }
+            let Some(PageState::Document(doc)) = tables.pages.remove(page_id) else {
+                return None;
+            };
+            let lookup = BorrowedAttemptKey::from_hand_over(&doc.page.hand_over);
+            if let Some(attempt) = tables.attempts.get_mut(lookup.as_lookup()) {
+                attempt.owned_pages.remove(page_id);
+            }
+            doc
+        };
+        let DocumentPage {
+            page,
+            links: _,
+            use_signals,
+            encoding: _,
+            replay,
+            pending_bytes,
+        } = removed;
+        drop(pending_bytes);
+        if let Some(replaying) = replay
             && let Some(kept) = replaying.kept
         {
             kept.end();
         }
-        pages.pending_bytes.remove(page_id);
-        let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
-        let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
-        let lookup = BorrowedAttemptKey::from_hand_over(&page.hand_over);
-        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
-            owned.served.remove(page_id);
-        }
+        let page = Arc::unwrap_or_clone(page);
         Some(PageFacts {
             encoding: page.encoding(),
             response: page.own.map(|(response, _)| response),
@@ -1196,25 +1522,49 @@ impl Served {
         })
     }
 
-    /// Removes `page_id` from `pages.browser` and any owning attempt's
-    /// tracking sets, ending its kept-responses collector if present.
+    /// Detaches browser-read and pending-bytes state for `page_id` on
+    /// `page.close` (#4865), ending any kept-responses collector outside the
+    /// lock. Removes a `Browser` entry completely; for a `Light` page, clears
+    /// browser-read, own-browser, and pending-bytes state while keeping
+    /// `PageState::Light` owned by its attempt so `close_light`,
+    /// `release_light`, or `AttemptPages::drop` still reclaims its
+    /// [`LightPage`].
     pub(super) fn detach_browser_page(&self, page_id: &PageId) {
-        let kept = {
-            let mut pages = lock(&self.pages);
-            if let Some(key) = pages.own_browser_owners.remove(page_id)
-                && let Some(owned) = pages.by_attempt.get_mut(&key)
-            {
-                owned.own_browser.remove(page_id);
-                owned.browser.remove(page_id);
-                owned.light.remove(page_id);
+        let (kept, dropped_pending, dropped_browser) = {
+            let mut tables = lock(&self.tables);
+            match tables.pages.get_mut(page_id) {
+                Some(PageState::Browser(_)) => {
+                    if let Some(PageState::Browser(entry)) = tables.pages.remove(page_id) {
+                        if let Some(owner) = &entry.owner
+                            && let Some(attempt) = tables.attempts.get_mut(owner)
+                        {
+                            attempt.owned_pages.remove(page_id);
+                        }
+                        let mut read = entry.read;
+                        let kept = read
+                            .as_mut()
+                            .and_then(|read| read.kept_responses.take())
+                            .map(|(kept, _)| kept);
+                        (kept, entry.pending_bytes, read)
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                Some(PageState::Light(entry)) => {
+                    entry.own_browser = false;
+                    let pending = entry.pending_bytes.take();
+                    let mut browser = entry.browser.take();
+                    let kept = browser
+                        .as_mut()
+                        .and_then(|read| read.kept_responses.take())
+                        .map(|(kept, _)| kept);
+                    (kept, pending, browser)
+                }
+                Some(PageState::Document(_)) | None => (None, None, None),
             }
-            pages.pending_bytes.remove(page_id);
-            pages
-                .browser
-                .remove(page_id)
-                .and_then(|read| read.kept_responses)
-                .map(|(kept, _)| kept)
         };
+        drop(dropped_pending);
+        drop(dropped_browser);
         if let Some(kept) = kept {
             kept.end();
         }
@@ -1223,164 +1573,158 @@ impl Served {
     /// Reclaims every table entry owned by `key` when its [`AttemptPages`]
     /// guard drops (normally, on panic, or on abrupt Run stop).
     fn reclaim_attempt(&self, key: &AttemptKey, run: &Arc<BrowserRun>) {
-        if let Some(mut handed) = self.handed.lock_on_drop() {
-            handed.remove(key);
-        }
-        let mut kept_to_end = Vec::new();
-        let owned = if let Some(mut pages) = self.pages.lock_on_drop() {
-            pages.by_attempt.remove(key).inspect(|owned| {
-                pages.reclaim_owned(owned, &mut kept_to_end);
-            })
-        } else {
-            None
-        };
-        for kept in kept_to_end {
-            kept.end();
-        }
-        let Some(owned) = owned else {
-            return;
-        };
-        let mut held_light: BTreeMap<PageId, LightPage> = BTreeMap::new();
-        if (!owned.light.is_empty() || !owned.own_browser.is_empty())
-            && let Some(mut light_pages) = self.light_pages.lock_on_drop()
-        {
-            for page_id in owned.light.iter().chain(owned.own_browser.iter()) {
-                if let Some(page) = light_pages.remove(page_id) {
-                    held_light.insert(page_id.clone(), page);
+        let removed = {
+            let Some(mut tables) = self.tables.lock_on_drop() else {
+                return;
+            };
+            let Some(entry) = tables.attempts.remove(key) else {
+                return;
+            };
+            let mut removed = Vec::with_capacity(entry.owned_pages.len());
+            for page_id in entry.owned_pages {
+                if let Some(state) = tables.pages.remove(&page_id) {
+                    removed.push((page_id, state));
                 }
             }
-        }
+            removed
+        };
         let browser_pages = self.browser.get().map(Arc::clone);
         let can_spawn =
             !run.identity.owner().is_cancelled() && tokio::runtime::Handle::try_current().is_ok();
-        if let Some(pages) = browser_pages.filter(|_| can_spawn) {
-            for page_id in owned.own_browser {
-                let pages = Arc::clone(&pages);
-                let light = held_light.remove(&page_id);
-                run.identity.spawn(async move {
-                    pages.close(&page_id).await;
-                    drop(light);
-                });
+        for (page_id, state) in removed {
+            match state {
+                PageState::Document(doc) => {
+                    if let Some(replaying) = doc.replay
+                        && let Some(kept) = replaying.kept
+                    {
+                        kept.end();
+                    }
+                }
+                PageState::Light(entry) => {
+                    if let Some(browser) = entry.browser
+                        && let Some((kept, _)) = browser.kept_responses
+                    {
+                        kept.end();
+                    }
+                    if entry.own_browser
+                        && can_spawn
+                        && let Some(pages) = &browser_pages
+                    {
+                        let pages = Arc::clone(pages);
+                        let light = entry.light;
+                        run.identity.spawn(async move {
+                            pages.close(&page_id).await;
+                            drop(light);
+                        });
+                    }
+                }
+                PageState::Browser(entry) => {
+                    if let Some(read) = entry.read
+                        && let Some((kept, _)) = read.kept_responses
+                    {
+                        kept.end();
+                    }
+                    if entry.own_browser
+                        && can_spawn
+                        && let Some(pages) = &browser_pages
+                    {
+                        let pages = Arc::clone(pages);
+                        run.identity.spawn(async move {
+                            pages.close(&page_id).await;
+                        });
+                    }
+                }
             }
         }
-        drop(held_light);
     }
 
     /// Sweeps every remaining table entry belonging to `run_id` when its
     /// crawl Run ends (safe to call from `Drop` during panic unwinding, ADR 0148).
     pub(super) fn sweep_run(&self, run_id: &RunId) {
-        if let Some(mut handed) = self.handed.lock_on_drop() {
-            handed.retain(|key, _| !key.matches_run(run_id));
-        }
-        let mut kept_to_end = Vec::new();
-        if let Some(mut pages) = self.pages.lock_on_drop() {
-            let keys: Vec<AttemptKey> = pages
-                .by_attempt
+        let removed = {
+            let Some(mut tables) = self.tables.lock_on_drop() else {
+                return;
+            };
+            let mut removed = Vec::new();
+            let keys: Vec<AttemptKey> = tables
+                .attempts
                 .keys()
                 .filter(|key| key.matches_run(run_id))
                 .cloned()
                 .collect();
             for key in keys {
-                if let Some(owned) = pages.by_attempt.remove(&key) {
-                    pages.reclaim_owned(&owned, &mut kept_to_end);
+                if let Some(entry) = tables.attempts.remove(&key) {
+                    for page_id in entry.owned_pages {
+                        if let Some(state) = tables.pages.remove(&page_id) {
+                            removed.push(state);
+                        }
+                    }
                 }
             }
-            let stray_open: Vec<PageId> = pages
-                .open
+            let stray: Vec<PageId> = tables
+                .pages
                 .iter()
-                .filter(|(_, page)| page.hand_over.run().identity.id() == run_id)
+                .filter(|(_, state)| state.belongs_to_run(run_id))
                 .map(|(page_id, _)| page_id.clone())
                 .collect();
-            for page_id in stray_open {
-                pages.open.remove(&page_id);
-                pages.links.remove(&page_id);
-                pages.encodings.remove(&page_id);
-                pages.replays.remove(&page_id);
-                pages.use_signals.remove(&page_id);
-                pages.pending_bytes.remove(&page_id);
-            }
-            let stray_owners: Vec<PageId> = pages
-                .own_browser_owners
-                .iter()
-                .filter(|(_, key)| key.matches_run(run_id))
-                .map(|(page_id, _)| page_id.clone())
-                .collect();
-            for page_id in stray_owners {
-                pages.own_browser_owners.remove(&page_id);
-                pages.pending_bytes.remove(&page_id);
-                if let Some(read) = pages.browser.remove(&page_id)
-                    && let Some((kept, _)) = read.kept_responses
-                {
-                    kept_to_end.push(kept);
+            for page_id in stray {
+                if let Some(state) = tables.pages.remove(&page_id) {
+                    removed.push(state);
                 }
             }
-            let stray_browser: Vec<PageId> = pages
-                .browser
-                .iter()
-                .filter(|(_, read)| {
-                    read.kept_responses
-                        .as_ref()
-                        .is_some_and(|(_, run)| run.identity.id() == run_id)
-                        || read
-                            .not_document
-                            .as_ref()
-                            .is_some_and(|doc| doc.run.identity.id() == run_id)
-                })
-                .map(|(page_id, _)| page_id.clone())
-                .collect();
-            for page_id in stray_browser {
-                pages.pending_bytes.remove(&page_id);
-                if let Some(read) = pages.browser.remove(&page_id)
-                    && let Some((kept, _)) = read.kept_responses
-                {
-                    kept_to_end.push(kept);
+            removed
+        };
+        for state in removed {
+            match state {
+                PageState::Document(doc) => {
+                    if let Some(replaying) = doc.replay
+                        && let Some(kept) = replaying.kept
+                    {
+                        kept.end();
+                    }
+                }
+                PageState::Light(entry) => {
+                    if let Some(browser) = entry.browser
+                        && let Some((kept, _)) = browser.kept_responses
+                    {
+                        kept.end();
+                    }
+                }
+                PageState::Browser(entry) => {
+                    if let Some(read) = entry.read
+                        && let Some((kept, _)) = read.kept_responses
+                    {
+                        kept.end();
+                    }
                 }
             }
         }
-        for kept in kept_to_end {
-            kept.end();
-        }
-        let mut held_light = Vec::new();
-        let mut stray_light_ids = Vec::new();
-        if let Some(mut light_pages) = self.light_pages.lock_on_drop() {
-            let stray_light: Vec<PageId> = light_pages
-                .iter()
-                .filter(|(_, page)| page.hand_over.run().identity.id() == run_id)
-                .map(|(page_id, _)| page_id.clone())
-                .collect();
-            for page_id in stray_light {
-                if let Some(page) = light_pages.remove(&page_id) {
-                    stray_light_ids.push(page_id);
-                    held_light.push(page);
-                }
-            }
-        }
-        if !stray_light_ids.is_empty()
-            && let Some(mut pages) = self.pages.lock_on_drop()
-        {
-            for page_id in &stray_light_ids {
-                pages.pending_bytes.remove(page_id);
-            }
-        }
-        drop(held_light);
     }
 
     /// The ID of the next `page.request` of the served page `page_id`.
     pub(in crate::tiers) fn next_request(&self, page_id: &PageId) -> String {
-        let mut pages = lock(&self.pages);
-        let number = pages.open.get_mut(page_id).map_or(0, |page| {
-            let page = Arc::make_mut(page);
-            page.requests += 1;
-            page.requests
-        });
+        let mut tables = lock(&self.tables);
+        let number = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+            .map_or(0, |doc| {
+                let page = Arc::make_mut(&mut doc.page);
+                page.requests += 1;
+                page.requests
+            });
         format!("{}-request-{number}", page_id.0)
     }
 
     /// Keeps `body`, the response body of the served page `page_id`'s
     /// request `request_id`, for `response.body`.
     pub(in crate::tiers) fn keep_body(&self, page_id: &PageId, request_id: &str, body: BodyHandle) {
-        if let Some(page) = lock(&self.pages).open.get_mut(page_id) {
-            Arc::make_mut(page)
+        if let Some(doc) = lock(&self.tables)
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+        {
+            Arc::make_mut(&mut doc.page)
                 .bodies
                 .insert(request_id.to_owned(), body);
         }
@@ -1407,11 +1751,15 @@ impl Served {
             classified: _,
             response: _,
         } = opened.into_parts();
-        let mut pages = lock(&self.pages);
-        let Some(page) = pages.open.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(doc) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+        else {
             return;
         };
-        let page = Arc::make_mut(page);
+        let page = Arc::make_mut(&mut doc.page);
         match at {
             History::Pushed => {
                 page.history.truncate(page.at + 1);
@@ -1433,7 +1781,9 @@ impl Served {
         page.untouched = untouched;
         page.classified = Classified::NotRead;
         page.observed_at = observed_at;
-        pages.record_opened(page_id, encoding, links, use_signals);
+        doc.encoding = encoding;
+        doc.links = links;
+        doc.use_signals = use_signals;
     }
 
     /// Replaces the crawl request's own response body on the served page
@@ -1453,11 +1803,15 @@ impl Served {
             classified,
             response: _,
         } = opened.into_parts();
-        let mut pages = lock(&self.pages);
-        let Some(page) = pages.open.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(doc) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+        else {
             return;
         };
-        let page = Arc::make_mut(page);
+        let page = Arc::make_mut(&mut doc.page);
         let declared_charset = page
             .own
             .as_ref()
@@ -1489,19 +1843,25 @@ impl Served {
         page.read = read;
         page.untouched = untouched;
         page.classified = classified;
-        pages.record_opened(page_id, encoding, links, use_signals);
+        doc.encoding = encoding;
+        doc.links = links;
+        doc.use_signals = use_signals;
     }
 
-    /// Replaces a browser page's stored non-document response body, if any.
-    /// Returns `true` when `page_id` holds a non-document response so the
-    /// caller skips injecting HTML via `document.write`.
+    /// Replaces a browser or `light_browser` page's stored non-document
+    /// response body, if any. Returns `true` when `page_id` holds a
+    /// non-document response so the caller skips injecting HTML via
+    /// `document.write`.
     pub(in crate::tiers) fn replace_browser_not_document_body(
         &self,
         page_id: &PageId,
         body: Bytes,
     ) -> bool {
-        let mut pages = lock(&self.pages);
-        if let Some(browser) = pages.browser.get_mut(page_id)
+        let mut tables = lock(&self.tables);
+        if let Some(browser) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::browser_read_mut)
             && let Some(not_document) = &mut browser.not_document
         {
             if let Some(doc) = &mut not_document.selected_doc {
@@ -1524,15 +1884,43 @@ impl Served {
         encoding: goodfetch_engine::run_files::BodyEncodingHint<'_>,
         run: Arc<BrowserRun>,
     ) {
-        let mut pages = lock(&self.pages);
-        let browser = pages.browser.entry(page_id.clone()).or_default();
-        browser.replaced_body = Some(ReplacedBody {
+        let replaced = ReplacedBody {
             request_id,
             body,
             document_encoding: encoding.document_encoding.map(str::to_owned),
             content_type: encoding.content_type.map(str::to_owned),
             run,
-        });
+        };
+        let mut tables = lock(&self.tables);
+        match tables.pages.get_mut(page_id) {
+            Some(PageState::Browser(entry)) => {
+                entry
+                    .read
+                    .get_or_insert_with(|| Box::new(BrowserRead::default()))
+                    .replaced_body = Some(replaced);
+            }
+            Some(PageState::Light(entry)) => {
+                entry
+                    .browser
+                    .get_or_insert_with(|| Box::new(BrowserRead::default()))
+                    .replaced_body = Some(replaced);
+            }
+            Some(PageState::Document(_)) => {}
+            None => {
+                tables.pages.insert(
+                    page_id.clone(),
+                    PageState::Browser(BrowserEntry {
+                        read: Some(Box::new(BrowserRead {
+                            replaced_body: Some(replaced),
+                            ..BrowserRead::default()
+                        })),
+                        own_browser: false,
+                        owner: None,
+                        pending_bytes: None,
+                    }),
+                );
+            }
+        }
     }
 
     /// The error of `call` on the served page `page_id`, which its tier
@@ -1545,19 +1933,23 @@ impl Served {
         call: &'static str,
         waits: bool,
     ) -> CallError {
-        let mut pages = lock(&self.pages);
-        let Some(page) = pages.open.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(doc) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+        else {
             return CallError::new(
                 &goodfetch_protocol::connection::CLOSED,
                 format!("the page `{}` is closed", page_id.0),
                 &serde_json::json!({ "page_id": page_id }),
             );
         };
-        let first = page.escalated.unwrap_or(call);
-        match unserved(&page.choice, first, waits) {
+        let first = doc.page.escalated.unwrap_or(call);
+        match unserved(&doc.page.choice, first, waits) {
             Unserved::Escalated(error) => {
-                if page.escalated.is_none() {
-                    Arc::make_mut(page).escalated = Some(first);
+                if doc.page.escalated.is_none() {
+                    Arc::make_mut(&mut doc.page).escalated = Some(first);
                 }
                 error
             }
@@ -1596,38 +1988,30 @@ impl Served {
         Some((block.clone(), blocked(block, &response, received)))
     }
 
-    /// The non-document response and kept responses held for the browser page
-    /// `page_id`, if any.
-    pub(in crate::tiers) fn browser_page_state(
-        &self,
-        page_id: &PageId,
-    ) -> Option<BrowserPageState> {
-        let pages = lock(&self.pages);
-        let read = pages.browser.get(page_id)?;
-        Some(BrowserPageState {
-            not_document: read.not_document.clone(),
-            replaced_body: read.replaced_body.clone(),
-            kept_responses: read.kept_responses.clone(),
-        })
-    }
-
-    /// Snapshot of the live `light_browser` page `page_id` for call dispatch,
-    /// including a kept `page.request` body if `body_request_id` matches one.
-    pub(in crate::tiers) fn light_page_call(
+    /// Unified call-dispatch snapshot for `page_id` across served document,
+    /// live `light_browser`, and browser-read pages under one table lock.
+    pub(in crate::tiers) fn page_call(
         &self,
         page_id: &PageId,
         body_request_id: Option<&str>,
-    ) -> Option<LightCallState> {
-        let pages = lock(&self.light_pages);
-        let page = pages.get(page_id)?;
-        let stored_body = body_request_id.and_then(|id| page.bodies.get(id).cloned());
-        Some(LightCallState {
-            choice: page.choice.clone(),
-            escalated: page.escalated,
-            http: page.http.clone(),
-            hand_over: Arc::clone(&page.hand_over),
-            stored_body,
-        })
+    ) -> Option<PageCall> {
+        let tables = lock(&self.tables);
+        match tables.pages.get(page_id)? {
+            PageState::Document(doc) => Some(PageCall::Document(Arc::clone(&doc.page))),
+            PageState::Light(entry) => {
+                let stored_body =
+                    body_request_id.and_then(|id| entry.light.bodies.get(id).cloned());
+                Some(PageCall::Light {
+                    choice: entry.light.choice.clone(),
+                    escalated: entry.light.escalated,
+                    http: entry.light.http.clone(),
+                    hand_over: Arc::clone(&entry.light.hand_over),
+                    stored_body,
+                    browser: entry.browser.as_deref().cloned(),
+                })
+            }
+            PageState::Browser(entry) => entry.read.as_deref().cloned().map(PageCall::Browser),
+        }
     }
 
     /// Allocates the next `page.request` ID on the live `light_browser` page
@@ -1636,16 +2020,20 @@ impl Served {
         &self,
         page_id: &PageId,
     ) -> Result<String, CallError> {
-        let mut pages = lock(&self.light_pages);
-        let Some(page) = pages.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(entry) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_light_mut)
+        else {
             return Err(CallError::new(
                 &goodfetch_protocol::connection::CLOSED,
                 format!("the page `{}` is closed", page_id.0),
                 &serde_json::json!({ "page_id": page_id }),
             ));
         };
-        page.requests += 1;
-        Ok(format!("light-request-{}", page.requests))
+        entry.light.requests += 1;
+        Ok(format!("light-request-{}", entry.light.requests))
     }
 
     /// Keeps `body`, the response body of `page_id`'s `page.request`
@@ -1656,32 +2044,39 @@ impl Served {
         request_id: String,
         body: BodyHandle,
     ) {
-        if let Some(page) = lock(&self.light_pages).get_mut(page_id) {
-            page.bodies.insert(request_id, body);
+        if let Some(entry) = lock(&self.tables)
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_light_mut)
+        {
+            entry.light.bodies.insert(request_id, body);
         }
     }
 
-    /// Whether `page_id` is a live `light_browser` page and records `call`
-    /// as its escalation under `auto` or returns `browser_required` when
-    /// forced.
+    /// Records `call` as the escalation of the live `light_browser` page
+    /// `page_id` under `auto`, or returns `browser_required` when forced.
     pub(in crate::tiers) fn unserved_light(
         &self,
         page_id: &PageId,
         call: &'static str,
     ) -> CallError {
-        let mut pages = lock(&self.light_pages);
-        let Some(page) = pages.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(entry) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_light_mut)
+        else {
             return CallError::new(
                 &goodfetch_protocol::connection::CLOSED,
                 format!("the page `{}` is closed", page_id.0),
                 &serde_json::json!({ "page_id": page_id }),
             );
         };
-        let first = page.escalated.unwrap_or(call);
-        match unserved(&page.choice, first, false) {
+        let first = entry.light.escalated.unwrap_or(call);
+        match unserved(&entry.light.choice, first, false) {
             Unserved::Escalated(error) => {
-                if page.escalated.is_none() {
-                    page.escalated = Some(first);
+                if entry.light.escalated.is_none() {
+                    entry.light.escalated = Some(first);
                 }
                 error
             }
@@ -1697,8 +2092,13 @@ impl Served {
         pattern: UrlPattern,
         answer: oneshot::Sender<Replayed>,
     ) -> bool {
-        let mut pages = lock(&self.pages);
-        let Some(replaying) = pages.replays.get_mut(page_id) else {
+        let mut tables = lock(&self.tables);
+        let Some(replaying) = tables
+            .pages
+            .get_mut(page_id)
+            .and_then(PageState::as_document_mut)
+            .and_then(|doc| doc.replay.as_deref_mut())
+        else {
             return false;
         };
         replaying
@@ -1711,14 +2111,14 @@ impl Served {
     /// Reads the replay plan, collector, cursor, and Run needed to replay
     /// calls after a navigation on `page_id`.
     pub(in crate::tiers) fn navigation_replay(&self, page_id: &PageId) -> Option<NavigationReplay> {
-        let pages = lock(&self.pages);
-        let replaying = pages.replays.get(page_id)?;
-        let run = Arc::clone(&pages.open.get(page_id)?.document.run);
+        let tables = lock(&self.tables);
+        let doc = tables.pages.get(page_id)?.as_document()?;
+        let replaying = doc.replay.as_deref()?;
         Some((
             replaying.plan.clone(),
             replaying.kept.clone(),
             Arc::clone(&replaying.cursor),
-            run,
+            Arc::clone(&doc.page.document.run),
         ))
     }
 
@@ -1729,15 +2129,15 @@ impl Served {
         &self,
         page_id: &PageId,
     ) -> Result<KeptReplayState, Option<&'static str>> {
-        let pages = lock(&self.pages);
-        match pages.open.get(page_id) {
-            Some(page) if page.escalated.is_some() => Err(page.escalated),
-            Some(page) => match pages.replays.get(page_id) {
+        let tables = lock(&self.tables);
+        match tables.pages.get(page_id).and_then(PageState::as_document) {
+            Some(doc) if doc.page.escalated.is_some() => Err(doc.page.escalated),
+            Some(doc) => match doc.replay.as_deref() {
                 Some(replaying) => match &replaying.kept {
                     Some(kept) => Ok((
                         kept.clone(),
                         Arc::clone(&replaying.cursor),
-                        Arc::clone(&page.document.run),
+                        Arc::clone(&doc.page.document.run),
                     )),
                     None => Err(None),
                 },
@@ -1755,18 +2155,22 @@ impl Served {
         request_id: &str,
         run: &Arc<BrowserRun>,
     ) -> Option<crate::kept_responses::KeptBodyFuture> {
-        let kept = lock(&self.pages)
-            .replays
+        let kept = lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::as_document)
+            .and_then(|doc| doc.replay.as_deref())
             .and_then(|replaying| replaying.kept.clone())?;
         kept.body(request_id, run)
     }
 
     /// Whether a wait is armed on the served page `page_id`.
     pub(in crate::tiers) fn has_armed_waiters(&self, page_id: &PageId) -> bool {
-        lock(&self.pages)
-            .replays
+        lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::as_document)
+            .and_then(|doc| doc.replay.as_deref())
             .is_some_and(|replaying| {
                 replaying
                     .waiters
@@ -1777,9 +2181,11 @@ impl Served {
 
     /// Whether any live armed waiter on `page_id` matches `url`.
     pub(in crate::tiers) fn matches_waiter(&self, page_id: &PageId, url: &str) -> bool {
-        lock(&self.pages)
-            .replays
+        lock(&self.tables)
+            .pages
             .get(page_id)
+            .and_then(PageState::as_document)
+            .and_then(|doc| doc.replay.as_deref())
             .is_some_and(|replaying| {
                 replaying
                     .waiters
@@ -1796,18 +2202,26 @@ impl Served {
         url: Option<&str>,
         replayed: &Replayed,
     ) {
-        let mut pages = lock(&self.pages);
-        let Some(replaying) = pages.replays.get_mut(page_id) else {
-            return;
+        let matched = {
+            let mut tables = lock(&self.tables);
+            let Some(replaying) = tables
+                .pages
+                .get_mut(page_id)
+                .and_then(PageState::as_document_mut)
+                .and_then(|doc| doc.replay.as_deref_mut())
+            else {
+                return;
+            };
+            let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = match url {
+                Some(url) => replaying
+                    .waiters
+                    .drain(..)
+                    .partition(|waiter| waiter.pattern.matches(url)),
+                None => (std::mem::take(&mut replaying.waiters), Vec::new()),
+            };
+            replaying.waiters = waiting;
+            matched
         };
-        let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = match url {
-            Some(url) => replaying
-                .waiters
-                .drain(..)
-                .partition(|waiter| waiter.pattern.matches(url)),
-            None => (std::mem::take(&mut replaying.waiters), Vec::new()),
-        };
-        replaying.waiters = waiting;
         for waiter in matched {
             let _ = waiter.answer.send(replayed.clone());
         }
@@ -1921,7 +2335,7 @@ impl<'a> Borrow<dyn AttemptKeyLookup + 'a> for AttemptKey {
     }
 }
 
-/// Live hand-over state for one crawl attempt.
+/// Live hand-over state and owned pages for one crawl attempt.
 struct AttemptEntry {
     hand_over: Arc<HandOver>,
     /// Monotonic token counter for active [`OwnOpening`] guards on this attempt.
@@ -1930,6 +2344,9 @@ struct AttemptEntry {
     /// keyed by monotonic token so out-of-order drops during a tier race plus
     /// escalation never clear a newer opening's `own_hand_over`.
     own_hand_overs: Vec<(u64, Arc<HandOver>)>,
+    /// Every `PageId` owned by this attempt across document, `light_browser`,
+    /// and browser tiers.
+    owned_pages: BTreeSet<PageId>,
 }
 
 /// Scoped guard registering an active `own_hand_over` for one attempt while its
@@ -2000,23 +2417,6 @@ impl Drop for EarlyLightPageGuard<'_> {
     }
 }
 
-/// The pages currently owned by one live attempt across every tier.
-#[derive(Default)]
-struct OwnedPages {
-    /// Served document-tier pages (`pages.open`, `links`, `encodings`,
-    /// `use_signals`, `replays`).
-    served: BTreeSet<PageId>,
-    /// Browser reader entries (`pages.browser`), including the attempt's own
-    /// browser/light page, handler-opened pages, and popups.
-    browser: BTreeSet<PageId>,
-    /// The attempt's own browser pages opened via `FetchTiers::browser*` or
-    /// `FetchTiers::open_light`, closed on guard drop if not already released
-    /// or closed.
-    own_browser: BTreeSet<PageId>,
-    /// Live Lightpanda pages in `Served::light_pages`.
-    light: BTreeSet<PageId>,
-}
-
 /// Ownership guard for one crawl attempt's pages across every tier.
 ///
 /// Created once per attempt via [`super::FetchTiers::attempt_pages`] and dropped when
@@ -2043,8 +2443,8 @@ pub struct HandOverScope {
 impl Drop for HandOverScope {
     fn drop(&mut self) {
         if let Some(previous) = self.previous.take()
-            && let Some(mut handed) = self.served.handed.lock_on_drop()
-            && let Some(entry) = handed.get_mut(&self.key)
+            && let Some(mut tables) = self.served.tables.lock_on_drop()
+            && let Some(entry) = tables.attempts.get_mut(&self.key)
         {
             entry.hand_over = previous;
         }
@@ -2055,7 +2455,7 @@ impl AttemptPages {
     /// Updates the attempt's live [`HandOver`] (for example, once
     /// `before_request` Hooks add secret headers).
     pub fn update_hand_over(&self, hand_over: Arc<HandOver>) {
-        if let Some(entry) = lock(&self.served.handed).get_mut(&self.key) {
+        if let Some(entry) = lock(&self.served.tables).attempts.get_mut(&self.key) {
             entry.hand_over = hand_over;
         }
     }
@@ -2064,7 +2464,8 @@ impl AttemptPages {
     /// returned guard (for example, attaching a browser-sample `Capture`),
     /// restoring the previous [`HandOver`] on exit, cancellation, or panic.
     pub fn scoped_hand_over(&self, hand_over: Arc<HandOver>) -> HandOverScope {
-        let previous = lock(&self.served.handed)
+        let previous = lock(&self.served.tables)
+            .attempts
             .get_mut(&self.key)
             .map(|entry| std::mem::replace(&mut entry.hand_over, hand_over));
         HandOverScope {
@@ -2085,27 +2486,27 @@ impl Drop for AttemptPages {
 /// Live entry counts across [`super::FetchTiers`]'s per-attempt and per-page tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TableCounts {
-    /// Live entries in `Served::handed`.
+    /// Live entries in `Tables::attempts`.
     pub handed: usize,
-    /// Live attempt ownership entries in `Pages::by_attempt`.
+    /// Live attempt ownership entries in `Tables::attempts`.
     pub by_attempt: usize,
-    /// Live served document-tier pages in `Pages::open`.
+    /// Live served document-tier pages in `Tables::pages`.
     pub open: usize,
-    /// Live `Link` header entries in `Pages::links`.
+    /// Live served document-tier pages carrying `Link` headers.
     pub links: usize,
-    /// Live AI-use signal entries in `Pages::use_signals`.
+    /// Live served document-tier pages carrying AI-use signals.
     pub use_signals: usize,
-    /// Live document encoding entries in `Pages::encodings`.
+    /// Live served document-tier pages carrying a recorded document encoding.
     pub encodings: usize,
-    /// Live browser-reader entries in `Pages::browser`.
+    /// Live browser or `light_browser` pages carrying browser-reader state.
     pub browser: usize,
-    /// Live reverse-ownership entries in `Pages::own_browser_owners`.
+    /// Live attempt-owned browser or `light_browser` pages tracked for close.
     pub own_browser_owners: usize,
-    /// Live replay plans in `Pages::replays`.
+    /// Live served document-tier pages carrying a `discovered_api` replay plan.
     pub replays: usize,
-    /// Live pending-bytes guards in `Pages::pending_bytes`.
+    /// Live pages holding a pending-bytes guard.
     pub pending_bytes: usize,
-    /// Live Lightpanda pages in `Served::light_pages`.
+    /// Live Lightpanda pages in `Tables::pages`.
     pub light_pages: usize,
 }
 
@@ -2118,83 +2519,140 @@ impl TableCounts {
 }
 
 #[derive(Default)]
-struct Pages {
-    /// The number of the next page served.
+struct Tables {
+    /// The number of the next document-tier page served.
     next: u64,
-    /// Pages currently owned by each live attempt.
-    by_attempt: BTreeMap<AttemptKey, OwnedPages>,
-    /// Each open page's state, shared with the calls that read it: a
-    /// change after a call took it copies it, never a call (E1-5).
-    open: BTreeMap<PageId, Arc<ServedPage>>,
-    /// The `Link` header fields of each open page that had any, where
-    /// its `rel=canonical` may be.
-    links: BTreeMap<PageId, crate::headers::Headers>,
-    /// The AI-use signals each open page's response carried.
-    use_signals: BTreeMap<PageId, UseSignals>,
-    /// The encoding each open page's document was decoded in.
-    encodings: BTreeMap<PageId, &'static Encoding>,
-    /// What the browser tier's document reader learned of each browser
-    /// page a handler holds (ADR 0119).
-    browser: BTreeMap<PageId, BrowserRead>,
-    /// Reverse index from an attempt's own browser/light page to its owning
-    /// attempt, so normal `close_browser` / `release_browser` removes it from
-    /// `by_attempt` and never double-closes a released Spare page on drop.
-    own_browser_owners: BTreeMap<PageId, AttemptKey>,
-    /// The plan each `discovered_api` page replays its calls by, and the
-    /// waits armed on it (ADR 0020).
-    replays: BTreeMap<PageId, Replaying>,
-    /// The pending-analysis byte guard held by each open served page until it
-    /// closes or its attempt's [`AttemptPages`] guard drops (spec #2194).
-    pending_bytes: BTreeMap<PageId, PendingBytesGuard>,
+    /// Live crawl attempts keyed by `(RunId, crawl_request_id, lease_epoch)`,
+    /// holding each attempt's hand-over state and owned `PageId`s.
+    attempts: BTreeMap<AttemptKey, AttemptEntry>,
+    /// Unified per-`PageId` state across served document pages, live
+    /// `light_browser` pages, and browser-read entries.
+    pages: BTreeMap<PageId, PageState>,
 }
 
-impl Pages {
-    fn reclaim_owned(&mut self, owned: &OwnedPages, kept_to_end: &mut Vec<KeptResponses>) {
-        for page_id in &owned.served {
-            self.open.remove(page_id);
-            self.links.remove(page_id);
-            self.encodings.remove(page_id);
-            self.replays.remove(page_id);
-            self.use_signals.remove(page_id);
-            self.pending_bytes.remove(page_id);
-        }
-        for page_id in owned
-            .browser
-            .iter()
-            .chain(owned.own_browser.iter())
-            .chain(owned.light.iter())
-        {
-            self.pending_bytes.remove(page_id);
-            if let Some(read) = self.browser.remove(page_id)
-                && let Some((kept, _)) = read.kept_responses
-            {
-                kept_to_end.push(kept);
-            }
-        }
-        for page_id in &owned.own_browser {
-            self.own_browser_owners.remove(page_id);
+/// Unified per-`PageId` state stored in [`Tables::pages`].
+enum PageState {
+    Document(DocumentPage),
+    Light(LightEntry),
+    Browser(BrowserEntry),
+}
+
+/// State of an open served document-tier page (`http`, `browser_fetch`,
+/// `discovered_api`, or in-memory `light_browser`).
+struct DocumentPage {
+    /// The open page's state, shared with calls that read it: a change after a
+    /// call took it copies it, never a call (E1-5).
+    page: Arc<ServedPage>,
+    /// Its `Link` header fields, where its `rel=canonical` may be.
+    links: crate::headers::Headers,
+    /// The AI-use signals its response carried.
+    use_signals: UseSignals,
+    /// The encoding its document was decoded in.
+    encoding: &'static Encoding,
+    /// The plan a `discovered_api` page replays its calls by, and its armed
+    /// waits (ADR 0020).
+    replay: Option<Box<Replaying>>,
+    /// Pending-analysis byte guard held until the page closes or its attempt
+    /// drops (spec #2194).
+    pending_bytes: Option<PendingBytesGuard>,
+}
+
+/// State of a live `light_browser` page, optionally carrying browser-read and
+/// own-browser ownership state accumulated during `browser_opening`.
+struct LightEntry {
+    light: Box<LightPage>,
+    browser: Option<Box<BrowserRead>>,
+    own_browser: bool,
+    owner: Option<AttemptKey>,
+    pending_bytes: Option<PendingBytesGuard>,
+}
+
+/// State of a browser-tier page carrying browser-read state, own-browser
+/// ownership, and/or a pending-bytes guard.
+struct BrowserEntry {
+    read: Option<Box<BrowserRead>>,
+    own_browser: bool,
+    owner: Option<AttemptKey>,
+    pending_bytes: Option<PendingBytesGuard>,
+}
+
+impl PageState {
+    fn as_document(&self) -> Option<&DocumentPage> {
+        match self {
+            Self::Document(doc) => Some(doc),
+            Self::Light(_) | Self::Browser(_) => None,
         }
     }
 
-    /// Keeps what the served page `page_id` reads of its document beside it:
-    /// its encoding, links and AI-use signals.
-    fn record_opened(
-        &mut self,
-        page_id: &PageId,
-        encoding: &'static Encoding,
-        links: crate::headers::Headers,
-        use_signals: UseSignals,
-    ) {
-        self.encodings.insert(page_id.clone(), encoding);
-        if links.is_empty() {
-            self.links.remove(page_id);
-        } else {
-            self.links.insert(page_id.clone(), links);
+    fn as_document_mut(&mut self) -> Option<&mut DocumentPage> {
+        match self {
+            Self::Document(doc) => Some(doc),
+            Self::Light(_) | Self::Browser(_) => None,
         }
-        if use_signals == UseSignals::default() {
-            self.use_signals.remove(page_id);
-        } else {
-            self.use_signals.insert(page_id.clone(), use_signals);
+    }
+
+    fn as_light(&self) -> Option<&LightEntry> {
+        match self {
+            Self::Light(entry) => Some(entry),
+            Self::Document(_) | Self::Browser(_) => None,
+        }
+    }
+
+    fn as_light_mut(&mut self) -> Option<&mut LightEntry> {
+        match self {
+            Self::Light(entry) => Some(entry),
+            Self::Document(_) | Self::Browser(_) => None,
+        }
+    }
+
+    fn browser_read(&self) -> Option<&BrowserRead> {
+        match self {
+            Self::Light(entry) => entry.browser.as_deref(),
+            Self::Browser(entry) => entry.read.as_deref(),
+            Self::Document(_) => None,
+        }
+    }
+
+    fn browser_read_mut(&mut self) -> Option<&mut BrowserRead> {
+        match self {
+            Self::Light(entry) => entry.browser.as_deref_mut(),
+            Self::Browser(entry) => entry.read.as_deref_mut(),
+            Self::Document(_) => None,
+        }
+    }
+
+    fn owner(&self) -> Option<&AttemptKey> {
+        match self {
+            Self::Light(entry) => entry.owner.as_ref(),
+            Self::Browser(entry) => entry.owner.as_ref(),
+            Self::Document(_) => None,
+        }
+    }
+
+    fn belongs_to_run(&self, run_id: &RunId) -> bool {
+        match self {
+            Self::Document(doc) => doc.page.hand_over.run().identity.id() == run_id,
+            Self::Light(entry) => {
+                entry.light.hand_over.run().identity.id() == run_id
+                    || entry
+                        .owner
+                        .as_ref()
+                        .is_some_and(|key| key.matches_run(run_id))
+                    || entry
+                        .browser
+                        .as_ref()
+                        .is_some_and(|read| read.belongs_to_run(run_id))
+            }
+            Self::Browser(entry) => {
+                entry
+                    .owner
+                    .as_ref()
+                    .is_some_and(|key| key.matches_run(run_id))
+                    || entry
+                        .read
+                        .as_ref()
+                        .is_some_and(|read| read.belongs_to_run(run_id))
+            }
         }
     }
 }
@@ -2440,11 +2898,13 @@ mod test_helpers {
     use goodfetch_protocol::foxhound::fetch::FetchTier;
     use goodfetch_protocol::page::PageId;
 
-    use super::{Classified, HttpTier, Served, ServedPage, lock};
+    use super::{Classified, DocumentPage, HttpTier, PageState, Served, ServedPage, lock};
     use crate::cached;
     use crate::choice::TierChoice;
     use crate::gate::HandOver;
+    use crate::headers::Headers;
     use crate::untouched;
+    use crate::use_signals::UseSignals;
 
     impl Served {
         pub(in crate::tiers) fn insert_test_discovered_api_page(
@@ -2454,37 +2914,44 @@ mod test_helpers {
             http: HttpTier,
             hand_over: Arc<HandOver>,
         ) {
-            lock(&self.pages).open.insert(
+            lock(&self.tables).pages.insert(
                 page_id.clone(),
-                Arc::new(ServedPage {
-                    document,
-                    status: 200,
-                    http,
-                    choice: TierChoice {
-                        tier: FetchTier::DiscoveredApi,
-                        forced: Some(crate::choice::Forced {
-                            label: None,
-                            strict_http: false,
-                        }),
-                    },
-                    escalated: None,
-                    requests: 0,
-                    bodies: BTreeMap::new(),
-                    history: vec!["http://127.0.0.1/feed".to_owned()],
-                    at: 0,
-                    not_document: None,
-                    selected_doc: None,
-                    read: None,
-                    untouched: Arc::new(untouched::Read::default()),
-                    classified: Classified::NotRead,
-                    own: None,
-                    certificate_exception: None,
-                    origin: None,
-                    observed_at: None,
-                    forwarded: false,
-                    hand_over,
-                    redirects: Arc::from([]),
-                    pending_cache: cached::DeferredStores::default(),
+                PageState::Document(DocumentPage {
+                    page: Arc::new(ServedPage {
+                        document,
+                        status: 200,
+                        http,
+                        choice: TierChoice {
+                            tier: FetchTier::DiscoveredApi,
+                            forced: Some(crate::choice::Forced {
+                                label: None,
+                                strict_http: false,
+                            }),
+                        },
+                        escalated: None,
+                        requests: 0,
+                        bodies: BTreeMap::new(),
+                        history: vec!["http://127.0.0.1/feed".to_owned()],
+                        at: 0,
+                        not_document: None,
+                        selected_doc: None,
+                        read: None,
+                        untouched: Arc::new(untouched::Read::default()),
+                        classified: Classified::NotRead,
+                        own: None,
+                        certificate_exception: None,
+                        origin: None,
+                        observed_at: None,
+                        forwarded: false,
+                        hand_over,
+                        redirects: Arc::from([]),
+                        pending_cache: cached::DeferredStores::default(),
+                    }),
+                    links: Headers::new(),
+                    use_signals: UseSignals::default(),
+                    encoding: encoding_rs::UTF_8,
+                    replay: None,
+                    pending_bytes: None,
                 }),
             );
         }

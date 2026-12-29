@@ -1099,11 +1099,11 @@ fn test_hand_over(
     lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
 ) -> Arc<crate::gate::HandOver> {
     use crate::content_types::ContentTypes;
-    use crate::gate::{BrowserChain, BrowserStop, FetchAdmission, HandOver, ReservedSend};
+    use crate::gate::{FetchAdmission, HandOver, HandOverInputs, ReservedSend};
     use crate::untouched::{UntouchedDemand, UntouchedReaders};
 
     let work = of_run.run.identity.metrics().counted_work();
-    Arc::new(HandOver {
+    Arc::new(HandOver::new(HandOverInputs {
         of_run: Arc::clone(of_run),
         crawl_request: crawl_request.to_owned(),
         lease_epoch,
@@ -1118,19 +1118,13 @@ fn test_hand_over(
         content_types: ContentTypes::default(),
         handle_statuses: of_run.following.handled.clone(),
         untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
-        capture: None,
         kept_config: None,
-        kept_responses: None,
         warc: None,
         site_files: None,
         conditional_revisit: None,
         label_settings: goodfetch_engine::settings::Values::default(),
-        secret_headers: std::collections::BTreeMap::new(),
-        browser_stop: BrowserStop::default(),
-        browser_chain: BrowserChain::default(),
         attempt_bytes: of_run.pending_bytes.attempt(),
-        navigation_cancelled: None,
-    })
+    }))
 }
 
 /// Proof for #2288:
@@ -1695,7 +1689,7 @@ async fn scoped_hand_over_restores_previous_on_drop() {
             .served
             .lookup_attempt(&run_id, &attempt, false)
             .unwrap()
-            .capture
+            .capture()
             .is_none()
     );
 
@@ -1705,7 +1699,7 @@ async fn scoped_hand_over_restores_previous_on_drop() {
             .served
             .lookup_attempt(&run_id, &attempt, false)
             .unwrap();
-        assert!(during.capture.is_some());
+        assert!(during.capture().is_some());
         assert!(Arc::ptr_eq(&during, &with_capture));
     }
 
@@ -1713,7 +1707,7 @@ async fn scoped_hand_over_restores_previous_on_drop() {
         .served
         .lookup_attempt(&run_id, &attempt, false)
         .unwrap();
-    assert!(after.capture.is_none());
+    assert!(after.capture().is_none());
     assert!(Arc::ptr_eq(&after, &base));
 
     drop(guard);
@@ -1722,7 +1716,6 @@ async fn scoped_hand_over_restores_previous_on_drop() {
 }
 
 mod replayed_tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1756,8 +1749,8 @@ mod replayed_tests {
     use crate::discovered_api::{Call as ApiCall, Plan, infer};
     use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
     use crate::gate::{
-        BrowserChain, BrowserStop, ChainHop, FetchAdmission, HandOver, HopAnswer, HopChecks,
-        ReservedSend, RunHandOver,
+        ChainHop, FetchAdmission, HandOver, HandOverInputs, HopAnswer, HopChecks, ReservedSend,
+        RunHandOver,
     };
     use crate::headers::Headers;
     use crate::kept_responses::KeptResponsesConfig;
@@ -1858,7 +1851,7 @@ mod replayed_tests {
             .share()
             .try_admit(WorkKind::Http)
             .expect("test run admits one HTTP permit");
-        Arc::new(HandOver {
+        Arc::new(HandOver::new(HandOverInputs {
             of_run,
             crawl_request: "req-1".to_owned(),
             domain_key: "127.0.0.1".to_owned(),
@@ -1877,18 +1870,12 @@ mod replayed_tests {
                 UntouchedDemand::default(),
                 &CountedWork::default(),
             )),
-            capture: None,
             kept_config: Some(kept_config),
-            kept_responses: None,
             warc: None,
             site_files: None,
             conditional_revisit: None,
             label_settings: Values::default(),
-            secret_headers: BTreeMap::new(),
-            browser_stop: BrowserStop::default(),
-            browser_chain: BrowserChain::default(),
-            navigation_cancelled: None,
-        })
+        }))
     }
 
     fn open_discovered_api_page(
@@ -2787,13 +2774,13 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             reads.lock()[0],
             serde_json::json!("<html><body>replaced</body></html>")
         );
-        let doc_state = tiers
-            .served
-            .browser_page_state(&doc_page)
-            .expect("replaced browser page state present");
-        let replaced = doc_state
-            .replaced_body
-            .expect("replaced_body recorded for live browser document page");
+        let Some(super::served::PageCall::Browser(doc_state)) =
+            tiers.served.page_call(&doc_page, None)
+        else {
+            panic!("replaced browser page state present");
+        };
+        let (_, replaced, _) = doc_state.into_call_parts();
+        let replaced = replaced.expect("replaced_body recorded for live browser document page");
         assert!(replaced.matches_request("req-doc"));
         let store = replaced.into_store_parts();
         assert_eq!(store.request_id, "req-doc");
@@ -2839,13 +2826,13 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             1,
             "non-document browser page must NOT run document.write"
         );
-        let bin_state = tiers
-            .served
-            .browser_page_state(&bin_page)
-            .expect("non-document browser page state present");
-        let not_doc = bin_state
-            .not_document
-            .expect("not_document state preserved");
+        let Some(super::served::PageCall::Browser(bin_state)) =
+            tiers.served.page_call(&bin_page, None)
+        else {
+            panic!("non-document browser page state present");
+        };
+        let (not_doc, _, _) = bin_state.into_call_parts();
+        let not_doc = not_doc.expect("not_document state preserved");
         assert!(not_doc.matches_request("req-bin"));
         let bin_store = not_doc.into_store_parts();
         assert_eq!(bin_store.request_id, "req-bin");
@@ -6918,13 +6905,15 @@ fn open_light_over_scripted_browser_pages_rejects_unsendable_request_before_open
                     .insert("x-custom".to_owned(), "1".to_owned());
             }
             UnsendableLightRequest::SecretHeader => {
-                hand_over.secret_headers.insert(
+                let mut secrets = std::collections::BTreeMap::new();
+                secrets.insert(
                     "authorization".to_owned(),
                     SecretHeader::Value {
                         placeholder: "token".to_owned(),
                         prefix: Some("Bearer ".to_owned()),
                     },
                 );
+                hand_over = hand_over.with_secret_headers(secrets);
             }
         }
         let hand_over = Arc::new(hand_over);
@@ -7067,7 +7056,7 @@ fn hand_over_with_navigation_cancelled_isolates_browser_stop_and_browser_chain()
             released: crate::sync::Mutex::new(false),
         });
         let parent = test_hand_over(&of_run, &second_copies, "req-race", 1, lease);
-        parent.browser_chain.start(
+        parent.start_browser_chain(
             "https://shop.test/parent",
             &HttpMethod::get(),
             Some(Bytes::from_static(b"parent-body")),
@@ -7075,18 +7064,16 @@ fn hand_over_with_navigation_cancelled_isolates_browser_stop_and_browser_chain()
 
         let (nav_ho, cancel) = parent.with_navigation_cancelled();
 
-        nav_ho
-            .browser_stop
-            .record(crate::chain::Stop::RobotsTxtUnreachable {
-                message: "loser navigation stop".to_owned(),
-                on_own_domain: true,
-            });
-        nav_ho.browser_chain.start(
+        nav_ho.record_browser_stop(crate::chain::Stop::RobotsTxtUnreachable {
+            message: "loser navigation stop".to_owned(),
+            on_own_domain: true,
+        });
+        nav_ho.start_browser_chain(
             "https://shop.test/loser-start",
             &HttpMethod::parse("POST").unwrap(),
             Some(Bytes::from_static(b"loser-body")),
         );
-        nav_ho.browser_chain.record_observed_chain(
+        nav_ho.record_observed_browser_chain(
             &[ResponseRedirect {
                 url: "https://shop.test/loser-start".to_owned(),
                 status: 307,
@@ -7096,16 +7083,15 @@ fn hand_over_with_navigation_cancelled_isolates_browser_stop_and_browser_chain()
         );
 
         assert!(
-            parent.browser_stop.take().is_none(),
+            parent.take_browser_stop().is_none(),
             "parent browser_stop must not be mutated by nav_hand_over"
         );
         assert!(
-            parent.browser_chain.redirects().is_empty(),
+            parent.browser_redirects().is_empty(),
             "parent browser_chain redirects must not be mutated by nav_hand_over"
         );
         let parent_final = parent
-            .browser_chain
-            .final_hop("req-race", "https://shop.test/parent")
+            .browser_final_hop("https://shop.test/parent")
             .expect("parent final_hop parses");
         assert_eq!(parent_final.method, HttpMethod::get());
         assert_eq!(
@@ -7115,17 +7101,16 @@ fn hand_over_with_navigation_cancelled_isolates_browser_stop_and_browser_chain()
         );
 
         assert!(
-            nav_ho.browser_stop.take().is_some(),
+            nav_ho.take_browser_stop().is_some(),
             "nav_hand_over must keep its own browser_stop"
         );
         assert_eq!(
-            nav_ho.browser_chain.redirects().len(),
+            nav_ho.browser_redirects().len(),
             1,
             "nav_hand_over must keep its own redirect chain for winning races"
         );
         let nav_final = nav_ho
-            .browser_chain
-            .final_hop("req-race", "https://shop.test/loser-end")
+            .browser_final_hop("https://shop.test/loser-end")
             .expect("nav final_hop parses");
         assert_eq!(nav_final.method, HttpMethod::parse("POST").unwrap());
         assert_eq!(nav_final.body.as_deref(), Some(b"loser-body".as_slice()));
@@ -7884,11 +7869,13 @@ fn fetch_tier_body_handle_encoding_parity() {
             headers: &not_doc_headers,
         };
         let _ = reader.read(&not_doc_read, Some(b"hello \xe9"));
-        let not_doc = tiers
-            .served
-            .browser_page_state(&not_doc_page)
-            .and_then(|state| state.not_document)
-            .expect("not_document recorded");
+        let Some(super::served::PageCall::Browser(not_doc_state)) =
+            tiers.served.page_call(&not_doc_page, None)
+        else {
+            panic!("not_document browser state recorded");
+        };
+        let (not_doc, _, _) = not_doc_state.into_call_parts();
+        let not_doc = not_doc.expect("not_document recorded");
         assert_eq!(not_doc.content_type(), "text/plain");
         let not_doc_store = not_doc.into_store_parts();
         assert_eq!(
@@ -8579,6 +8566,358 @@ fn browser_replaced_body_dispatched_through_on_browser_resolves_encoding() {
             decode_stored_body(&handle),
             "<html><body>日本語</body></html>"
         );
+
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5182: closing a `light_browser` page that also holds
+/// `BrowserRead` state through `page.close` must not drop `page_id` from attempt
+/// ownership while leaving its `LightPage` leaked in `Served` after
+/// `AttemptPages` drops.
+#[test]
+fn light_page_with_browser_state_closed_via_page_close_reclaims_light_page_on_attempt_drop() {
+    use goodfetch_page::page_value::{DocumentReader as _, PooledSession, ReadDocument};
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::session_pages::PAGE_CLOSE;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let tiers = super::FetchTiers::serving(Arc::new(UnusedTransport));
+        let scripted = Arc::new(ScriptedLightPages::new(
+            "<!doctype html><html><body><h1>Light</h1></body></html>",
+        ));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-light-close", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-light-close"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-light-close".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let (page_id, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light succeeds");
+
+        // Record BrowserRead state on the same PageId, as BrowserReader does
+        // during a live light_browser navigation.
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
+        let headers = vec![("content-type".to_owned(), "text/html".to_owned())];
+        let _ = reader.read(
+            &ReadDocument {
+                page_id: &page_id,
+                request_id: "net-light-1",
+                own: true,
+                url: "https://shop.test/light",
+                status: 200,
+                headers: &headers,
+            },
+            Some(b"<!doctype html><html><body><h1>Light</h1></body></html>"),
+        );
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        assert_eq!(tiers.table_counts().browser, 1);
+
+        // Dispatch `page.close` through the RPC call guard without calling `close_light`.
+        let _ = send_rpc_raw(
+            &mut live.writer,
+            &mut live.lines,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": PAGE_CLOSE.name,
+                "params": { "page_id": page_id },
+            }),
+        )
+        .await;
+
+        drop(attempt_pages);
+        assert!(
+            tiers.table_counts().is_empty(),
+            "dropping AttemptPages after page.close on a light_browser page must reclaim every table entry, got {:?}",
+            tiers.table_counts()
+        );
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5182: `FetchTiers::sweep_run` must reclaim an
+/// ownerless `ReplacedBody` browser entry recorded without a live
+/// `AttemptPages` guard.
+#[test]
+fn sweep_run_reclaims_ownerless_replaced_browser_body() {
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let reads = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::new();
+        tiers.opened(Arc::new(RecordingReadPages(Arc::clone(&reads))));
+        let live = LiveRun::start().await;
+
+        let page_id = PageId("ownerless-replaced-page".to_owned());
+        tiers
+            .replace_body(
+                &live.browser,
+                &page_id,
+                Some("req-ownerless"),
+                b"<html><body>replaced</body></html>".to_vec(),
+                goodfetch_engine::run_files::BodyEncodingHint::default(),
+            )
+            .await;
+        assert_eq!(tiers.table_counts().browser, 1);
+
+        tiers.sweep_run(live.browser.identity.id());
+        assert!(
+            tiers.table_counts().is_empty(),
+            "sweep_run must reclaim ownerless replaced_body browser entries, got {:?}",
+            tiers.table_counts()
+        );
+        live.finish().await;
+    });
+}
+
+/// Behavioral proof for #5182: a `light_browser` page holding a non-document
+/// response (ADR 0119) routes document-reading calls to `response_not_document`
+/// without escalating, serves its stored bytes via `response.body`, and still
+/// routes `page.request` over the Session HTTP transport under unified
+/// `PageCall` dispatch.
+#[test]
+fn light_page_with_not_document_preserves_browser_precedence_and_light_dispatch() {
+    use goodfetch_page::page_value::{DocumentReader as _, PooledSession, ReadDocument};
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::{FetchTier, RESPONSE_NOT_DOCUMENT};
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::request::PAGE_REQUEST;
+    use goodfetch_protocol::page::{PAGE_CONTENT, PageResponse};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let transport = scripted_transport([(
+            "http://shop.test/api/ping",
+            Some("application/json"),
+            b"{\"ok\":true}".as_slice(),
+        )]);
+        let tiers = super::FetchTiers::serving(Arc::clone(&transport));
+        let scripted = Arc::new(ScriptedLightPages::new("<html></html>"));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let http = test_http_tier_with_transport(transport);
+        let (of_run, second_copies) = test_run_hand_over_no_preferences(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let mut ho =
+            (*test_hand_over(&of_run, &second_copies, "req-light-not-doc", 1, lease)).clone();
+        ho.content_types =
+            crate::content_types::ContentTypes::of(&serde_json::json!(["text/html", "text/plain"]))
+                .unwrap();
+        let hand_over = Arc::new(ho);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-light-not-doc"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-light-not-doc".to_owned(),
+            url: "https://shop.test/note.txt".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let (page_id, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light succeeds");
+
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
+        let headers = vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        )];
+        let _ = reader.read(
+            &ReadDocument {
+                page_id: &page_id,
+                request_id: "net-light-not-doc",
+                own: true,
+                url: "https://shop.test/note.txt",
+                status: 200,
+                headers: &headers,
+            },
+            Some(b"plain text payload"),
+        );
+
+        // Document-reading call fails with `response_not_document` and does NOT escalate.
+        let content_reply = send_rpc_raw(
+            &mut live.writer,
+            &mut live.lines,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": PAGE_CONTENT.name,
+                "params": { "page_id": page_id },
+            }),
+        )
+        .await;
+        assert_eq!(
+            content_reply["error"]["data"]["code"],
+            serde_json::json!(RESPONSE_NOT_DOCUMENT.name),
+            "not_document on light_browser must return response_not_document: {content_reply}"
+        );
+        assert!(
+            tiers.light_escalated(&page_id).is_none(),
+            "response_not_document must never escalate light_browser"
+        );
+
+        // `response.body` serves the non-document payload.
+        let handle = fetch_response_body_rpc(&mut live, &page_id, "net-light-not-doc").await;
+        assert_eq!(decode_stored_body(&handle), "plain text payload");
+
+        // `page.request` still dispatches through light_browser's Session HTTP transport.
+        let req_json = live
+            .call_rpc(
+                PAGE_REQUEST.name,
+                serde_json::json!({
+                    "page_id": page_id.0,
+                    "url": "http://shop.test/api/ping",
+                }),
+            )
+            .await;
+        let resp: PageResponse = serde_json::from_value(req_json).expect("PageResponse JSON");
+        assert_eq!(resp.status, 200);
+        let req_body = fetch_response_body_rpc(&mut live, &page_id, &resp.request_id).await;
+        assert_eq!(decode_stored_body(&req_body), "{\"ok\":true}");
+
+        tiers.close_light(&page_id).await;
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+        live.finish().await;
+    });
+}
+
+/// Behavioral proof for #5182: `HandOver::new(HandOverInputs)` initializes
+/// fetch-tier-private coordination state cleanly and exposes narrow methods
+/// for secret headers, browser stop/redirects, and sample capture scoping.
+#[test]
+fn hand_over_inputs_initialize_clean_private_state_and_narrow_methods_work() {
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let base = test_hand_over(&of_run, &second_copies, "req-narrow", 2, lease);
+
+        assert!(!base.has_secret_headers());
+        assert!(base.take_browser_stop().is_none());
+        assert!(base.browser_redirects().is_empty());
+        assert!(base.capture().is_none());
+        assert!(base.kept_responses().is_none());
+        assert!(!base.is_navigation_cancelled());
+
+        let mut secrets = std::collections::BTreeMap::new();
+        secrets.insert(
+            "authorization".to_owned(),
+            SecretHeader::Value {
+                placeholder: "tok".to_owned(),
+                prefix: Some("Bearer ".to_owned()),
+            },
+        );
+        let updated = base.with_secret_headers(secrets);
+        assert!(updated.has_secret_headers());
+        assert!(!base.has_secret_headers());
+
+        let final_hop = updated
+            .browser_final_hop("https://shop.test/final")
+            .expect("final hop parses");
+        assert_eq!(final_hop.crawl_request, "req-narrow");
+        assert_eq!(final_hop.url.as_str(), "https://shop.test/final");
 
         live.finish().await;
     });

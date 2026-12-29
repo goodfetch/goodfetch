@@ -184,7 +184,7 @@ impl Peering {
     /// `goodfetch.group.lead_unreachable` and emitting
     /// `group.lead_reachability_changed` on transitions.
     pub(super) async fn report_lead_reachable(&self, reachable: bool, reason: Option<String>) {
-        if let Some(metrics) = &self.services.metrics {
+        if let Some(metrics) = self.services.metrics() {
             metrics.group_lead_unreachable(!reachable);
         }
         if !self.lead_reachability.observe(reachable) {
@@ -195,7 +195,7 @@ impl Peering {
             .ok()
             .flatten()
             .map_or_else(|| "lead".to_owned(), |(kept, _)| kept.lead_name);
-        if let Some(events) = &self.services.events {
+        if let Some(events) = self.services.events() {
             let payload = GroupLeadReachabilityChanged {
                 reachable,
                 lead_name,
@@ -214,7 +214,7 @@ impl Peering {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        match &self.services.owner {
+        match self.services.owner() {
             Some(owner) => owner.blocking(work).await,
             None => work(),
         }
@@ -223,7 +223,7 @@ impl Peering {
     /// Publishes the Lead Daemon's current non-redirect Limit rows into the
     /// `usage_limits` read-mostly control-state store whenever they change.
     pub(super) async fn sync_usage_limits(&self) -> Result<(), CallError> {
-        let Some(ledger) = &self.services.ledger else {
+        let Some(ledger) = self.services.ledger() else {
             return Ok(());
         };
         let ledger = ledger.clone();
@@ -331,7 +331,7 @@ impl Peering {
     }
 
     fn check_named_token_local(&self, token_sha256: &str) -> Result<Option<String>, CallError> {
-        let Some(home) = &self.services.home else {
+        let Some(home) = self.services.home() else {
             return Ok(None);
         };
         if !home
@@ -424,10 +424,10 @@ impl Peering {
     ) -> Result<PeerLedgerReply, CallError> {
         let ledger = self
             .services
-            .ledger
-            .clone()
+            .ledger()
+            .cloned()
             .ok_or_else(|| internal(&"no Usage ledger is wired on this Lead Daemon"))?;
-        if let Some(runs) = &self.services.runs {
+        if let Some(runs) = self.services.runs() {
             runs.wait_startup().await;
         }
         let mutates_limits = matches!(
@@ -435,7 +435,7 @@ impl Peering {
             PeerLedgerAction::AddLimit { .. } | PeerLedgerAction::Raise { .. }
         );
         let thresholds = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
-            if let Some(settings) = &self.services.settings {
+            if let Some(settings) = self.services.settings() {
                 let snapshot = settings.snapshot().await;
                 snapshot
                     .resolved()
@@ -455,7 +455,7 @@ impl Peering {
             .run_blocking(move || run_local_ledger_action(&ledger, action, &thresholds))
             .await?;
         if !crossings.is_empty()
-            && let Some(engine) = &self.services.engine
+            && let Some(engine) = self.services.engine()
         {
             crate::notification::dispatch_threshold_crossings(
                 engine,
@@ -537,7 +537,7 @@ impl Peering {
 
     /// Builds the [`RedirectConfig`] served to local Attached engines.
     async fn local_redirect_config(&self) -> RedirectConfig {
-        let Some(settings) = &self.services.settings else {
+        let Some(settings) = self.services.settings() else {
             return RedirectConfig {
                 member_name: self.name.clone(),
                 operator_policy: None,
@@ -745,11 +745,11 @@ impl Peering {
         reason = "binds 127.0.0.1:0 for the machine-local group redirect server (ADR 0060)"
     )]
     async fn start_local_redirect_server(&self) -> Option<LocalRedirect> {
-        let Some(ledger) = self.services.ledger.clone() else {
+        let Some(ledger) = self.services.ledger().cloned() else {
             tracing::warn!("group redirect server skipped: usage ledger unavailable");
             return None;
         };
-        let Some(home) = self.services.home.clone() else {
+        let Some(home) = self.services.home().cloned() else {
             tracing::warn!("group redirect server skipped: home directory unavailable");
             return None;
         };
@@ -886,7 +886,7 @@ impl Peering {
                 () = owner.token().cancelled() => return,
                 () = self.clock.sleep(interval) => {}
             }
-            let Some(ledger) = self.services.ledger.clone() else {
+            let Some(ledger) = self.services.ledger().cloned() else {
                 return;
             };
             let now = self.clock.timestamp();

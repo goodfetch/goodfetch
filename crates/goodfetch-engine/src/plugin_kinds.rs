@@ -1,8 +1,9 @@
 //! The Plugin kinds' one call path (ADRs 0033, 0104, 0127 and 0129): each
-//! kind has one trait of primitives, which every form of implementation
-//! fills (the engine's own, a process Plugin through
-//! [`plugin_host`](crate::plugin_host), and a program's SDK handler), and a
-//! driver above them that does what they all share. The driver validates
+//! kind has a narrow primitive layer (either a shared trait when multiple
+//! forms exist — built-in, process Plugin through
+//! [`plugin_host`](crate::plugin_host), or SDK handler — or a concrete
+//! process-Plugin primitive when only one form exists) and a driver above it
+//! that does what they all share. The driver validates
 //! the input, waits for the answer under the call's deadline, checks the
 //! answer's shape and reads its failure into one typed [`Failure`]; an
 //! implementation answers for its narrow primitive alone.
@@ -49,7 +50,8 @@ use crate::deadline::{Deadline, Enclosing};
 use crate::plugin_host::instance::CallFailure;
 use crate::settings::Resolved;
 use crate::wire::Received;
-use goodfetch_protocol::connection::WaitedFor;
+use goodfetch_protocol::connection::{CancelledBy, WaitedFor, cancelled_call};
+use tokio_util::sync::CancellationToken;
 
 /// The SDK handlers declared by one Connection's `hello` together with the
 /// [`Client`] handle used to route calls back to that Connection (ADR 0104).
@@ -101,6 +103,7 @@ pub use crate::plugin_host::spend::{
     plugin_price_unknown,
 };
 
+pub mod accounted;
 pub mod content_type_extractor;
 pub mod extractor;
 pub mod hook;
@@ -108,6 +111,50 @@ pub mod notification;
 pub(crate) mod prepare;
 pub mod run_plugins;
 pub mod secret;
+
+/// Deadline, enclosing lease, and caller cancellation bounds for an SDK
+/// handler call.
+#[derive(Clone, Default)]
+pub struct SdkCallBounds<'a> {
+    /// The call's own deadline and what it is waiting for.
+    pub deadline: Option<(&'a Deadline, WaitedFor)>,
+    /// The enclosing lease bound, if any.
+    pub enclosing: Option<&'a Enclosing>,
+    /// Optional caller cancellation token: cancelling sends `$/cancel` and
+    /// returns `call_cancelled`.
+    pub cancel: Option<&'a CancellationToken>,
+}
+
+/// Error code and backfill details applied when an SDK handler answers with
+/// its kind's `<kind>_handler_failed` code.
+#[derive(Clone, Copy)]
+pub struct SdkHandlerFailed<'a> {
+    /// The catalog error code to backfill.
+    pub code: &'a str,
+    /// Key-value detail pairs backfilled onto the answered error when missing.
+    pub extra_details: &'a [(&'a str, &'a str)],
+}
+
+enum SdkWaitOutcome {
+    Answered(Result<Received, ClientRawError>),
+    DeadlineExceeded(CallError),
+    Cancelled,
+}
+
+async fn wait_sdk_cancelled(token: Option<&CancellationToken>) {
+    if let Some(token) = token {
+        token.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn sdk_caller_cancelled() -> CallError {
+    CallError::from_wire(cancelled_call(
+        CancelledBy::Client,
+        "the Plugin call was cancelled",
+    ))
+}
 
 /// Calls an SDK handler over `client` with `method` and `params`, enforcing an
 /// optional `deadline` and optional `enclosing` lease bound (sending `$/cancel`
@@ -130,27 +177,97 @@ pub async fn call_sdk_handler<P: Serialize + Sync>(
     params: &P,
     (deadline, enclosing): (Option<(&Deadline, WaitedFor)>, Option<&Enclosing>),
     unavailable: impl Fn() -> CallError,
-    (handler_failed_code, extra_details): (&str, &[(&str, &str)]),
+    handler_failed: (&str, &[(&str, &str)]),
 ) -> Result<Received, CallFailure> {
+    call_sdk_handler_bounded(
+        client,
+        clock,
+        method,
+        params,
+        SdkCallBounds {
+            deadline,
+            enclosing,
+            cancel: None,
+        },
+        unavailable,
+        SdkHandlerFailed {
+            code: handler_failed.0,
+            extra_details: handler_failed.1,
+        },
+    )
+    .await
+}
+
+/// Calls an SDK handler over `client` with `method` and `params`, enforcing
+/// `bounds` (`deadline`, `enclosing` lease, and caller `cancel`, sending
+/// `$/cancel` if any fires), mapping a dropped Connection to `unavailable()`,
+/// and backfilling `handler_failed.extra_details` onto any answered
+/// `handler_failed.code` error (ADRs 0080 and 0104).
+///
+/// # Errors
+///
+/// [`CallFailure`] on deadline exceeded, caller cancellation, dropped
+/// Connection, or answered error.
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the in-flight client request unanswered on the
+/// Connection; cancelling `bounds.cancel` sends `$/cancel` and returns
+/// `call_cancelled`.
+pub async fn call_sdk_handler_bounded<P: Serialize + Sync>(
+    client: &Client,
+    clock: &Clock,
+    method: &'static str,
+    params: &P,
+    bounds: SdkCallBounds<'_>,
+    unavailable: impl Fn() -> CallError,
+    handler_failed: SdkHandlerFailed<'_>,
+) -> Result<Received, CallFailure> {
+    let SdkHandlerFailed {
+        code: handler_failed_code,
+        extra_details,
+    } = handler_failed;
+    if bounds.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CallFailure::Unavailable(sdk_caller_cancelled()));
+    }
     let mut sent = client
         .send_raw(method, params)
         .await
         .map_err(|_| CallFailure::Unavailable(unavailable()))?;
-    let timed = async {
-        match deadline {
-            Some((deadline, waited_for)) => deadline.within(clock, waited_for, sent.answer()).await,
-            None => Ok(sent.answer().await),
+    let wait_outcome = {
+        let answer = sent.answer();
+        let timed = async {
+            match bounds.deadline {
+                Some((deadline, waited_for)) => deadline.within(clock, waited_for, answer).await,
+                None => Ok(answer.await),
+            }
+        };
+        let bounded = async {
+            match bounds.enclosing {
+                Some(enclosing) => enclosing.bound(clock, timed, || None).await,
+                None => timed.await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = wait_sdk_cancelled(bounds.cancel), if bounds.cancel.is_some() => {
+                SdkWaitOutcome::Cancelled
+            }
+            res = bounded => match res {
+                Ok(outcome) => SdkWaitOutcome::Answered(outcome),
+                Err(exceeded) => SdkWaitOutcome::DeadlineExceeded(exceeded),
+            },
         }
     };
-    let bounded = match enclosing {
-        Some(enclosing) => enclosing.bound(clock, timed, || None).await,
-        None => timed.await,
-    };
-    let outcome = match bounded {
-        Ok(outcome) => outcome,
-        Err(exceeded) => {
+    let outcome = match wait_outcome {
+        SdkWaitOutcome::Answered(outcome) => outcome,
+        SdkWaitOutcome::DeadlineExceeded(exceeded) => {
             sent.cancel().await;
             return Err(CallFailure::DeadlineExceeded(exceeded));
+        }
+        SdkWaitOutcome::Cancelled => {
+            sent.cancel().await;
+            return Err(CallFailure::Unavailable(sdk_caller_cancelled()));
         }
     };
     match outcome {

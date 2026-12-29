@@ -76,7 +76,7 @@ fn sample_params() -> NotificationSendParams {
 }
 
 /// When an SDK `notification.send` handler does not answer before its deadline,
-/// `SdkNotificationChannel::send_under` sends `$/cancel`, reports `UncertainCall`
+/// `SdkNotificationChannel::send` sends `$/cancel`, reports `UncertainCall`
 /// to the attached `UncertainReporter` once, and returns `Uncertain(DeadlineExceeded)`.
 ///
 /// Covers: `story:11-269`, `setting:notifications.channels`
@@ -142,7 +142,7 @@ fn sdk_notification_deadline_expiry_reports_uncertain_and_cancels() {
     });
 }
 
-/// Dropping an in-flight `SdkNotificationChannel::send_under` future reports
+/// Dropping an in-flight `SdkNotificationChannel::send` future reports
 /// `UncertainCall` immediately to the attached `UncertainReporter`.
 ///
 /// Covers: `story:11-269`, `setting:notifications.channels`

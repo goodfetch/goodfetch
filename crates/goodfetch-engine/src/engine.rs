@@ -32,14 +32,14 @@ use crate::admission::Gates;
 use crate::attached::{ParentWatch, PrivateFiles, relay};
 use crate::audit::{AuditEvents, AuditLog};
 use crate::clock::Clock;
-use crate::composition::{Composition, CompositionError};
+use crate::composition::{Composition, CompositionError, DaemonDispatchSlot};
 use crate::control_state::ControlStateRegistry;
 use crate::controls::Controls;
 use crate::daemon::{self, DaemonEnd, DaemonOptions};
 use crate::endpoint::Refusals;
 use crate::engine_context::{
-    BrowserRoots, EngineContext, Host, HostZone, Stores, ToTheDaemon, has_display, host_lang,
-    os_user, places,
+    BrowserRoots, EngineContext, Host, HostZone, LocalDispatcher, Stores, ToTheDaemon, has_display,
+    host_lang, os_user, places,
 };
 use crate::entropy::Entropy;
 use crate::events::{Events, EventsOptions};
@@ -520,7 +520,8 @@ impl Engine {
                 None,
                 Some(trace_mirror.clone()),
             )
-            .await;
+            .await
+            .into_core();
         let token: Arc<str> = Arc::from(token);
         let mut outcome = Ok(());
         loop {
@@ -648,7 +649,8 @@ impl Engine {
                 None,
                 Some(trace_mirror.clone()),
             )
-            .await;
+            .await
+            .into_core();
         let connection_owner = owner.child_for(OwnerKind::Connection);
         tokio::select! {
             biased;
@@ -735,7 +737,13 @@ impl Engine {
         on_ready: Option<&mut (dyn FnMut() -> bool + Send)>,
     ) -> DaemonEnd {
         let owner = TaskOwner::root(dependencies.blocking);
-        let (runs, events, context) = self
+        let StartedEngine {
+            runs,
+            events,
+            context,
+            local_dispatcher,
+            daemon_dispatch,
+        } = self
             .start_runs(
                 dependencies,
                 &owner,
@@ -744,14 +752,29 @@ impl Engine {
             )
             .await;
         context.set_daemon_flags(options.accounts.is_some(), options.websocket.is_some());
+        let live_view = daemon::start_live_view(
+            Arc::clone(&self.dispatch.watched_sessions),
+            &context,
+            &owner,
+            options.live_view.take(),
+        );
         // A Daemon in a Daemon group serves its peer link again before
-        // accepting calls, so its listener and lead-confirmation state are
-        // ready at once.
-        crate::group::resume(context.clone(), self.identity().clone()).await;
+        // accepting calls, so its listener, Live view, and lead-confirmation
+        // state are ready at once.
+        crate::group::resume(
+            crate::group::PeerHost {
+                engine: context.clone(),
+                runs: runs.clone(),
+                live_view: Some(live_view.driver()),
+                local_dispatcher,
+            },
+            self.identity().clone(),
+        )
+        .await;
         let ended = if let Some(on_ready) = on_ready
             && !on_ready()
         {
-            drop((listener, options, events));
+            drop((listener, options, events, live_view));
             DaemonEnd::Stopped
         } else {
             daemon::serve(
@@ -763,12 +786,15 @@ impl Engine {
                     metrics: self.metrics.clone(),
                     setup: self.exposed_setup.clone(),
                 },
+                live_view,
+                daemon_dispatch.clone(),
                 listener,
                 options,
                 &owner,
             )
             .await
         };
+        daemon_dispatch.clear();
         context.clear_runtime_handles();
         drop(context);
         if matches!(
@@ -860,7 +886,7 @@ impl Engine {
         owner: &TaskOwner,
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
-    ) -> (Runs, Events, EngineContext) {
+    ) -> StartedEngine {
         self.start_runs_with_trace_mirror(dependencies, owner, reached_at, install, None)
             .await
     }
@@ -872,7 +898,7 @@ impl Engine {
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
         trace_mirror: Option<crate::run_trace::TraceMirror>,
-    ) -> (Runs, Events, EngineContext) {
+    ) -> StartedEngine {
         self.dispatch
             .masks
             .bind_owner(owner.part("masks").state_owner());
@@ -930,9 +956,6 @@ impl Engine {
             },
             owner,
         );
-        for hook in self.group_membership_hooks.iter() {
-            hook.bind_stores(&context).await;
-        }
         let runs = self.start_runs_registry(
             context.clone(),
             secrets,
@@ -946,9 +969,16 @@ impl Engine {
             owner,
             trace_mirror,
         );
-        self.wire_group_handles(&context, &runs, &events, owner);
-        context.bind_group_runtime_handles();
-        (runs, events, context)
+        let (local_dispatcher, daemon_dispatch) =
+            self.wire_group_handles(&context, &runs, &events, owner);
+        context.bind_group_hosts().await;
+        StartedEngine {
+            runs,
+            events,
+            context,
+            local_dispatcher,
+            daemon_dispatch,
+        }
     }
 
     #[expect(
@@ -1026,20 +1056,25 @@ impl Engine {
         runs: &Runs,
         events: &Events,
         owner: &TaskOwner,
-    ) {
-        context.set_runs_handle(Some(Arc::new(runs.clone())));
-        context.set_local_dispatcher(Some(rpc::local_dispatcher(
+    ) -> (Arc<dyn LocalDispatcher>, DaemonDispatchSlot) {
+        let daemon_dispatch = DaemonDispatchSlot::owned(owner.state_owner());
+        let local_dispatcher = rpc::local_dispatcher(
             Arc::clone(&self.dispatch),
             runs.clone(),
             events.clone(),
             context.clone(),
-        )));
+            daemon_dispatch.clone(),
+        );
+        context.set_local_dispatcher(Some(Arc::clone(&local_dispatcher)));
         let cleanup = context.clone();
+        let cleanup_dispatch = daemon_dispatch.clone();
         let token = owner.token().clone();
         owner.spawn(async move {
             token.cancelled().await;
+            cleanup_dispatch.clear();
             cleanup.clear_runtime_handles();
         });
+        (local_dispatcher, daemon_dispatch)
     }
 
     fn start_needs_you(
@@ -1181,7 +1216,7 @@ impl Engine {
             });
         self.driver_slot.fill(&secrets);
         if let Some(peer) = &self.initial_group_peer {
-            context.set_group_peer(Some(Arc::clone(peer)));
+            context.set_initial_group_peer(Arc::clone(peer));
         }
         (context, secrets)
     }
@@ -1299,7 +1334,8 @@ impl Engine {
                     .map(|(_, endpoint, _)| RunOwner::Attached(endpoint.clone())),
                 None,
             )
-            .await;
+            .await
+            .into_core();
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());
         let accepting = owner.part("private endpoint");
@@ -1720,6 +1756,26 @@ async fn accept_private_connections(
 }
 
 /// Subsystems wired into [`EngineContext`] alongside its settings and owner.
+/// Runtime handles returned by [`Engine::start_runs`] so Daemon startup can
+/// construct `LiveView` before `group::resume` and pass concrete typed handles
+/// into `group` and `daemon`.
+struct StartedEngine {
+    runs: Runs,
+    events: Events,
+    context: EngineContext,
+    local_dispatcher: Arc<dyn LocalDispatcher>,
+    daemon_dispatch: DaemonDispatchSlot,
+}
+
+impl StartedEngine {
+    /// Drops the Daemon-only handles (`local_dispatcher`, `daemon_dispatch`)
+    /// immediately so non-Daemon callers never keep an extra `Runs` clone
+    /// alive across `owner.stop().await`.
+    fn into_core(self) -> (Runs, Events, EngineContext) {
+        (self.runs, self.events, self.context)
+    }
+}
+
 struct EngineContextParts {
     needs_you: NeedsYou,
     sandbox_probe: SandboxProbe,

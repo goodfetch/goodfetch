@@ -123,7 +123,7 @@ fn removal_holds(
 /// recipients from the committed map on each attempt.
 async fn publish_assignment(
     state: &Arc<State>,
-    peer: Option<&Arc<dyn GroupPeer>>,
+    peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     map: &PartitionMap,
 ) -> Result<(), CallError> {
@@ -146,12 +146,6 @@ async fn publish_assignment(
     if publication.epoch != map.map_epoch {
         return Err(superseded());
     }
-    let peer = peer.ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("Partitioned crawl peer handle is not bound when publishing assignment for `{crawl_id}`"),
-        )
-    })?;
     let mut holds = BTreeMap::<String, Vec<String>>::new();
     let mut sources = BTreeMap::<String, BTreeMap<String, String>>::new();
     for (domain, source) in &publication.sources {
@@ -180,7 +174,7 @@ async fn publish_assignment(
 
 async fn remove_member(
     state: &Arc<State>,
-    peer: Option<&Arc<dyn GroupPeer>>,
+    peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     member: &str,
     moving: Vec<String>,

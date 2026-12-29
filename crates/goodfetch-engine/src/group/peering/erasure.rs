@@ -154,7 +154,7 @@ impl Peering {
         &self,
         target: &ErasureTarget,
     ) -> Result<(), CallError> {
-        if let Some(cache) = &self.services.response_cache {
+        if let Some(cache) = self.services.response_cache() {
             match target {
                 ErasureTarget::Run { run_id } => {
                     cache

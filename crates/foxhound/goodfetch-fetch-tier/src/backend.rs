@@ -20,7 +20,10 @@ use goodfetch_engine::plugin_gate::is_engine_owned_header;
 use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
 use goodfetch_engine::plugin_index::PluginIndexStore;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunKindPlugin, StartError};
-use goodfetch_engine::plugin_kinds::{Accounts, Failure, PluginCall, call_sdk_handler};
+use goodfetch_engine::plugin_kinds::{
+    Accounts, Failure, PluginCall, SdkCallBounds, SdkHandlerFailed, accounted,
+    call_sdk_handler_bounded,
+};
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
@@ -62,23 +65,13 @@ pub trait FetchBackendPrimitives: Send + Sync {
     /// Its name, as `fetch.backend` names it.
     fn name(&self) -> &str;
 
-    /// Answers `fetch.request` for `params`.
+    /// Answers `fetch.request` for `params` under `options` (carrying
+    /// `deadline`, `fetch_target`, and `lease`).
     fn request<'call>(
         &'call self,
         params: &'call FetchRequestParams,
+        options: CallOptions,
     ) -> BackendFuture<'call, Result<Received, CallFailure>>;
-
-    /// Answers `fetch.request` for `params` under `deadline` directly when the
-    /// implementation enforces deadlines itself (sending `$/cancel`). Defaults
-    /// to `None`, so [`FetchBackendDriver`] enforces `deadline`.
-    fn request_under<'call>(
-        &'call self,
-        params: &'call FetchRequestParams,
-        deadline: &'call Deadline,
-    ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
-        let _ = (params, deadline);
-        None
-    }
 }
 
 /// A Fetch backend implemented by a confined process Plugin.
@@ -124,19 +117,15 @@ impl ProcessFetchBackend {
         self.confinement
     }
 
-    fn call_options(
-        &self,
-        params: &FetchRequestParams,
-        deadline: Option<&Deadline>,
-    ) -> CallOptions {
-        let mut options = match deadline {
-            Some(deadline) => CallOptions::read(deadline.clone()),
-            None => CallOptions::default(),
-        };
-        if let Ok(url) = url::Url::parse(&params.url) {
+    fn merge_options(&self, params: &FetchRequestParams, mut options: CallOptions) -> CallOptions {
+        if options.fetch_target.is_none()
+            && let Ok(url) = url::Url::parse(&params.url)
+        {
             options = options.with_fetch_target(url.origin());
         }
-        if let Some(lease) = &self.lease {
+        if options.lease.is_none()
+            && let Some(lease) = &self.lease
+        {
             options = options.with_lease(Arc::clone(lease));
         }
         options
@@ -151,22 +140,10 @@ impl FetchBackendPrimitives for ProcessFetchBackend {
     fn request<'call>(
         &'call self,
         params: &'call FetchRequestParams,
+        options: CallOptions,
     ) -> BackendFuture<'call, Result<Received, CallFailure>> {
-        let options = self.call_options(params, None);
+        let options = self.merge_options(params, options);
         Box::pin(self.instance.call_under(FETCH_REQUEST, params, options))
-    }
-
-    fn request_under<'call>(
-        &'call self,
-        params: &'call FetchRequestParams,
-        deadline: &'call Deadline,
-    ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
-        let options = self.call_options(params, Some(deadline));
-        Some(Box::pin(self.instance.call_under(
-            FETCH_REQUEST,
-            params,
-            options,
-        )))
     }
 }
 
@@ -206,9 +183,10 @@ impl SdkFetchBackend {
     async fn call_client(
         &self,
         params: &FetchRequestParams,
-        deadline: Option<&Deadline>,
+        options: CallOptions,
     ) -> Result<Received, CallFailure> {
-        if let Some(lease) = &self.lease
+        let lease = options.lease.as_deref().or(self.lease.as_deref());
+        if let Some(lease) = lease
             && let Err(ended) = lease.check()
         {
             return Err(CallFailure::Unavailable(
@@ -217,25 +195,31 @@ impl SdkFetchBackend {
         }
         let mut wire_params = params.clone();
         wire_params.handler = Some(self.name.clone());
-        let enclosing = self.lease.as_deref().and_then(LeaseCheck::enclosing);
-        call_sdk_handler(
+        let enclosing = options
+            .enclosing
+            .or_else(|| lease.and_then(LeaseCheck::enclosing));
+        call_sdk_handler_bounded(
             &self.client,
             &self.clock,
             FETCH_REQUEST,
             &wire_params,
-            (
-                deadline.map(|d| (d, WaitedFor::NAVIGATION)),
-                enclosing.as_ref(),
-            ),
+            SdkCallBounds {
+                deadline: options
+                    .deadline
+                    .as_ref()
+                    .map(|d| (d, WaitedFor::NAVIGATION)),
+                enclosing: enclosing.as_ref(),
+                cancel: options.cancel.as_ref(),
+            },
             || unavailable(&self.name),
-            (
-                FETCH_HANDLER_FAILED.name,
-                &[
+            SdkHandlerFailed {
+                code: FETCH_HANDLER_FAILED.name,
+                extra_details: &[
                     ("backend", &self.name),
                     ("handler", &self.name),
                     ("url", &params.url),
                 ],
-            ),
+            },
         )
         .await
     }
@@ -249,16 +233,9 @@ impl FetchBackendPrimitives for SdkFetchBackend {
     fn request<'call>(
         &'call self,
         params: &'call FetchRequestParams,
+        options: CallOptions,
     ) -> BackendFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.call_client(params, None))
-    }
-
-    fn request_under<'call>(
-        &'call self,
-        params: &'call FetchRequestParams,
-        deadline: &'call Deadline,
-    ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.call_client(params, Some(deadline))))
+        Box::pin(self.call_client(params, options))
     }
 }
 
@@ -310,21 +287,11 @@ impl FetchBackendPrimitives for RunFetchBackend {
     fn request<'call>(
         &'call self,
         params: &'call FetchRequestParams,
+        options: CallOptions,
     ) -> BackendFuture<'call, Result<Received, CallFailure>> {
         match self {
-            Self::Process(backend) => backend.request(params),
-            Self::Sdk(backend) => backend.request(params),
-        }
-    }
-
-    fn request_under<'call>(
-        &'call self,
-        params: &'call FetchRequestParams,
-        deadline: &'call Deadline,
-    ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
-        match self {
-            Self::Process(backend) => backend.request_under(params, deadline),
-            Self::Sdk(backend) => backend.request_under(params, deadline),
+            Self::Process(backend) => backend.request(params, options),
+            Self::Sdk(backend) => backend.request(params, options),
         }
     }
 }
@@ -386,38 +353,25 @@ impl<'a> FetchBackendDriver<'a> {
             time: 0,
             failed: None,
         };
-        self.accounts
-            .call_starts(&call)
-            .await
-            .map_err(Failure::Refused)?;
-        let started = self.clock.now();
-        let outcome = self.send(params).await;
-        let failed = outcome.as_ref().err().map(|failure| failure.error().code());
-        let ended = call.ended(self.clock.now().duration_since(started), failed);
-        match (outcome, self.accounts.call_ended(&ended).await) {
-            (Ok(_), Err(refused)) => Err(Failure::Refused(refused)),
-            (outcome, _) => outcome,
-        }
+        accounted::run(
+            call,
+            self.accounts,
+            self.clock,
+            self.send(params),
+            |failure| Some(failure.error().code()),
+            |_, refused| Failure::Refused(refused),
+        )
+        .await
     }
 
     async fn send(&self, params: &FetchRequestParams) -> Result<FetchRequestResult, Failure> {
         let on_malformed = || handler_failed(self.implementation.name(), &params.url);
-        let received = if let Some(under) = self.implementation.request_under(params, self.deadline)
-        {
-            under
-                .await
-                .map_err(|failure| Failure::of(failure, on_malformed))?
-        } else {
-            self.deadline
-                .within(
-                    self.clock,
-                    WaitedFor::NAVIGATION,
-                    self.implementation.request(params),
-                )
-                .await
-                .map_err(Failure::DeadlineExceeded)?
-                .map_err(|failure| Failure::of(failure, on_malformed))?
-        };
+        let options = CallOptions::read(self.deadline.clone());
+        let received = self
+            .implementation
+            .request(params, options)
+            .await
+            .map_err(|failure| Failure::of(failure, on_malformed))?;
         let result: FetchRequestResult = received.read().map_err(|error| {
             tracing::warn!(
                 backend = self.implementation.name(),
@@ -1056,6 +1010,7 @@ mod tests {
         fn request<'call>(
             &'call self,
             _params: &'call FetchRequestParams,
+            _options: super::CallOptions,
         ) -> BackendFuture<'call, Result<Received, CallFailure>> {
             let reply = match &self.answer {
                 Ok(value) => Ok(Received::of_json(value.to_string())),

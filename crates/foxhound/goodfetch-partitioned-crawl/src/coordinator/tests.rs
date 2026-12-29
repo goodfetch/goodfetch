@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
+use super::test_support::{test_ext_ctx, test_ext_ctx_with_peer};
 use super::{STORE, UserStore, try_join_all_slots};
 
 type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
@@ -109,8 +110,7 @@ async fn publish_map_and_cache_record_reject_stale_and_duplicate_epochs() {
     let publish = PublishMapHandler(Arc::clone(&state));
     let _ = publish
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PublishMapRequest {
                 crawl_id: crawl_id.clone(),
                 map: stale_map_e1,
@@ -129,8 +129,7 @@ async fn publish_map_and_cache_record_reject_stale_and_duplicate_epochs() {
     let dup_map_e2 = PartitionMap::new(2, vec![slot_lead.clone(), slot_b.clone()]);
     let _ = publish
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PublishMapRequest {
                 crawl_id: crawl_id.clone(),
                 map: dup_map_e2.clone(),
@@ -156,8 +155,7 @@ async fn publish_map_and_cache_record_reject_stale_and_duplicate_epochs() {
     let map_e3 = PartitionMap::new(3, vec![slot_lead, slot_a, slot_b]);
     let _ = publish
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PublishMapRequest {
                 crawl_id: crawl_id.clone(),
                 map: map_e3.clone(),
@@ -317,18 +315,19 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
         None,
         Arc::clone(&owner),
     );
-    state.bind_store(UserStore::open(
+    let store = UserStore::open(
         env.home().join("0.1").join(STORE.file()),
         &STORE,
         None,
         Arc::clone(&owner),
-    ));
-    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+    );
+    state.bind_host(goodfetch_engine::GroupHostHandles::new(
         run_index,
-        clock: Clock::system(),
-        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-        peer: Some(Arc::downgrade(&peer)),
-    }));
+        Clock::system(),
+        goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        Some(Arc::downgrade(&peer)),
+        vec![store],
+    ));
 
     let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
     let payload = serde_json::to_value(RerouteAdoptedDomainRequest {
@@ -339,7 +338,10 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
     })
     .unwrap();
     let raw = handler
-        .handle("adopting-member".to_owned(), LeadEpoch::new(1), payload)
+        .handle(
+            test_ext_ctx_with_peer("adopting-member", LeadEpoch::new(1), Arc::clone(&peer)),
+            payload,
+        )
         .await
         .expect("reroute succeeds after retrying on concurrent epoch bump");
     let resp: RerouteAdoptedDomainResponse = serde_json::from_value(raw).unwrap();
@@ -385,8 +387,7 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
     let handler = ReadRecordsHandler(Arc::clone(&state));
     let err = handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(ReadRecordsRequest {
                 run_id: RunId::parse("crawl-uninit-p1").unwrap(),
                 dataset: "pages".to_owned(),
@@ -402,7 +403,7 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
     assert!(err.details().is_none());
     assert!(
-        err.message().contains("not bound"),
+        err.message().contains("unavailable"),
         "unexpected error message: {}",
         err.message()
     );
@@ -442,8 +443,7 @@ async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
     for idx in 0..MAX_PREPARED_ENTRIES {
         let resp = handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(make_prepared(idx)).unwrap(),
             )
             .await
@@ -455,8 +455,7 @@ async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
     // Idempotent retry for an already-present `run_id` succeeds at cap.
     handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(make_prepared(0)).unwrap(),
         )
         .await
@@ -466,8 +465,7 @@ async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
     // error and MUST NOT silently evict any existing live entry.
     let overflow_err = handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(make_prepared(MAX_PREPARED_ENTRIES)).unwrap(),
         )
         .await
@@ -501,8 +499,7 @@ async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
     // Now a fresh entry succeeds cleanly after TTL sweep reclaimed the table.
     handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(make_prepared(MAX_PREPARED_ENTRIES)).unwrap(),
         )
         .await
@@ -536,8 +533,7 @@ async fn unprepare_member_handler_removes_prepared_and_is_idempotent() {
     );
     prepare
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PreparedPartition {
                 crawl_id,
                 partition: 0,
@@ -553,8 +549,7 @@ async fn unprepare_member_handler_removes_prepared_and_is_idempotent() {
 
     let first = unprepare
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(UnprepareMemberRequest {
                 run_id: run_id.clone(),
                 admission: None,
@@ -568,8 +563,7 @@ async fn unprepare_member_handler_removes_prepared_and_is_idempotent() {
 
     let second = unprepare
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(UnprepareMemberRequest {
                 run_id,
                 admission: None,
@@ -803,19 +797,18 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
         Arc::clone(&owner),
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.bind_store(user_store.clone());
-    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+    state.bind_host(goodfetch_engine::GroupHostHandles::new(
         run_index,
-        clock: Clock::system(),
-        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-        peer: None,
-    }));
+        Clock::system(),
+        goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        None,
+        vec![user_store.clone()],
+    ));
 
     let register = RegisterHandler(Arc::clone(&state));
     register
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(&record).unwrap(),
         )
         .await
@@ -834,8 +827,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     let unregister = UnregisterHandler(Arc::clone(&state));
     let wrong_ts = unregister
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(UnregisterCrawlRequest {
                 crawl_id: crawl_id.clone(),
                 expected_created_at: Some(99999),
@@ -852,8 +844,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     // MUST NOT remove a racing crawl either.
     let wrong_tok = unregister
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(UnregisterCrawlRequest {
                 crawl_id: crawl_id.clone(),
                 expected_created_at: Some(12345),
@@ -876,8 +867,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     // reclaims all in-memory state AND deletes the SQLite row.
     let right_ts = unregister
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(UnregisterCrawlRequest {
                 crawl_id: crawl_id.clone(),
                 expected_created_at: Some(12345),
@@ -1792,18 +1782,19 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         None,
         Arc::clone(&owner),
     );
-    state.bind_store(UserStore::open(
+    let store = UserStore::open(
         env.home().join("0.1").join(STORE.file()),
         &STORE,
         None,
         Arc::clone(&owner),
-    ));
-    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+    );
+    state.bind_host(goodfetch_engine::GroupHostHandles::new(
         run_index,
-        clock: paused_clock,
-        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-        peer: None,
-    }));
+        paused_clock,
+        goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        None,
+        vec![store],
+    ));
 
     let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
         partition: part,
@@ -1973,8 +1964,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     let publish = PublishMapHandler(Arc::clone(&state));
     publish
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PublishMapRequest {
                 crawl_id: published_id.clone(),
                 map: published_map,
@@ -2187,8 +2177,14 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         |_, _| Ok(json!({ "ok": true })),
     ));
     let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-    let (engine, dependencies) =
-        build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::paused(fixed_wall), 73);
+    let (engine, dependencies) = build_coordinator_test_engine(
+        &env,
+        &runtime,
+        &state,
+        Arc::clone(&peer),
+        Clock::paused(fixed_wall),
+        73,
+    );
     let (network, dialer) = transport::in_memory();
 
     // Cold-worker registration BEFORE any `CallContext` has warmed `state.peer()`.
@@ -2214,16 +2210,14 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
 
     reg_handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
             serde_json::to_value(&cold_record).unwrap(),
         )
         .await
         .unwrap();
     prep_handler
         .handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
+            test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(PreparedPartition {
                 crawl_id: cold_record.crawl_id.clone(),
                 partition: 1,
@@ -2310,8 +2304,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&colliding_hydrated).unwrap(),
             )
             .await
@@ -2393,8 +2386,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&hist_record).unwrap(),
             )
             .await
@@ -2441,8 +2433,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         };
         archive_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(ArchivePartitionRequest {
                     crawl_id: RunId::parse("arch-crawl").unwrap(),
                     archived: archived_part.clone(),
@@ -2458,8 +2449,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
             .unwrap();
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&arch_broadcast).unwrap(),
             )
             .await
@@ -2497,8 +2487,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&take_record).unwrap(),
             )
             .await
@@ -2518,8 +2507,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         }
         prep_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(PreparedPartition {
                     crawl_id: take_record.crawl_id.clone(),
                     partition: 0,
@@ -2574,8 +2562,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&unprep_record).unwrap(),
             )
             .await
@@ -2593,8 +2580,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         let unprep_resp = unprep_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(UnprepareMemberRequest {
                     run_id: unprep_local.run_id.clone(),
                     admission: None,
@@ -2635,8 +2621,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         reg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx_with_peer("lead".to_owned(), LeadEpoch::new(1), Arc::clone(&peer)),
                 serde_json::to_value(&unreg_record).unwrap(),
             )
             .await
@@ -2651,8 +2636,7 @@ async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts
         );
         unreg_handler
             .handle(
-                "lead".to_owned(),
-                LeadEpoch::new(1),
+                test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(UnregisterCrawlRequest {
                     crawl_id: unreg_record.crawl_id.clone(),
                     expected_created_at: Some(320),

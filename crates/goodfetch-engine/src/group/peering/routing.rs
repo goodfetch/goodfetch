@@ -58,9 +58,8 @@ use crate::group::placement::{
     machine_bound_source_key, select_member,
 };
 use crate::group::{failure_line, result_line, store};
-use crate::live_view::{Admission, LiveView, serve_relayed};
+use crate::live_view::{Admission, serve_relayed};
 use crate::mask::Masks;
-use crate::runs::Runs;
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
@@ -236,7 +235,7 @@ impl Peering {
             product_version: self.identity.product_version.clone(),
             ..MemberCapabilities::default()
         };
-        if let Some(settings) = &self.services.settings {
+        if let Some(settings) = self.services.settings() {
             // Every engine supports Chromium-family launches by default; add any
             // explicit browser named by `browser.executable_path` as well.
             caps.browsers.push("chrome".to_owned());
@@ -292,7 +291,7 @@ impl Peering {
                 }
             }
         }
-        if let Some(home) = &self.services.home {
+        if let Some(home) = self.services.home() {
             let plugins_dir = home.plugins();
             let plugins = self
                 .run_blocking(move || read_installed_plugins(&plugins_dir))
@@ -305,8 +304,7 @@ impl Peering {
     async fn run_push_headroom(self: Arc<Self>, owner: TaskOwner) {
         let mut info_rx = self
             .services
-            .governor
-            .as_ref()
+            .governor()
             .map(crate::governor::Governor::system_info);
         let mut last_pushed: Option<(MemberHeadroom, MemberCapabilities)> = None;
 
@@ -502,12 +500,12 @@ impl Peering {
     /// owning Group member's peer address and `daemon.advertise_url`.
     async fn lead_lookup_run(&self, run_id: &RunId) -> Result<Option<MemberRoute>, CallError> {
         if self.moved_runs.get(run_id).is_none()
-            && let Some(runs) = &self.services.runs
+            && let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return self.member_route_on_lead(&self.name).await;
         }
-        let Some(run_index) = &self.services.run_index else {
+        let Some(run_index) = self.services.run_index() else {
             return Ok(None);
         };
         let Some(row) = run_index
@@ -741,13 +739,21 @@ impl Peering {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, CallError> {
-        let Some(handler) = self.services.peer_extensions.get(method) else {
+        let Some(handler) = self.services.peer_extensions().get(method) else {
             return Err(CallError::protocol(
                 ProtocolFailure::MethodNotFound,
                 format!("No peer extension handler is registered for `{method}`."),
             ));
         };
-        handler.handle(sender_member, lead_epoch, payload).await
+        let Some(peering) = self.self_peer.get().and_then(std::sync::Weak::upgrade) else {
+            return Err(internal(&"Daemon group peer link is not active"));
+        };
+        let context = crate::engine_context::PeerExtensionContext {
+            sender_member,
+            lead_epoch,
+            peer: Arc::new(super::GroupPeerImpl::new(peering)),
+        };
+        handler.handle(context, payload).await
     }
 
     pub(super) async fn query_eligible_members(
@@ -899,7 +905,7 @@ impl Peering {
             answers_as_a_person: false,
         };
         let raw_line = if member == self.name {
-            let Some(dispatcher) = &self.services.local_dispatcher else {
+            let Some(dispatcher) = self.services.local_dispatcher() else {
                 return Err(internal(&"local RPC dispatcher is not wired on this peer"));
             };
             dispatcher.dispatch(call).await
@@ -946,8 +952,7 @@ impl Peering {
             } else if member.name == self.name {
                 let info = self
                     .services
-                    .governor
-                    .as_ref()
+                    .governor()
                     .and_then(|gov| gov.system_info().borrow().clone());
                 records.push(MemberRecord {
                     name: member.name,
@@ -998,7 +1003,7 @@ impl Peering {
             self.verify_local_run_ownership(run_id).await?;
         }
 
-        let Some(dispatcher) = &self.services.local_dispatcher else {
+        let Some(dispatcher) = self.services.local_dispatcher() else {
             return Err(internal(&"local RPC dispatcher is not wired on this peer"));
         };
         let call = ForwardedCall {
@@ -1029,12 +1034,12 @@ impl Peering {
         if let Some(MovedTarget(new_owner)) = self.moved_runs.get(run_id) {
             return Err(run_moved_error(run_id.clone(), new_owner));
         }
-        if let Some(runs) = &self.services.runs
+        if let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return Ok(());
         }
-        if let Some(run_index) = &self.services.run_index {
+        if let Some(run_index) = self.services.run_index() {
             match run_index.read(run_id.clone()).await {
                 Ok(Some(row)) => match row.owner {
                     Some(RunOwner::GroupMember(ref owner)) if owner != &self.name => {
@@ -1141,7 +1146,7 @@ impl Peering {
             // Fast path: if this Group member owns the Run live right now and
             // has not moved it, handle locally with zero network round trips.
             if self.moved_runs.get(run_id).is_none()
-                && let Some(runs) = &self.services.runs
+                && let Some(runs) = self.services.runs()
                 && runs.live(run_id.clone()).await.is_ok()
             {
                 return Ok(RoutedCall::Local);
@@ -1280,7 +1285,7 @@ impl Peering {
     /// peer link (ADR 0055).
     pub(super) async fn route_events_for(&self, run_id: &RunId) -> Result<EventsRoute, CallError> {
         if self.moved_runs.get(run_id).is_none()
-            && let Some(runs) = &self.services.runs
+            && let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return Ok(EventsRoute::Local);
@@ -1392,7 +1397,7 @@ impl Peering {
             }
         }
         let (tx, rx) = mpsc::channel(RELAY_CAPACITY);
-        let Some(task_owner) = &self.services.owner else {
+        let Some(task_owner) = self.services.owner() else {
             return Err(internal(&"task owner is not wired for forwarded events"));
         };
         let cancel = task_owner.token().clone();
@@ -1443,7 +1448,7 @@ impl Peering {
             let _ = write(stream, &failure_line(Some(request.id), &error)).await;
             return;
         }
-        let Some(events) = &self.services.events else {
+        let Some(events) = self.services.events() else {
             let _ = write(
                 stream,
                 &failure_line(
@@ -1688,7 +1693,7 @@ impl Peering {
 
         let (to_owner, mut from_viewer) = mpsc::channel::<String>(RELAY_CAPACITY);
         let (to_viewer, from_owner) = mpsc::channel::<String>(RELAY_CAPACITY);
-        let Some(task_owner) = &self.services.owner else {
+        let Some(task_owner) = self.services.owner() else {
             return Err(internal(&"task owner is not wired for Live view relay"));
         };
         let cancel = task_owner.token().clone();
@@ -1760,7 +1765,7 @@ impl Peering {
             .await;
             return;
         };
-        let admission = if let Some(settings) = &self.services.settings {
+        let admission = if let Some(settings) = self.services.settings() {
             let machine = settings.snapshot().await;
             Admission::of(machine.resolved().ok())
         } else {
@@ -1820,20 +1825,6 @@ impl Peering {
             }
         }
     }
-}
-
-/// Type-erased accessor used by `Peering::from_engine` to extract `Runs` and
-/// `LiveView` handles stored on [`EngineContext`].
-pub(super) fn runs_from_engine(engine: &crate::engine_context::EngineContext) -> Option<Runs> {
-    engine.runs_handle::<Runs>().map(|r| (*r).clone())
-}
-
-pub(super) fn live_view_from_engine(
-    engine: &crate::engine_context::EngineContext,
-) -> Option<LiveView> {
-    engine
-        .live_view_handle::<LiveView>()
-        .map(|lv| (*lv).clone())
 }
 
 /// Scans `plugins_dir` on a blocking thread for installed Plugin folder names.

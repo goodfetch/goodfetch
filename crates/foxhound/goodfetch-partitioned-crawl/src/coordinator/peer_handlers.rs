@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goodfetch_engine::{CallError, PeerExtensionAnswer, PeerExtensionHandler};
+use goodfetch_engine::{
+    CallError, GroupPeer, PeerExtensionAnswer, PeerExtensionContext, PeerExtensionHandler,
+};
 use goodfetch_protocol::foxhound::crawl::Seed;
-use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde_json::{Value, json};
@@ -25,12 +26,7 @@ use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
 pub(super) struct RegisterHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for RegisterHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let record: PartitionedCrawlRecord =
@@ -42,7 +38,7 @@ impl PeerExtensionHandler for RegisterHandler {
                 })?;
             validate_registration_ingress(&record)?;
             state.hydrate().await?;
-            let local_member = state.peer().map(|peer| peer.member_name().to_owned());
+            let local_member = Some(context.peer.member_name().to_owned());
             let (existed, _merged) = state
                 .commit_registration(record, local_member, false)
                 .await?;
@@ -54,12 +50,7 @@ impl PeerExtensionHandler for RegisterHandler {
 pub(super) struct UnregisterHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for UnregisterHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: UnregisterCrawlRequest = serde_json::from_value(payload).map_err(|error| {
@@ -83,8 +74,10 @@ impl PeerExtensionHandler for UnregisterHandler {
 pub(super) struct PrepareMemberHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for PrepareMemberHandler {
-    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
+        let sender = context.sender_member;
+        let epoch = context.lead_epoch;
         Box::pin(async move {
             let request: PrepareMemberRequest =
                 serde_json::from_value(payload).map_err(|error| {
@@ -126,8 +119,10 @@ impl PeerExtensionHandler for PrepareMemberHandler {
 pub(super) struct ReleaseMemberHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for ReleaseMemberHandler {
-    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
+        let sender = context.sender_member;
+        let epoch = context.lead_epoch;
         Box::pin(async move {
             let request: ReleaseMemberRequest =
                 serde_json::from_value(payload).map_err(|error| {
@@ -155,8 +150,10 @@ impl PeerExtensionHandler for ReleaseMemberHandler {
 pub(super) struct UnprepareMemberHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for UnprepareMemberHandler {
-    fn handle(&self, sender: String, epoch: LeadEpoch, payload: Value) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
+        let sender = context.sender_member;
+        let epoch = context.lead_epoch;
         Box::pin(async move {
             let req: UnprepareMemberRequest = serde_json::from_value(payload).map_err(|error| {
                 CallError::protocol(
@@ -178,7 +175,7 @@ impl PeerExtensionHandler for UnprepareMemberHandler {
 pub(super) struct ForwardLinksHandler(pub(super) Arc<State>);
 
 async fn reroute_forwarded_links(
-    state: &State,
+    peer: &Arc<dyn GroupPeer>,
     req: &ForwardLinksRequest,
     current_record: Option<&PartitionedCrawlRecord>,
     reroute: BTreeMap<u32, Vec<ForwardedLink>>,
@@ -190,15 +187,6 @@ async fn reroute_forwarded_links(
         return Err(CallError::protocol(
             ProtocolFailure::InternalError,
             "cannot reroute forwarded links without a known Partitioned crawl record",
-        ));
-    };
-    let Some(peer) = state.peer() else {
-        return Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!(
-                "Partitioned crawl peer handle is not bound when rerouting forwarded links for `{}`",
-                req.target_run_id
-            ),
         ));
     };
     let from_member = peer.member_name().to_owned();
@@ -249,12 +237,7 @@ async fn reroute_forwarded_links(
 }
 
 impl PeerExtensionHandler for ForwardLinksHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ForwardLinksRequest = serde_json::from_value(payload).map_err(|error| {
@@ -291,7 +274,8 @@ impl PeerExtensionHandler for ForwardLinksHandler {
                 state.admit_forwarded(&req.target_run_id, seeds).await?
             };
             let rerouted =
-                reroute_forwarded_links(&state, &req, current_record.as_ref(), reroute).await?;
+                reroute_forwarded_links(&context.peer, &req, current_record.as_ref(), reroute)
+                    .await?;
             let resp = ForwardLinksResponse {
                 accepted,
                 rerouted,
@@ -306,12 +290,7 @@ impl PeerExtensionHandler for ForwardLinksHandler {
 pub(super) struct ReadRecordsHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for ReadRecordsHandler {
-    fn handle(
-        &self,
-        _sender_member: String,
-        _lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer {
+    fn handle(&self, _context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let req: ReadRecordsRequest = serde_json::from_value(payload).map_err(|error| {
@@ -320,28 +299,14 @@ impl PeerExtensionHandler for ReadRecordsHandler {
                     format!("invalid `partition.read_records` payload: {error}"),
                 )
             })?;
-            let Some(folder) = state.resolve_run_folder(&req.run_id).await else {
-                if state.per_major().is_none() {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!(
-                            "Partitioned crawl host handles are not bound when reading records for Partition `{}`",
-                            req.run_id
-                        ),
-                    ));
-                }
-                return Ok(serde_json::to_value(ReadRecordsResponse {
-                    records: Vec::new(),
-                    has_more: false,
-                })
-                .expect("invariant: ReadRecordsResponse encodes"));
-            };
+            let host = state.host()?;
+            let folder = state.resolve_run_folder_for(&host, &req.run_id).await;
             let db_path = folder.join(RUN_FILE);
-            let per_major = state.per_major();
+            let per_major = host.per_major.clone();
             let read_work = move || {
                 read_partition_dataset_records_page_offline(
                     &db_path,
-                    per_major.as_deref(),
+                    Some(&per_major),
                     &req.dataset,
                     req.after,
                     req.through,
@@ -349,7 +314,7 @@ impl PeerExtensionHandler for ReadRecordsHandler {
                     req.limit,
                 )
             };
-            let result = state.run_blocking(read_work).await;
+            let result = host.task_starter.blocking_threads().run(read_work).await;
             let (records, has_more) = result.map_err(|error| {
                 CallError::protocol(
                     ProtocolFailure::InternalError,

@@ -15,7 +15,7 @@ use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions};
 use goodfetch_engine::plugin_kinds::run_plugins::RunKindPlugin;
 use goodfetch_engine::plugin_kinds::{
-    Accounts, Failure as PluginFailure, PluginCall, call_sdk_handler,
+    Accounts, Failure as PluginFailure, PluginCall, accounted, call_sdk_handler,
 };
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -391,27 +391,17 @@ impl PluginSink {
             time: 0,
             failed: None,
         };
-        if let Some(accounts) = &self.accounts {
-            accounts
-                .as_run_accounts()
-                .call_starts(&call)
-                .await
-                .map_err(PluginSinkError::Call)?;
-        }
-        let started = self.clock.now();
-        let outcome = self.call_raw(method, params, delivery_id, timeout).await;
-        let failed = outcome
-            .as_ref()
-            .err()
-            .and_then(|err| err.call_error().map(CallError::code));
-        let ended = call.ended(self.clock.now().duration_since(started), failed);
-        if let Some(accounts) = &self.accounts
-            && let Err(refused) = accounts.as_run_accounts().call_ended(&ended).await
-            && outcome.is_ok()
-        {
-            return Err(PluginSinkError::Call(refused));
-        }
-        outcome
+        let run_accounts = self.accounts.as_ref().map(SinkAccounts::as_run_accounts);
+        let accounts = run_accounts.as_ref().map(|a| a as &dyn Accounts);
+        Box::pin(accounted::run_optional(
+            call,
+            accounts,
+            &self.clock,
+            self.call_raw(method, params, delivery_id, timeout),
+            |err| err.call_error().map(CallError::code),
+            |_, refused| PluginSinkError::Call(refused),
+        ))
+        .await
     }
 
     async fn call_raw<P: Serialize + Sync>(

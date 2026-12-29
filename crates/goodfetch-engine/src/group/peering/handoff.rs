@@ -52,26 +52,15 @@ use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::checkpoint::{self, CHECKPOINT_FILE, Held};
 use crate::clock::Clock;
+use crate::engine_context::GroupRemovalSummary;
 use crate::group::errors::{internal, store_failed};
 use crate::group::identity::KeptIdentity;
 use crate::group::{failure_line, result_line, store};
 use crate::home::Home;
 use crate::product::Identity;
-use crate::runs::{FromCheckpoint, Resume, Resumed, Runs};
+use crate::runs::{FromCheckpoint, Resume, Resumed};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::user_store::UserStore;
-
-/// Result of a removal drain handoff on a leaving Group member (ADR 0055).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::group) struct RemovalSummary {
-    /// Run IDs handed off and resumed on another Group member.
-    pub(in crate::group) handed_off: Vec<String>,
-    /// Run IDs left checkpointed and still assigned to this Group member
-    /// because the drain grace expired or no target accepted them.
-    pub(in crate::group) left_checkpointed: Vec<String>,
-    /// Run IDs bound to this machine (ADR 0056) that stayed assigned here.
-    pub(in crate::group) machine_bound: Vec<String>,
-}
 
 /// Result of `runs adopt` bringing checkpointed Runs from a removed Group
 /// member's kept volume into another Group member (ADR 0055).
@@ -101,35 +90,37 @@ impl Peering {
     /// Checkpoint transfer.
     pub(in crate::group) async fn drain_and_handoff_for_removal(
         &self,
-        runs: &Runs,
         grace: Duration,
-    ) -> RemovalSummary {
+    ) -> GroupRemovalSummary {
         let now = self.clock.now();
         let deadline = now + grace;
         let mut skip_checkpoint_handoff = BTreeSet::new();
-        if !self.services.group_membership_hooks.is_empty()
+        if !self.services.group_membership_hooks().is_empty()
             && let Some(ctx) = self.membership_context()
         {
-            for hook in self.services.group_membership_hooks.iter() {
+            for hook in self.services.group_membership_hooks().iter() {
                 let handled = hook
                     .on_removal_drain(self.name.clone(), deadline, ctx.clone())
                     .await;
                 skip_checkpoint_handoff.extend(handled);
             }
         }
-        let remaining_now = self.clock.now();
-        let effects_by = remaining_now + (deadline.saturating_duration_since(remaining_now) / 2);
-        let draining = runs
-            .drain_excluding(effects_by, skip_checkpoint_handoff.clone())
-            .await;
-        tokio::select! {
-            () = draining.ended() => {}
-            () = self.clock.sleep_until(deadline) => {
-                tracing::warn!(
-                    member = %self.name,
-                    remaining = draining.not_ended(),
-                    "removal drain grace passed before every Run stopped; remaining Runs stay checkpointed for `runs adopt`"
-                );
+        if let Some(runs) = self.services.runs() {
+            let remaining_now = self.clock.now();
+            let effects_by =
+                remaining_now + (deadline.saturating_duration_since(remaining_now) / 2);
+            let draining = runs
+                .drain_excluding(effects_by, skip_checkpoint_handoff.clone())
+                .await;
+            tokio::select! {
+                () = draining.ended() => {}
+                () = self.clock.sleep_until(deadline) => {
+                    tracing::warn!(
+                        member = %self.name,
+                        remaining = draining.not_ended(),
+                        "removal drain grace passed before every Run stopped; remaining Runs stay checkpointed for `runs adopt`"
+                    );
+                }
             }
         }
         self.handoff_local_runs_excluding(deadline, &skip_checkpoint_handoff)
@@ -139,7 +130,7 @@ impl Peering {
     /// Hands off local non-ended Runs assigned to this Group member before
     /// `deadline`, leaving machine-bound Runs and any Run not covered before
     /// `deadline` checkpointed and assigned to this member (ADR 0055).
-    pub(super) async fn handoff_local_runs(&self, deadline: Instant) -> RemovalSummary {
+    pub(super) async fn handoff_local_runs(&self, deadline: Instant) -> GroupRemovalSummary {
         self.handoff_local_runs_excluding(deadline, &BTreeSet::new())
             .await
     }
@@ -148,8 +139,8 @@ impl Peering {
         &self,
         deadline: Instant,
         skip_runs: &BTreeSet<RunId>,
-    ) -> RemovalSummary {
-        let mut summary = RemovalSummary::default();
+    ) -> GroupRemovalSummary {
+        let mut summary = GroupRemovalSummary::default();
         let Some((kept, _)) = store::identity(&self.store).await.ok().flatten() else {
             return summary;
         };
@@ -217,9 +208,9 @@ impl Peering {
 
     async fn collect_local_handoff_folders(&self) -> Vec<PathBuf> {
         let mut folders = BTreeSet::new();
-        if let Some(home) = &self.services.home {
+        if let Some(home) = self.services.home() {
             let per_major = home.per_major(&self.identity.product_version);
-            if let Some(run_index) = &self.services.run_index
+            if let Some(run_index) = self.services.run_index()
                 && let Ok(rows) = run_index.rows().await
             {
                 for row in rows {
@@ -244,7 +235,7 @@ impl Peering {
         folder: PathBuf,
     ) -> Result<Option<PreparedCheckpoint>, CallError> {
         let nonce = self.clock.wall_nonce();
-        if let Some(owner) = &self.services.owner {
+        if let Some(owner) = self.services.owner() {
             owner
                 .blocking(move || prepare_checkpoint(&folder, nonce))
                 .await
@@ -324,10 +315,10 @@ impl Peering {
                 ),
             ));
         }
-        let Some(runs) = &self.services.runs else {
+        let Some(runs) = self.services.runs() else {
             return Err(internal(&"Runs registry is not wired on this Group member"));
         };
-        let Some(home) = &self.services.home else {
+        let Some(home) = self.services.home() else {
             return Err(internal(
                 &"Goodfetch home is not wired on this Group member",
             ));
@@ -354,7 +345,7 @@ impl Peering {
                 accepted_by: None,
             })
             .await;
-        remove_temp_file(self.services.owner.as_ref(), temp_path).await;
+        remove_temp_file(self.services.owner(), temp_path).await;
 
         let run_epoch = match resumed {
             Ok(Resumed::New { run, .. }) => run.state.epoch(),
@@ -424,7 +415,7 @@ impl Peering {
             }
             Ok(path_for_io)
         };
-        if let Some(owner) = &self.services.owner {
+        if let Some(owner) = self.services.owner() {
             owner.blocking(work).await
         } else {
             work()
@@ -438,7 +429,7 @@ impl Peering {
         else {
             return Ok(());
         };
-        let Some(run_index) = &self.services.run_index else {
+        let Some(run_index) = self.services.run_index() else {
             return Ok(());
         };
         let Some(mut row) = run_index
@@ -508,7 +499,7 @@ impl Peering {
     }
 
     async fn assigned_rows_on_lead(&self, member: &str) -> Result<Vec<RunIndexRow>, CallError> {
-        let Some(run_index) = &self.services.run_index else {
+        let Some(run_index) = self.services.run_index() else {
             return Ok(Vec::new());
         };
         let all = run_index.rows().await.map_err(|error| internal(&error))?;
@@ -526,10 +517,10 @@ impl Peering {
     /// local disk, so a restarted member resumes its own Runs while a re-added
     /// member never resumes a Run already handed off or adopted (ADR 0055).
     pub(super) async fn resume_assigned_runs(&self) -> Vec<RunId> {
-        let Some(runs) = &self.services.runs else {
+        let Some(runs) = self.services.runs() else {
             return Vec::new();
         };
-        let Some(home) = &self.services.home else {
+        let Some(home) = self.services.home() else {
             return Vec::new();
         };
         let Ok(Some((kept, lead_epoch))) = store::identity(&self.store).await else {
@@ -579,7 +570,7 @@ impl Peering {
         for row in assigned {
             let folder = per_major.join(&row.location);
             let run_file = folder.join(RUN_FILE);
-            if !path_is_file(self.services.owner.as_ref(), run_file).await {
+            if !path_is_file(self.services.owner(), run_file).await {
                 continue;
             }
             match runs
@@ -614,7 +605,7 @@ impl Peering {
     }
 
     async fn open_resume_settings(&self) -> Option<crate::settings::RunSettings> {
-        let settings = self.services.settings.as_ref()?;
+        let settings = self.services.settings()?;
         settings
             .open(crate::settings::Opening::default())
             .await

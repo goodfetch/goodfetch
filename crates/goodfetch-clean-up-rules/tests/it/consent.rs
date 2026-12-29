@@ -1045,19 +1045,24 @@ function assertEq(actual, expected, label) {
     const s2Final = h2.sent.filter((m) => m.kind === "sheet");
     assertEq(s2Final.length, 4, "case11b must re-send prehide (applied not clobbered by stale req1)");
 
-    // 11c: after a blocked hide resolves false, unprehide when synced === "" && pendingSheets === 0
-    //      returns a Promise resolving to true (not stale Promise<false> from rolled-back sync).
+    // 11c: after a blocked hide resolves false (marking Pass 1 sheetBlocked), Pass 1 blocks
+    //      follow-up hide() (R12 D2), while undoPrehide() when synced === "" && pendingSheets === 0
+    //      returns a Promise resolving to true and Pass 2 retries identical CSS after rollback.
     const h3 = makeHarness();
     assertEq(h3.api.start("__bind", true, false, 1), "started", "case11c start");
     h3.domActions().hide("#other", "display");
     const s3 = h3.sent.filter((m) => m.kind === "sheet");
     h3.api.answer(s3[0].id, false);
     await h3.flush();
-    // Clicking a connected button after a failed hide calls unprehide/sync only if prehide set;
-    // directly exercise undoPrehide() and ensure hiding recovers cleanly on retry.
     h3.domActions().undoPrehide();
+    assertEq(
+      h3.domActions().hide("#other", "display"),
+      false,
+      "case11c paused Pass 1 blocks follow-up hide after sheetBlocked",
+    );
+    assertEq(h3.api.setControl(false, 2), "unchanged", "case11c release starts Pass 2");
     const retryOk = h3.domActions().hide("#other", "display");
-    assertEq(retryOk, true, "case11c hide returns true synchronously");
+    assertEq(retryOk, true, "case11c Pass 2 hide returns true synchronously");
     const s3After = h3.sent.filter((m) => m.kind === "sheet");
     assertEq(s3After.length, 2, "case11c retries identical hide after rollback");
   }
@@ -2251,17 +2256,18 @@ function assertEq(actual, expected, label) {
     assertEq(h.domActions().setStyle("#missing", "visibility: hidden"), false, "case32a setStyle missing false");
     assertEq(h.sent.filter((m) => m.kind === "sheet").length, 0, "case32a missing element emits 0 sheets");
 
-    // 32b (edge b): prehide("#cmp")(true) -> undoPrehide()(false, synced rolls back to T) ->
-    //               hide("#cmp", "opacity") must NOT short-circuit leaving appliedPrehide stuck.
+    // 32b (edge b): prehide("#cmp")(true) -> prehide("#cmp2")(false, rolls prehide back to ""
+    //               while synced/syncedPrehide roll back to T) -> hide("#cmp", "opacity") must
+    //               NOT short-circuit leaving appliedPrehide stuck.
     const h2 = makeHarness();
     assertEq(h2.api.start("__bind", true, false, 1), "started", "case32b start");
     h2.domActions().prehide("#cmp");
     const s1 = h2.sent.filter((m) => m.kind === "sheet");
     h2.api.answer(s1[0].id, true);
     await h2.flush();
-    h2.domActions().undoPrehide();
+    h2.domActions().prehide("#cmp2");
     const s2 = h2.sent.filter((m) => m.kind === "sheet");
-    assertEq(s2.length, 2, "case32b undoPrehide sent");
+    assertEq(s2.length, 2, "case32b second prehide sent");
     h2.api.answer(s2[1].id, false);
     await h2.flush();
     h2.domActions().hide("#cmp", "opacity");
@@ -2351,6 +2357,118 @@ function assertEq(actual, expected, label) {
       true,
       "case32e intermediate CMP optOutSucceeded emits settled",
     );
+  }
+
+  // 33. R12 D3: same-key double-write in hide() must (a) restore owner.ownedRules on !ok when
+  //     prevRule was owned by the same pass (both with no prior-pass rule and preserving a
+  //     committed prior-pass rule), and (b) sync rollback on ok whenever
+  //     hiding.ruleTokens.get(key) !== token && hiding.applied !== desiredSheet().
+  {
+    // 33a: same-pass double-write on fresh key: Write 1(true) -> Write 2(false) ->
+    //      setControl(true) must still roll back Write 1 via Sheet("").
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case33a start");
+    h.emit({ type: "popupFound", cmp: "double-hide" });
+    assertEq(h.domActions().hide("#cmp", "opacity"), true, "case33a write 1");
+    const s1 = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(s1.length, 1, "case33a sheet 1 sent");
+    h.api.answer(s1[0].id, true);
+    await h.flush();
+    assertEq(h.domActions().hide("#cmp", "display"), true, "case33a write 2 same key");
+    const s2 = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2.length, 2, "case33a sheet 2 sent");
+    h.api.answer(s2[1].id, false);
+    await h.flush();
+    // Write 2 failed and restored Write 1; setControl(true) must roll back Write 1 with Sheet("").
+    assertEq(h.api.setControl(true, 2), "paused", "case33a setControl(true)");
+    const s3 = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3.length, 3, "case33a setControl(true) rolls back same-pass Write 1");
+    assertEq(s3[2].text, "", "case33a rollback sheet clears Write 1");
+
+    // 33b: same-pass double-write on key with committed Pass 1 rule: Pass 2 Write 1(true) ->
+    //      Pass 2 Write 2(false) -> suppressed autoconsentDone rolls back to Pass 1's rule.
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case33b start");
+    h2.emit({ type: "popupFound", cmp: "prior-cmp" });
+    h2.domActions().hide("#cmp", "opacity");
+    const p1s = h2.sent.filter((m) => m.kind === "sheet");
+    h2.api.answer(p1s[0].id, true);
+    await h2.emit({ type: "autoconsentDone", cmp: "prior-cmp", isCosmetic: true });
+    await h2.flush();
+    assertEq(h2.sent.some((m) => m.kind === "settled"), true, "case33b Pass 1 committed");
+
+    h2.api.restart();
+    h2.emit({ type: "popupFound", cmp: "pass2-cmp" });
+    assertEq(h2.domActions().hide("#cmp", "display"), true, "case33b Pass 2 write 1");
+    const p2s1 = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(p2s1.length, 2, "case33b Pass 2 sheet 1 sent");
+    h2.api.answer(p2s1[1].id, true);
+    await h2.flush();
+    assertEq(h2.domActions().hide("#cmp", "opacity"), true, "case33b Pass 2 write 2 same key");
+    const p2s2 = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(p2s2.length, 3, "case33b Pass 2 sheet 2 sent");
+    h2.api.answer(p2s2[2].id, false);
+    await h2.flush();
+    // Pass 2 is now sheetBlocked; autoconsentDone must roll back Write 1 to Pass 1's opacity rule.
+    const doneP = h2.emit({ type: "autoconsentDone", cmp: "pass2-cmp", isCosmetic: true });
+    await h2.flush();
+    const p2s3 = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(p2s3.length, 4, "case33b rollbackPassRules restores committed Pass 1 rule");
+    assertEq(p2s3[3].text.includes("opacity: 0"), true, "case33b restored rule is Pass 1 opacity");
+    assertEq(p2s3[3].text.includes("display: none"), false, "case33b Pass 2 display:none removed");
+    h2.api.answer(p2s3[3].id, true);
+    await doneP;
+
+    // 33c: same-pass double-write BOTH in flight -> setControl(true) reverts Write 2 only ->
+    //      Write 2 answers false -> Write 1 answers true -> Write 1's ok handler sees
+    //      ruleTokens.get(key) !== token && applied !== desiredSheet() and sends Sheet("").
+    const h3 = makeHarness();
+    assertEq(h3.api.start("__bind", true, false, 1), "started", "case33c start");
+    h3.emit({ type: "popupFound", cmp: "inflight-double" });
+    assertEq(h3.domActions().hide("#cmp", "opacity"), true, "case33c write 1 in flight");
+    assertEq(h3.domActions().hide("#cmp", "display"), true, "case33c write 2 in flight");
+    const s3Before = h3.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3Before.length, 2, "case33c two in-flight sheets");
+    assertEq(h3.api.setControl(true, 2), "paused", "case33c setControl(true) reverts write 2");
+    assertEq(h3.sent.filter((m) => m.kind === "sheet").length, 2, "case33c no clear yet while applied empty");
+    h3.api.answer(s3Before[1].id, false);
+    h3.api.answer(s3Before[0].id, true);
+    await h3.flush();
+    const s3After = h3.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3After.length, 3, "case33c stale Write 1 answering true triggers rollback clear sheet");
+    assertEq(s3After[2].text, "", "case33c rollback clear sheet is empty");
+    h3.api.answer(s3After[2].id, true);
+    await h3.flush();
+  }
+
+  // 34. R12 D2: all acting GuardActions methods and wait/waitForElement/waitForVisible must gate
+  //     unconditionally on isPassPaused(state) even when state.inOptOut === false.
+  {
+    const h = makeHarness({ withReject: true });
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case34 start");
+    // Trigger pausedByControl via pre-SET_CONTROL(true) eval("paused") while state.inOptOut === false.
+    h.emit({ type: "eval", id: 301, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
+    await h.flush();
+    const ev = h.sent.find((m) => m.kind === "eval");
+    h.api.answer(ev.id, "paused");
+    await h.flush();
+
+    const dom = h.domActions();
+    assertEq(await dom.clickElement(h.firstPrompt.acceptBtn), false, "case34 clickElement gated on isPassPaused");
+    assertEq(await dom.click(".multi", true), false, "case34 click gated on isPassPaused");
+    assertEq(dom.hide("#cmp", "display"), false, "case34 hide gated on isPassPaused");
+    assertEq(dom.stylesheet("#cmp { display: none; }", "s34"), false, "case34 stylesheet gated on isPassPaused");
+    assertEq(dom.prehide("#cmp"), false, "case34 prehide gated on isPassPaused");
+    assertEq(dom.setStyle("#cmp", "color: red"), false, "case34 setStyle gated on isPassPaused");
+    assertEq(dom.addStyle("#cmp", "color: red"), false, "case34 addStyle gated on isPassPaused");
+    assertEq(dom.removeClass("#cmp", "open"), false, "case34 removeClass gated on isPassPaused");
+    assertEq(await dom.wait(5000), false, "case34 wait gated on isPassPaused");
+    assertEq(await dom.waitForElement(".multi", 5000), false, "case34 waitForElement gated on isPassPaused");
+    assertEq(await dom.waitForVisible(".multi", 5000), false, "case34 waitForVisible gated on isPassPaused");
+    assertEq(await dom.waitForThenClick(".multi", 5000), false, "case34 waitForThenClick gated on isPassPaused");
+    assertEq(h.sent.filter((m) => m.kind === "click").length, 0, "case34 0 clicks emitted");
+    assertEq(h.sent.filter((m) => m.kind === "sheet").length, 0, "case34 0 sheets emitted");
+    assertEq(h.domMutations.length, 0, "case34 0 DOM mutations");
   }
 })().catch((err) => {
   console.error(err);
@@ -2467,26 +2585,28 @@ function matchesCompound(node, simple) {
   return true;
 }
 
+function matchesSelectorChain(el, tokens, idx) {
+  if (!el || !matchesCompound(el, tokens[idx])) return false;
+  if (idx === 0) return true;
+  if (tokens[idx - 1] === ">") {
+    return matchesSelectorChain(el.parentElement, tokens, idx - 2);
+  }
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (matchesSelectorChain(p, tokens, idx - 1)) return true;
+  }
+  return false;
+}
+
 function selectorMatches(el, selector) {
   return selector.split(",").some((raw) => {
     const part = raw.trim();
     if (!part) return false;
     const tokens = part.replace(/\s*>\s*/g, " > ").split(/\s+/);
-    if (tokens.length === 1) return matchesCompound(el, tokens[0]);
-    if (tokens.length === 2) {
-      if (!matchesCompound(el, tokens[1])) return false;
-      for (let p = el.parentElement; p; p = p.parentElement) {
-        if (matchesCompound(p, tokens[0])) return true;
-      }
-    }
-    if (tokens.length === 3 && tokens[1] === ">") {
-      return matchesCompound(el, tokens[2]) && matchesCompound(el.parentElement, tokens[0]);
-    }
-    return false;
+    return matchesSelectorChain(el, tokens, tokens.length - 1);
   });
 }
 
-function makeRealBundleEnv({ mode, onEval, url }) {
+function makeRealBundleEnv({ mode, onEval, onQuerySelector, url }) {
   const sent = [];
   let now = 0;
   let dialogCloseCount = 0;
@@ -2526,9 +2646,16 @@ function makeRealBundleEnv({ mode, onEval, url }) {
         contains: (c) => this._classes.has(c),
       };
     }
-    setAttribute(k, v) { this._attrs.set(k, String(v)); }
-    getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
-    hasAttribute(k) { return this._attrs.has(k); }
+    setAttribute(k, v) {
+      if (k === "id") this.id = String(v);
+      this._attrs.set(k, String(v));
+    }
+    getAttribute(k) {
+      if (this._attrs.has(k)) return this._attrs.get(k);
+      if (k === "id" && this.id !== "") return this.id;
+      return null;
+    }
+    hasAttribute(k) { return this._attrs.has(k) || (k === "id" && this.id !== ""); }
     removeAttribute(k) { this._attrs.delete(k); }
     append(...ns) { for (const n of ns) this.appendChild(n); }
     prepend(...ns) { for (const n of ns) this.appendChild(n); }
@@ -2749,6 +2876,45 @@ function makeRealBundleEnv({ mode, onEval, url }) {
     rejectBtn.innerText = "Manage Options";
     banner.appendChild(rejectBtn);
     body.appendChild(banner);
+  } else if (mode === "sourcepoint-top") {
+    html.classList.add("sp-message-open");
+    banner = new HTMLElement("div");
+    banner.id = "sp_message_container_999";
+    banner.innerText = "Sourcepoint top banner";
+    body.appendChild(banner);
+  } else if (mode === "sourcepoint-manager") {
+    banner = new HTMLElement("div");
+    banner.id = "sp_message_container_789";
+    const modal = new HTMLElement("div");
+    modal.classList.add("type-modal");
+    rejectBtn = new HTMLElement("button");
+    rejectBtn.classList.add("sp_choice_type_REJECT_ALL");
+    rejectBtn.innerText = "Reject All";
+    const saveBtn = new HTMLElement("button");
+    saveBtn.classList.add("sp_choice_type_SAVE_AND_EXIT");
+    saveBtn.innerText = "Save & Exit";
+    modal.appendChild(rejectBtn);
+    modal.appendChild(saveBtn);
+    banner.appendChild(modal);
+    body.appendChild(banner);
+    // Detached .ccpa-stack switch toggled by SourcePoint's unawaited waitForThenClick.
+    extraBanner = new HTMLElement("div");
+    extraBanner.classList.add("ccpa-stack");
+    const pmSwitch = new HTMLElement("div");
+    pmSwitch.classList.add("pm-switch");
+    pmSwitch.setAttribute("aria-checked", "true");
+    const slider = new HTMLElement("span");
+    slider.classList.add("slider");
+    pmSwitch.appendChild(slider);
+    extraBanner.appendChild(pmSwitch);
+  } else if (mode === "trustarc-top-shortcut") {
+    banner = new HTMLElement("div");
+    banner.id = "truste-consent-track";
+    rejectBtn = new HTMLElement("button");
+    rejectBtn.id = "truste-consent-required";
+    rejectBtn.innerText = "Reject All";
+    banner.appendChild(rejectBtn);
+    body.appendChild(banner);
   }
 
   const document = {
@@ -2762,7 +2928,10 @@ function makeRealBundleEnv({ mode, onEval, url }) {
     createElement: (tag) => (tag === "style" ? new HTMLStyleElement() : new HTMLElement(tag)),
     getElementsByTagName: (tag) => (tag === "head" ? [head] : []),
     querySelector: (sel) => document.querySelectorAll(sel)[0] ?? null,
-    querySelectorAll: (sel) => (html.matches(sel) ? [html] : []).concat(html.querySelectorAll(sel)),
+    querySelectorAll: (sel) => {
+      onQuerySelector?.(sel);
+      return (html.matches(sel) ? [html] : []).concat(html.querySelectorAll(sel));
+    },
     evaluate: () => ({ iterateNext: () => null }),
     elementFromPoint: () => null,
     createTreeWalker: (root, _what, filter) => {
@@ -2865,6 +3034,7 @@ function makeRealBundleEnv({ mode, onEval, url }) {
     banner,
     extraBanner,
     rejectBtn,
+    html,
     body,
     dialogCloseCount: () => dialogCloseCount,
     removeBanner: () => {
@@ -3051,18 +3221,30 @@ function assertEq(actual, expected, label) {
     );
 
     // 4b: borlabs waitFor + if-without-else while resumePassPending must NOT emit false Refused
-    //     or wipe resumePassPending; removing the banner before Pass 2 ensures Pass 1 would fail
-    //     if it leaked Outcome(Refused) instead of suppressing and handing off to Pass 2.
-    const e2 = makeRealBundleEnv({ mode: "borlabs" });
+    //     or wipe resumePassPending; wait until borlabs actually enters optOut() step 1
+    //     (waitForElement on .brlbs-btn-accept-only-essential, so vendorActing && inOptOut are
+    //     both true with 0 paused flags) before taking & releasing control, and remove the
+    //     banner before Pass 2 so Pass 1 would fail if it leaked Outcome(Refused).
+    let borlabsEnteredOptOut = false;
+    const e2 = makeRealBundleEnv({
+      mode: "borlabs",
+      onQuerySelector: (sel) => {
+        if (typeof sel === "string" && sel.includes(".brlbs-btn-accept-only-essential")) {
+          borlabsEnteredOptOut = true;
+        }
+      },
+    });
     assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e4b start");
-    await e2.waitUntil(() => e2.sent.some((m) => m.kind === "detected"), "e2e4b borlabs detected");
+    await e2.waitUntil(() => e2.sent.some((m) => m.kind === "sheet"), "e2e4b borlabs prehide sheet");
     const pre = e2.sent.find((m) => m.kind === "sheet");
-    if (pre) e2.api.answer(pre.id, true);
-    // borlabs is now inside its optional waitFor step (vendorActing === true, 0 paused flags yet).
+    e2.api.answer(pre.id, true);
+    await e2.waitUntil(() => borlabsEnteredOptOut, "e2e4b borlabs entered optOut waitFor");
+    // borlabs is now inside its optional waitFor step (vendorActing === true, inOptOut === true,
+    // 0 paused flags yet).
     assertEq(e2.api.setControl(true, 2), "paused", "e2e4b setControl(true) during borlabs waitFor");
     assertEq(e2.api.setControl(false, 3), "resumed", "e2e4b fast release sets resumePassPending");
     e2.removeBanner();
-    const answeredIds = new Set(pre ? [pre.id] : []);
+    const answeredIds = new Set([pre.id]);
     const pump = setInterval(() => {
       for (const m of e2.sent) {
         if (m.kind === "sheet" && !answeredIds.has(m.id)) {
@@ -3334,7 +3516,8 @@ function assertEq(actual, expected, label) {
     );
 
     // 9b: Uniconsent — (i) pre-popupFound "paused" eval blocks all raw clicks, and (ii) in-optOut
-    //     sheetBlocked (blocked prehide/unprehide) stops subsequent HTMLElement.prototype.click calls.
+    //     pausedByControl (held main-world eval replying "paused" while click #1 is in flight,
+    //     with clickPaused === false) stops subsequent queued HTMLElement.prototype.click calls.
     let uniPaused = true;
     const e2 = makeRealBundleEnv({
       mode: "uniconsent-full",
@@ -3766,6 +3949,243 @@ function assertEq(actual, expected, label) {
     }
 
     assertEq(unhandledRejections.length, 0, `e2e12 zero unhandled rejections: ${JSON.stringify(unhandledRejections)}`);
+  }
+
+  // E2E 13 (R12 D1 real-bundle): out-of-order Sheet answers under setControl(true) across
+  // cookieyes, TrustArc-top, and sourcepoint-top must NOT deadlock in circular
+  // Promise.all([syncing, done]) when hide()'s rollback hits syncText()'s dedup branch.
+  {
+    // 13a: cookieyes-hide — prehide(true) -> hide(s2) + undoPrehide(s3) in flight ->
+    //      setControl(true) sends clear Sheet("")(s4) -> s2 answers true BEFORE s4 -> settles cleanly.
+    const e1 = makeRealBundleEnv({ mode: "cookieyes-hide" });
+    assertEq(e1.api.start("__bind", true, false, 1), "started", "e2e13a start");
+    await e1.waitUntil(() => e1.sent.filter((m) => m.kind === "sheet").length >= 1, "e2e13a prehide");
+    const s1a = e1.sent.filter((m) => m.kind === "sheet")[0];
+    e1.api.answer(s1a.id, true);
+    await e1.waitUntil(() => e1.sent.filter((m) => m.kind === "sheet").length >= 3, "e2e13a hide + undoPrehide in flight");
+    const sheets13a = e1.sent.filter((m) => m.kind === "sheet");
+    assertEq(e1.api.setControl(true, 2), "paused", "e2e13a setControl(true)");
+    await e1.waitUntil(() => e1.sent.filter((m) => m.kind === "sheet").length >= 4, "e2e13a clear sheet sent");
+    const clear13a = e1.sent.filter((m) => m.kind === "sheet")[3];
+    assertEq(clear13a.text, "", "e2e13a clear sheet is empty");
+    // Answer s2 (hide) true BEFORE s4 ("") answers so hide()'s rollback hits syncText() dedup!
+    e1.api.answer(sheets13a[1].id, true);
+    await new Promise((r) => global.setTimeout(r, 20));
+    e1.api.answer(sheets13a[2].id, false);
+    e1.api.answer(clear13a.id, true);
+    await e1.waitUntil(() => e1.sent.some((m) => m.kind === "settled"), "e2e13a settles without deadlock", 500);
+    assertEq(e1.sent.some((m) => m.kind === "outcome"), false, "e2e13a 0 false outcomes under control");
+
+    // 13b: TrustArc-top — prehide(true) -> hideElements(s2) + clickNow unprehide(s3) in flight ->
+    //      setControl(true) sends clear Sheet("")(s4) -> s2 answers true BEFORE s4 -> settles cleanly.
+    const e2 = makeRealBundleEnv({ mode: "trustarc-top" });
+    assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e13b start");
+    await e2.waitUntil(() => e2.sent.filter((m) => m.kind === "sheet").length >= 1, "e2e13b prehide");
+    const s1b = e2.sent.filter((m) => m.kind === "sheet")[0];
+    e2.api.answer(s1b.id, true);
+    await e2.waitUntil(() => e2.sent.filter((m) => m.kind === "sheet").length >= 3, "e2e13b hideElements + clickNow unprehide");
+    const sheets13b = e2.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets13b[1].text.includes("truste-consent-track"), true, "e2e13b s2 carries hideElements");
+    assertEq(e2.api.setControl(true, 2), "paused", "e2e13b setControl(true)");
+    await e2.waitUntil(() => e2.sent.filter((m) => m.kind === "sheet").length >= 4, "e2e13b clear sheet sent");
+    const clear13b = e2.sent.filter((m) => m.kind === "sheet")[3];
+    assertEq(clear13b.text, "", "e2e13b clear sheet is empty");
+    e2.api.answer(sheets13b[1].id, true);
+    await new Promise((r) => global.setTimeout(r, 20));
+    e2.api.answer(sheets13b[2].id, false);
+    e2.api.answer(clear13b.id, true);
+    await e2.waitUntil(() => e2.sent.some((m) => m.kind === "settled"), "e2e13b settles without deadlock", 500);
+    assertEq(e2.sent.filter((m) => m.kind === "click").length, 0, "e2e13b 0 clicks under control");
+    assertEq(e2.sent.some((m) => m.kind === "outcome"), false, "e2e13b 0 false outcomes under control");
+
+    // 13c: sourcepoint-top — prehide(true) -> two stylesheets(s2, s3) + undoPrehide(s4) in flight ->
+    //      setControl(true) sends clear Sheet("")(s5) -> s2 answers true BEFORE s5 -> settles cleanly,
+    //      and release completes Pass 2 cleanly.
+    const e3 = makeRealBundleEnv({ mode: "sourcepoint-top" });
+    assertEq(e3.api.start("__bind", true, false, 1), "started", "e2e13c start");
+    await e3.waitUntil(() => e3.sent.filter((m) => m.kind === "sheet").length >= 1, "e2e13c prehide");
+    const s1c = e3.sent.filter((m) => m.kind === "sheet")[0];
+    e3.api.answer(s1c.id, true);
+    await e3.waitUntil(() => e3.sent.filter((m) => m.kind === "sheet").length >= 4, "e2e13c two stylesheets + undoPrehide");
+    const sheets13c = e3.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets13c[1].text.includes("visibility: hidden"), true, "e2e13c s2 carries sourcepoint-top-hide");
+    assertEq(e3.api.setControl(true, 2), "paused", "e2e13c setControl(true)");
+    await e3.waitUntil(() => e3.sent.filter((m) => m.kind === "sheet").length >= 5, "e2e13c clear sheet sent");
+    const clear13c = e3.sent.filter((m) => m.kind === "sheet")[4];
+    assertEq(clear13c.text, "", "e2e13c clear sheet is empty");
+    e3.api.answer(sheets13c[1].id, true);
+    await new Promise((r) => global.setTimeout(r, 20));
+    e3.api.answer(sheets13c[2].id, false);
+    e3.api.answer(sheets13c[3].id, false);
+    e3.api.answer(clear13c.id, true);
+    await e3.waitUntil(() => e3.sent.some((m) => m.kind === "settled"), "e2e13c settles without deadlock", 500);
+    assertEq(e3.sent.some((m) => m.kind === "outcome"), false, "e2e13c 0 false outcomes under control");
+    assertEq(e3.api.setControl(false, 3), "resumed", "e2e13c release starts Pass 2");
+    const ans13c = new Set(e3.sent.filter((m) => m.kind === "sheet").map((m) => m.id));
+    const pump13c = setInterval(() => {
+      for (const m of e3.sent) {
+        if (m.kind === "sheet" && !ans13c.has(m.id)) {
+          ans13c.add(m.id);
+          e3.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      // sourcepoint-top is an intermediate rule (optOutSucceeded, no Outcome): Pass 2 re-applies
+      // both hiding/scroll-unlock stylesheets without prehide and removes html.sp-message-open.
+      await e3.waitUntil(
+        () => !e3.html.classList.contains("sp-message-open")
+          && e3.sent.some(
+            (m) => m.kind === "sheet"
+              && ans13c.has(m.id)
+              && m.id > clear13c.id
+              && m.text.includes("visibility: hidden")
+              && m.text.includes("html.sp-message-open")
+              && !m.text.includes("opacity: 0"),
+          ),
+        "e2e13c Pass 2 completes sourcepoint-top after release",
+      );
+    } finally {
+      clearInterval(pump13c);
+    }
+  }
+
+  // E2E 14 (R12 D2 real-bundle): GuardActions acting methods, isLive, and wait/waitForElement/
+  // waitForVisible must gate unconditionally on isPassPaused(state) (NOT state.inOptOut), so
+  // unawaited calls surviving after doOptOut() sets state.inOptOut = false emit 0 clicks:
+  // (a) SourcePoint unawaited waitForThenClick (both polling and queued-behind-click paths), and
+  // (b) TrustArcTop unawaited click(shortcutOptOut) awaiting unprehide after doOptOut() returns.
+  {
+    // 14a-i: SourcePoint unawaited waitForThenClick still polling when click #1 returns "paused"
+    //        and doOptOut() sets state.inOptOut = false before .ccpa-stack .slider appears.
+    const e1 = makeRealBundleEnv({
+      mode: "sourcepoint-manager",
+      url: "https://cdn.privacy-mgmt.com/privacy-manager/index.html?message_id=789",
+    });
+    const ans14a = new Set();
+    const pump14a = setInterval(() => {
+      for (const m of e1.sent) {
+        if (m.kind === "sheet" && !ans14a.has(m.id)) {
+          ans14a.add(m.id);
+          e1.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e1.api.start("__bind", true, false, 1), "started", "e2e14a-i start");
+      await e1.waitUntil(() => e1.sent.some((m) => m.kind === "click"), "e2e14a-i SourcePoint REJECT_ALL click");
+      const spClick1 = e1.sent.find((m) => m.kind === "click");
+      // Pre-SET_CONTROL(true) "paused" reply exits optOut() (state.inOptOut = false) while
+      // unawaited waitForThenClick is still polling for .ccpa-stack .pm-switch .slider.
+      e1.api.answer(spClick1.id, "paused");
+      e1.attachExtraBanner();
+      await new Promise((r) => global.setTimeout(r, 80));
+      assertEq(
+        e1.sent.filter((m) => m.kind === "click").length,
+        1,
+        "e2e14a-i SourcePoint unawaited waitForThenClick must emit 0 clicks after paused optOut",
+      );
+      assertEq(e1.sent.some((m) => m.kind === "outcome"), false, "e2e14a-i 0 false outcomes");
+      assertEq(e1.sent.some((m) => m.kind === "settled"), false, "e2e14a-i waits for control transition");
+    } finally {
+      clearInterval(pump14a);
+    }
+
+    // 14a-ii: SourcePoint unawaited waitForThenClick already found .slider and queued its click
+    //         behind click #1 before click #1 returns "paused" and state.inOptOut drops to false.
+    const e1q = makeRealBundleEnv({
+      mode: "sourcepoint-manager",
+      url: "https://cdn.privacy-mgmt.com/privacy-manager/index.html?message_id=790",
+    });
+    const ans14aq = new Set();
+    const pump14aq = setInterval(() => {
+      for (const m of e1q.sent) {
+        if (m.kind === "sheet" && !ans14aq.has(m.id)) {
+          ans14aq.add(m.id);
+          e1q.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e1q.api.start("__bind", true, false, 1), "started", "e2e14a-ii start");
+      await e1q.waitUntil(() => e1q.sent.some((m) => m.kind === "click"), "e2e14a-ii SourcePoint REJECT_ALL click");
+      const spClickQ = e1q.sent.find((m) => m.kind === "click");
+      // Attach .slider while click #1 is held in flight so waitForThenClick queues click #2 behind it.
+      e1q.attachExtraBanner();
+      await new Promise((r) => global.setTimeout(r, 30));
+      e1q.api.answer(spClickQ.id, "paused");
+      await new Promise((r) => global.setTimeout(r, 80));
+      assertEq(
+        e1q.sent.filter((m) => m.kind === "click").length,
+        1,
+        "e2e14a-ii queued SourcePoint waitForThenClick click must not fire once isPassPaused",
+      );
+      assertEq(e1q.sent.some((m) => m.kind === "outcome"), false, "e2e14a-ii 0 false outcomes");
+      assertEq(e1q.sent.some((m) => m.kind === "settled"), false, "e2e14a-ii waits for control transition");
+    } finally {
+      clearInterval(pump14aq);
+    }
+
+    // 14b: TrustArcTop unawaited this.click("#truste-consent-required") awaits unprehide() after
+    //      doOptOut() already returned (state.inOptOut = false); held eval replying "paused"
+    //      before unprehide resolves must stop clickNow() via isLive (!isPassPaused) with 0 clicks.
+    let heldCmEval14b = null;
+    const e2 = makeRealBundleEnv({
+      mode: "trustarc-top-shortcut",
+      onEval: (msg, api) => {
+        if (heldCmEval14b === null && msg.snippet === "EVAL_CONSENTMANAGER_1") {
+          heldCmEval14b = msg;
+          return;
+        }
+        queueMicrotask(() => api?.answer(msg.id, false));
+      },
+    });
+    assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e14b start");
+    await e2.waitUntil(() => e2.sent.filter((m) => m.kind === "sheet").length >= 1, "e2e14b prehide");
+    const pre14b = e2.sent.filter((m) => m.kind === "sheet")[0];
+    e2.api.answer(pre14b.id, true);
+    await e2.waitUntil(
+      () => heldCmEval14b !== null && e2.sent.filter((m) => m.kind === "sheet").length >= 2,
+      "e2e14b TrustArcTop unprehide in flight alongside held eval",
+    );
+    const unpre14b = e2.sent.filter((m) => m.kind === "sheet")[1];
+    assertEq(unpre14b.text, "", "e2e14b unprehide sheet is empty");
+    assertEq(e2.sent.filter((m) => m.kind === "click").length, 0, "e2e14b 0 clicks before unprehide resolves");
+    // Let doOptOut() return (state.inOptOut = false), then mark pass paused via eval("paused")
+    // before unprehide answers true (no SET_CONTROL(true)!).
+    await new Promise((r) => global.setTimeout(r, 10));
+    e2.api.answer(heldCmEval14b.id, "paused");
+    await new Promise((r) => global.setTimeout(r, 10));
+    e2.api.answer(unpre14b.id, true);
+    await new Promise((r) => global.setTimeout(r, 60));
+    assertEq(
+      e2.sent.filter((m) => m.kind === "click").length,
+      0,
+      "e2e14b TrustArcTop unawaited shortcut click must emit 0 clicks after pausedByControl",
+    );
+    assertEq(e2.sent.some((m) => m.kind === "outcome"), false, "e2e14b 0 false outcomes");
+    assertEq(e2.sent.some((m) => m.kind === "settled"), false, "e2e14b waits for control transition");
+    // Release control -> Pass 2 clicks shortcut and emits truthful Outcome(Refused).
+    assertEq(e2.api.setControl(false, 2), "unchanged", "e2e14b fast-release starts Pass 2");
+    const ans14b = new Set([pre14b.id, unpre14b.id]);
+    const pump14b = setInterval(() => {
+      for (const m of e2.sent) {
+        if ((m.kind === "sheet" || m.kind === "click") && !ans14b.has(m.id)) {
+          ans14b.add(m.id);
+          e2.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      await e2.waitUntil(
+        () => e2.sent.some((m) => m.kind === "click")
+          && e2.sent.some((m) => m.kind === "outcome" && m.action === "refused" && m.rule === "TrustArc-top")
+          && e2.sent.some((m) => m.kind === "settled"),
+        "e2e14b Pass 2 clicks shortcut and emits Outcome(Refused)",
+      );
+    } finally {
+      clearInterval(pump14b);
+    }
   }
 })().catch((err) => {
   console.error(err);

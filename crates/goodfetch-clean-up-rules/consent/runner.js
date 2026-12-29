@@ -163,6 +163,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     pendingPrehides: new Set(),
     prehideToken: 0,
     ruleToken: 0,
+    lastSent: Promise.resolve(true),
   };
   const desiredSheet = () => [hiding.prehide, ...hiding.rules.values()].filter(Boolean).join("\n");
   const hasPendingPrehide = () =>
@@ -185,7 +186,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     }
     if (text === hiding.synced && prehideText === hiding.syncedPrehide) {
       if (clearedForControl) hiding.clearedUnderControl = true;
-      return syncing;
+      return hiding.lastSent;
     }
     hiding.syncSeq += 1;
     const seq = hiding.syncSeq;
@@ -230,6 +231,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         return false;
       },
     );
+    hiding.lastSent = sent;
     syncing = Promise.all([syncing, sent]).then(
       ([, ok]) => ok,
       () => false,
@@ -253,6 +255,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     const hadPrev = hiding.rules.has(key);
     const prevRule = hadPrev ? hiding.rules.get(key) : undefined;
     const prevToken = hadPrev ? hiding.ruleTokens.get(key) : undefined;
+    const priorOwned = owner ? owner.ownedRules.get(key) : undefined;
     hiding.ruleToken += 1;
     const token = hiding.ruleToken;
     hiding.rules.set(key, rule);
@@ -261,8 +264,8 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       ? {
           token,
           rolledBack: false,
-          prevRule: owner.ownedRules.has(key) ? owner.ownedRules.get(key).prevRule : prevRule,
-          prevToken: owner.ownedRules.has(key) ? owner.ownedRules.get(key).prevToken : prevToken,
+          prevRule: priorOwned ? priorOwned.prevRule : prevRule,
+          prevToken: priorOwned ? priorOwned.prevToken : prevToken,
         }
       : null;
     if (owner) owner.ownedRules.set(key, ownedEntry);
@@ -277,13 +280,22 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
             hiding.ruleTokens.delete(key);
           }
           if (owner && owner.ownedRules.get(key)?.token === token) {
-            owner.ownedRules.delete(key);
+            if (priorOwned && priorOwned.token === prevToken) {
+              owner.ownedRules.set(key, {
+                token: prevToken,
+                rolledBack: ownedEntry.rolledBack,
+                prevRule: ownedEntry.prevRule,
+                prevToken: ownedEntry.prevToken,
+              });
+            } else {
+              owner.ownedRules.delete(key);
+            }
           }
         }
         onBlocked?.();
         return false;
       }
-      if (ownedEntry?.rolledBack && hiding.applied !== desiredSheet()) {
+      if (hiding.ruleTokens.get(key) !== token && hiding.applied !== desiredSheet()) {
         return syncAfterRollback();
       }
       return true;
@@ -560,7 +572,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   const isPassPaused = (state = activePass) =>
     Boolean(state && (state.pausedByControl || state.clickPaused || state.sheetBlocked));
   const wakeOptOutWaits = (state) => {
-    if (!state || !state.inOptOut) return;
+    if (!state || (!state.inOptOut && !isPassPaused(state))) return;
     for (const cancel of state.waitCancels) cancel();
     state.waitCancels.clear();
   };
@@ -660,9 +672,15 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       optOutPaused() {
         return state.inOptOut && (controlHeld || resumePassPending || isPassPaused(state));
       }
+      actingPaused() {
+        return controlHeld || resumePassPending || isPassPaused(state);
+      }
+      waitPaused() {
+        return isPassPaused(state) || this.optOutPaused();
+      }
       async clickElement(element) {
         if (!(element instanceof HTMLElement) || !this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.pausedByControl = true;
           state.clickPaused = true;
           return false;
@@ -675,21 +693,26 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
               state.clickPaused = true;
             }
           },
-          () => this.live() && !(state.inOptOut && isPassPaused(state)),
+          () => this.live() && !isPassPaused(state),
         );
         return this.live() && result === true;
       }
       async click(selector, all = false) {
         const found = this.elementSelector(selector);
         if (found.length === 0 || !this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.pausedByControl = true;
           state.clickPaused = true;
           return false;
         }
         let landed = false;
         for (const element of all ? found : found.slice(0, 1)) {
-          if (!this.live() || this.optOutPaused()) return false;
+          if (!this.live()) return false;
+          if (this.actingPaused()) {
+            state.pausedByControl = true;
+            state.clickPaused = true;
+            return false;
+          }
           const result = await trusted(
             element,
             () => {
@@ -698,7 +721,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
                 state.clickPaused = true;
               }
             },
-            () => this.live() && !(state.inOptOut && isPassPaused(state)),
+            () => this.live() && !isPassPaused(state),
           );
           if (!this.live() || result === "paused") return false;
           landed = result || landed;
@@ -707,7 +730,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
       hide(selector, method) {
         if (!this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.sheetBlocked = true;
           return false;
         }
@@ -725,7 +748,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
       stylesheet(rule, id) {
         if (!this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.sheetBlocked = true;
           return false;
         }
@@ -742,7 +765,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         return rule.length > 0;
       }
       prehide(selector) {
-        if (!this.live() || controlHeld || resumePassPending || this.optOutPaused()) return false;
+        if (!this.live() || this.actingPaused()) return false;
         prehide(selector);
         return true;
       }
@@ -754,7 +777,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
       applyStyle(kind, selector, css, fallback) {
         if (!this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.sheetBlocked = true;
           return false;
         }
@@ -785,14 +808,14 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
       removeClass(selector, className) {
         if (!this.live()) return false;
-        if (controlHeld || resumePassPending || this.optOutPaused()) {
+        if (this.actingPaused()) {
           state.sheetBlocked = true;
           return false;
         }
         return super.removeClass(selector, className);
       }
       wait(ms) {
-        if (!this.live() || this.optOutPaused()) return Promise.resolve(false);
+        if (!this.live() || this.waitPaused()) return Promise.resolve(false);
         return new Promise((resolve) => {
           let done = false;
           const finish = (ok) => {
@@ -804,7 +827,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
             resolve(ok);
           };
           const onCancel = () => finish(false);
-          const timer = setTimeout(() => finish(this.live() && !this.optOutPaused()), ms);
+          const timer = setTimeout(() => finish(this.live() && !this.waitPaused()), ms);
           state.cancels.add(onCancel);
           state.waitCancels.add(onCancel);
         });
@@ -813,7 +836,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         const interval = 200;
         const times = Math.ceil(timeout / interval);
         for (let attempt = 0; attempt <= times; attempt += 1) {
-          if (!this.live() || this.optOutPaused()) return false;
+          if (!this.live() || this.waitPaused()) return false;
           if (this.elementSelector(selector).length > 0) return true;
           if (attempt === times) return false;
           await this.wait(interval);
@@ -824,7 +847,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         const interval = 200;
         const times = Math.ceil(timeout / interval);
         for (let attempt = 0; attempt <= times; attempt += 1) {
-          if (!this.live() || this.optOutPaused()) return false;
+          if (!this.live() || this.waitPaused()) return false;
           if (this.elementVisible(selector, check)) return true;
           if (attempt === times) return false;
           await this.wait(interval);
@@ -838,24 +861,25 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         retries = 0,
         retryInterval = 300,
       ) {
-        if (!this.live() || this.optOutPaused()) return false;
+        if (!this.live() || this.actingPaused()) return false;
         await this.waitForElement(selector, timeout);
-        if (!this.live() || this.optOutPaused()) return false;
+        if (!this.live() || this.actingPaused()) return false;
         let clicked = await this.click(selector, all);
         for (let attempt = 0; clicked && attempt < retries; attempt += 1) {
-          if (!this.live() || this.optOutPaused()) return false;
+          if (!this.live() || this.actingPaused()) return false;
           const pollInterval = 50;
           const pollTimes = Math.ceil(retryInterval / pollInterval);
           let isGone = false;
           for (let poll = 0; poll <= pollTimes; poll += 1) {
-            if (!this.live() || this.optOutPaused()) return false;
+            if (!this.live() || this.actingPaused()) return false;
             if (!this.elementVisible(selector, "any")) {
               isGone = true;
               break;
             }
             if (poll < pollTimes) await this.wait(pollInterval);
           }
-          if (isGone || !this.live() || this.optOutPaused()) break;
+          if (isGone) break;
+          if (!this.live() || this.actingPaused()) return false;
           clicked = await this.click(selector, all);
         }
         return this.live() && clicked;

@@ -3938,6 +3938,10 @@ pub(crate) struct PageShared {
     /// Lent page via `page.lend`): while non-zero, Secrets and HTTP
     /// credentials are refused with `secret_input_refused` (ADR 0092).
     other_code: Arc<watch::Sender<usize>>,
+    /// Monotonic count of external code attachments (CDP sessions or Lent
+    /// pages) ever opened on this page, used to detect external drivers
+    /// attached during Step 4 (ADR 0033).
+    other_code_generation: Arc<crate::sync::AtomicU64>,
     /// What it carries for Foxhound for the request it serves now: its
     /// navigation gate and lease check, the latter asked before each
     /// command its `browser` sends.
@@ -4005,6 +4009,7 @@ impl PageDriver {
                 cross_document_started: Arc::new(watch::Sender::new(0)),
                 navigating: Arc::new(watch::Sender::new(WaitingNavigations::default())),
                 other_code: Arc::new(watch::Sender::new(0)),
+                other_code_generation: Arc::new(crate::sync::AtomicU64::new(0)),
                 value: RequestValue::new(PageValue::empty()),
                 waits: None,
                 reader: Arc::new(watch::Sender::new(None)),
@@ -4254,10 +4259,17 @@ impl PageDriver {
     /// Marks this page as readable by other code until the returned guard is
     /// dropped (for an open CDP session or a Lent page).
     pub(crate) fn attach_other_code(&self) -> OtherCodeGuard {
+        self.other_code_generation.fetch_add(1, Ordering::Relaxed);
         self.other_code.send_modify(|n| *n += 1);
         OtherCodeGuard {
             counter: Arc::clone(&self.other_code),
         }
+    }
+
+    /// Monotonic count of external code attachments (CDP sessions or Lent
+    /// pages) ever opened on this page.
+    pub(crate) fn other_code_generation(&self) -> u64 {
+        self.other_code_generation.load(Ordering::Relaxed)
     }
 
     /// Resolves `target` into an optional CDP target session ID.

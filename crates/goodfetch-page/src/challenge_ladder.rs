@@ -4,6 +4,7 @@
 //! `timeout.challenge_wait`, recording each step in the Run trace and raising
 //! `challenge_unsolved` with its steps when the ladder ends without passing.
 
+mod identity;
 mod table;
 
 use std::time::Duration;
@@ -27,6 +28,11 @@ use tokio::time::Instant;
 
 use crate::errors::invalid_transition;
 
+pub(crate) use self::identity::{
+    ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
+    PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedMetadata, ReCheckedPage,
+    RecheckMode, urls_match_ignoring_fragment,
+};
 pub(crate) use self::table::{LadderEvent, LadderState, PresentSteps, TransitionOutcome};
 
 /// The object name reported in `internal` on an invalid transition.
@@ -175,212 +181,6 @@ pub(crate) fn resolve_challenge_solver_resolved(
         .and_then(|e| e.value.as_str())
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
-}
-
-/// Whether two URLs match ignoring any `#fragment` suffix (HTTP responses strip
-/// fragments while `Page.getFrameTree` preserves them).
-pub(crate) fn urls_match_ignoring_fragment(left: &str, right: &str) -> bool {
-    left.split('#').next() == right.split('#').next()
-}
-
-/// Structural and visible-content fingerprint of a challenged document captured
-/// in the guard's isolated world immediately before Step 4 invokes
-/// `challenge.solve`, and re-checked before opening a Human pause (ADR 0033;
-/// story:8-86).
-///
-/// Catches in-place DOM tampering (body replacement, phishing password/form
-/// injection, spoofed headings/links/iframes, hiding challenge elements) on
-/// both DOM-marker rules and header-only rules (`cloudflare_challenge`,
-/// `aws_waf_challenge`, `kasada_challenge`, `datadome_captcha`,
-/// `aws_waf_captcha`) where replaying stale HTTP headers would otherwise match
-/// without inspecting the live DOM.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-pub(crate) struct ChallengeDomFingerprint {
-    /// Normalized `document.title`.
-    pub(crate) title: String,
-    /// Count of `<input type="password">` elements (checked via DOM `.type`
-    /// and attribute).
-    pub(crate) password_inputs: u32,
-    /// Ordered `<form>` signatures (`method|action`).
-    pub(crate) forms: Vec<String>,
-    /// Ordered non-hidden editable control signatures (`tag|type|name|id`).
-    pub(crate) editable_inputs: Vec<String>,
-    /// Normalized text of `<h1>`–`<h3>` headings.
-    pub(crate) headings: Vec<String>,
-    /// Ordered `<iframe>` signatures (`src|srcdoc_tag`).
-    pub(crate) iframes: Vec<String>,
-    /// Ordered `<a href>` targets.
-    pub(crate) links: Vec<String>,
-    /// Ordered direct child landmarks of `document.body`.
-    pub(crate) body_landmarks: Vec<String>,
-    /// Normalized visible text of `document.body`.
-    pub(crate) body_text: String,
-    /// Whether `document.documentElement`, `document.body`, and every initial
-    /// direct child element stayed connected (and visible if initially
-    /// visible) under this snapshot's guard-world token.
-    pub(crate) root_preserved: bool,
-}
-
-impl ChallengeDomFingerprint {
-    /// Strict same-document verification: root/body node preservation and
-    /// every structural and visible-text signal must match the pre-Step-4
-    /// snapshot.
-    pub(crate) fn matches_same_document(&self, observed: &Self) -> bool {
-        observed.root_preserved
-            && observed.password_inputs <= self.password_inputs
-            && observed.title == self.title
-            && observed.forms == self.forms
-            && observed.editable_inputs == self.editable_inputs
-            && observed.headings == self.headings
-            && observed.iframes == self.iframes
-            && observed.links == self.links
-            && observed.body_landmarks == self.body_landmarks
-            && observed.body_text == self.body_text
-    }
-
-    /// Structural verification after an engine-initiated reload of the fixed
-    /// original URL: tolerates a new DOM tree and server-generated dynamic
-    /// text (such as a fresh Ray ID or nonce) while still refusing injected
-    /// password fields, forms, editable inputs, links, iframes, or spoofed
-    /// title/headings (for example via `page.add_init_script`).
-    pub(crate) fn matches_after_engine_reload(&self, observed: &Self) -> bool {
-        observed.password_inputs <= self.password_inputs
-            && observed.title == self.title
-            && observed.forms == self.forms
-            && observed.editable_inputs == self.editable_inputs
-            && observed.headings == self.headings
-            && iframes_match_ignoring_query(&self.iframes, &observed.iframes)
-            && observed.links == self.links
-            && observed.body_landmarks == self.body_landmarks
-    }
-}
-
-fn iframe_without_query(signature: &str) -> (&str, &str) {
-    let (src, doc_tag) = signature.split_once('|').unwrap_or((signature, ""));
-    let base_src = src.split(['?', '#']).next().unwrap_or(src);
-    (base_src, doc_tag)
-}
-
-fn iframes_match_ignoring_query(expected: &[String], observed: &[String]) -> bool {
-    expected.len() == observed.len()
-        && expected
-            .iter()
-            .zip(observed.iter())
-            .all(|(left, right)| iframe_without_query(left) == iframe_without_query(right))
-}
-
-/// How [`ChallengedPageIdentity::verify_with_mode`] checks a live page before
-/// opening Step 6 (`HumanPaused`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecheckMode {
-    /// Must still be the exact same document (URL, events URL, generation,
-    /// `loaderId`, challenge cause, and live DOM snapshot).
-    StrictSameDocument,
-    /// The engine itself reloaded the fixed original `Destination::Url` after
-    /// `solved: true` with no solver-triggered navigation and received a fresh
-    /// still-challenged response.
-    AfterEngineReload,
-}
-
-/// Snapshot of the challenged page's identity captured immediately before Step
-/// 4 invokes `challenge.solve`, used to re-verify page integrity before
-/// opening a Human pause (ADR 0033; story:8-86).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChallengedPageIdentity {
-    /// Exact main-frame URL (including any `#fragment`) reported by the browser.
-    pub(crate) url: String,
-    /// Main-frame document `loaderId`, when reported by the browser.
-    pub(crate) loader: Option<String>,
-    /// Main-frame document generation counter in `PageEvents`.
-    pub(crate) generation: u64,
-    /// Challenge Block cause (`challenge` or `captcha`).
-    pub(crate) block_cause: BlockCause,
-    /// Monotonic guard-world token stamped when capturing `dom`.
-    pub(crate) dom_token: u64,
-    /// Live DOM structural and content fingerprint captured before Step 4.
-    pub(crate) dom: ChallengeDomFingerprint,
-}
-
-/// Live page state observed after Step 4 before opening a Human pause.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReCheckedPage {
-    /// Current main-frame URL (including any `#fragment`) from `Page.getFrameTree`.
-    pub(crate) live_url: String,
-    /// Current main-frame `loaderId` from `Page.getFrameTree`.
-    pub(crate) live_loader: Option<String>,
-    /// Current `PageEvents` document generation counter.
-    pub(crate) generation: u64,
-    /// Current URL observed by `PageEvents`, if any.
-    pub(crate) events_url: Option<String>,
-    /// Challenge Block cause currently detected on the live page (`None` if no
-    /// longer classified as a challenge).
-    pub(crate) detected_cause: Option<BlockCause>,
-    /// Live DOM structural and content fingerprint read during re-check.
-    pub(crate) dom: ChallengeDomFingerprint,
-}
-
-/// Outcome of re-checking page identity and challenge context before opening a
-/// Human pause after Step 4 (ADR 0033; story:8-86).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NeedsHumanCheck {
-    /// Page identity, URL, document, DOM, and challenge context all still match.
-    Confirmed,
-    /// Page moved, reloaded, was tampered with, or is no longer the challenged page.
-    Refused(&'static str),
-}
-
-impl ChallengedPageIdentity {
-    /// Verifies that `observed` still represents this challenged document and
-    /// challenge context under `mode` (`StrictSameDocument` or
-    /// `AfterEngineReload`), refusing handover on any URL, document, DOM, or
-    /// challenge context drift.
-    pub(crate) fn verify(&self, observed: &ReCheckedPage, mode: RecheckMode) -> NeedsHumanCheck {
-        match mode {
-            RecheckMode::StrictSameDocument => {
-                if observed.live_url != self.url {
-                    return NeedsHumanCheck::Refused("page_url_changed");
-                }
-                if observed
-                    .events_url
-                    .as_deref()
-                    .is_some_and(|url| url != self.url)
-                {
-                    return NeedsHumanCheck::Refused("page_url_changed");
-                }
-                if observed.generation != self.generation {
-                    return NeedsHumanCheck::Refused("page_document_changed");
-                }
-                if observed.live_loader != self.loader {
-                    return NeedsHumanCheck::Refused("page_document_changed");
-                }
-            }
-            RecheckMode::AfterEngineReload => {
-                if !urls_match_ignoring_fragment(&observed.live_url, &self.url) {
-                    return NeedsHumanCheck::Refused("page_url_changed");
-                }
-                if observed
-                    .events_url
-                    .as_deref()
-                    .is_some_and(|url| !urls_match_ignoring_fragment(url, &self.url))
-                {
-                    return NeedsHumanCheck::Refused("page_url_changed");
-                }
-            }
-        }
-        match observed.detected_cause.as_ref() {
-            Some(cause) if *cause == self.block_cause => {}
-            Some(_) => return NeedsHumanCheck::Refused("challenge_context_changed"),
-            None => return NeedsHumanCheck::Refused("page_no_longer_challenged"),
-        }
-        let dom_ok = match mode {
-            RecheckMode::StrictSameDocument => self.dom.matches_same_document(&observed.dom),
-            RecheckMode::AfterEngineReload => self.dom.matches_after_engine_reload(&observed.dom),
-        };
-        if !dom_ok {
-            return NeedsHumanCheck::Refused("page_dom_tampered");
-        }
-        NeedsHumanCheck::Confirmed
-    }
 }
 
 /// Which timeout bounds the next non-Human-pause wait window.

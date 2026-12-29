@@ -32,6 +32,7 @@ use super::blocked;
 use super::blocking_off::ChallengeRetryResult;
 use super::challenge_solver::{
     ChallengedDocument, LadderNavTarget, RejudgeOutcome, RejudgeStep, SolverStepOutcome,
+    Step4Context,
 };
 use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
@@ -309,14 +310,16 @@ impl Pages {
         {
             cancel_trace.set_step(ChallengeStep::ChallengeSolver, &ladder);
             match Box::pin(self.run_challenge_solver(
-                page_id,
-                page,
-                solver_name,
-                LadderNavTarget {
-                    destination,
-                    wait_until,
+                Step4Context {
+                    page_id,
+                    page,
+                    nav: LadderNavTarget {
+                        destination,
+                        wait_until,
+                    },
+                    events,
                 },
-                events,
+                solver_name,
                 ChallengedDocument {
                     response: &mut current_response,
                     rule: &mut current_rule,
@@ -855,10 +858,12 @@ impl Pages {
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
         match self
             .rejudge_step_document(
-                page_id,
-                page,
-                nav,
-                events,
+                Step4Context {
+                    page_id,
+                    page,
+                    nav,
+                    events,
+                },
                 RejudgeStep {
                     step: ChallengeStep::HumanPause,
                     budget: None,

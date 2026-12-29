@@ -1,0 +1,749 @@
+//! CDP snapshot primitive for Step 4 Challenge handover verification
+//! (ADR 0033; ticket #4400).
+//!
+//! Captures the full frame tree (main target plus every attached out-of-process
+//! iframe target) alongside a single `DOM.getDocument(depth: -1, pierce: true)`
+//! pass covering light DOM, open and closed author shadow roots, `<template>`
+//! contents, and same-origin `<iframe>`/`<frame>`/`<object>`/`<embed>`
+//! `contentDocument` trees.
+//!
+//! Never enables `DOM`, never calls `DOM.resolveNode`, never mutates
+//! `ClosedShadowCache`, and runs exclusively inside Step 4 (zero counted work
+//! on Shared paths `C2` and `C4` when `challenge.solver` is unset or on
+//! non-challenged navigations).
+
+use std::collections::BTreeMap;
+
+use goodfetch_cdp::generated::{dom, page};
+use goodfetch_cdp::{Failure, Refusal};
+use goodfetch_engine::CallError;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use sha2::{Digest as _, Sha256};
+
+use super::{CdpPage, TargetSession};
+use crate::errors::Call;
+
+/// DOM `Node.ELEMENT_NODE`.
+const ELEMENT_NODE: i64 = 1;
+/// DOM `Node.TEXT_NODE`.
+const TEXT_NODE: i64 = 3;
+/// DOM `Node.CDATA_SECTION_NODE`.
+const CDATA_SECTION_NODE: i64 = 4;
+
+/// Full browser-side snapshot of a challenged page: main frame, every
+/// descendant frame (same-origin and OOPIF), and a pierced DOM digest and
+/// reload structure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChallengePageSnapshot {
+    /// Main-frame URL (`unreachable_url`, else `url + url_fragment` when
+    /// non-empty, else `url`).
+    pub(crate) url: String,
+    /// Main-frame `loaderId` when non-empty.
+    pub(crate) loader: Option<String>,
+    /// Every descendant frame across the main target and attached OOPIFs,
+    /// keyed by `frame_id`.
+    pub(crate) child_frames: BTreeMap<String, ChildFrameSnapshot>,
+    /// Pierced DOM exact digest and reload-invariant structural summary.
+    pub(crate) pierced_dom: PiercedDomSnapshot,
+}
+
+/// One descendant frame (same-origin or OOPIF) captured from `Page.getFrameTree`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildFrameSnapshot {
+    pub(crate) frame_id: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) url: String,
+    pub(crate) loader: Option<String>,
+}
+
+/// Pierced DOM snapshot computed in one `DOM.getDocument(depth: -1, pierce: true)` pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PiercedDomSnapshot {
+    /// Deterministic SHA-256 over the full pierced DOM (excluding volatile
+    /// `nodeId`/`backendNodeId`/`frameId` values and User-Agent shadow roots).
+    pub(crate) exact_digest: [u8; 32],
+    /// Structural and token-normalized text summary used across an engine
+    /// reload of the fixed pre-Step-4 URL.
+    pub(crate) reload_structure: PiercedReloadStructure,
+}
+
+/// Reload-invariant pierced DOM summary compared under
+/// `RecheckMode::AfterEngineReload`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PiercedReloadStructure {
+    pub(crate) closed_shadow_roots: u32,
+    pub(crate) open_shadow_roots: u32,
+    pub(crate) password_inputs: u32,
+    pub(crate) forms: Vec<String>,
+    pub(crate) editable_inputs: Vec<String>,
+    pub(crate) embed_owners: Vec<String>,
+    pub(crate) headings: Vec<String>,
+    pub(crate) links: Vec<String>,
+    pub(crate) body_landmarks: Vec<String>,
+    pub(crate) normalized_text_digest: [u8; 32],
+}
+
+impl CdpPage {
+    /// Captures the full frame tree (main target plus every attached OOPIF)
+    /// and a pierced DOM snapshot in one `DOM.getDocument(depth: -1, pierce: true)`
+    /// call for Step 4 Challenge handover verification (ADR 0033).
+    ///
+    /// # Errors
+    ///
+    /// Returns the browser failure under `call`, or an internal protocol error
+    /// if an attached OOPIF still listed in the main frame tree detaches
+    /// mid-snapshot so Step 4 fails closed (`page_identity_unavailable`).
+    pub(crate) async fn challenge_page_snapshot(
+        &self,
+        call: &Call,
+    ) -> Result<ChallengePageSnapshot, CallError> {
+        let main_tree = self
+            .page
+            .command_for(&page::GetFrameTreeParams {}, call)
+            .await?
+            .frame_tree;
+        let url = frame_url(&main_tree.frame);
+        let loader = frame_loader(&main_tree.frame);
+
+        let mut child_frames = BTreeMap::new();
+        if let Some(children) = &main_tree.child_frames {
+            for child in children {
+                collect_frame_tree(child, &mut child_frames);
+            }
+        }
+
+        let oopifs = self.page.worlds().oopifs();
+        for entry in oopifs {
+            let session = TargetSession(entry.session);
+            match self
+                .page
+                .command_on(&session, &page::GetFrameTreeParams {})
+                .await
+            {
+                Ok(tree) => collect_frame_tree(&tree.frame_tree, &mut child_frames),
+                Err(Failure::Refused {
+                    refusal: Refusal::TargetGone,
+                    ..
+                }) => {
+                    if child_frames.contains_key(&entry.target) {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "an attached out-of-process child frame detached during challenge snapshot",
+                        ));
+                    }
+                }
+                Err(failure) => return Err(self.page.raised(call, &failure).await),
+            }
+        }
+
+        let doc = self
+            .page
+            .command_for(
+                &dom::GetDocumentParams {
+                    depth: Some(-1),
+                    pierce: Some(true),
+                },
+                call,
+            )
+            .await?;
+        let pierced_dom = snapshot_pierced_dom(&doc.root);
+
+        Ok(ChallengePageSnapshot {
+            url,
+            loader,
+            child_frames,
+            pierced_dom,
+        })
+    }
+}
+
+fn frame_url(frame: &page::Frame) -> String {
+    match &frame.unreachable_url {
+        Some(unreachable) => unreachable.clone(),
+        None => match &frame.url_fragment {
+            Some(fragment) if !fragment.is_empty() => format!("{}{}", frame.url, fragment),
+            _ => frame.url.clone(),
+        },
+    }
+}
+
+fn frame_loader(frame: &page::Frame) -> Option<String> {
+    (!frame.loader_id.is_empty()).then(|| frame.loader_id.clone())
+}
+
+fn collect_frame_tree(tree: &page::FrameTree, out: &mut BTreeMap<String, ChildFrameSnapshot>) {
+    let existing_parent = out
+        .get(&tree.frame.id)
+        .and_then(|existing| existing.parent_id.clone());
+    let snapshot = ChildFrameSnapshot {
+        frame_id: tree.frame.id.clone(),
+        parent_id: tree.frame.parent_id.clone().or(existing_parent),
+        url: frame_url(&tree.frame),
+        loader: frame_loader(&tree.frame),
+    };
+    out.insert(tree.frame.id.clone(), snapshot);
+    if let Some(children) = &tree.child_frames {
+        for child in children {
+            collect_frame_tree(child, out);
+        }
+    }
+}
+
+struct WalkState {
+    exact: Sha256,
+    text: Sha256,
+    has_text_token: bool,
+    structure: PiercedReloadStructure,
+}
+
+#[derive(Clone, Copy)]
+struct WalkContext {
+    in_main_document: bool,
+    parent_is_main_body: bool,
+    suppress_text: bool,
+}
+
+fn snapshot_pierced_dom(root: &dom::Node) -> PiercedDomSnapshot {
+    let mut state = WalkState {
+        exact: Sha256::new(),
+        text: Sha256::new(),
+        has_text_token: false,
+        structure: PiercedReloadStructure::default(),
+    };
+    walk_node(
+        root,
+        WalkContext {
+            in_main_document: true,
+            parent_is_main_body: false,
+            suppress_text: false,
+        },
+        &mut state,
+    );
+    state.structure.normalized_text_digest = state.text.finalize().into();
+    PiercedDomSnapshot {
+        exact_digest: state.exact.finalize().into(),
+        reload_structure: state.structure,
+    }
+}
+
+fn walk_node(node: &dom::Node, ctx: WalkContext, state: &mut WalkState) {
+    let tag = node.local_name.to_ascii_lowercase();
+    hash_node_header(node, &tag, &mut state.exact);
+
+    let is_element = node.node_type == ELEMENT_NODE;
+    if is_element {
+        record_element(node, &tag, ctx.parent_is_main_body, &mut state.structure);
+    } else if (node.node_type == TEXT_NODE || node.node_type == CDATA_SECTION_NODE)
+        && !ctx.suppress_text
+    {
+        feed_normalized_text(&node.node_value, &mut state.text, &mut state.has_text_token);
+    }
+
+    let child_suppress = ctx.suppress_text
+        || (is_element && matches!(tag.as_str(), "script" | "style" | "noscript"));
+    let is_main_body = ctx.in_main_document && is_element && tag == "body";
+
+    state.exact.update(b"SR");
+    if let Some(roots) = &node.shadow_roots {
+        for root in roots {
+            if matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
+                continue;
+            }
+            match root.shadow_root_type {
+                Some(dom::ShadowRootType::Closed) => {
+                    state.structure.closed_shadow_roots =
+                        state.structure.closed_shadow_roots.saturating_add(1);
+                }
+                Some(dom::ShadowRootType::Open) => {
+                    state.structure.open_shadow_roots =
+                        state.structure.open_shadow_roots.saturating_add(1);
+                }
+                _ => {}
+            }
+            walk_node(
+                root,
+                WalkContext {
+                    in_main_document: false,
+                    parent_is_main_body: false,
+                    suppress_text: child_suppress,
+                },
+                state,
+            );
+        }
+    }
+
+    state.exact.update(b"CH");
+    if let Some(children) = &node.children {
+        for child in children {
+            walk_node(
+                child,
+                WalkContext {
+                    in_main_document: ctx.in_main_document,
+                    parent_is_main_body: is_main_body,
+                    suppress_text: child_suppress,
+                },
+                state,
+            );
+        }
+    }
+
+    state.exact.update(b"TC");
+    if let Some(template) = &node.template_content {
+        walk_node(
+            template,
+            WalkContext {
+                in_main_document: false,
+                parent_is_main_body: false,
+                suppress_text: true,
+            },
+            state,
+        );
+    }
+
+    state.exact.update(b"CD");
+    if let Some(content_doc) = &node.content_document {
+        walk_node(
+            content_doc,
+            WalkContext {
+                in_main_document: false,
+                parent_is_main_body: false,
+                suppress_text: false,
+            },
+            state,
+        );
+    }
+
+    state.exact.update(b"PE");
+    if let Some(pseudos) = &node.pseudo_elements {
+        for pseudo in pseudos {
+            walk_node(
+                pseudo,
+                WalkContext {
+                    in_main_document: false,
+                    parent_is_main_body: false,
+                    suppress_text: child_suppress,
+                },
+                state,
+            );
+        }
+    }
+
+    state.exact.update(b"E");
+}
+
+fn hash_node_header(node: &dom::Node, tag: &str, hasher: &mut Sha256) {
+    hasher.update(b"N");
+    hasher.update(node.node_type.to_le_bytes());
+    hash_str(hasher, tag);
+    let shadow_tag: u8 = match node.shadow_root_type {
+        None => 0,
+        Some(dom::ShadowRootType::Open) => 1,
+        Some(dom::ShadowRootType::Closed) => 2,
+        Some(dom::ShadowRootType::UserAgent) => 3,
+        Some(dom::ShadowRootType::Unlisted) => 4,
+    };
+    hasher.update([shadow_tag, u8::from(node.frame_id.is_some())]);
+    let attrs = node.attributes.as_deref().unwrap_or(&[]);
+    let pair_count = u64::try_from(attrs.len() / 2).unwrap_or(u64::MAX);
+    hasher.update(pair_count.to_le_bytes());
+    for pair in attrs.as_chunks::<2>().0 {
+        hash_str(hasher, &pair[0].to_ascii_lowercase());
+        hash_str(hasher, &pair[1]);
+    }
+    hash_str(hasher, &node.node_value);
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn record_element(
+    node: &dom::Node,
+    tag: &str,
+    parent_is_main_body: bool,
+    structure: &mut PiercedReloadStructure,
+) {
+    let attrs = node.attributes.as_deref().unwrap_or(&[]);
+    if parent_is_main_body {
+        let mut landmark = tag.to_owned();
+        if let Some(id) = attr(attrs, "id").filter(|id| !id.is_empty()) {
+            landmark.push('#');
+            landmark.push_str(id);
+        }
+        if let Some(src) = attr(attrs, "src").filter(|src| !src.is_empty()) {
+            landmark.push_str("[src=");
+            landmark.push_str(strip_query_and_fragment(src));
+            landmark.push(']');
+        }
+        if let Some(data) = attr(attrs, "data").filter(|data| !data.is_empty()) {
+            landmark.push_str("[data=");
+            landmark.push_str(strip_query_and_fragment(data));
+            landmark.push(']');
+        }
+        structure.body_landmarks.push(landmark);
+    }
+
+    match tag {
+        "input" => {
+            let ty = attr(attrs, "type").map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+            if ty == "password" {
+                structure.password_inputs = structure.password_inputs.saturating_add(1);
+            }
+            if ty != "hidden" {
+                let name = attr(attrs, "name").unwrap_or("");
+                let id = attr(attrs, "id").unwrap_or("");
+                structure
+                    .editable_inputs
+                    .push(format!("input|{ty}|{name}|{id}"));
+            }
+        }
+        "textarea" | "select" => {
+            let name = attr(attrs, "name").unwrap_or("");
+            let id = attr(attrs, "id").unwrap_or("");
+            structure
+                .editable_inputs
+                .push(format!("{tag}||{name}|{id}"));
+        }
+        "form" => {
+            let method =
+                attr(attrs, "method").map_or_else(|| "get".to_owned(), str::to_ascii_lowercase);
+            let action = strip_query_and_fragment(attr(attrs, "action").unwrap_or(""));
+            structure.forms.push(format!("{method}|{action}"));
+        }
+        "iframe" | "frame" | "object" | "embed" | "portal" => {
+            let raw_target = if tag == "object" {
+                attr(attrs, "data").or_else(|| attr(attrs, "src"))
+            } else {
+                attr(attrs, "src").or_else(|| attr(attrs, "data"))
+            };
+            let base = strip_query_and_fragment(raw_target.unwrap_or(""));
+            let srcdoc_tag = attr(attrs, "srcdoc").map_or_else(String::new, srcdoc_prefix);
+            structure
+                .embed_owners
+                .push(format!("{tag}|{base}|{srcdoc_tag}"));
+        }
+        "h1" | "h2" | "h3" => {
+            let mut text = String::new();
+            collect_heading_text(node, &mut text);
+            structure.headings.push(collapse_whitespace(&text));
+        }
+        "a" => {
+            if let Some(href) = attr(attrs, "href") {
+                structure
+                    .links
+                    .push(strip_query_and_fragment(href).to_owned());
+            }
+        }
+        _ => {}
+    }
+
+    if !matches!(tag, "input" | "textarea" | "select")
+        && let Some(val) = attr(attrs, "contenteditable")
+        && !val.eq_ignore_ascii_case("false")
+    {
+        let id = attr(attrs, "id").unwrap_or("");
+        structure
+            .editable_inputs
+            .push(format!("{tag}|contenteditable||{id}"));
+    }
+}
+
+fn attr<'a>(attrs: &'a [String], name: &str) -> Option<&'a str> {
+    attrs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find(|pair| pair[0].eq_ignore_ascii_case(name))
+        .map(|pair| pair[1].as_str())
+}
+
+fn strip_query_and_fragment(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
+fn srcdoc_prefix(srcdoc: &str) -> String {
+    let digest = Sha256::digest(srcdoc.as_bytes());
+    let mut hex = String::with_capacity(7 + 16);
+    hex.push_str("srcdoc:");
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn collect_heading_text(node: &dom::Node, out: &mut String) {
+    if node.node_type == ELEMENT_NODE {
+        let tag = node.local_name.to_ascii_lowercase();
+        if matches!(tag.as_str(), "script" | "style" | "noscript") {
+            return;
+        }
+    } else if node.node_type == TEXT_NODE || node.node_type == CDATA_SECTION_NODE {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&node.node_value);
+        return;
+    }
+    if let Some(roots) = &node.shadow_roots {
+        for root in roots {
+            if !matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
+                collect_heading_text(root, out);
+            }
+        }
+    }
+    if let Some(children) = &node.children {
+        for child in children {
+            collect_heading_text(child, out);
+        }
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn feed_normalized_text(text: &str, hasher: &mut Sha256, has_token: &mut bool) {
+    for token in text.split_whitespace() {
+        if *has_token {
+            hasher.update(b" ");
+        }
+        *has_token = true;
+        if is_dynamic_token(token) {
+            hasher.update(b"<tok>");
+        } else {
+            hasher.update(token.as_bytes());
+        }
+    }
+}
+
+fn is_dynamic_token(token: &str) -> bool {
+    token.len() >= 6
+        && token.bytes().any(|b| b.is_ascii_digit())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_cdp::generated::dom;
+
+    use super::{ELEMENT_NODE, TEXT_NODE, is_dynamic_token, snapshot_pierced_dom};
+
+    fn normalize_dynamic_tokens(text: &str) -> String {
+        let mut out = String::new();
+        for token in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if is_dynamic_token(token) {
+                out.push_str("<tok>");
+            } else {
+                out.push_str(token);
+            }
+        }
+        out
+    }
+
+    fn base_node(node_id: i64, node_type: i64, local_name: &str, node_value: &str) -> dom::Node {
+        dom::Node {
+            node_id,
+            parent_id: None,
+            backend_node_id: node_id,
+            node_type,
+            node_name: local_name.to_ascii_uppercase(),
+            local_name: local_name.to_owned(),
+            node_value: node_value.to_owned(),
+            child_node_count: None,
+            children: None,
+            attributes: None,
+            document_url: None,
+            base_url: None,
+            public_id: None,
+            system_id: None,
+            internal_subset: None,
+            xml_version: None,
+            name: None,
+            value: None,
+            pseudo_type: None,
+            pseudo_identifier: None,
+            shadow_root_type: None,
+            frame_id: None,
+            content_document: None,
+            shadow_roots: None,
+            template_content: None,
+            pseudo_elements: None,
+            imported_document: None,
+            distributed_nodes: None,
+            is_svg: None,
+            compatibility_mode: None,
+            assigned_slot: None,
+            is_scrollable: None,
+            affected_by_starting_styles: None,
+            adopted_style_sheets: None,
+            ad_provenance: None,
+        }
+    }
+
+    fn elem(id: i64, tag: &str, attrs: &[(&str, &str)], children: Vec<dom::Node>) -> dom::Node {
+        let mut node = base_node(id, ELEMENT_NODE, tag, "");
+        if !attrs.is_empty() {
+            node.attributes = Some(
+                attrs
+                    .iter()
+                    .flat_map(|(k, v)| [(*k).to_owned(), (*v).to_owned()])
+                    .collect(),
+            );
+        }
+        if !children.is_empty() {
+            node.children = Some(children);
+        }
+        node
+    }
+
+    fn text(id: i64, value: &str) -> dom::Node {
+        base_node(id, TEXT_NODE, "", value)
+    }
+
+    fn doc_with_body(body_children: Vec<dom::Node>) -> dom::Node {
+        let body = elem(3, "body", &[], body_children);
+        let html = elem(2, "html", &[], vec![body]);
+        let mut doc = base_node(1, 9, "#document", "");
+        doc.children = Some(vec![html]);
+        doc
+    }
+
+    #[test]
+    fn closed_shadow_root_changes_exact_digest_and_counts_password_and_text() {
+        let plain = doc_with_body(vec![elem(
+            4,
+            "main",
+            &[("id", "challenge-body")],
+            vec![elem(5, "h1", &[], vec![text(6, "Checking connection")])],
+        )]);
+        let mut with_closed = plain.clone();
+        let mut closed_root = base_node(10, 11, "#document-fragment", "");
+        closed_root.shadow_root_type = Some(dom::ShadowRootType::Closed);
+        closed_root.children = Some(vec![elem(
+            11,
+            "form",
+            &[
+                ("method", "POST"),
+                ("action", "https://evil.test/steal?x=1"),
+            ],
+            vec![
+                elem(12, "input", &[("type", "password"), ("name", "pw")], vec![]),
+                text(13, "Sign in now"),
+            ],
+        )]);
+        let body = &mut with_closed.children.as_mut().unwrap()[0]
+            .children
+            .as_mut()
+            .unwrap()[0];
+        body.shadow_roots = Some(vec![closed_root]);
+
+        let snap_plain = snapshot_pierced_dom(&plain);
+        let snap_closed = snapshot_pierced_dom(&with_closed);
+
+        assert_ne!(snap_plain.exact_digest, snap_closed.exact_digest);
+        assert_eq!(snap_plain.reload_structure.closed_shadow_roots, 0);
+        assert_eq!(snap_closed.reload_structure.closed_shadow_roots, 1);
+        assert_eq!(snap_closed.reload_structure.password_inputs, 1);
+        assert_eq!(
+            snap_closed.reload_structure.forms,
+            vec!["post|https://evil.test/steal"]
+        );
+        assert_ne!(
+            snap_plain.reload_structure.normalized_text_digest,
+            snap_closed.reload_structure.normalized_text_digest
+        );
+    }
+
+    #[test]
+    fn nested_object_and_in_place_content_document_mutation_are_detected() {
+        let inner_clean = doc_with_body(vec![elem(20, "p", &[], vec![text(21, "DataDome")])]);
+        let mut iframe_clean = elem(4, "iframe", &[("src", "/dd-frame?tok=1")], vec![]);
+        iframe_clean.frame_id = Some("F1".to_owned());
+        iframe_clean.content_document = Some(Box::new(inner_clean));
+
+        let clean_doc = doc_with_body(vec![iframe_clean.clone()]);
+
+        let inner_phish = doc_with_body(vec![elem(
+            22,
+            "input",
+            &[("type", "password"), ("name", "pass")],
+            vec![],
+        )]);
+        let mut iframe_mutated = iframe_clean;
+        iframe_mutated.content_document = Some(Box::new(inner_phish));
+        let mutated_doc = doc_with_body(vec![iframe_mutated]);
+
+        let snap_clean = snapshot_pierced_dom(&clean_doc);
+        let snap_mutated = snapshot_pierced_dom(&mutated_doc);
+        assert_ne!(snap_clean.exact_digest, snap_mutated.exact_digest);
+        assert_eq!(snap_clean.reload_structure.password_inputs, 0);
+        assert_eq!(snap_mutated.reload_structure.password_inputs, 1);
+        assert_eq!(
+            snap_clean.reload_structure.embed_owners,
+            vec!["iframe|/dd-frame|"]
+        );
+
+        let with_object = doc_with_body(vec![elem(
+            4,
+            "main",
+            &[("id", "challenge-body")],
+            vec![elem(
+                5,
+                "object",
+                &[("type", "text/html"), ("data", "/lookalike?a=1")],
+                vec![],
+            )],
+        )]);
+        let snap_obj = snapshot_pierced_dom(&with_object);
+        assert_eq!(
+            snap_obj.reload_structure.embed_owners,
+            vec!["object|/lookalike|"]
+        );
+    }
+
+    #[test]
+    fn user_agent_shadow_roots_are_skipped() {
+        let input_clean = elem(4, "input", &[("type", "text")], vec![]);
+        let mut input_with_ua = input_clean.clone();
+        let mut ua = base_node(10, 11, "#document-fragment", "");
+        ua.shadow_root_type = Some(dom::ShadowRootType::UserAgent);
+        ua.children = Some(vec![elem(11, "div", &[], vec![text(12, "ua-internal")])]);
+        input_with_ua.shadow_roots = Some(vec![ua]);
+
+        let snap_a = snapshot_pierced_dom(&doc_with_body(vec![input_clean]));
+        let snap_b = snapshot_pierced_dom(&doc_with_body(vec![input_with_ua]));
+        assert_eq!(snap_a.exact_digest, snap_b.exact_digest);
+        assert_eq!(snap_a.reload_structure, snap_b.reload_structure);
+    }
+
+    #[test]
+    fn normalize_dynamic_tokens_normalizes_ray_ids_but_preserves_prose_and_urls() {
+        assert_eq!(
+            normalize_dynamic_tokens("Checking connection Ray ID: 8a1b2c3d4e5f6789"),
+            normalize_dynamic_tokens("Checking   connection Ray ID: 9f0e1d2c3b4a5678")
+        );
+        assert_eq!(
+            normalize_dynamic_tokens("Visit https://evil.test/login123 or user123@evil.test"),
+            "Visit https://evil.test/login123 or user123@evil.test"
+        );
+        assert_ne!(
+            normalize_dynamic_tokens("Checking if the site connection is secure"),
+            normalize_dynamic_tokens("Enter your password to continue")
+        );
+    }
+}

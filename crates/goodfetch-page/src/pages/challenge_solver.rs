@@ -8,6 +8,7 @@
 //! Contains no solving logic, scripted interactive steps, or built-in solver
 //! adapters (ADR 0150).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
@@ -32,11 +33,12 @@ use serde::Serialize;
 use super::arrival;
 use super::blocked;
 use super::{ConsentObserved, DetectedNavigation, Pages};
-use crate::cdp::CdpPage;
 use crate::cdp::driver::{Arrived, ArrivedDocument};
+use crate::cdp::{CdpPage, ChildFrameSnapshot, PiercedDomSnapshot};
 use crate::challenge_ladder::{
-    BoundedWindow, ChallengeDomFingerprint, ChallengeLadder, ChallengedPageIdentity, LadderEvent,
-    NeedsHumanCheck, ReCheckedPage, RecheckMode, urls_match_ignoring_fragment,
+    BoundedWindow, ChallengeGuardDom, ChallengeLadder, ChallengedPageIdentity, ChildFrameIdentity,
+    LadderEvent, NeedsHumanCheck, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity,
+    ReCheckedMetadata, ReCheckedPage, RecheckMode, urls_match_ignoring_fragment,
 };
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination};
@@ -46,8 +48,9 @@ use crate::sessions::{OpenPage, PageEvent};
 use crate::sync::{Ordering, StaticAtomicU64};
 use crate::trace;
 
-/// Guard-world script that snapshots and re-verifies the live document's
-/// structural identity for Step 4 handover checks (ADR 0033; story:8-86).
+/// Guard-world script that snapshots and re-verifies runtime DOM node
+/// preservation, rendered text, and CSSOM stylesheets for Step 4 handover
+/// checks (ADR 0033; story:8-86).
 const CHALLENGE_IDENTITY_READ: &str = include_str!("challenge_identity.js");
 
 /// Monotonic token generator for guard-world challenge DOM snapshots.
@@ -63,6 +66,30 @@ const MAX_SOLVER_REASON_CHARS: usize = 120;
 pub(super) struct LadderNavTarget<'a> {
     pub(super) destination: Destination<'a>,
     pub(super) wait_until: WaitUntil,
+}
+
+/// Shared per-step page, navigation, and event context threaded through Step 4
+/// and post-step re-judgement.
+#[derive(Clone, Copy)]
+pub(super) struct Step4Context<'a> {
+    pub(super) page_id: &'a PageId,
+    pub(super) page: &'a OpenPage,
+    pub(super) nav: LadderNavTarget<'a>,
+    pub(super) events: Option<&'a Events>,
+}
+
+impl<'a> Step4Context<'a> {
+    const fn recheck(
+        self,
+        identity: Option<&'a ChallengedPageIdentity>,
+        challenged_response: &'a PageResponse,
+    ) -> RecheckContext<'a> {
+        RecheckContext {
+            ctx: self,
+            identity,
+            challenged_response,
+        }
+    }
 }
 
 /// Outcome returned by Step 4 (`run_challenge_solver`) to
@@ -90,9 +117,9 @@ pub(super) enum RejudgeOutcome {
     /// Re-judgement did not pass.
     NotCleared {
         reason: String,
-        /// True only when the engine itself reloaded a fixed
-        /// `Destination::Url` (with no solver-driven navigation) and received
-        /// a fresh still-challenged response.
+        /// True only when the engine itself reloaded a fixed pre-Step-4 URL
+        /// (with no solver-driven navigation) and received a fresh
+        /// still-challenged response.
         fresh_engine_reload: bool,
     },
     /// `timeout.challenge` expired while reloading the page.
@@ -123,24 +150,24 @@ pub(super) struct ChallengedDocument<'a> {
     pub(super) rule: &'a mut &'static str,
 }
 
-/// Context needed to re-verify page identity and live DOM integrity before
-/// opening Step 6 (`HumanPaused`).
+/// Context needed to re-verify page identity, frame tree, mutator epochs,
+/// pierced DOM, and CSSOM integrity before opening Step 6 (`HumanPaused`).
 #[derive(Clone, Copy)]
 struct RecheckContext<'a> {
-    page_id: &'a PageId,
-    page: &'a OpenPage,
-    destination: Destination<'a>,
+    ctx: Step4Context<'a>,
     identity: Option<&'a ChallengedPageIdentity>,
     challenged_response: &'a PageResponse,
 }
 
 /// Result of snapshotting the challenged page before Step 4 invokes a solver.
 enum ChallengedSnapshot {
-    /// Live page matches `ladder.url()` with its captured DOM fingerprint.
+    /// Live page matches `ladder.url()` and `challenged_response`'s loader with
+    /// its captured frame tree, pierced DOM, guard DOM/CSSOM, and mutator epochs.
     Matched(Box<ChallengedPageIdentity>),
-    /// Live page already moved off `ladder.url()` before Step 4 started.
-    UrlDrifted,
-    /// Non-fatal error prevented capturing the page identity (fail-closed on re-check).
+    /// Live page moved off `ladder.url()` or superseded `challenged_response`'s
+    /// document before Step 4 started.
+    Drifted(&'static str),
+    /// Non-fatal error prevented capturing a stable baseline (fail-closed on re-check).
     Unavailable,
 }
 
@@ -155,34 +182,27 @@ impl Pages {
     /// dispatches `challenge.solve` to `solver_name` (installed Challenge
     /// solver Plugin or registered SDK handler), and handles `needs_human`,
     /// `solved` (verified only by the Page check), non-clearance, timeouts,
-    /// and failures — re-checking page identity and live DOM integrity before
-    /// any transition into `HumanPaused`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "coordinates page identity, solver name, navigation target, event stream, challenged document snapshot, and ladder state"
-    )]
+    /// and failures — re-checking page identity, frame tree, mutator epochs,
+    /// pierced DOM, and CSSOM before any transition into `HumanPaused`.
     pub(super) async fn run_challenge_solver(
         &self,
-        page_id: &PageId,
-        page: &OpenPage,
+        ctx: Step4Context<'_>,
         solver_name: &str,
-        nav: LadderNavTarget<'_>,
-        events: Option<&Events>,
         mut doc: ChallengedDocument<'_>,
         ladder: &mut ChallengeLadder,
     ) -> Result<SolverStepOutcome, CallError> {
-        let identity = match snapshot_challenged_identity(page, ladder).await {
+        let identity = match snapshot_challenged_identity(ctx.page, ladder, doc.response).await {
             Ok(ChallengedSnapshot::Matched(identity)) => Some(*identity),
-            Ok(ChallengedSnapshot::UrlDrifted) => {
+            Ok(ChallengedSnapshot::Drifted(reason)) => {
                 let record = ladder.record_step(
                     ChallengeStep::ChallengeSolver,
                     ChallengeStepOutcome::Skipped,
-                    "page_url_changed",
+                    reason,
                 );
                 ladder.refuse_human_pause();
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
+                trace::provenance_with(&ctx.page.run.trace, || {
+                    ladder.trace_entry(ctx.page_id, &ctx.page.session, &record)
                 })
                 .await;
                 return Ok(SolverStepOutcome::Continue);
@@ -191,19 +211,12 @@ impl Pages {
             Err(fatal) => return Ok(SolverStepOutcome::LifecycleEnded(fatal)),
         };
 
-        let resolved = match resolve_run_solver(page_id, page, solver_name, ladder).await? {
+        let resolved = match resolve_run_solver(ctx.page_id, ctx.page, solver_name, ladder).await? {
             SolverStart::Ready(solver) => solver,
             SolverStart::Unavailable(code) => {
-                let recheck = RecheckContext {
-                    page_id,
-                    page,
-                    destination: nav.destination,
-                    identity: identity.as_ref(),
-                    challenged_response: doc.response,
-                };
                 return self
                     .finish_solver_not_passed(
-                        recheck,
+                        ctx.recheck(identity.as_ref(), doc.response),
                         ladder,
                         ChallengeStepOutcome::ServiceFailed,
                         code,
@@ -214,52 +227,31 @@ impl Pages {
             SolverStart::Outcome(outcome) => return Ok(outcome),
         };
 
-        self.invoke_resolved_solver(
-            page_id,
-            page,
-            &resolved,
-            nav,
-            events,
-            identity.as_ref(),
-            &mut doc,
-            ladder,
-        )
-        .await
+        self.invoke_resolved_solver(ctx, &resolved, identity.as_ref(), &mut doc, ladder)
+            .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "dispatches the resolved Step 4 solver under its bounded window and routes its outcome with page identity re-check"
-    )]
     async fn invoke_resolved_solver(
         &self,
-        page_id: &PageId,
-        page: &OpenPage,
+        ctx: Step4Context<'_>,
         resolved: &RunChallengeSolver,
-        nav: LadderNavTarget<'_>,
-        events: Option<&Events>,
         identity: Option<&ChallengedPageIdentity>,
         doc: &mut ChallengedDocument<'_>,
         ladder: &mut ChallengeLadder,
     ) -> Result<SolverStepOutcome, CallError> {
-        let settings = page.run.identity.settings().map(RunSettings::resolved);
+        let settings = ctx.page.run.identity.settings().map(RunSettings::resolved);
         let plugin_timeout = Deadline::of_resolved(settings, &TIMEOUT_PLUGIN).duration();
         let window = ladder.solver_window(plugin_timeout);
         if window.duration().is_zero() {
-            let recheck = RecheckContext {
-                page_id,
-                page,
-                destination: nav.destination,
-                identity,
-                challenged_response: doc.response,
-            };
-            return self.finish_solver_timeout(recheck, ladder, window).await;
+            return self
+                .finish_solver_timeout(ctx.recheck(identity, doc.response), ladder, window)
+                .await;
         }
         let step_deadline = deadline_for_window(window);
         let accounts = RunAccounts {
-            identity: &page.run.identity,
-            charging: &page.run.charging,
-            trace: &page.run.trace,
+            identity: &ctx.page.run.identity,
+            charging: &ctx.page.run.charging,
+            trace: &ctx.page.run.trace,
         };
         let kind = if doc.rule.is_empty() {
             ladder.block_cause().as_str().to_owned()
@@ -269,18 +261,19 @@ impl Pages {
         let params = ChallengeSolveParams {
             url: ladder.url().to_owned(),
             kind,
-            session_id: Some(page.session.0.clone()),
-            page_id: Some(page_id.0.clone()),
+            session_id: Some(ctx.page.session.0.clone()),
+            page_id: Some(ctx.page_id.0.clone()),
             handler: None,
         };
 
-        let driver = ChallengeSolverDriver::new(resolved, &accounts, &page.clock, &step_deadline);
+        let driver =
+            ChallengeSolverDriver::new(resolved, &accounts, &ctx.page.clock, &step_deadline);
         let solver_scope = resolved
             .sdk_client()
-            .map(|client| page.owner.authorize_challenge_solver(client.clone()));
+            .map(|client| ctx.page.owner.authorize_challenge_solver(client.clone()));
         let answer = tokio::select! {
             biased;
-            ended = page.life.wait_ended() => {
+            ended = ctx.page.life.wait_ended() => {
                 drop(solver_scope);
                 return Ok(SolverStepOutcome::LifecycleEnded(ended));
             }
@@ -290,30 +283,17 @@ impl Pages {
 
         match answer {
             Ok(result) => {
-                self.handle_solver_result(page_id, page, nav, events, identity, doc, ladder, result)
+                self.handle_solver_result(ctx, identity, doc, ladder, result)
                     .await
             }
             Err(Failure::Refused(error)) => Ok(SolverStepOutcome::Fatal(error)),
             Err(Failure::DeadlineExceeded(_)) => {
-                let recheck = RecheckContext {
-                    page_id,
-                    page,
-                    destination: nav.destination,
-                    identity,
-                    challenged_response: doc.response,
-                };
-                self.finish_solver_timeout(recheck, ladder, window).await
+                self.finish_solver_timeout(ctx.recheck(identity, doc.response), ladder, window)
+                    .await
             }
             Err(failure) => {
-                let recheck = RecheckContext {
-                    page_id,
-                    page,
-                    destination: nav.destination,
-                    identity,
-                    challenged_response: doc.response,
-                };
                 self.finish_solver_not_passed(
-                    recheck,
+                    ctx.recheck(identity, doc.response),
                     ladder,
                     ChallengeStepOutcome::ServiceFailed,
                     failure.error().code(),
@@ -324,40 +304,25 @@ impl Pages {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "dispatches solved, needs_human, and not_cleared outcomes with page re-check and ladder recording"
-    )]
     async fn handle_solver_result(
         &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        nav: LadderNavTarget<'_>,
-        events: Option<&Events>,
+        ctx: Step4Context<'_>,
         identity: Option<&ChallengedPageIdentity>,
         doc: &mut ChallengedDocument<'_>,
         ladder: &mut ChallengeLadder,
         result: ChallengeSolveResult,
     ) -> Result<SolverStepOutcome, CallError> {
         if result.needs_human {
-            let recheck = RecheckContext {
-                page_id,
-                page,
-                destination: nav.destination,
-                identity,
-                challenged_response: doc.response,
-            };
-            return self.handle_solver_needs_human(recheck, ladder).await;
+            return self
+                .handle_solver_needs_human(ctx.recheck(identity, doc.response), ladder)
+                .await;
         }
         if result.solved {
             let pre_solver_response = doc.response.clone();
             let budget = Some(ladder.remaining_budget());
             return match self
                 .rejudge_step_document(
-                    page_id,
-                    page,
-                    nav,
-                    events,
+                    ctx,
                     RejudgeStep {
                         step: ChallengeStep::ChallengeSolver,
                         budget,
@@ -379,15 +344,8 @@ impl Pages {
                     } else {
                         (&pre_solver_response, RecheckMode::StrictSameDocument)
                     };
-                    let recheck = RecheckContext {
-                        page_id,
-                        page,
-                        destination: nav.destination,
-                        identity,
-                        challenged_response: probe_response,
-                    };
                     self.finish_solver_not_passed(
-                        recheck,
+                        ctx.recheck(identity, probe_response),
                         ladder,
                         ChallengeStepOutcome::NotCleared,
                         reason,
@@ -403,15 +361,8 @@ impl Pages {
             };
         }
         let reason = bounded_reason(result.reason.as_deref(), "not_cleared");
-        let recheck = RecheckContext {
-            page_id,
-            page,
-            destination: nav.destination,
-            identity,
-            challenged_response: doc.response,
-        };
         self.finish_solver_not_passed(
-            recheck,
+            ctx.recheck(identity, doc.response),
             ladder,
             ChallengeStepOutcome::NotCleared,
             reason,
@@ -420,11 +371,10 @@ impl Pages {
         .await
     }
 
-    /// Re-checks page identity, challenge context, and live DOM integrity
-    /// before honouring a solver's `needs_human` handover (ADR 0033;
-    /// story:8-86). If the page navigated, reloaded, was tampered with, or is
-    /// no longer the challenged page, records `needs_human_refused` and
-    /// suppresses Step 6 (`HumanPaused`).
+    /// Re-checks page identity, challenge context, frame tree, mutator epochs,
+    /// pierced DOM, and CSSOM before honouring a solver's `needs_human`
+    /// handover (ADR 0033; story:8-86). If any check fails, records
+    /// `needs_human_refused` and suppresses Step 6 (`HumanPaused`).
     async fn handle_solver_needs_human(
         &self,
         recheck: RecheckContext<'_>,
@@ -445,8 +395,8 @@ impl Pages {
                     "needs_human",
                 );
                 let _ = ladder.apply(LadderEvent::NeedsHumanConfirmed)?;
-                trace::provenance_with(&recheck.page.run.trace, || {
-                    ladder.trace_entry(recheck.page_id, &recheck.page.session, &record)
+                trace::provenance_with(&recheck.ctx.page.run.trace, || {
+                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
                 })
                 .await;
                 Ok(SolverStepOutcome::Continue)
@@ -458,8 +408,8 @@ impl Pages {
                     "needs_human_no_channel",
                 );
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&recheck.page.run.trace, || {
-                    ladder.trace_entry(recheck.page_id, &recheck.page.session, &record)
+                trace::provenance_with(&recheck.ctx.page.run.trace, || {
+                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
                 })
                 .await;
                 Ok(SolverStepOutcome::Continue)
@@ -472,8 +422,8 @@ impl Pages {
                 );
                 ladder.refuse_human_pause();
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&recheck.page.run.trace, || {
-                    ladder.trace_entry(recheck.page_id, &recheck.page.session, &record)
+                trace::provenance_with(&recheck.ctx.page.run.trace, || {
+                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
                 })
                 .await;
                 Ok(SolverStepOutcome::Continue)
@@ -485,8 +435,7 @@ impl Pages {
     /// `timeout.plugin`, or failed post-solve Page check): whenever the ladder
     /// could transition into Step 6 (`HumanPaused`), re-verifies page identity
     /// and live DOM integrity first, suppressing `HumanPaused` and recording
-    /// `needs_human_refused` on any navigation, reload, or DOM tampering
-    /// (ADR 0033; story:8-86).
+    /// `needs_human_refused` on any drift or tampering (ADR 0033; story:8-86).
     async fn finish_solver_not_passed(
         &self,
         recheck: RecheckContext<'_>,
@@ -509,8 +458,8 @@ impl Pages {
             None
         };
         let _ = ladder.apply(LadderEvent::SolversEnded)?;
-        trace::provenance_with(&recheck.page.run.trace, || {
-            ladder.trace_entry(recheck.page_id, &recheck.page.session, &record)
+        trace::provenance_with(&recheck.ctx.page.run.trace, || {
+            ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
         })
         .await;
         if let Some(refused) = refused_reason {
@@ -519,8 +468,12 @@ impl Pages {
                 ChallengeStepOutcome::NeedsHumanRefused,
                 refused,
             );
-            trace::provenance_with(&recheck.page.run.trace, || {
-                ladder.trace_entry(recheck.page_id, &recheck.page.session, &refused_record)
+            trace::provenance_with(&recheck.ctx.page.run.trace, || {
+                ladder.trace_entry(
+                    recheck.ctx.page_id,
+                    &recheck.ctx.page.session,
+                    &refused_record,
+                )
             })
             .await;
         }
@@ -535,24 +488,32 @@ impl Pages {
         let Some(expected) = recheck.identity else {
             return Ok(NeedsHumanCheck::Refused("page_identity_unavailable"));
         };
-        let live = match page_reads::current_document(&CdpPage::of(&recheck.page.driver)).await {
-            Ok(doc) => doc,
+        let page = recheck.ctx.page;
+        let gen_before = page.owner.document_generation();
+        let epochs_before = read_mutator_epochs(page);
+        let snap = match page_reads::challenge_page_snapshot(&CdpPage::of(&page.driver)).await {
+            Ok(snap) => snap,
             Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
             Err(_) => return Ok(NeedsHumanCheck::Refused("page_identity_unavailable")),
         };
-        let identity_probe = ReCheckedPage {
-            live_url: live.url.clone(),
-            live_loader: live.loader.clone(),
-            generation: recheck.page.owner.document_generation(),
-            events_url: recheck.page.owner.current_url(),
-            detected_cause: Some(expected.block_cause.clone()),
-            dom: expected.dom.clone(),
-        };
-        if let refused @ NeedsHumanCheck::Refused(_) = expected.verify(&identity_probe, mode) {
+        let child_frames = convert_child_frames(snap.child_frames);
+        let pierced_dom = convert_pierced_dom(snap.pierced_dom);
+        let events_url_before = page.owner.current_url();
+        if let refused @ NeedsHumanCheck::Refused(_) = expected.verify_metadata(
+            &ReCheckedMetadata {
+                live_url: &snap.url,
+                live_loader: snap.loader.as_deref(),
+                generation: gen_before,
+                events_url: events_url_before.as_deref(),
+                mutator_epochs: epochs_before,
+                child_frames: &child_frames,
+            },
+            mode,
+        ) {
             return Ok(refused);
         }
 
-        let live_dom = match read_challenge_dom(recheck.page, "verify", expected.dom_token).await {
+        let live_guard_dom = match read_challenge_dom(page, "verify", expected.dom_token).await {
             Ok(Some(dom)) => dom,
             Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
             Ok(None) | Err(_) => return Ok(NeedsHumanCheck::Refused("page_identity_unavailable")),
@@ -560,17 +521,17 @@ impl Pages {
 
         let mut probe_response = recheck.challenged_response.clone();
         let judging = arrival::judging(
-            recheck.page,
-            recheck.page_id,
-            recheck.destination,
+            page,
+            recheck.ctx.page_id,
+            recheck.ctx.nav.destination,
             self.blocks.as_ref(),
         );
         let detected = match self
             .detect_navigation(
-                recheck.page,
+                page,
                 &judging,
                 &mut probe_response,
-                live.loader.as_deref(),
+                snap.loader.as_deref(),
                 false,
             )
             .await
@@ -579,17 +540,28 @@ impl Pages {
             Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
             Err(_) => return Ok(NeedsHumanCheck::Refused("page_identity_unavailable")),
         };
+        let gen_after = page.owner.document_generation();
+        if gen_after != gen_before {
+            return Ok(NeedsHumanCheck::Refused("page_document_changed"));
+        }
+        let epochs_after = read_mutator_epochs(page);
+        if epochs_after != expected.mutator_epochs {
+            return Ok(NeedsHumanCheck::Refused("page_dom_tampered"));
+        }
         let detected_cause = detected
             .block
             .filter(crate::blocks::Block::checks_the_browser)
             .map(|block| block.cause);
         let observed = ReCheckedPage {
-            live_url: live.url,
-            live_loader: live.loader,
-            generation: recheck.page.owner.document_generation(),
-            events_url: recheck.page.owner.current_url(),
+            live_url: snap.url,
+            live_loader: snap.loader,
+            generation: gen_after,
+            events_url: page.owner.current_url(),
+            mutator_epochs: epochs_after,
+            child_frames,
             detected_cause,
-            dom: live_dom,
+            pierced_dom,
+            guard_dom: live_guard_dom,
         };
         Ok(expected.verify(&observed, mode))
     }
@@ -618,8 +590,8 @@ impl Pages {
                     "timeout.challenge",
                 );
                 let _ = ladder.apply(LadderEvent::LadderDeadline)?;
-                trace::provenance_with(&recheck.page.run.trace, || {
-                    ladder.trace_entry(recheck.page_id, &recheck.page.session, &record)
+                trace::provenance_with(&recheck.ctx.page.run.trace, || {
+                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
                 })
                 .await;
                 Ok(SolverStepOutcome::LadderTimedOut)
@@ -631,35 +603,39 @@ impl Pages {
     /// person (`ChallengeStep::HumanPause`) reports clearance: only the Page
     /// check declares a Challenge passed (ADRs 0006 and 0033; #1067, #4400).
     #[expect(
-        clippy::too_many_arguments,
-        reason = "shared post-step re-judgement for Step 4 (ChallengeSolver) and Step 6 (HumanPause)"
-    )]
-    #[expect(
         clippy::too_many_lines,
         reason = "handles unjudged document or bounded reload plus block detection, Page check, and ladder state transition in one canonical path"
     )]
     pub(super) async fn rejudge_step_document(
         &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        nav: LadderNavTarget<'_>,
-        events: Option<&Events>,
+        ctx: Step4Context<'_>,
         step: RejudgeStep,
         doc: Option<&mut ChallengedDocument<'_>>,
         ladder: &mut ChallengeLadder,
     ) -> Result<RejudgeOutcome, CallError> {
-        let LadderNavTarget {
-            destination,
-            wait_until,
-        } = nav;
+        let Step4Context {
+            page_id,
+            page,
+            nav:
+                LadderNavTarget {
+                    destination,
+                    wait_until,
+                },
+            events,
+        } = ctx;
+        let fixed_url = ladder.url().to_owned();
         let (mut response, loader, received, read_encoding, from_unjudged) =
             if let Some((response, received, _requested)) = page.owner.take_unjudged_document() {
                 let loader = Some(PageEvents::loader_of(&response.request_id).to_owned());
                 (response, loader, received, true, true)
             } else {
-                let again = match destination {
-                    Destination::Url(url) => Destination::Url(url),
-                    Destination::Reload | Destination::Back | Destination::Forward => {
+                let again = match (step.step, destination) {
+                    (_, Destination::Url(url)) => Destination::Url(url),
+                    (
+                        ChallengeStep::ChallengeSolver,
+                        Destination::Reload | Destination::Back | Destination::Forward,
+                    ) => Destination::Url(&fixed_url),
+                    (_, Destination::Reload | Destination::Back | Destination::Forward) => {
                         Destination::Reload
                     }
                 };
@@ -761,8 +737,9 @@ impl Pages {
         if let Some(new_block) = block {
             if new_block.checks_the_browser() {
                 let cause_name = new_block.cause.as_str().to_owned();
-                let fresh_engine_reload =
-                    !from_unjudged && matches!(destination, Destination::Url(_));
+                let fresh_engine_reload = !from_unjudged
+                    && (step.step == ChallengeStep::ChallengeSolver
+                        || matches!(destination, Destination::Url(_)));
                 if fresh_engine_reload || urls_match_ignoring_fragment(&response.url, ladder.url())
                 {
                     ladder.update_document(new_block.cause, response.url.clone(), response.status);
@@ -865,13 +842,58 @@ async fn resolve_run_solver(
     }
 }
 
+fn read_mutator_epochs(page: &OpenPage) -> PageMutatorEpochs {
+    PageMutatorEpochs {
+        init_scripts: page.owner.init_script_generation(),
+        routes: page.owner.route_generation(),
+        external_drivers: page.driver.other_code_generation(),
+    }
+}
+
+fn convert_child_frames(
+    frames: BTreeMap<String, ChildFrameSnapshot>,
+) -> BTreeMap<String, ChildFrameIdentity> {
+    frames
+        .into_iter()
+        .map(|(id, frame)| {
+            (
+                id,
+                ChildFrameIdentity {
+                    frame_id: frame.frame_id,
+                    parent_id: frame.parent_id,
+                    url: frame.url,
+                    loader: frame.loader,
+                },
+            )
+        })
+        .collect()
+}
+
+fn convert_pierced_dom(dom: PiercedDomSnapshot) -> PiercedDomIdentity {
+    PiercedDomIdentity {
+        exact_digest: dom.exact_digest,
+        reload_structure: PiercedReloadIdentity {
+            closed_shadow_roots: dom.reload_structure.closed_shadow_roots,
+            open_shadow_roots: dom.reload_structure.open_shadow_roots,
+            password_inputs: dom.reload_structure.password_inputs,
+            forms: dom.reload_structure.forms,
+            editable_inputs: dom.reload_structure.editable_inputs,
+            embed_owners: dom.reload_structure.embed_owners,
+            headings: dom.reload_structure.headings,
+            links: dom.reload_structure.links,
+            body_landmarks: dom.reload_structure.body_landmarks,
+            normalized_text_digest: dom.reload_structure.normalized_text_digest,
+        },
+    }
+}
+
 async fn read_challenge_dom(
     page: &OpenPage,
     mode: &'static str,
     token: u64,
-) -> Result<Option<ChallengeDomFingerprint>, CallError> {
+) -> Result<Option<ChallengeGuardDom>, CallError> {
     Reads::of(CdpPage::of(&page.driver))
-        .in_page_typed::<_, ChallengeDomFingerprint>(
+        .in_page_typed::<_, ChallengeGuardDom>(
             CHALLENGE_IDENTITY_READ,
             ChallengeIdentityArg { mode, token },
             "challenge_identity",
@@ -882,32 +904,58 @@ async fn read_challenge_dom(
 async fn snapshot_challenged_identity(
     page: &OpenPage,
     ladder: &ChallengeLadder,
+    challenged_response: &PageResponse,
 ) -> Result<ChallengedSnapshot, CallError> {
-    let generation = page.owner.document_generation();
-    let live = match page_reads::current_document(&CdpPage::of(&page.driver)).await {
-        Ok(doc) => doc,
-        Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-        Err(_) => return Ok(ChallengedSnapshot::Unavailable),
-    };
-    if !urls_match_ignoring_fragment(&live.url, ladder.url()) {
-        return Ok(ChallengedSnapshot::UrlDrifted);
+    let expected_loader = PageEvents::loader_of(&challenged_response.request_id);
+    for _attempt in 0..2 {
+        let gen_before = page.owner.document_generation();
+        let snap = match page_reads::challenge_page_snapshot(&CdpPage::of(&page.driver)).await {
+            Ok(snap) => snap,
+            Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
+            Err(_) => return Ok(ChallengedSnapshot::Unavailable),
+        };
+        if !urls_match_ignoring_fragment(&snap.url, ladder.url())
+            || page
+                .owner
+                .current_url()
+                .as_deref()
+                .is_some_and(|url| !urls_match_ignoring_fragment(url, ladder.url()))
+        {
+            return Ok(ChallengedSnapshot::Drifted("page_url_changed"));
+        }
+        if snap.loader.as_deref() != Some(expected_loader) {
+            return Ok(ChallengedSnapshot::Drifted("page_document_changed"));
+        }
+        let mutator_epochs = read_mutator_epochs(page);
+        let dom_token = NEXT_DOM_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let guard_dom = match read_challenge_dom(page, "snapshot", dom_token).await {
+            Ok(Some(dom)) => dom,
+            Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
+            Ok(None) | Err(_) => return Ok(ChallengedSnapshot::Unavailable),
+        };
+        let gen_after = page.owner.document_generation();
+        if gen_after != gen_before {
+            continue;
+        }
+        let epochs_after = read_mutator_epochs(page);
+        if epochs_after != mutator_epochs {
+            continue;
+        }
+        return Ok(ChallengedSnapshot::Matched(Box::new(
+            ChallengedPageIdentity {
+                url: snap.url,
+                loader: snap.loader,
+                generation: gen_after,
+                block_cause: ladder.block_cause().clone(),
+                dom_token,
+                mutator_epochs: epochs_after,
+                child_frames: convert_child_frames(snap.child_frames),
+                pierced_dom: convert_pierced_dom(snap.pierced_dom),
+                guard_dom,
+            },
+        )));
     }
-    let dom_token = NEXT_DOM_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let dom = match read_challenge_dom(page, "snapshot", dom_token).await {
-        Ok(Some(dom)) => dom,
-        Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-        Ok(None) | Err(_) => return Ok(ChallengedSnapshot::Unavailable),
-    };
-    Ok(ChallengedSnapshot::Matched(Box::new(
-        ChallengedPageIdentity {
-            url: live.url,
-            loader: live.loader,
-            generation,
-            block_cause: ladder.block_cause().clone(),
-            dom_token,
-            dom,
-        },
-    )))
+    Ok(ChallengedSnapshot::Unavailable)
 }
 
 fn deadline_for_window(window: BoundedWindow) -> Deadline {

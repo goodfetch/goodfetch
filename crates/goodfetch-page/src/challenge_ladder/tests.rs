@@ -17,7 +17,8 @@ use serde_json::Value;
 
 use super::table::{LadderEvent, LadderState, PresentSteps, TransitionOutcome, apply};
 use super::{
-    BoundedWindow, ChallengeLadder, ChallengeTimeouts, HumanChannels, human_pause_present,
+    BoundedWindow, ChallengeLadder, ChallengeTimeouts, HumanChannels, RecheckMode,
+    human_pause_present,
 };
 
 use LadderEvent::*;
@@ -513,46 +514,78 @@ fn resolve_challenge_solver_handles_unset_run_session_override_and_clear() {
 }
 
 /// Pure page-identity re-check for `needs_human` handover (ADR 0033; story:8-86):
-/// confirms only when URL, events URL, document generation, loader ID, and
-/// challenge `BlockCause` all match, and refuses with a specific reason on any
-/// navigation, reload, same-document URL change, DOM tampering, or context
-/// change.
+/// confirms only when URL, events URL, document generation, loader ID, mutator
+/// epochs, full child frame tree, pierced DOM, guard DOM/CSSOM, and challenge
+/// `BlockCause` all match, and refuses with a specific reason on any drift.
 ///
 /// Covers: `story:8-86`
 #[test]
 fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
+    use std::collections::BTreeMap;
+
     use super::{
-        ChallengeDomFingerprint, ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage,
-        RecheckMode,
+        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
+        PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage, RecheckMode,
     };
 
-    let base_dom = ChallengeDomFingerprint {
+    let base_guard = ChallengeGuardDom {
         title: "Just a moment...".to_owned(),
+        password_inputs: 0,
+        body_text: "Checking if the site connection is secure".to_owned(),
+        root_preserved: true,
+        stylesheet_signature: "s0=inline:body { color: black; }".to_owned(),
+    };
+    let base_reload = PiercedReloadIdentity {
+        closed_shadow_roots: 0,
+        open_shadow_roots: 0,
         password_inputs: 0,
         forms: Vec::new(),
         editable_inputs: Vec::new(),
+        embed_owners: vec!["iframe|/dd-frame|".to_owned()],
         headings: vec!["Checking if the site connection is secure".to_owned()],
-        iframes: Vec::new(),
         links: Vec::new(),
         body_landmarks: vec!["main#challenge-body".to_owned()],
-        body_text: "Checking if the site connection is secure".to_owned(),
-        root_preserved: true,
+        normalized_text_digest: [7_u8; 32],
     };
+    let base_pierced = PiercedDomIdentity {
+        exact_digest: [1_u8; 32],
+        reload_structure: base_reload.clone(),
+    };
+    let mut base_frames = BTreeMap::new();
+    base_frames.insert(
+        "F1".to_owned(),
+        ChildFrameIdentity {
+            frame_id: "F1".to_owned(),
+            parent_id: Some("MAIN".to_owned()),
+            url: "https://example.test/dd-frame?t=1".to_owned(),
+            loader: Some("child-loader-1".to_owned()),
+        },
+    );
     let baseline = ChallengedPageIdentity {
         url: "https://example.test/challenge".to_owned(),
         loader: Some("loader-1".to_owned()),
         generation: 3,
         block_cause: BlockCause::Challenge,
         dom_token: 1,
-        dom: base_dom.clone(),
+        mutator_epochs: PageMutatorEpochs {
+            init_scripts: 2,
+            routes: 1,
+            external_drivers: 0,
+        },
+        child_frames: base_frames.clone(),
+        pierced_dom: base_pierced.clone(),
+        guard_dom: base_guard.clone(),
     };
     let unchanged = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
         live_loader: Some("loader-1".to_owned()),
         generation: 3,
         events_url: Some("https://example.test/challenge".to_owned()),
+        mutator_epochs: baseline.mutator_epochs,
+        child_frames: base_frames.clone(),
         detected_cause: Some(BlockCause::Challenge),
-        dom: base_dom.clone(),
+        pierced_dom: base_pierced,
+        guard_dom: base_guard.clone(),
     };
     let strict = |page: &ReCheckedPage| baseline.verify(page, RecheckMode::StrictSameDocument);
     assert_eq!(strict(&unchanged), NeedsHumanCheck::Confirmed);
@@ -611,20 +644,37 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         NeedsHumanCheck::Refused("challenge_context_changed")
     );
 
-    // Engine-initiated reload of the fixed original URL tolerates a new
-    // generation, loaderId, DOM node identity, and dynamic server text
-    // (such as a fresh Ray ID), while still refusing URL drift or injected
-    // phishing structure (such as from an init script).
+    // Engine-initiated reload of the fixed pre-Step-4 URL tolerates a new
+    // generation, loaderId, frameId, child query params, DOM node identity,
+    // and server-rotated Ray IDs (identical normalized_text_digest), while
+    // refusing URL drift, mutators, child-frame redirect, closed shadow roots,
+    // CSSOM tampering, or rewritten body text.
+    let mut reloaded_frames = BTreeMap::new();
+    reloaded_frames.insert(
+        "F_NEW".to_owned(),
+        ChildFrameIdentity {
+            frame_id: "F_NEW".to_owned(),
+            parent_id: Some("MAIN".to_owned()),
+            url: "https://example.test/dd-frame?t=2".to_owned(),
+            loader: Some("child-loader-2".to_owned()),
+        },
+    );
     let reloaded = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
         live_loader: Some("loader-2".to_owned()),
         generation: 4,
         events_url: Some("https://example.test/challenge".to_owned()),
+        mutator_epochs: baseline.mutator_epochs,
+        child_frames: reloaded_frames,
         detected_cause: Some(BlockCause::Challenge),
-        dom: ChallengeDomFingerprint {
+        pierced_dom: PiercedDomIdentity {
+            exact_digest: [9_u8; 32],
+            reload_structure: base_reload,
+        },
+        guard_dom: ChallengeGuardDom {
             root_preserved: false,
-            body_text: "Checking if the site connection is secure Ray ID 9999".to_owned(),
-            ..base_dom
+            body_text: "Checking if the site connection is secure Ray ID 999999".to_owned(),
+            ..base_guard
         },
     };
     assert_eq!(
@@ -634,9 +684,23 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
     assert_eq!(
         baseline.verify(
             &ReCheckedPage {
-                dom: ChallengeDomFingerprint {
-                    password_inputs: 1,
-                    ..reloaded.dom.clone()
+                live_url: "https://evil.test/login".to_owned(),
+                ..reloaded.clone()
+            },
+            RecheckMode::AfterEngineReload,
+        ),
+        NeedsHumanCheck::Refused("page_url_changed")
+    );
+    // Rewritten prose changes normalized_text_digest -> refused after engine reload.
+    assert_eq!(
+        baseline.verify(
+            &ReCheckedPage {
+                pierced_dom: PiercedDomIdentity {
+                    reload_structure: PiercedReloadIdentity {
+                        normalized_text_digest: [8_u8; 32],
+                        ..reloaded.pierced_dom.reload_structure.clone()
+                    },
+                    ..reloaded.pierced_dom.clone()
                 },
                 ..reloaded.clone()
             },
@@ -644,74 +708,125 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         ),
         NeedsHumanCheck::Refused("page_dom_tampered")
     );
+    // Child frame navigated to a look-alike URL -> refused after engine reload.
+    let mut hijacked_frames = BTreeMap::new();
+    hijacked_frames.insert(
+        "F_NEW".to_owned(),
+        ChildFrameIdentity {
+            frame_id: "F_NEW".to_owned(),
+            parent_id: Some("MAIN".to_owned()),
+            url: "https://example.test/lookalike".to_owned(),
+            loader: Some("child-loader-2".to_owned()),
+        },
+    );
     assert_eq!(
         baseline.verify(
             &ReCheckedPage {
-                live_url: "https://evil.test/login".to_owned(),
+                child_frames: hijacked_frames,
                 ..reloaded
             },
             RecheckMode::AfterEngineReload,
         ),
-        NeedsHumanCheck::Refused("page_url_changed")
+        NeedsHumanCheck::Refused("page_dom_tampered")
     );
 }
 
-/// Header-only rules keep `detected_cause = Some(Challenge)` even after
-/// in-place DOM tampering: each structural/content mutation must independently
-/// refuse with `page_dom_tampered` (ADR 0033; story:8-86).
+/// Every tampering vector across all four Invariant 1 planes — pierced DOM
+/// (`exact_digest`, closed shadow roots, `<object>`, `content_document`),
+/// child frames, CSSOM stylesheets, guard DOM, and persistent mutator epochs
+/// (`init_scripts`, `routes`, `external_drivers`) — independently refuses with
+/// `page_dom_tampered` under `StrictSameDocument` and `AfterEngineReload`
+/// (ADR 0033; story:8-86).
 ///
 /// Covers: `story:8-86`
 #[rstest]
-#[case::root_replaced(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.root_preserved = false)]
-#[case::password_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.password_inputs = 1)]
-#[case::form_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.forms = vec!["post|/steal".to_owned()])]
-#[case::editable_input_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.editable_inputs = vec!["input|email|email|".to_owned()])]
-#[case::title_spoofed(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.title = "Sign in".to_owned())]
-#[case::heading_spoofed(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.headings = vec!["Sign in".to_owned()])]
-#[case::iframe_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.iframes = vec!["https://evil.test/login|".to_owned()])]
-#[case::link_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.links = vec!["https://evil.test/login".to_owned()])]
-#[case::overlay_landmark_added(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.body_landmarks.push("div#overlay".to_owned()))]
-#[case::body_text_replaced(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.body_text = "Sign in with your password".to_owned())]
+#[case::root_replaced(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.root_preserved = false)]
+#[case::guard_password_injected(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.password_inputs = 1)]
+#[case::title_spoofed(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.title = "Sign in".to_owned())]
+#[case::body_text_replaced(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.body_text = "Sign in with your password".to_owned())]
+#[case::cssom_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.stylesheet_signature.push_str("|a0=inline:.overlay{position:fixed}"))]
+#[case::pierced_exact_digest(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.exact_digest[0] ^= 0xff)]
+#[case::child_frame_navigated(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| { p.child_frames.get_mut("F1").unwrap().url = "https://example.test/lookalike".to_owned(); })]
+#[case::child_frame_added(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| { p.child_frames.insert("F2".to_owned(), crate::challenge_ladder::ChildFrameIdentity { frame_id: "F2".to_owned(), parent_id: Some("MAIN".to_owned()), url: "https://example.test/lookalike".to_owned(), loader: Some("L2".to_owned()) }); })]
+#[case::init_script_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.init_scripts += 1)]
+#[case::route_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.routes += 1)]
+#[case::external_driver_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.external_drivers += 1)]
+#[case::init_script_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.init_scripts += 1)]
+#[case::route_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.routes += 1)]
+#[case::external_driver_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.external_drivers += 1)]
+#[case::closed_shadow_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.closed_shadow_roots = 1)]
+#[case::open_shadow_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.open_shadow_roots = 1)]
+#[case::password_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.password_inputs = 1)]
+#[case::form_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.forms.push("post|/steal".to_owned()))]
+#[case::editable_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.editable_inputs.push("input|email|email|".to_owned()))]
+#[case::object_embed_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.embed_owners.push("object|/lookalike|".to_owned()))]
+#[case::heading_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.headings = vec!["Sign in".to_owned()])]
+#[case::link_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.links.push("https://evil.test/login".to_owned()))]
+#[case::landmark_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.body_landmarks.push("div#overlay".to_owned()))]
+#[case::text_digest_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.normalized_text_digest[0] ^= 0xff)]
+#[case::cssom_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.stylesheet_signature.push_str("|s1=inline:body::before{content:'Sign in'}"))]
 fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
-    #[case] mutate: fn(&mut crate::challenge_ladder::ChallengeDomFingerprint),
+    #[case] mode: super::RecheckMode,
+    #[case] mutate: fn(&mut crate::challenge_ladder::ReCheckedPage),
 ) {
+    use std::collections::BTreeMap;
+
     use super::{
-        ChallengeDomFingerprint, ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage,
-        RecheckMode,
+        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
+        PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
     };
 
-    let base_dom = ChallengeDomFingerprint {
+    let base_guard = ChallengeGuardDom {
         title: "Just a moment...".to_owned(),
         password_inputs: 0,
-        forms: Vec::new(),
-        editable_inputs: Vec::new(),
-        headings: vec!["Checking if the site connection is secure".to_owned()],
-        iframes: Vec::new(),
-        links: Vec::new(),
-        body_landmarks: vec!["main#challenge-body".to_owned()],
         body_text: "Checking if the site connection is secure".to_owned(),
         root_preserved: true,
+        stylesheet_signature: "s0=inline:body { color: black; }".to_owned(),
     };
+    let base_pierced = PiercedDomIdentity {
+        exact_digest: [1_u8; 32],
+        reload_structure: PiercedReloadIdentity {
+            headings: vec!["Checking if the site connection is secure".to_owned()],
+            body_landmarks: vec!["main#challenge-body".to_owned()],
+            normalized_text_digest: [2_u8; 32],
+            ..PiercedReloadIdentity::default()
+        },
+    };
+    let mut base_frames = BTreeMap::new();
+    base_frames.insert(
+        "F1".to_owned(),
+        ChildFrameIdentity {
+            frame_id: "F1".to_owned(),
+            parent_id: Some("MAIN".to_owned()),
+            url: "https://example.test/dd-frame".to_owned(),
+            loader: Some("L1".to_owned()),
+        },
+    );
     let baseline = ChallengedPageIdentity {
         url: "https://example.test/challenge".to_owned(),
         loader: Some("loader-1".to_owned()),
         generation: 3,
         block_cause: BlockCause::Challenge,
         dom_token: 1,
-        dom: base_dom.clone(),
+        mutator_epochs: PageMutatorEpochs::default(),
+        child_frames: base_frames.clone(),
+        pierced_dom: base_pierced.clone(),
+        guard_dom: base_guard.clone(),
     };
-    let mut tampered = base_dom;
-    mutate(&mut tampered);
-    let observed = ReCheckedPage {
+    let mut observed = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
         live_loader: Some("loader-1".to_owned()),
         generation: 3,
         events_url: Some("https://example.test/challenge".to_owned()),
+        mutator_epochs: PageMutatorEpochs::default(),
+        child_frames: base_frames,
         detected_cause: Some(BlockCause::Challenge),
-        dom: tampered,
+        pierced_dom: base_pierced,
+        guard_dom: base_guard,
     };
+    mutate(&mut observed);
     assert_eq!(
-        baseline.verify(&observed, RecheckMode::StrictSameDocument),
+        baseline.verify(&observed, mode),
         NeedsHumanCheck::Refused("page_dom_tampered")
     );
 }

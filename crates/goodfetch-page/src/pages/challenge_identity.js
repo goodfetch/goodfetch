@@ -1,6 +1,6 @@
-// Snapshots or re-checks the live main document's structural identity in the
-// guard's isolated world so page scripts cannot observe or forge the check
-// (ADR 0033; story:8-86).
+// Snapshots or re-checks runtime DOM node preservation, rendered text, and
+// CSSOM stylesheets in the guard's isolated world so page scripts cannot
+// observe or forge the check (ADR 0033; story:8-86).
 // oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function challengeIdentity(argument) {
   const key = Symbol.for("goodfetch.challenge_identity");
@@ -10,6 +10,7 @@ function challengeIdentity(argument) {
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
   };
   const collapse = (text) => (text || "").replace(/\s+/g, " ").trim();
+  const baseHref = (href) => (href || "").split(/[?#]/)[0];
   const root = document.documentElement;
   const body = document.body;
   const children = body ? [...body.children] : [];
@@ -40,93 +41,102 @@ function challengeIdentity(argument) {
     }
   }
 
-  // Collect elements across the document and any open shadow roots so an
-  // attacker cannot hide a phishing form or overlay inside a shadow root.
-  const allElements = [];
-  const walkTree = (container) => {
-    for (const el of container.querySelectorAll("*")) {
-      allElements.push(el);
-      if (el.shadowRoot) {
-        walkTree(el.shadowRoot);
+  const readSheet = (sheet) => {
+    const href = baseHref(sheet.href);
+    try {
+      const rules = sheet.cssRules;
+      if (!rules) return `${href || "inline"}:`;
+      const parts = [];
+      for (let i = 0; i < rules.length; i += 1) {
+        parts.push(rules[i].cssText);
+      }
+      return `${href || "inline"}:${parts.join("\n")}`;
+    } catch {
+      return `opaque:${href}`;
+    }
+  };
+
+  const sheetParts = [];
+  const collectSheets = (owner, prefix) => {
+    if (!owner) return;
+    if (owner.adoptedStyleSheets) {
+      for (let i = 0; i < owner.adoptedStyleSheets.length; i += 1) {
+        sheetParts.push(`${prefix}a${i}=${readSheet(owner.adoptedStyleSheets[i])}`);
+      }
+    }
+    if (owner.styleSheets) {
+      for (let i = 0; i < owner.styleSheets.length; i += 1) {
+        sheetParts.push(`${prefix}s${i}=${readSheet(owner.styleSheets[i])}`);
       }
     }
   };
-  if (root) {
-    walkTree(document);
-  }
 
   let passwordInputs = 0;
-  const editableInputs = [];
-  const forms = [];
-  const headings = [];
-  const iframes = [];
-  const links = [];
+  const seenDocs = new Set();
+  const walkTree = (container, prefix) => {
+    if (!container) return;
+    let frameIndex = 0;
+    let shadowIndex = 0;
+    for (const el of container.querySelectorAll("*")) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input") {
+        const domType = (el.type || "").toLowerCase();
+        const attrType = (el.getAttribute("type") || "").toLowerCase();
+        if (domType === "password" || attrType === "password") {
+          passwordInputs += 1;
+        }
+      }
+      if (el.shadowRoot) {
+        const subPrefix = `${prefix}sh${shadowIndex}:`;
+        shadowIndex += 1;
+        collectSheets(el.shadowRoot, subPrefix);
+        walkTree(el.shadowRoot, subPrefix);
+      }
+      if (tag === "iframe" || tag === "frame" || tag === "object" || tag === "embed") {
+        try {
+          const subDoc = el.contentDocument;
+          if (subDoc && !seenDocs.has(subDoc)) {
+            seenDocs.add(subDoc);
+            const subPrefix = `${prefix}f${frameIndex}:`;
+            frameIndex += 1;
+            collectSheets(subDoc, subPrefix);
+            walkTree(subDoc, subPrefix);
+          }
+        } catch {
+          // Cross-origin frame stylesheets are opaque to JS; CDP tracks the frame tree.
+        }
+      }
+    }
+  };
 
-  for (const el of allElements) {
-    const tag = el.tagName.toLowerCase();
-    if (tag === "input") {
-      const domType = (el.type || "").toLowerCase();
-      const attrType = (el.getAttribute("type") || "").toLowerCase();
-      if (domType === "password" || attrType === "password") {
-        passwordInputs += 1;
-      }
-      if (domType === "hidden" && attrType !== "password") {
-        continue;
-      }
-      editableInputs.push(`${tag}|${domType}|${el.getAttribute("name") || ""}|${el.id || ""}`);
-    } else if (tag === "textarea" || tag === "select") {
-      if (isVisible(el)) {
-        editableInputs.push(`${tag}||${el.getAttribute("name") || ""}|${el.id || ""}`);
-      }
-    } else if (tag === "form") {
-      const method = (el.getAttribute("method") || "get").toLowerCase();
-      const action = el.getAttribute("action") || "";
-      forms.push(`${method}|${action}`);
-    } else if (tag === "h1" || tag === "h2" || tag === "h3") {
-      headings.push(collapse(el.innerText || el.textContent || ""));
-    } else if (tag === "iframe") {
-      const src = el.getAttribute("src") || "";
-      const srcdoc = el.getAttribute("srcdoc");
-      const docTag = srcdoc === null ? "" : `srcdoc:${srcdoc.length}:${srcdoc.slice(0, 128)}`;
-      iframes.push(`${src}|${docTag}`);
-    } else if (tag === "a" && el.hasAttribute("href")) {
-      links.push(el.getAttribute("href") || "");
-    }
-    if (
-      tag !== "input" &&
-      tag !== "textarea" &&
-      tag !== "select" &&
-      el.hasAttribute("contenteditable") &&
-      el.isContentEditable &&
-      isVisible(el)
-    ) {
-      editableInputs.push(`${tag}|contenteditable||${el.id || ""}`);
-    }
+  seenDocs.add(document);
+  collectSheets(document, "");
+  if (root) {
+    walkTree(document, "");
   }
-
-  const bodyLandmarks = children.map((el) => {
-    const tag = el.tagName.toLowerCase();
-    const id = el.id ? `#${el.id}` : "";
-    const src = el.getAttribute("src");
-    if (!src) return `${tag}${id}`;
-    const baseSrc = src.split(/[?#]/)[0];
-    return `${tag}${id}[src=${baseSrc}]`;
-  });
 
   const rawBodyText = body ? collapse(body.innerText || "") : "";
   const bodyText =
     rawBodyText.length > 4096 ? `${rawBodyText.length}:${rawBodyText.slice(0, 4096)}` : rawBodyText;
+  const rawSheets = sheetParts.join("\u001f");
+  const digestSheets = (text) => {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < text.length; i += 1) {
+      const c = text.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    return `${text.length}:${h1.toString(16)}:${h2.toString(16)}`;
+  };
+  const stylesheetSignature =
+    rawSheets.length > 16384 ? `${digestSheets(rawSheets)}:${rawSheets.slice(0, 4096)}` : rawSheets;
 
   return {
     title: collapse(document.title || ""),
     password_inputs: passwordInputs,
-    forms,
-    editable_inputs: editableInputs,
-    headings,
-    iframes,
-    links,
-    body_landmarks: bodyLandmarks,
     body_text: bodyText,
     root_preserved: rootPreserved,
+    stylesheet_signature: stylesheetSignature,
   };
 }

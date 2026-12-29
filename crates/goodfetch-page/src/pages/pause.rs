@@ -29,6 +29,7 @@ use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form, WaitedFor,
 };
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::needs_you::NeedsYouItem;
 use goodfetch_protocol::page::functions::World;
 use goodfetch_protocol::page::pause::{
@@ -524,6 +525,28 @@ impl Pages {
         params: PagePauseParams,
         context: CallContext,
     ) -> Result<HumanPauseResult, CallError> {
+        loop {
+            let page = self.sessions.page(&params.page_id).await?;
+            if !page.owner.is_challenge_active() {
+                break;
+            }
+            if page.owner.is_authorized_challenge_solver(context.client()) {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidRequest,
+                    "cannot call `page.pause` while acting as the Step 4 Challenge solver; return `needs_human: true` so the engine verifies page identity before opening a Human pause",
+                ));
+            }
+            page.life
+                .call(PageEvent::Read, async {
+                    super::check_lease(&page, PAGE_PAUSE.name)
+                })
+                .await?;
+            tokio::select! {
+                biased;
+                () = page.owner.wait_until_challenge_idle() => {}
+                () = page.life.terminal() => {}
+            }
+        }
         self.pause_with_origin(params, context.form(), PauseOrigin::Program)
             .await
     }

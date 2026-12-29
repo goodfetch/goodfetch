@@ -2527,6 +2527,15 @@ impl PageInterception {
         self.state.routed.subscribe()
     }
 
+    /// Monotonic count of page and Session routes ever armed on this page,
+    /// used to detect route interception armed during Step 4 (ADR 0033).
+    pub(crate) fn route_generation(&self) -> u64 {
+        self.state
+            .routes
+            .armed_count()
+            .wrapping_add(self.state.session.armed_count())
+    }
+
     /// Enables CDP `Fetch` on this page if it was deferred for a clean relayed
     /// Session (#1895).
     pub(crate) async fn ensure_fetch(&self) -> Result<(), CallError> {

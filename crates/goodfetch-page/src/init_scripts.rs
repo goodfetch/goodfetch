@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering};
 
 use futures_util::future::join_all;
 use goodfetch_engine::CallError;
@@ -48,11 +48,12 @@ struct Shared {
     /// are live (ADR 0146): its request part's one cell, written before
     /// [`InitScripts::replace_request`] takes the live scripts.
     page_id: watch::Receiver<PageId>,
-    /// The browser runs a script added on the page's own session in the
-    /// frames of the page's process only, so each live script is also added
-    /// on each out-of-process frame's session, before the frame runs or,
-    /// for one already running, for its next document.
+    /// The page's out-of-process frames attached, each until its target
+    /// goes.
     frames: Mutex<Frames>,
+    /// Monotonic count of init-script registrations started on this page,
+    /// used to detect persistent mutators armed during Step 4 (ADR 0033).
+    registrations: AtomicU64,
 }
 
 #[derive(Default)]
@@ -87,6 +88,7 @@ impl InitScripts {
                 pending: watch::Sender::new(0),
                 page_id,
                 frames: Mutex::owned(Frames::default(), state_owner),
+                registrations: AtomicU64::new(0),
             }),
         }
     }
@@ -135,6 +137,11 @@ impl InitScripts {
         })
     }
 
+    /// Monotonic count of init-script registrations ever started on this page.
+    pub(crate) fn registration_generation(&self) -> u64 {
+        self.shared.registrations.load(Ordering::Relaxed)
+    }
+
     /// Registers the script `source` for the request `page_id`, `pending`
     /// until it is: on a task of the Run's, so a call dropped meanwhile
     /// never leaves the script registered, as its registration, answered
@@ -155,6 +162,7 @@ impl InitScripts {
         pending: Pending,
         page_id: &PageId,
     ) -> impl Future<Output = Result<Registered, CallError>> + Send + use<> {
+        self.shared.registrations.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel::<Result<Registered, CallError>>();
         let (scripts, page_id) = (self.clone(), page_id.clone());
         let stopping = self.shared.run.owner().child_token();

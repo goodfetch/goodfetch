@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::sync::Mutex;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
@@ -117,6 +117,7 @@ impl Route {
 pub(super) struct RouteTable {
     routes: Mutex<Vec<Arc<Route>>>,
     closed: watch::Sender<bool>,
+    armed_count: AtomicU64,
 }
 
 impl Default for RouteTable {
@@ -124,6 +125,7 @@ impl Default for RouteTable {
         Self {
             routes: Mutex::new(Vec::new()),
             closed: watch::Sender::new(false),
+            armed_count: AtomicU64::new(0),
         }
     }
 }
@@ -134,16 +136,23 @@ impl RouteTable {
         lock(&self.routes).is_empty()
     }
 
+    /// Monotonic count of routes ever armed in this table.
+    pub(super) fn armed_count(&self) -> u64 {
+        self.armed_count.load(Ordering::Relaxed)
+    }
+
     /// An empty route table whose lock notifies `owner` on panic (ADR 0148).
     pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
         Self {
             routes: Mutex::owned(Vec::new(), owner),
             closed: watch::Sender::new(false),
+            armed_count: AtomicU64::new(0),
         }
     }
 
     /// Adds `route` as the latest.
     pub(super) fn arm(self: &Arc<Self>, route: Route) -> Armed {
+        self.armed_count.fetch_add(1, Ordering::Relaxed);
         let route = Arc::new(route);
         lock(&self.routes).push(Arc::clone(&route));
         let ended = route.take_ended();

@@ -20,7 +20,8 @@ use serde_json::Value;
 pub(crate) use turn::{ActiveGuardTarget, Turn};
 
 use crate::cdp::{
-    CdpPage, CurrentDocument, NotTaken, RawHandleOutcome, SerializedDocument, TargetSession, Thrown,
+    CdpPage, ChallengePageSnapshot, CurrentDocument, NotTaken, RawHandleOutcome,
+    SerializedDocument, TargetSession, Thrown,
 };
 use crate::errors::Call;
 use crate::page_functions::{self, Prepared, Returned};
@@ -930,6 +931,19 @@ pub(crate) async fn document_url(cdp: &CdpPage) -> Result<String, CallError> {
 /// The browser's failure as reading the document's code.
 pub(crate) async fn current_document(cdp: &CdpPage) -> Result<CurrentDocument, CallError> {
     cdp.current_document(&Call::Document).await
+}
+
+/// The main frame's and every child/OOPIF frame's URL and `loaderId` alongside
+/// a pierced DOM snapshot, captured for Step 4 Challenge handover checks
+/// (ADR 0033).
+///
+/// # Errors
+///
+/// The browser's failure as reading the document's code.
+pub(crate) async fn challenge_page_snapshot(
+    cdp: &CdpPage,
+) -> Result<ChallengePageSnapshot, CallError> {
+    cdp.challenge_page_snapshot(&Call::Document).await
 }
 
 #[cfg(test)]

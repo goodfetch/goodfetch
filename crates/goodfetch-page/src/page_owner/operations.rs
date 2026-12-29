@@ -121,6 +121,12 @@ impl PageOwner {
             .register(source, pending, page_id)
     }
 
+    /// Returns the monotonic count of `page.add_init_script` registrations
+    /// started on this Page.
+    pub(crate) fn init_script_generation(&self) -> u64 {
+        self.parts.request.init_scripts.registration_generation()
+    }
+
     /// Returns a wait until no init script is in flight, or `None` when settled.
     pub(crate) fn init_scripts_settling(&self) -> Option<impl Future<Output = ()> + Send + use<>> {
         self.parts.request.init_scripts.settling()
@@ -425,6 +431,12 @@ impl PageOwner {
     /// Route handler on this Page (`#5107` Guard turn yield fast path).
     pub(crate) fn routed_requests(&self) -> watch::Receiver<usize> {
         self.parts.request.interception.routed()
+    }
+
+    /// Returns the monotonic count of page and Session routes ever armed on
+    /// this Page.
+    pub(crate) fn route_generation(&self) -> u64 {
+        self.parts.request.interception.route_generation()
     }
 
     /// Enables deferred CDP `Fetch` on this Page when required.

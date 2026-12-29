@@ -82,6 +82,7 @@ tokio_tungstenite = ["cdp", "lending"]
 [submodules.cdp]
 borrowed = ["command_log"]
 carried = []
+challenge_snapshot = []
 children = ["paused"]
 command_log = []
 consent = ["driver", "followed", "paused"]
@@ -256,6 +257,7 @@ upstream = ["failures"]
 
 # Which of `challenge_ladder`'s own modules may import which.
 [submodules.challenge_ladder]
+identity = []
 table = []
 
 # Which of `uploads`' own modules may import which.

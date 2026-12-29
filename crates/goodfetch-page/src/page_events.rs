@@ -319,6 +319,9 @@ pub(crate) struct RunPowers {
     pub(crate) progress: Option<Progress>,
 }
 
+/// Typed cross-document main-frame navigation stream `(generation, url)`.
+pub(crate) type NavigationStream = watch::Receiver<Option<(u64, String)>>;
+
 /// One open page's events and bodies, which its owner holds (ADR 0146);
 /// clones share them.
 #[derive(Clone)]
@@ -1232,13 +1235,7 @@ impl PageEvents {
     /// Subscribes [`crate::turns::TurnWatch`] to this page's single-reader
     /// cross-document main-frame navigation and event-loss streams without
     /// opening another CDP subscription (ADR 0114, ADR 0140, ADR 0146).
-    pub(crate) fn turn_watch_streams(
-        &self,
-    ) -> (
-        PageId,
-        crate::turns::NavigationStream,
-        watch::Receiver<bool>,
-    ) {
+    pub(crate) fn turn_watch_streams(&self) -> (PageId, NavigationStream, watch::Receiver<bool>) {
         (
             self.shared.page_id(),
             self.shared.navigations.subscribe(),

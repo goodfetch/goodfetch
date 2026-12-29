@@ -491,8 +491,7 @@ impl<S: Primitives> Driver<S> {
             Ok(Written::Superseded { run_epoch }) => {
                 RetryEntryOutcome::Early(Status::Superseded { run_epoch })
             }
-            Err(error) => {
-                let failure = self.sink.map_failure(error);
+            Err(failure) => {
                 if failure.kind() == FailureKind::RejectedRecords {
                     RetryEntryOutcome::StillRejected(DeadLetter {
                         run,

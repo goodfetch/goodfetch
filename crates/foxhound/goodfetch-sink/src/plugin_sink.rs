@@ -470,37 +470,30 @@ impl PluginSink {
 }
 
 impl Primitives for PluginSink {
-    type Error = PluginSinkError;
-
     fn published_records(&self) -> Option<u64> {
         self.swaps.published(self.mode)
     }
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         crate::contract::block_on_current(PluginSinkError::NoRuntime, self.probe_async(run))
+            .map_err(|error| map_plugin_failure(&self.name, error))
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         self.write_with_timeout(batch, self.write_timeout)
     }
 
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, Self::Error> {
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
         crate::contract::block_on_current(
             PluginSinkError::NoRuntime,
             self.deliver_async(batch, timeout),
         )
+        .map_err(|error| map_plugin_failure(&self.name, error))
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         crate::contract::block_on_current(PluginSinkError::NoRuntime, self.finish_async(run))
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        map_plugin_failure(&self.name, error)
+            .map_err(|error| map_plugin_failure(&self.name, error))
     }
 }
 
@@ -631,8 +624,8 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::{PluginSink, PluginSinkError};
-    use crate::contract::{Batch, Delivered, DeliveryId, FailureKind, Primitives, RunCopy};
+    use super::{PluginSink, PluginSinkError, map_plugin_failure};
+    use crate::contract::{Batch, Delivered, DeliveryId, FailureKind, RunCopy};
 
     #[derive(Debug)]
     struct EndedLease;
@@ -791,7 +784,7 @@ mod tests {
             "{details:?}"
         );
 
-        let mapped = sink.map_failure(err);
+        let mapped = map_plugin_failure("toy-sink", err);
         assert_eq!(mapped.kind(), FailureKind::Transient);
         owner.stop().await;
     }
@@ -866,11 +859,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.call_error().unwrap().code(), SINK_HANDLER_FAILED.name);
-        assert_eq!(sink.map_failure(err).kind(), FailureKind::Transient);
+        assert_eq!(
+            map_plugin_failure("toy-sink", err).kind(),
+            FailureKind::Transient
+        );
 
         let unavail = PluginSinkError::Call(super::unavailable("toy-sink"));
         assert_eq!(unavail.call_error().unwrap().code(), SINK_UNAVAILABLE.name);
-        assert_eq!(sink.map_failure(unavail).kind(), FailureKind::Transient);
+        assert_eq!(
+            map_plugin_failure("toy-sink", unavail).kind(),
+            FailureKind::Transient
+        );
         owner.stop().await;
     }
 }

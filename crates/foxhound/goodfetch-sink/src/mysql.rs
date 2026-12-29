@@ -1131,7 +1131,17 @@ mod tests {
             run_epoch: 1,
         };
 
-        assert!(matches!(sink.probe(&run), Err(MySqlError::NoRuntime)));
+        assert!(matches!(
+            sink.target_and_dialect_mut().1.probe_and_fence(
+                &RowStoreConfig {
+                    target: "records",
+                    mode: WriteMode::Append,
+                },
+                &run,
+            ),
+            Err(MySqlError::NoRuntime)
+        ));
+        assert_eq!(sink.probe(&run).unwrap_err().kind(), FailureKind::Permanent);
     }
 
     #[test]

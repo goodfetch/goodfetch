@@ -263,14 +263,13 @@ fn expect_reply(reply: Response<String>, code: u16) -> Result<(), SmtpError> {
 }
 
 impl Primitives for SmtpSink {
-    type Error = SmtpError;
-
-    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         crate::contract::block_on_current(SmtpError::NoRuntime, async {
             let client = self.open_session().await?;
             let _ = client.quit().await;
             Ok::<_, SmtpError>(())
-        })?;
+        })
+        .map_err(map_smtp_error)?;
         Ok(Probe {
             class: GuaranteeClass::AtLeastOnce,
             delivered: BTreeMap::new(),
@@ -278,13 +277,10 @@ impl Primitives for SmtpSink {
         })
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(SmtpError::NoRuntime, self.send_batch(batch))?;
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
+        crate::contract::block_on_current(SmtpError::NoRuntime, self.send_batch(batch))
+            .map_err(map_smtp_error)?;
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        map_smtp_error(error)
     }
 }
 

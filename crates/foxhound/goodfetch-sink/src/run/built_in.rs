@@ -31,27 +31,27 @@ use url::Url;
 use super::destination_uri::{judge_destination_endpoint_with, mask_destination_components};
 
 use crate::bridge::{
-    BridgeSink, BridgeSinkConfig, BridgeSinkError, admit_bridge_sink, is_offline,
-    parse_bridge_image, release_bridge_config,
+    BridgeSink, BridgeSinkConfig, admit_bridge_sink, is_offline, parse_bridge_image,
+    release_bridge_config,
 };
 use crate::contract::{Batch, Failure, Primitives, Probe, ProbeOutcome, RunCopy, Written};
 use crate::driver::Driver;
-use crate::duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink};
-use crate::files::{FilesConfig, FilesError, FilesSink};
-use crate::ftp::{FtpDestination, FtpSinkError};
-use crate::mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink};
-use crate::object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
-use crate::plugin_sink::{self, PluginSink, PluginSinkError, SinkAccounts};
-use crate::postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink};
-use crate::sftp::{SftpDestination, SftpError};
+use crate::duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbSink};
+use crate::files::{FilesConfig, FilesSink};
+use crate::ftp::FtpDestination;
+use crate::mysql::{DEFAULT_MYSQL_TARGET, MySqlSink};
+use crate::object_store_sink::{ObjectStoreBackend, ObjectStoreDestination};
+use crate::plugin_sink::{self, PluginSink, SinkAccounts};
+use crate::postgres::{DEFAULT_POSTGRES_TARGET, PostgresSink};
+use crate::sftp::SftpDestination;
 use crate::sink_process::{
     Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink,
     SinkProcessSpec, default_search_dirs, first_party_sink_process,
 };
-use crate::smtp_sink::{SmtpError, SmtpSink};
-use crate::sqlite::{SqliteError, SqliteSink};
+use crate::smtp_sink::SmtpSink;
+use crate::sqlite::SqliteSink;
 use crate::throughput::Throughput;
-use crate::webhook::{DEFAULT_MAX_BATCH_BYTES, WebhookConfig, WebhookError, WebhookSink};
+use crate::webhook::{DEFAULT_MAX_BATCH_BYTES, WebhookConfig, WebhookSink};
 
 /// The table a SQLite Sink writes when its `target` names none.
 const SQLITE_TARGET: &str = "records";
@@ -97,40 +97,8 @@ pub(super) enum BuiltInSink {
     SinkProcess(Box<SinkProcessSink>),
 }
 
-/// Errors from any [`BuiltInSink`].
-pub(super) enum BuiltInError {
-    Sqlite(SqliteError),
-    Webhook(WebhookError),
-    ObjectStore(FilesError<ObjectStoreError>),
-    Postgres(PostgresError),
-    MySql(MySqlError),
-    DuckDb(DuckDbError),
-    Smtp(SmtpError),
-    Sftp(FilesError<SftpError>),
-    Ftp(FilesError<FtpSinkError>),
-    Plugin(PluginSinkError),
-    Bridge(BridgeSinkError),
-    SinkProcess(PluginSinkError),
-}
-
 macro_rules! delegate_built_in {
-    (map_err $self:expr, |$sink:ident| $call:expr) => {
-        match $self {
-            Self::Sqlite($sink) => $call.map_err(BuiltInError::Sqlite),
-            Self::Webhook($sink) => $call.map_err(BuiltInError::Webhook),
-            Self::ObjectStore($sink) => $call.map_err(BuiltInError::ObjectStore),
-            Self::Postgres($sink) => $call.map_err(BuiltInError::Postgres),
-            Self::MySql($sink) => $call.map_err(BuiltInError::MySql),
-            Self::DuckDb($sink) => $call.map_err(BuiltInError::DuckDb),
-            Self::Smtp($sink) => $call.map_err(BuiltInError::Smtp),
-            Self::Sftp($sink) => $call.map_err(BuiltInError::Sftp),
-            Self::Ftp($sink) => $call.map_err(BuiltInError::Ftp),
-            Self::Plugin($sink) => $call.map_err(BuiltInError::Plugin),
-            Self::Bridge($sink) => $call.map_err(BuiltInError::Bridge),
-            Self::SinkProcess($sink) => $call.map_err(BuiltInError::SinkProcess),
-        }
-    };
-    (plain $self:expr, |$sink:ident| $call:expr) => {
+    ($self:expr, |$sink:ident| $call:expr) => {
         match $self {
             Self::Sqlite($sink) => $call,
             Self::Webhook($sink) => $call,
@@ -146,74 +114,47 @@ macro_rules! delegate_built_in {
             Self::SinkProcess($sink) => $call,
         }
     };
-    (map_failure $self:expr, $error:expr) => {
-        match ($self, $error) {
-            (Self::Sqlite(sink), BuiltInError::Sqlite(err)) => sink.map_failure(err),
-            (Self::Webhook(sink), BuiltInError::Webhook(err)) => sink.map_failure(err),
-            (Self::ObjectStore(sink), BuiltInError::ObjectStore(err)) => sink.map_failure(err),
-            (Self::Postgres(sink), BuiltInError::Postgres(err)) => sink.map_failure(err),
-            (Self::MySql(sink), BuiltInError::MySql(err)) => sink.map_failure(err),
-            (Self::DuckDb(sink), BuiltInError::DuckDb(err)) => sink.map_failure(err),
-            (Self::Smtp(sink), BuiltInError::Smtp(err)) => sink.map_failure(err),
-            (Self::Sftp(sink), BuiltInError::Sftp(err)) => sink.map_failure(err),
-            (Self::Ftp(sink), BuiltInError::Ftp(err)) => sink.map_failure(err),
-            (Self::Plugin(sink), BuiltInError::Plugin(err)) => sink.map_failure(err),
-            (Self::Bridge(sink), BuiltInError::Bridge(err)) => sink.map_failure(err),
-            (Self::SinkProcess(sink), BuiltInError::SinkProcess(err)) => sink.map_failure(err),
-            _ => unreachable!("invariant: error matches its BuiltInSink variant"),
-        }
-    };
 }
 
 impl Primitives for BuiltInSink {
-    type Error = BuiltInError;
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.probe(run))
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
+        delegate_built_in!(self, |sink| sink.probe(run))
     }
 
-    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.reprobe(run))
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
+        delegate_built_in!(self, |sink| sink.reprobe(run))
     }
 
     fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
-        delegate_built_in!(plain self, |sink| sink.unacknowledged_from(dataset))
+        delegate_built_in!(self, |sink| sink.unacknowledged_from(dataset))
     }
 
     fn published_records(&self) -> Option<u64> {
-        delegate_built_in!(plain self, |sink| sink.published_records())
+        delegate_built_in!(self, |sink| sink.published_records())
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.write(batch))
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
+        delegate_built_in!(self, |sink| sink.write(batch))
     }
 
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.write_with_timeout(batch, timeout))
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
+        delegate_built_in!(self, |sink| sink.write_with_timeout(batch, timeout))
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.finish(run))
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
+        delegate_built_in!(self, |sink| sink.finish(run))
     }
 
-    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, BuiltInError> {
-        delegate_built_in!(map_err self, |sink| sink.flush_expired(run))
+    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Failure> {
+        delegate_built_in!(self, |sink| sink.flush_expired(run))
     }
 
     fn next_flush_after(&self) -> Option<Duration> {
-        delegate_built_in!(plain self, |sink| sink.next_flush_after())
+        delegate_built_in!(self, |sink| sink.next_flush_after())
     }
 
     fn dedup_window(&self) -> Option<Duration> {
-        delegate_built_in!(plain self, |sink| sink.dedup_window())
-    }
-
-    fn map_failure(&self, error: BuiltInError) -> Failure {
-        delegate_built_in!(map_failure self, error)
+        delegate_built_in!(self, |sink| sink.dedup_window())
     }
 }
 
@@ -949,9 +890,16 @@ fn map_sink_process_open_error(err: SinkProcessError) -> OpenError {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_protocol::foxhound::sink::WriteMode;
     use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
+    use rusqlite::Connection;
+    use serde_json::json;
 
-    use super::{OpenError, Sha256Digest, SinkProcessError, map_sink_process_open_error};
+    use super::{
+        BuiltInSink, OpenError, Sha256Digest, SinkProcessError, SqliteSink,
+        map_sink_process_open_error,
+    };
+    use crate::contract::{Batch, Delivered, Failure, FailureKind, Primitives as _, RunCopy};
 
     #[test]
     fn sink_process_digest_mismatch_maps_to_plugin_not_allowed() {
@@ -970,5 +918,38 @@ mod tests {
             }
             OpenError::Failed(msg) => panic!("expected Refused(PLUGIN_NOT_ALLOWED), got: {msg}"),
         }
+    }
+
+    #[test]
+    fn built_in_sink_primitives_return_failure_directly() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test opens in-memory SQLite directly to verify BuiltInSink Primitives delegation"
+        )]
+        let conn = Connection::open_in_memory().unwrap();
+        let mut sink =
+            BuiltInSink::Sqlite(SqliteSink::new(conn, "records").with_mode(WriteMode::Upsert));
+        let run = RunCopy {
+            run_id: "r1".to_owned(),
+            run_epoch: 1,
+        };
+        let _ = sink.probe(&run).unwrap();
+        let batch = Batch {
+            run,
+            dataset: "products".to_owned(),
+            declared_schema: None,
+            records: [Delivered::new(
+                "r1",
+                "out",
+                "products",
+                1,
+                std::time::SystemTime::UNIX_EPOCH,
+                json!({ "sku": "missing-key" }),
+            )]
+            .into(),
+        };
+
+        let failure: Failure = sink.write(&batch).unwrap_err();
+        assert_eq!(failure.kind(), FailureKind::RejectedRecords);
     }
 }

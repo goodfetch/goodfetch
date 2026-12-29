@@ -435,7 +435,7 @@ mod tests {
 
     use super::*;
     use crate::sync::Mutex;
-    use crate::{Batch, Delivered, FilesConfig, FilesError, FilesSink, Primitives};
+    use crate::{Batch, Delivered, FilesConfig, FilesSink, Primitives};
 
     #[derive(Default)]
     struct LoopbackState {
@@ -761,10 +761,9 @@ mod tests {
             records: Arc::from([record]),
         };
 
-        let error = sink.write(&batch).unwrap_err();
+        let failure = sink.write(&batch).unwrap_err();
 
-        assert!(matches!(error, FilesError::PartNumberExhausted));
-        assert_eq!(sink.map_failure(error).kind(), FailureKind::Permanent);
+        assert_eq!(failure.kind(), FailureKind::Permanent);
         assert_eq!(sink.unacknowledged_from("a"), Some(5));
         assert_eq!(sink.published_records(), Some(0));
         let dest = sink.destination();

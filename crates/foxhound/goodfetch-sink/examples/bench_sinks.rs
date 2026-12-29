@@ -155,8 +155,6 @@ impl FileDestination for CountingDestination {
 struct NoopPrimitives;
 
 impl Primitives for NoopPrimitives {
-    type Error = Failure;
-
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
@@ -167,10 +165,6 @@ impl Primitives for NoopPrimitives {
 
     fn write(&mut self, _batch: &Batch) -> Result<Written, Failure> {
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Failure) -> Failure {
-        error
     }
 }
 

@@ -3,9 +3,10 @@
 //! given and answers, the delivery driver holds what every Sink shares
 //! (ADR 0129: order by record number per Dataset, the delivery ID and run
 //! epoch of ADR 0008, the retry schedule and what each failure leads to),
-//! and each Sink fills only the primitives `probe`, `write`, `finish` and
-//! `map_failure`; the driver also gives each Record its key under a keyed
-//! write mode (ADR 0103). The in-binary SQLite Sink is the first, in every
+//! and each Sink fills only the primitives `probe`, `write`, and `finish`,
+//! returning [`Failure`] directly (ADR 0127); the driver also gives each Record
+//! its key under a keyed write mode (ADR 0103). The in-binary SQLite Sink is
+//! the first, in every
 //! write mode. [`Sinks`] is the crate's composition value, which the
 //! crawl's Run asks to check its `sinks` at the start, to probe them
 //! against its `crawl.min_sink_guarantee`, to deliver to them while it goes

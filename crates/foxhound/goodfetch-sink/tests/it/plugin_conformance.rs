@@ -792,23 +792,14 @@ async fn kill_and_wait_supervisor_exit(sink: &SinkProcessSink, pid: u32) {
 }
 
 #[cfg(target_os = "linux")]
-async fn probe_expect_err(
-    owner: &TaskOwner,
-    mut sink: SinkProcessSink,
-    run_id: &str,
-) -> (SinkProcessSink, goodfetch_sink::PluginSinkError) {
-    use goodfetch_sink::{Primitives as _, RunCopy};
+async fn probe_expect_err(sink: &SinkProcessSink, run_id: &str) -> goodfetch_sink::PluginSinkError {
+    use goodfetch_sink::RunCopy;
 
     let run = RunCopy {
         run_id: run_id.into(),
         run_epoch: 1,
     };
-    owner
-        .blocking(move || {
-            let err = sink.probe(&run).unwrap_err();
-            (sink, err)
-        })
-        .await
+    sink.probe_async(&run).await.unwrap_err()
 }
 
 /// A live first-party Sink process (`goodfetch-plugin-sink-mongodb`) recovers
@@ -822,7 +813,7 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
     use goodfetch_protocol::foxhound::sink::SinkType;
     use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
     use goodfetch_protocol::settings::SettingsLayer;
-    use goodfetch_sink::Primitives as _;
+    use goodfetch_sink::{Primitives as _, RunCopy, map_sink_process_failure};
 
     let rt = goodfetch_runtime::multi_thread()
         .worker_threads(2)
@@ -841,7 +832,7 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
             .unwrap();
 
         let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let sink = SinkProcessSink::start_async(
+        let mut sink = SinkProcessSink::start_async(
             &owner,
             SinkProcessLaunch {
                 name: "mongo_restart".to_owned(),
@@ -868,9 +859,25 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
         let work_dir = sink.work_dir().to_path_buf();
         let pid1 = sink.pid().expect("gen 1 running pid");
 
-        // 1. Generation 1 completes `hello` and serves `sink.probe`.
-        let (sink, err1) = probe_expect_err(&owner, sink, "restart-gen1").await;
-        assert_eq!(sink.map_failure(err1).kind(), FailureKind::Permanent);
+        // 1. Generation 1 completes `hello` and serves `sink.probe` (direct `Primitives::probe`
+        //    returns `Failure` directly, while `probe_async` preserves typed `PluginSinkError`).
+        let (sink, direct_failure1) = owner
+            .blocking(move || {
+                let failure = sink
+                    .probe(&RunCopy {
+                        run_id: "restart-gen1-primitives".into(),
+                        run_epoch: 1,
+                    })
+                    .unwrap_err();
+                (sink, failure)
+            })
+            .await;
+        assert_eq!(direct_failure1.kind(), FailureKind::Permanent);
+        let err1 = probe_expect_err(&sink, "restart-gen1").await;
+        assert_eq!(
+            map_sink_process_failure("mongo_restart", err1).kind(),
+            FailureKind::Permanent
+        );
 
         // 2. Kill generation 1 suddenly (`SIGKILL`) and wait for supervisor exit.
         kill_and_wait_supervisor_exit(&sink, pid1).await;
@@ -881,14 +888,17 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
 
         // 3. Subsequent call queues through backoff, restarts gen 2 with fresh
         //    SHA-256 verification, and serves `sink.probe` cleanly.
-        let (sink, err2) = probe_expect_err(&owner, sink, "restart-gen2").await;
+        let err2 = probe_expect_err(&sink, "restart-gen2").await;
         let call_err2 = err2.call_error().expect("gen 2 structured CallError");
         assert_ne!(
             call_err2.code(),
             goodfetch_protocol::foxhound::sink::SINK_UNAVAILABLE.name,
             "gen 2 must restart and answer rather than returning sink_unavailable"
         );
-        assert_eq!(sink.map_failure(err2).kind(), FailureKind::Permanent);
+        assert_eq!(
+            map_sink_process_failure("mongo_restart", err2).kind(),
+            FailureKind::Permanent
+        );
         let pid2 = sink.pid().expect("gen 2 running pid");
         assert_ne!(pid1, pid2, "restart must spawn a new OS process");
 
@@ -899,14 +909,17 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
         std::fs::write(cached.path(), b"tampered-before-gen3").unwrap();
         kill_and_wait_supervisor_exit(&sink, pid2).await;
 
-        let (sink, err3) = probe_expect_err(&owner, sink, "restart-gen3").await;
+        let err3 = probe_expect_err(&sink, "restart-gen3").await;
         let call_err3 = err3.call_error().expect("tampered restart CallError");
         assert_eq!(
             call_err3.code(),
             PLUGIN_NOT_ALLOWED.name,
             "tampered restart must fail closed with PLUGIN_NOT_ALLOWED, got: {call_err3}"
         );
-        assert_eq!(sink.map_failure(err3).kind(), FailureKind::Permanent);
+        assert_eq!(
+            map_sink_process_failure("mongo_restart", err3).kind(),
+            FailureKind::Permanent
+        );
 
         drop(sink);
         owner.stop().await;

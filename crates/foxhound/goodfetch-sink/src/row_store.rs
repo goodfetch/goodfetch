@@ -454,16 +454,7 @@ impl<D: RowStoreDialect> RowStoreSink<D> {
             ReplaceOutcome::Superseded { run_epoch } => Ok(Written::Superseded { run_epoch }),
         }
     }
-}
-
-impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
-    type Error = D::Error;
-
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
-    }
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe_inner(&mut self, run: &RunCopy) -> Result<Probe, D::Error> {
         let config = RowStoreConfig {
             target: &self.target,
             mode: self.mode,
@@ -482,7 +473,7 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
         Ok(probe)
     }
 
-    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
+    fn reprobe_inner(&mut self, run: &RunCopy) -> Result<ProbeOutcome, D::Error> {
         let config = RowStoreConfig {
             target: &self.target,
             mode: self.mode,
@@ -499,7 +490,7 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
             .map(|probe| probe.outcome())
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write_inner(&mut self, batch: &Batch) -> Result<Written, D::Error> {
         if batch.records.is_empty() {
             return Ok(Written::Delivered);
         }
@@ -548,13 +539,31 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
             }
         }
     }
+}
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        self.finish_replacement(run)
+impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
     }
 
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        self.dialect.map_failure(error)
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
+        self.probe_inner(run)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
+        self.reprobe_inner(run)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
+        self.write_inner(batch)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
+        self.finish_replacement(run)
+            .map_err(|error| self.dialect.map_failure(error))
     }
 }
 

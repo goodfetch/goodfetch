@@ -431,11 +431,11 @@ async fn postgres_and_supabase_conformance_against_postgres_container() {
             false,
         )
         .unwrap();
-        let err = bad.probe(&RunCopy {
+        bad.probe(&RunCopy {
             run_id: "r".into(),
             run_epoch: 1,
-        });
-        bad.map_failure(err.unwrap_err())
+        })
+        .unwrap_err()
     })
     .await
     .unwrap();
@@ -2372,13 +2372,11 @@ async fn verify_mongo_auth_and_canaries(
     let auth_failure = harness
         .owner
         .blocking(move || {
-            let err = bad
-                .probe(&RunCopy {
-                    run_id: "r".into(),
-                    run_epoch: 1,
-                })
-                .unwrap_err();
-            bad.map_failure(err)
+            bad.probe(&RunCopy {
+                run_id: "r".into(),
+                run_epoch: 1,
+            })
+            .unwrap_err()
         })
         .await;
     assert_eq!(auth_failure.kind(), FailureKind::Auth);

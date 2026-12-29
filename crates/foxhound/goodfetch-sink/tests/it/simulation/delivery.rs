@@ -108,8 +108,6 @@ struct CasSink {
 }
 
 impl Primitives for CasSink {
-    type Error = Failure;
-
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         let store = self.store.borrow();
         let mut delivered = BTreeMap::new();
@@ -217,10 +215,6 @@ impl Primitives for CasSink {
                 Ok(Written::Delivered)
             }
         }
-    }
-
-    fn map_failure(&self, error: Failure) -> Failure {
-        error
     }
 }
 

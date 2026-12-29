@@ -928,53 +928,49 @@ pub fn fuzz_bridge_messages(data: &[u8]) {
     );
 }
 
-impl Primitives for BridgeSink {
-    type Error = BridgeSinkError;
+fn map_bridge_error(error: BridgeSinkError) -> Failure {
+    match error {
+        BridgeSinkError::Runtime(failure @ RuntimeFailure::RootfulRuntime { .. }) => {
+            Failure::new(FailureKind::Permanent, failure.to_string())
+        }
+        BridgeSinkError::Runtime(failure) => {
+            Failure::new(FailureKind::Transient, failure.to_string())
+        }
+        BridgeSinkError::TimedOut(timeout) => Failure::new(
+            FailureKind::Transient,
+            format!("timed out after {timeout:?}"),
+        ),
+        BridgeSinkError::Protocol(message) => {
+            Failure::new(FailureKind::Transient, message.to_string())
+        }
+        BridgeSinkError::Io(message) => Failure::new(FailureKind::Transient, message),
+        BridgeSinkError::NoRuntime => Failure::new(
+            FailureKind::Permanent,
+            "Bridge Sink requires an active Tokio runtime",
+        ),
+    }
+}
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+impl Primitives for BridgeSink {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         crate::contract::block_on_current(BridgeSinkError::NoRuntime, self.probe_async(run))
+            .map_err(map_bridge_error)
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         self.write_with_timeout(batch, self.write_timeout)
     }
 
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, Self::Error> {
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
         crate::contract::block_on_current(
             BridgeSinkError::NoRuntime,
             self.write_async(batch, timeout),
         )
+        .map_err(map_bridge_error)
     }
 
-    fn finish(&mut self, _run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, _run: &RunCopy) -> Result<Written, Failure> {
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        match error {
-            BridgeSinkError::Runtime(failure @ RuntimeFailure::RootfulRuntime { .. }) => {
-                Failure::new(FailureKind::Permanent, failure.to_string())
-            }
-            BridgeSinkError::Runtime(failure) => {
-                Failure::new(FailureKind::Transient, failure.to_string())
-            }
-            BridgeSinkError::TimedOut(timeout) => Failure::new(
-                FailureKind::Transient,
-                format!("timed out after {timeout:?}"),
-            ),
-            BridgeSinkError::Protocol(message) => {
-                Failure::new(FailureKind::Transient, message.to_string())
-            }
-            BridgeSinkError::Io(message) => Failure::new(FailureKind::Transient, message),
-            BridgeSinkError::NoRuntime => Failure::new(
-                FailureKind::Permanent,
-                "Bridge Sink requires an active Tokio runtime",
-            ),
-        }
     }
 }
 

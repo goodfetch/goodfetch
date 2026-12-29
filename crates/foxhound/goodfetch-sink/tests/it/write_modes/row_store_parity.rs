@@ -1873,7 +1873,7 @@ fn sqlite_direct_write_refuses_keyless_records_in_keyed_modes(#[case] mode: Writ
         .write(&batch)
         .expect_err("keyed mode must refuse keyless Record");
     assert_eq!(
-        sink.map_failure(err).kind(),
+        err.kind(),
         FailureKind::RejectedRecords,
         "mode {mode:?} must map keyless Record refusal to RejectedRecords"
     );

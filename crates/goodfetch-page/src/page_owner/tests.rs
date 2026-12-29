@@ -775,3 +775,54 @@ fn domain_operations_arm_synchronously_and_expose_routed_watch() {
         tokio::join!(engine, connection);
     });
 }
+
+/// Page-local post-lend quarantine lives inside `PageOwner::RequestPart` and
+/// clears automatically on both `clear_for_release` (entering Spare state) and
+/// `activate_for_request` (`replace_request` on Spare reuse) (ADR 0146; #5212).
+#[test]
+fn page_quarantine_clears_on_spare_release_and_request_replacement() {
+    let page_1 = PageId("page-quarantine-1".to_owned());
+    let page_2 = PageId("page-quarantine-2".to_owned());
+
+    runtime().block_on(with_parts(&page_1, async |page_parts| {
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (page_parts, GestureOrder::new().0),
+            page_closed(&page_1),
+            &Metrics::default(),
+        );
+
+        assert_eq!(owner.lend_quarantine_reason(), None);
+
+        owner.quarantine_after_lend("page-local restore failed".to_owned());
+        assert_eq!(
+            owner.lend_quarantine_reason().as_deref(),
+            Some("page-local restore failed")
+        );
+
+        owner.clear_for_release();
+        assert_eq!(
+            owner.lend_quarantine_reason(),
+            None,
+            "clear_for_release must clear page_quarantine on Spare release"
+        );
+
+        owner.quarantine_after_lend_on_drop("restore cancelled".to_owned());
+        assert_eq!(
+            owner.lend_quarantine_reason().as_deref(),
+            Some("restore cancelled")
+        );
+
+        let reused = owner.activate_for_request(page_2, None);
+        assert_eq!(
+            reused.lend_quarantine_reason(),
+            None,
+            "activate_for_request must clear page_quarantine via replace_request"
+        );
+        assert_eq!(owner.lend_quarantine_reason(), None);
+
+        session.stop().await;
+    }));
+}

@@ -872,7 +872,7 @@ mod tests {
         assert!(registry.begin_finalize(&id).is_some());
 
         let failed = LendRestorationOutcome::Failed {
-            scope: crate::sessions::LendRestorationScope::Shared,
+            scope: crate::sessions::lend::LendRestorationScope::Shared,
             error: "resetPermissions failed".to_owned(),
         };
         let open = registry.finish_remove(&id, session_id.clone(), page_id.clone(), failed.clone());

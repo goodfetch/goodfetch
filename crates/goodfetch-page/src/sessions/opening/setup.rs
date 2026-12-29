@@ -1,0 +1,674 @@
+//! Session infrastructure setup helpers: proxy, egress relay, signing,
+//! fingerprinting, human input, seat placement, interception construction,
+//! and egress provenance marking (ADRs 0021, 0042, 0044, 0045, 0046, 0056,
+//! 0129; #5212).
+
+use std::sync::Arc;
+
+use goodfetch_engine::ledger::ChargeError;
+use goodfetch_engine::request_signing::{KeyError, RequestSigner};
+use goodfetch_engine::response_cache::Caching;
+use goodfetch_engine::runs;
+use goodfetch_engine::secrets::{Purpose, secret_error};
+use goodfetch_engine::settings::{RunSettings, SettingsError, Values, value_as};
+use goodfetch_engine::settings_error::settings_error;
+use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{CALLER, CallContext, CallError};
+use goodfetch_identity_profile::IdentitySeed;
+use goodfetch_protocol::browser_cache::PinnedBy;
+use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
+use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
+use goodfetch_protocol::page::{BROWSER_HEADLESS, SessionId};
+use goodfetch_protocol::settings::{
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SettingsLayer,
+};
+use goodfetch_protocol::usage::PROXY_BYTES;
+use serde_json::json;
+use tokio::sync::OnceCell;
+
+use crate::access_mode::{Refusal, SessionIdentityPlan, SessionSettings, SigningPlan};
+use crate::approvals::{Approvals, SourceDomains, caller_actor_label};
+use crate::browser_run::BrowserRun;
+use crate::cdp::borrowed::{CdpUrl, resolve_of};
+use crate::cdp::carried::Carried;
+use crate::cdp::driver::SessionEgress;
+use crate::cdp::launch::{LaunchMode, Window};
+use crate::consent::gpc::GpcPlan;
+use crate::egress_relay::{self, EgressRelay};
+use crate::emulation::SessionEmulation;
+use crate::fingerprint_method::FingerprintPlan;
+use crate::human_input;
+use crate::interception::{HeldBrowser, Lookups, SessionInterception};
+use crate::pool::{BrowserPlacement, LocalFailure, Placement, Pool, Seat, SeatPlacement};
+use crate::proxy::{Opening, SessionProxy};
+use crate::sessions::{
+    BorrowedTarget, EGRESS_RELAY, INTERCEPTION_ONLY, Session, proxy_run, relay_run, session_id,
+    unavailable, unavailable_state,
+};
+use crate::trace;
+
+pub(super) struct SessionInterceptionParams<'a> {
+    pub(super) session: &'a SessionId,
+    pub(super) run: &'a Arc<BrowserRun>,
+    pub(super) borrowed: Option<&'a BorrowedTarget>,
+    pub(super) relayed: bool,
+    pub(super) signing: Option<Arc<RequestSigner>>,
+    pub(super) send_gpc_header: bool,
+    pub(super) identified: bool,
+    pub(super) own_settings: Values,
+    pub(super) source_domains: Option<Arc<SourceDomains>>,
+    pub(super) saved_identity_name: Option<&'a str>,
+    pub(super) approvals: Option<(&'a Approvals, &'a CallContext)>,
+    pub(super) proxy: Option<&'a SessionProxy>,
+    pub(super) fingerprint: Option<&'a FingerprintPlan>,
+    pub(super) emulation: &'a SessionEmulation,
+}
+
+pub(super) struct RelayOwner<'a> {
+    pub(super) run: &'a Arc<BrowserRun>,
+    pub(super) tasks: &'a TaskStarter,
+}
+
+/// The Fingerprint method a Session of `run`, opening as `plan` says with
+/// its `own` settings, masks its pages with, if it does: with the Identity
+/// profile `seed` draws from its narrowing of its browser family's
+/// population on the machine's operating system (#913), none when it
+/// generates none. The population is read on one of the Run's blocking
+/// threads.
+///
+/// # Errors
+///
+/// `identity_outside_population` naming the `stealth.identity.*` key, in
+/// the layer that set it, whose values the population draws no browser
+/// from.
+pub(super) async fn fingerprint_of(
+    run: &Arc<BrowserRun>,
+    own: &Values,
+    plan: &SessionIdentityPlan,
+    seed: IdentitySeed,
+    saved_narrowing: Option<&goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    context: &CallContext,
+) -> Result<Option<FingerprintPlan>, CallError> {
+    let identity = match plan.narrowing() {
+        Some(narrowing) => {
+            let saved = saved_narrowing.cloned();
+            let regenerate_saved = saved.is_some()
+                && plan
+                    .profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.generated_identity);
+            let family = plan
+                .profile
+                .as_ref()
+                .map_or(goodfetch_identity_profile::EngineFamily::Chromium, |p| {
+                    p.family
+                });
+            run.identity
+                .owner()
+                .blocking(move || match (regenerate_saved, saved) {
+                    (true, Some(saved)) => {
+                        crate::identity_binding::regenerate_from_saved(seed, family, &saved)
+                            .map(Some)
+                    }
+                    _ => narrowing.identity(seed),
+                })
+                .await
+                .map_err(|error| {
+                    let settings = SessionSettings::new(
+                        own,
+                        run.identity.settings().map(RunSettings::resolved),
+                    );
+                    Refusal::outside_population(&settings, &error).call_error(context)
+                })?
+        }
+        None => None,
+    };
+    Ok(FingerprintPlan::of(plan, identity))
+}
+
+/// Builds a [`RequestSigner`] for `run` from `plan`, resolving its Secret
+/// reference once for the Session (so a rotated key is the next Session's),
+/// validating its Ed25519 JWK and `identified.signature_agent`, and drawing
+/// nonces from the Run's `Entropy` (ADR 0045; issues 1551 and 2497).
+///
+/// # Errors
+///
+/// The Secret provider's own error when the reference cannot be resolved, and
+/// `setting_invalid` naming the setting (never its value) when the key or
+/// agent cannot sign.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops resolving the secret and leaves no Session state
+/// mutated.
+pub async fn open_signing_plan(
+    run: &Arc<BrowserRun>,
+    plan: &SigningPlan,
+    context: &CallContext,
+) -> Result<Arc<RequestSigner>, CallError> {
+    let purpose = Purpose {
+        placeholder: IDENTIFIED_SIGNING_KEY.name,
+        domain: None,
+        domains: &[],
+        layer: Some(plan.layer),
+        run_id: Some(run.identity.id()),
+    };
+    let key = run
+        .keys
+        .secrets()
+        .resolve(&plan.key, &purpose)
+        .await
+        .map_err(|error| secret_error(&error))?;
+    let signer = RequestSigner::new(&key, &plan.agent, plan.profile, run.entropy.fork().await)
+        .map_err(|error| {
+            let setting = match error {
+                KeyError::BadAgent => &IDENTIFIED_SIGNATURE_AGENT,
+                KeyError::NotJwk
+                | KeyError::NotEd25519
+                | KeyError::BadPrivateKey
+                | KeyError::MismatchedPublicKey => &IDENTIFIED_SIGNING_KEY,
+            };
+            settings_error(
+                &SettingsError::Invalid {
+                    key: setting.name.to_owned(),
+                    layer: Some(plan.layer),
+                    reason: error.to_string(),
+                },
+                context,
+            )
+        })?;
+    Ok(Arc::new(signer))
+}
+
+pub(super) async fn open_signing(
+    run: &Arc<BrowserRun>,
+    plan: Option<&SigningPlan>,
+    context: &CallContext,
+) -> Result<Option<Arc<RequestSigner>>, CallError> {
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    open_signing_plan(run, plan, context).await.map(Some)
+}
+
+pub(super) fn requested_proxy_provider(run: &BrowserRun, own: &Values) -> Option<String> {
+    if let Some(value) = own.get(PROXY_PROVIDER.name) {
+        return value.as_str().map(str::to_owned);
+    }
+    run.identity
+        .settings()
+        .and_then(|settings| settings.resolved().get::<Option<&str>>(&PROXY_PROVIDER))
+        .map(str::to_owned)
+}
+
+/// The proxy a Session of `run` opens with: the one its own settings `own`
+/// name, beneath the Run's, within the Run's locks and each key's
+/// authority, or the Run's. Its tasks are `tasks`', the Session's owner's.
+pub(super) async fn open_proxy(
+    (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
+    own: &Values,
+    context: &CallContext,
+    position: u32,
+    proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    sticky_session: Option<&str>,
+) -> Result<Option<Arc<SessionProxy>>, CallError> {
+    let Some(settings) = run.identity.settings() else {
+        return match own.keys().next() {
+            Some(key) => Err(settings_error(
+                &SettingsError::NotApplicable {
+                    key: key.to_owned(),
+                    layer: SettingsLayer::Run,
+                    fix: "start the Run with its settings".to_owned(),
+                },
+                context,
+            )),
+            None => Ok(None),
+        };
+    };
+    let resolved = if own.is_empty() {
+        settings.resolved().clone()
+    } else {
+        settings
+            .resolved()
+            .beneath(own)
+            .map_err(|error| settings_error(&error, context))?
+    };
+    // A Proxy provider's price must be in the currency of each currency
+    // Limit on `proxy_bytes` that holds the Run (ADR 0101).
+    let currencies = if resolved.get::<Option<&str>>(&PROXY_PROVIDER).is_none() {
+        Vec::new()
+    } else {
+        runs::usage(&run.charging, &run.state)
+            .await
+            .map_err(|error| match error {
+                ChargeError::State(error) => unavailable_state(run, &error, context),
+                ChargeError::Refused(error) => unavailable(run, &error, context),
+            })?
+            .limits
+            .into_iter()
+            .filter(|limit| limit.usage_kind == PROXY_BYTES)
+            .filter_map(|limit| limit.currency)
+            .collect()
+    };
+    let session = session_id(run.identity.id(), position);
+    let opening = Opening {
+        session: &session,
+        ordinal: u64::from(position),
+        currencies: &currencies,
+        proxy_kind,
+    };
+    Ok(
+        SessionProxy::open_with_sticky(&resolved, &proxy_run(run, tasks), &opening, sticky_session)
+            .await?
+            .map(Arc::new),
+    )
+}
+
+/// Refuses a proxy under a Borrowed browser: no proxy can be put under a
+/// browser that is already running (ADR 0056).
+pub(super) fn no_proxy_under(
+    borrowed: Option<&BorrowedTarget>,
+    proxy: Option<&SessionProxy>,
+) -> Result<(), CallError> {
+    let (Some(target), Some(_)) = (borrowed, proxy) else {
+        return Ok(());
+    };
+    Err(CallError::new(
+        &CAPABILITY_UNAVAILABLE,
+        format!(
+            "A Session on the Borrowed browser at {} takes no `proxy.*`: no proxy can be put under a browser that is already running. Leave the `proxy.*` keys unset for it.",
+            target.cdp_url.address()
+        ),
+        &CapabilityUnavailableDetails {
+            key: SESSION_SOURCE.name.to_owned(),
+            layer: target.cdp_url.origin.layer,
+            kind: target.source_kind.to_owned(),
+            fix: "leave the `proxy.*` keys unset".to_owned(),
+        },
+    ))
+}
+
+/// Records in its Run's Provenance, once, how the network of the Session
+/// `session` is held: through its egress relay, at the relay's loopback
+/// address, which checks the address each connection uses; or, on a
+/// Borrowed browser or with no relay, by interception alone, the browser
+/// resolving each request's host itself, so an answer that changes after
+/// the engine's check (DNS rebinding) reaches the browser (ADR 0056).
+///
+/// # Cancel safety
+///
+/// Dropping the future may lose the entry.
+pub(in crate::sessions) async fn mark_egress(open: &Session, session: &SessionId) {
+    open.egress_marked
+        .get_or_init(|| async {
+            let entry = match &open.relay {
+                Some(relay) => {
+                    let mut entry = json!({
+                        "action": EGRESS_RELAY,
+                        "session_id": session,
+                        "egress": EGRESS_RELAY,
+                        "address": relay.endpoint().address.to_string(),
+                    });
+                    if let Some(local) = relay.local_addresses() {
+                        entry["local_addresses"] = json!({
+                            "ipv4": local.ipv4.map(|address| address.to_string()),
+                            "ipv6": local.ipv6.map(|address| address.to_string()),
+                        });
+                    }
+                    entry
+                }
+                None => json!({
+                    "action": INTERCEPTION_ONLY,
+                    "session_id": session,
+                    "egress": INTERCEPTION_ONLY,
+                    "gap": "dns_rebinding",
+                }),
+            };
+            trace::provenance(&open.run.trace, entry).await;
+        })
+        .await;
+}
+
+/// Records egress, Fingerprint method and human-like input choices for an
+/// opened Session.
+pub(super) async fn mark_opened_session(run: &BrowserRun, open: &Session, session: &SessionId) {
+    mark_egress(open, session).await;
+    if let Some(fingerprint) = &open.fingerprint {
+        fingerprint.chosen(run, session).await;
+    }
+    if let Some(human_input) = &open.human_input {
+        human_input.chosen(run, session).await;
+    }
+}
+
+/// The human-like input plan of a `stealth` Session whose
+/// `stealth.human_input` is on, loaded once per Run from the Browser cache
+/// or falling back to the ghost-cursor port (ADRs 0035, 0140).
+pub(super) async fn human_input_of(
+    cell: &OnceCell<human_input::Plan>,
+    run: &Arc<BrowserRun>,
+    plan: &SessionIdentityPlan,
+    context: &CallContext,
+) -> Option<human_input::Plan> {
+    if !plan
+        .profile
+        .as_ref()
+        .is_some_and(|profile| profile.human_input)
+    {
+        return None;
+    }
+    let loaded = cell
+        .get_or_init(|| async {
+            let pinned_by = PinnedBy {
+                product: context.identity().product,
+                product_version: context.identity().product_version.clone(),
+            };
+            human_input::Plan::open(context.engine().home(), &run.identity, &pinned_by).await
+        })
+        .await;
+    Some(loaded.clone())
+}
+
+/// Takes a seat in `pool`: a Borrowed seat when `borrowed` names a browser,
+/// else a pooled seat under `placement`, `egress`, and `emulation`.
+pub(super) fn open_seat(
+    pool: &Pool,
+    borrowed: Option<&BorrowedTarget>,
+    carried: Option<&Carried>,
+    placement: SeatPlacement,
+    egress: SessionEgress,
+    emulation: SessionEmulation,
+    tasks: TaskStarter,
+) -> Seat {
+    match borrowed {
+        Some(target) => match &target.running_browser_key {
+            Some(data_dir) => Seat::running_browser(
+                pool,
+                data_dir.clone(),
+                target.cdp_url.clone(),
+                egress,
+                tasks,
+            ),
+            None => Seat::borrowed(pool, target.cdp_url.clone(), egress, tasks),
+        },
+        None => match carried.filter(|carried| !carried.is_empty()) {
+            Some(carried) => {
+                Seat::with_carried(pool, placement, egress, emulation, carried.clone(), tasks)
+            }
+            None => Seat::new(pool, placement, egress, emulation, tasks),
+        },
+    }
+}
+
+/// Where a Session of `run` whose pages mask their fingerprint as `fingerprint`
+/// says, and whose Global Privacy Control plan is `gpc`, is placed in its
+/// Run's browser pool (ADRs 0048 and 0129), and the window its browser shows
+/// them in: a `stealth` Session's own, and otherwise the one its
+/// `browser.headless` (own over the Run's) asks for. A dedicated GPC,
+/// profile, or custom `user_agent` (`#4001`) browser is never shared with
+/// another Session.
+pub(super) fn placement(
+    run: &BrowserRun,
+    own: &Values,
+    fingerprint: Option<&FingerprintPlan>,
+    gpc: GpcPlan,
+    profile: Option<&crate::profile_directory::ProfileDirectory>,
+) -> SeatPlacement {
+    let mode = if fingerprint.is_some() {
+        LaunchMode::Stealth
+    } else {
+        LaunchMode::Standard
+    };
+    let window = if let Some(fingerprint) = fingerprint {
+        fingerprint.window()
+    } else {
+        let settings =
+            SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
+        Window::of(value_as(
+            &BROWSER_HEADLESS,
+            settings.scoped(&BROWSER_HEADLESS).0,
+        ))
+    };
+    let user_agent = fingerprint.and_then(|plan| plan.launch_user_agent().map(str::to_owned));
+    let browser_placement = if let Some(profile) = profile {
+        BrowserPlacement::OwnProcess {
+            gpc: gpc.own_browser_gpc(),
+            profile: Some(profile.clone()),
+            user_agent,
+        }
+    } else if gpc.own_browser_gpc() {
+        BrowserPlacement::OwnProcess {
+            gpc: true,
+            profile: None,
+            user_agent,
+        }
+    } else if fingerprint.is_some_and(|plan| plan.placement() == Placement::OwnProcess) {
+        BrowserPlacement::OwnProcess {
+            gpc: false,
+            profile: None,
+            user_agent,
+        }
+    } else {
+        BrowserPlacement::Shared
+    };
+    SeatPlacement {
+        placement: browser_placement,
+        window,
+        mode,
+    }
+}
+
+/// The side of the interception of the Session `session` of `run`, which
+/// the Session holds: one no egress relay is under, `relayed` false, on a
+/// Borrowed browser at `borrowed` or launched with none, behind a proxy
+/// when `proxied`, is held by interception alone, its requests' hosts
+/// resolved through the Run's `network.resolve`, and a name the engine
+/// cannot resolve judged by where it would be resolved (ADR 0056; #2435);
+/// its requests are signed by `signing` when it is `identified`, and carry
+/// `Sec-GPC: 1` when `send_gpc_header` is set (ADR 0048).
+pub(super) fn session_interception(params: SessionInterceptionParams<'_>) -> SessionInterception {
+    let SessionInterceptionParams {
+        session,
+        run,
+        borrowed,
+        relayed,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
+        source_domains,
+        saved_identity_name,
+        approvals,
+        proxy,
+        fingerprint,
+        emulation,
+    } = params;
+    let proxied = proxy.is_some();
+    let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
+    let replay_script = run
+        .engine
+        .recordings()
+        .replay_init_script(run.identity.id(), &resolve);
+    let lookups = held_browser(borrowed.map(|target| &target.cdp_url), relayed, proxied)
+        .map(|browser| Lookups::new(resolve, browser, run.identity.clock()));
+    // Its requests are answered from its Run's sources, as the HTTP tier's
+    // are, so an entry either stored serves the other where the key
+    // matches (ADR 0046). The partition is built once per Session from its
+    // keeper, proxy exit country, Identity profile language (or locale
+    // override) and device class.
+    let country = proxy.and_then(SessionProxy::country);
+    let language = fingerprint
+        .and_then(FingerprintPlan::language)
+        .or(emulation.locale.as_deref());
+    let device = fingerprint
+        .and_then(FingerprintPlan::device)
+        .or_else(|| emulation.is_mobile.then_some("mobile"));
+    let keeper = match saved_identity_name {
+        Some(name) => goodfetch_engine::response_cache::Keeper::SavedIdentity(name.to_owned()),
+        None => goodfetch_engine::response_cache::Keeper::Session {
+            run_id: run.identity.id().clone(),
+            session_id: session.clone(),
+        },
+    };
+    let caching = run.identity.settings().and_then(|settings| {
+        Caching::of(
+            run.engine
+                .response_source_for(run.identity.id(), settings.resolved())
+                .active_effects(run.send_window.active_bodies()),
+            CALLER,
+            run.identity.id().clone(),
+            run.identity.clock(),
+        )
+        .map(|caching| {
+            caching
+                .with_masks(run.keys.secrets().mask().masks().clone())
+                .of_session_partition(keeper, country, language, device)
+        })
+    });
+    let approval_ctx = approvals.map(|(approvals, context)| {
+        (
+            approvals.clone(),
+            Arc::clone(run),
+            caller_actor_label(context, run.identity.is_recipe_run()),
+        )
+    });
+    SessionInterception::new(
+        session.clone(),
+        lookups,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
+    )
+    .with_caching(caching)
+    .with_source_domains(source_domains, approval_ctx)
+    .with_replay_script(replay_script)
+}
+
+/// Forgets what `open`, the Session `session` that ended, kept in its own
+/// partition of its Run's cache, once no task of its own stores more
+/// (ADR 0046).
+pub(in crate::sessions) async fn forget_cached(open: &Session, session: &SessionId) {
+    if let Some(caching) = open.interception.caching() {
+        caching.forget(session).await;
+    }
+}
+
+/// The browser interception alone holds for a Session: a Borrowed one at
+/// `borrowed`, or one launched with no egress relay, `relayed` false,
+/// behind a proxy when `proxied`; none when a relay holds the Session,
+/// which checks each connection's address itself (ADRs 0017 and 0056;
+/// #2435).
+pub(in crate::sessions) fn held_browser(
+    borrowed: Option<&CdpUrl>,
+    relayed: bool,
+    proxied: bool,
+) -> Option<HeldBrowser> {
+    match borrowed {
+        Some(cdp_url) => Some(HeldBrowser::Borrowed(cdp_url.clone())),
+        None if relayed => None,
+        None => Some(HeldBrowser::Launched { proxied }),
+    }
+}
+
+/// Loads `session.http_credentials` once when a Session opens, from the
+/// Session's own settings beneath its Run's (ADR 0092, ticket #733).
+pub(super) fn http_credentials_of(
+    run: &Arc<BrowserRun>,
+    own: &Values,
+) -> Option<Arc<crate::cdp::driver::HttpCredentials>> {
+    use goodfetch_protocol::secret_reference::SecretReference;
+    use goodfetch_protocol::settings::SESSION_HTTP_CREDENTIALS;
+    use goodfetch_protocol::settings::http_credentials::HttpCredential;
+    let resolved = run.identity.settings().map(|settings| {
+        settings
+            .resolved()
+            .beneath(own)
+            .expect("invariant: the Session's own settings opened beneath its Run's")
+    })?;
+    let effective = resolved.effective(&SESSION_HTTP_CREDENTIALS)?;
+    let raw: Vec<HttpCredential> = serde_json::from_value(effective.value.clone()).ok()?;
+    let entries: Vec<crate::cdp::driver::BoundHttpCredential> = raw
+        .into_iter()
+        .filter_map(|entry| {
+            let password = SecretReference::parse(&entry.password).ok()?;
+            Some(crate::cdp::driver::BoundHttpCredential {
+                username: entry.username,
+                password,
+                domains: entry.domains,
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    Some(Arc::new(crate::cdp::driver::HttpCredentials {
+        run_id: run.identity.id().clone(),
+        secrets: run.keys.secrets().clone(),
+        entries,
+        layer: Some(effective.layer),
+    }))
+}
+
+/// What a Session's connections leave through: `proxy`, `relay` and
+/// `http_credentials`.
+pub(super) fn egress(
+    proxy: Option<&Arc<SessionProxy>>,
+    relay: Option<&Arc<EgressRelay>>,
+    http_credentials: Option<&Arc<crate::cdp::driver::HttpCredentials>>,
+) -> SessionEgress {
+    SessionEgress {
+        proxy: proxy.cloned(),
+        relay: relay.cloned(),
+        http_credentials: http_credentials.cloned(),
+    }
+}
+
+/// The egress relay of a Session of `run`, bound to the addresses of the
+/// `address_ordinal`-th position of the Run's local-address rotation, whose
+/// upstream proxy is `proxy`, while `security.raw_cdp_egress_proxy` is on, the
+/// Run's `pool` has the relay's certificate authority, for its certificate
+/// exceptions, or the Run sets `egress.local_addresses`, its connections
+/// then bound to the Session's addresses, none of which the switch ever
+/// removes (ADRs 0042 and 0044): none on a Borrowed browser, whose network
+/// the engine does not hold (ADR 0056), or with the switch off and neither;
+/// such a Session is held by interception alone. Its tasks are `tasks`',
+/// the Session's owner's.
+///
+/// # Errors
+///
+/// `local_address_unavailable` when the Session's local addresses give
+/// none now; the relay's bind failing.
+pub(super) async fn open_relay(
+    owner: RelayOwner<'_>,
+    settings: &Values,
+    proxy: Option<&Arc<SessionProxy>>,
+    borrowed: bool,
+    pool: &Pool,
+    address_ordinal: u64,
+    context: &CallContext,
+) -> Result<Option<Arc<EgressRelay>>, CallError> {
+    let RelayOwner { run, tasks } = owner;
+    if borrowed {
+        return Ok(None);
+    }
+    let local = match pool.local(settings, address_ordinal).await {
+        Ok(local) => local,
+        Err(LocalFailure::Unavailable(unavailable)) => return Err(unavailable.into()),
+        Err(LocalFailure::Unreadable(error)) => return Err(unavailable(run, &error, context)),
+    };
+    let on = run
+        .identity
+        .settings()
+        .map(RunSettings::resolved)
+        .is_none_or(egress_relay::relayed);
+    let tls = pool.relay_tls().await;
+    if local.is_none() && !on && tls.authority.is_none() {
+        return Ok(None);
+    }
+    let chain = proxy.map(SessionProxy::chain);
+    EgressRelay::open(relay_run(run, tasks), chain, tls, local)
+        .await
+        .map(|relay| Some(Arc::new(relay)))
+        .map_err(|error| unavailable(run, &error, context))
+}

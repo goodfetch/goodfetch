@@ -977,6 +977,12 @@ fn seed_paused_rows(
             rusqlite::params![sealed_state],
         )
         .map(drop)?;
+    connection
+        .execute(
+            r#"INSERT INTO labels (name, declaration, sealed_declaration) VALUES ('sealed_member', '{"settings":{"session":{"source":{"domain":"shop.test","header":"[REDACTED]","kind":"cookie_header"}}}}', ?1)"#,
+            rusqlite::params![sealed_state],
+        )
+        .map(drop)?;
     // What a Label learned on a domain (#926): a split Label, one segment on
     // `http`, one still sampled.
     connection

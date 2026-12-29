@@ -3160,3 +3160,102 @@ fn spare_close_emits_debug_log_with_reason_and_ids() {
         "expected tracing::debug! line for Spare page close with reason, session_id, page_id:\n{logged}"
     );
 }
+
+/// Releasing or closing a clean anonymous pool page under `live` mode sends
+/// zero `Storage.getCookies` and zero `Runtime.callFunctionOn` commands,
+/// preserving ADR 0140 / ADR 0143 `C7.release_commands == 0` without
+/// bypassing `counted_as_releasing` (#1615).
+///
+/// Covers: `setting:crawl.browser.page_reuse`, `setting:crawl.browser.spare_page`
+#[test]
+fn anonymous_live_pool_page_release_and_close_send_zero_cookie_or_storage_commands() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        home.path(),
+        metrics,
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            let first = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-c7-clean", "page_reuse": true }),
+                )
+                .await;
+            let page1 = first["page_id"].as_str().expect("page1").to_owned();
+
+            let cookies_before_release = spy.commands_of("Storage.getCookies").len();
+            let eval_before_release = spy.commands_of("Runtime.callFunctionOn").len();
+
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({
+                        "page_id": page1,
+                        "reuse": true,
+                        "healthy": true,
+                        "spare_page": "live",
+                    }),
+                )
+                .await;
+            alive_tasks_roundtrip(&mut client).await;
+
+            assert_eq!(
+                work.read(Row::PageReleaseCommands),
+                0,
+                "clean live pool page release must count 0 release commands"
+            );
+            assert_eq!(
+                spy.commands_of("Storage.getCookies").len(),
+                cookies_before_release,
+                "clean live pool page release must send 0 Storage.getCookies commands"
+            );
+            assert_eq!(
+                spy.commands_of("Runtime.callFunctionOn").len(),
+                eval_before_release,
+                "clean live pool page release must send 0 Runtime.callFunctionOn commands"
+            );
+
+            // Reopen from Spare, then close explicitly via BrowserPages::close.
+            let second = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-c7-clean", "page_reuse": true }),
+                )
+                .await;
+            let page2 = second["page_id"].as_str().expect("page2").to_owned();
+
+            let cookies_before_close = spy.commands_of("Storage.getCookies").len();
+            let eval_before_close = spy.commands_of("Runtime.callFunctionOn").len();
+
+            client
+                .call("test.close_pool_page", &json!({ "page_id": page2 }))
+                .await;
+            spy.wait_for_closes(1).await;
+
+            assert_eq!(
+                spy.commands_of("Storage.getCookies").len(),
+                cookies_before_close,
+                "clean pool page close must send 0 Storage.getCookies commands"
+            );
+            assert_eq!(
+                spy.commands_of("Runtime.callFunctionOn").len(),
+                eval_before_close,
+                "clean pool page close must send 0 Runtime.callFunctionOn commands"
+            );
+
+            client.close().await;
+        },
+    ));
+}

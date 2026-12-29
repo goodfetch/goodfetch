@@ -410,6 +410,52 @@ fn a_run_file_keeps_the_code_free_crawl_its_last_start_brought() {
     );
 }
 
+/// `code_free::record` never writes raw `cookie_header` secrets in a
+/// `CrawlDeclaration`'s Label settings in plaintext into
+/// `code_free_declaration` (ADR 0015, ADR 0056; #1615).
+///
+/// Covers: `story:5-136`, `setting:session.source`
+#[test]
+fn code_free_record_redacts_cookie_header_in_declaration_table() {
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in TABLES.statements {
+        connection.execute_batch(statement).unwrap();
+    }
+    let secret = "sid=code-free-secret-cookie";
+    let declared = CodeFreeCrawl::Declaration(
+        serde_json::from_value(json!({
+            "labels": [{
+                "name": "member",
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": secret,
+                            "domain": "example.com",
+                        }
+                    }
+                },
+                "follow": [{ "links": "a", "label": "member" }]
+            }],
+        }))
+        .unwrap(),
+    );
+
+    record(&connection, Some(&declared)).unwrap();
+
+    let raw: String = connection
+        .query_row(
+            "SELECT declaration FROM code_free_declaration WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !raw.contains(secret),
+        "code_free_declaration leaked raw cookie_header secret: {raw}"
+    );
+}
+
 /// The start `start`, its `declaration` merged into it by a Foxhound
 /// engine, or the code of its refusal: for a refused setting, the code
 /// the settings gave.

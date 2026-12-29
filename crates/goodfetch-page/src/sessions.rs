@@ -294,9 +294,16 @@ struct RunSessions {
     /// The position of each Session a crawl's Session pool opened, by the
     /// pool's own ID for it, set once it opened.
     pooled: BTreeMap<SessionId, Arc<OnceCell<u32>>>,
-    /// Sealed cookie and `localStorage` state loaded from `pool_session_state`
-    /// when the Run is reached, restored when each pool Session opens its
-    /// browser context on resume (ADRs 0056, 0092; #1615).
+    /// Pool Session IDs retired in this Run, preventing late or racing opens
+    /// from re-registering a retired pool Session (#1615).
+    pooled_retired: BTreeSet<SessionId>,
+    /// Position of each pool Session once registered in `entries.sessions`,
+    /// allowing `retire` to clean up even if an in-flight open cancelled after
+    /// registration before resolving its `OnceCell` (#1615).
+    pooled_positions: BTreeMap<SessionId, u32>,
+    /// Sealed cookie, `localStorage`, and identity state loaded from
+    /// `pool_session_state` when the Run is reached, restored when each pool
+    /// Session opens its browser context on resume (ADRs 0056, 0092; #1615).
     pooled_states: BTreeMap<SessionId, Sealed>,
     /// The position of each Session opened for a borrowed browser context
     /// (`run.borrow()`, ADR 0089), keyed by `BrowserContextID`.
@@ -431,6 +438,11 @@ struct Session {
     /// The serving identity the crawl must reserve, distinct from the
     /// browser's own position in the Run.
     pool_id: Option<SessionId>,
+    /// Optional source identity metadata persisted alongside cookies/storage
+    /// in `pool_session_state` so `InstalledBrowser` (`locale`, `timezone_id`,
+    /// `machine_binding`) and `SavedIdentity` pool Sessions survive `run.resume`
+    /// without re-reading disk (ADRs 0035, 0056, 0092; #1615).
+    pool_identity: Option<PersistedPoolIdentity>,
     /// The current pooled endpoint's revocation and cleanup, awaited before
     /// retirement even if its owner already discarded the handler's Page.
     close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
@@ -516,6 +528,10 @@ impl Session {
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
+        let pool_identity = init
+            .pool_id
+            .as_ref()
+            .and_then(|_| PersistedPoolIdentity::from_opened(opened));
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
             spares: spare_store::SessionSpares::owned(init.owner.state_owner()),
@@ -559,6 +575,7 @@ impl Session {
             saved_was_lent: init.identity.saved_was_lent,
             identity_narrowing: init.identity.narrowing,
             pool_id: init.pool_id,
+            pool_identity,
             close_lend: crate::sync::Mutex::new(None),
             external_driver: tokio::sync::OnceCell::new(),
             accepted_consent: Arc::new(Mutex::new(
@@ -947,6 +964,87 @@ impl RecordedSourceBase {
     }
 }
 
+/// Saved-identity metadata stored inside [`PersistedPoolIdentity::SavedIdentity`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedSavedIdentity {
+    name: String,
+    access_mode: String,
+    browser_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+    identity_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_binding: Option<goodfetch_protocol::session_export::SavedProxyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_binding: Option<String>,
+    #[serde(default)]
+    was_lent: bool,
+}
+
+/// Source identity metadata persisted alongside cookies/storage inside
+/// `pool_session_state.state` so resumed crawl pool Sessions preserve
+/// `InstalledBrowser` identity (`locale`, `timezone_id`, `machine_binding`)
+/// and survive `SavedIdentity` deletion on disk (ADRs 0035, 0056, 0092; #1615).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PersistedPoolIdentity {
+    Imported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone_id: Option<String>,
+        machine_binding: String,
+    },
+    SavedIdentity(Box<PersistedSavedIdentity>),
+}
+
+impl PersistedPoolIdentity {
+    fn from_opened(opened: &OpenedSource) -> Option<Self> {
+        match opened {
+            OpenedSource::Imported(imported) => Some(Self::Imported {
+                locale: imported.locale.clone(),
+                timezone_id: imported.timezone_id.clone(),
+                machine_binding: imported.machine_binding.clone(),
+            }),
+            OpenedSource::SavedIdentity(saved) => {
+                Some(Self::SavedIdentity(Box::new(PersistedSavedIdentity {
+                    name: saved.name.clone(),
+                    access_mode: saved.access_mode.clone(),
+                    browser_family: saved.browser_family.clone(),
+                    user_agent: saved.user_agent.clone(),
+                    identity_seed: saved.identity_seed.0,
+                    locale: saved.locale.clone(),
+                    timezone_id: saved.timezone_id.clone(),
+                    proxy_binding: saved.proxy_binding.clone(),
+                    narrowing: saved.narrowing.clone(),
+                    machine_binding: saved.machine_binding.clone(),
+                    was_lent: saved.was_lent,
+                })))
+            }
+            OpenedSource::Fresh
+            | OpenedSource::Borrowed(_)
+            | OpenedSource::Carried(_)
+            | OpenedSource::ProfileDirectory(_) => None,
+        }
+    }
+}
+
+/// Sealed JSON envelope persisted in `pool_session_state.state`: flattened
+/// [`Carried`] cookies/storage plus optional [`PersistedPoolIdentity`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PersistedPoolSessionState {
+    #[serde(flatten)]
+    carried: Carried,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<PersistedPoolIdentity>,
+}
+
 /// The `localStorage` accumulated across origins a Session has visited,
 /// keeping the last durable snapshot confirmed in `page_sessions.state`
 /// distinct from the latest browser observation (#4784).
@@ -961,6 +1059,12 @@ struct SavedState {
     last_durable: Carried,
     /// Latest snapshot observed from the live browser context.
     latest_observation: Carried,
+    /// Whether a `pool_session_state` row currently exists in SQLite for this
+    /// pooled Session (true when restored or inserted, false when deleted or
+    /// never persisted), so retirement deletes persisted rows (including
+    /// metadata-only `InstalledBrowser` rows) while cookieless pools still
+    /// perform zero commits (#1615, #2168).
+    has_persisted_row: bool,
 }
 
 impl SavedState {
@@ -970,6 +1074,7 @@ impl SavedState {
             pending_departed: BTreeSet::new(),
             last_durable: initial.clone(),
             latest_observation: initial,
+            has_persisted_row: true,
         }
     }
 
@@ -982,6 +1087,7 @@ impl SavedState {
             pending_departed: BTreeSet::new(),
             last_durable: Carried::default(),
             latest_observation: initial,
+            has_persisted_row: false,
         }
     }
 }
@@ -2329,6 +2435,7 @@ impl Sessions {
         let (open, ()) = self.index.open_session(
             &run.identity,
             &session,
+            None,
             borrowed,
             |runs, borrowed_browser_key| {
                 let open = Session::open_fresh(
@@ -2788,6 +2895,15 @@ impl Sessions {
                 )
                 .await?;
             }
+            if let Some(imported) = source.imported() {
+                crate::saved_identity::check_machine_binding(
+                    Some(imported.machine_binding.as_str()),
+                    proxy.is_some(),
+                    run.identity.id(),
+                    context,
+                )
+                .await?;
+            }
             // A pool Session's relay binds the position its pool gave it, which
             // its HTTP requests leave from too (ADR 0044's #682 note).
             let relay = open_relay(
@@ -2800,7 +2916,7 @@ impl Sessions {
                 context,
             )
             .await?;
-            if let Some(saved) = source.saved_identity() {
+            if !restored_from_state && let Some(saved) = source.saved_identity() {
                 crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
             }
             Ok(relay)
@@ -2885,15 +3001,23 @@ impl Sessions {
             })
             .with_suppress_favicon(suppress_favicon),
         );
-        let is_pool_opener = matches!(opener, Opener::Pool { .. });
-        let (held, ()) = self.index.open_session(
+        let pool_id_for_open = match &opener {
+            Opener::Pool { id, .. } => Some(id.clone()),
+            Opener::Default => None,
+        };
+        let is_pool_opener = pool_id_for_open.is_some();
+        let mut owner = Some(owner);
+        let (held, ()) = match self.index.open_session(
             &run.identity,
             &session,
+            pool_id_for_open.as_ref(),
             borrowed,
             |runs, borrowed_browser_key| {
                 let held = Session::open_fresh(
                     OpenSessionInit {
-                        owner,
+                        owner: owner
+                            .take()
+                            .expect("invariant: open_session invokes build once"),
                         evicting_spares: runs.evicting_spares.clone(),
                         run: Arc::clone(run),
                         position,
@@ -2912,10 +3036,7 @@ impl Sessions {
                         interception,
                         borrowed_browser_key,
                         identity: session_identity,
-                        pool_id: match opener {
-                            Opener::Pool { id, .. } => Some(id),
-                            Opener::Default => None,
-                        },
+                        pool_id: pool_id_for_open.clone(),
                         window,
                         initial_state_durable: !is_pool_opener || restored_from_state,
                     },
@@ -2924,13 +3045,24 @@ impl Sessions {
                 );
                 (held, ())
             },
-        )?;
+        ) {
+            Ok(registered) => registered,
+            Err(error) => {
+                if let Some(owner) = owner {
+                    owner.stop().await;
+                }
+                return Err(error);
+            }
+        };
         self.watch_session(session.clone(), &held);
         if is_pool_opener
             && !restored_from_state
             && should_persist_session(&held)
+            && pool_id_for_open
+                .as_ref()
+                .is_none_or(|id| !self.index.is_pool_retired(run.identity.id(), id))
             && let Some(initial) = source.carried()
-            && !initial.is_empty()
+            && (!initial.is_empty() || held.pool_identity.is_some())
         {
             let mut saved = held.saved_state.lock().await;
             if let Err(stage) = write_session_state(&held, initial.clone(), &mut saved).await {
@@ -2958,7 +3090,7 @@ impl Sessions {
         if let Some(fingerprint) = &held.fingerprint {
             fingerprint.chosen(run, &session).await;
         }
-        if let Some(saved) = source.saved_identity() {
+        if !restored_from_state && let Some(saved) = source.saved_identity() {
             crate::identity_binding::record_reuse(
                 run,
                 &session,
@@ -3267,6 +3399,7 @@ impl Sessions {
                     saved_was_lent: false,
                     identity_narrowing: None,
                     pool_id: None,
+                    pool_identity: None,
                     close_lend: crate::sync::Mutex::new(None),
                     external_driver: tokio::sync::OnceCell::new(),
                     accepted_consent: Arc::new(Mutex::new(
@@ -4174,66 +4307,100 @@ async fn update_recorded_source_open(open: &Session) -> Result<(), SessionPersis
 /// Sessions and when `open.defer_state_writes` is set (`run_state.batch.sync:
 /// off`) so no per-page barrier sync runs at `batch` or `off` (#1615, #2168,
 /// #4784, #4785).
+/// Persists a crawl pool Session's carried cookies/storage and optional source
+/// identity into `pool_session_state` via `write_deferred` (#1615).
+async fn write_pool_session_state(
+    open: &Session,
+    to_persist: Carried,
+    saved: &mut SavedState,
+) -> Result<(), SessionPersistenceStage> {
+    let Some(pool_id) = &open.pool_id else {
+        return Ok(());
+    };
+    if to_persist.is_empty() && open.pool_identity.is_none() {
+        if !saved.has_persisted_row {
+            return Ok(());
+        }
+        let pool_key = pool_id.0.clone();
+        let written = open
+            .run
+            .state
+            .write_deferred(move |connection| {
+                connection
+                    .prepare_cached("DELETE FROM pool_session_state WHERE pool_id = ?1")?
+                    .execute(rusqlite::params![pool_key])
+                    .map(drop)
+            })
+            .await;
+        return match written {
+            Ok(()) => {
+                saved.has_persisted_row = false;
+                saved.last_durable = to_persist;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not delete pool Session state");
+                Err(SessionPersistenceStage::Storage)
+            }
+        };
+    }
+    if saved.has_persisted_row && to_persist == saved.last_durable {
+        return Ok(());
+    }
+    let payload = PersistedPoolSessionState {
+        carried: to_persist.clone(),
+        identity: open.pool_identity.clone(),
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|error| {
+        tracing::debug!(%error, "could not encode pool Session state");
+        SessionPersistenceStage::Encryption
+    })?;
+    let sealed = open
+        .run
+        .keys
+        .seal(&POOL_SESSION_STATE, &pool_id.0, &bytes)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "could not seal pool Session state");
+            SessionPersistenceStage::Encryption
+        })?;
+    let pool_key = pool_id.0.clone();
+    let written = open
+        .run
+        .state
+        .write_deferred(move |connection| {
+            connection
+                .prepare_cached(
+                    "INSERT INTO pool_session_state (pool_id, state) VALUES (?1, ?2) \
+                     ON CONFLICT(pool_id) DO UPDATE SET state = excluded.state",
+                )?
+                .execute(rusqlite::params![pool_key, sealed])
+                .map(drop)
+        })
+        .await;
+    match written {
+        Ok(()) => {
+            saved.has_persisted_row = true;
+            saved.last_durable = to_persist;
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "could not write pool Session state");
+            Err(SessionPersistenceStage::Storage)
+        }
+    }
+}
+
 async fn write_session_state(
     open: &Session,
     to_persist: Carried,
     saved: &mut SavedState,
 ) -> Result<(), SessionPersistenceStage> {
+    if open.life.pooled() {
+        return write_pool_session_state(open, to_persist, saved).await;
+    }
     if to_persist == saved.last_durable {
         return Ok(());
-    }
-    if open.life.pooled() {
-        let Some(pool_id) = &open.pool_id else {
-            return Ok(());
-        };
-        let pool_key = pool_id.0.clone();
-        let written = if to_persist.is_empty() {
-            open.run
-                .state
-                .write_deferred(move |connection| {
-                    connection
-                        .prepare_cached("DELETE FROM pool_session_state WHERE pool_id = ?1")?
-                        .execute(rusqlite::params![pool_key])
-                        .map(drop)
-                })
-                .await
-        } else {
-            let bytes = to_persist.to_bytes().map_err(|error| {
-                tracing::debug!(%error, "could not encode pool Session state");
-                SessionPersistenceStage::Encryption
-            })?;
-            let sealed = open
-                .run
-                .keys
-                .seal(&POOL_SESSION_STATE, &pool_id.0, &bytes)
-                .await
-                .map_err(|error| {
-                    tracing::debug!(%error, "could not seal pool Session state");
-                    SessionPersistenceStage::Encryption
-                })?;
-            open.run
-                .state
-                .write_deferred(move |connection| {
-                    connection
-                        .prepare_cached(
-                            "INSERT INTO pool_session_state (pool_id, state) VALUES (?1, ?2) \
-                             ON CONFLICT(pool_id) DO UPDATE SET state = excluded.state",
-                        )?
-                        .execute(rusqlite::params![pool_key, sealed])
-                        .map(drop)
-                })
-                .await
-        };
-        return match written {
-            Ok(()) => {
-                saved.last_durable = to_persist;
-                Ok(())
-            }
-            Err(error) => {
-                tracing::debug!(%error, "could not write pool Session state");
-                Err(SessionPersistenceStage::Storage)
-            }
-        };
     }
     let sealed = if to_persist.is_empty() {
         None
@@ -4551,9 +4718,9 @@ impl Sessions {
                     .then(|| self.index.peek_pool_session_state(run_id, &pooled.id))
                     .flatten();
                 let (source, restored_from_state) = if let Some(sealed) = restored_sealed {
-                    let carried = opened_pool_state(&sealed, &pooled.id, &run, context).await?;
+                    let persisted = opened_pool_state(&sealed, &pooled.id, &run, context).await?;
                     let resolved =
-                        reopening_pool_source(&run, &own, named, carried, context).await?;
+                        reopening_pool_source(&run, &own, named, persisted, context).await?;
                     (resolved, true)
                 } else {
                     let resolved =
@@ -4656,16 +4823,61 @@ impl Sessions {
         pooled: &SessionId,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        let Some(position) = self.index.pool_session_position(run_id, pooled) else {
-            return Ok(());
-        };
-        let session = session_id(run_id, position);
-        let Some(open) = self.index.session(&session) else {
-            return Ok(());
-        };
-        drain_active_lend(&open).await?;
-        let effect = open.life.apply(SessionEvent::Retire, None)?;
-        self.end_session(&open, &session, effect, context).await
+        match self.index.retire_pool_session(run_id, pooled) {
+            index::RetirePoolPlan::RunNotReached => {
+                // Even before `Sessions::reach` runs on a resumed crawl, clean
+                // up any persisted `pool_session_state` row for `pooled` while
+                // keeping cookieless pool retirement at zero commits (#1615).
+                if let Ok(run) = live(run_id, context).await {
+                    delete_pool_state_row_if_exists(&run, pooled, context).await?;
+                }
+                Ok(())
+            }
+            index::RetirePoolPlan::Reached {
+                cell,
+                had_pending_state,
+            } => {
+                // Serialize with any in-flight `pool_session` `get_or_try_init`
+                // without starting a new open.
+                let position = match cell {
+                    Some(cell) => cell
+                        .get_or_try_init(|| async { Err::<u32, ()>(()) })
+                        .await
+                        .ok()
+                        .copied()
+                        .or_else(|| self.index.pool_session_registered_position(run_id, pooled)),
+                    None => self.index.pool_session_registered_position(run_id, pooled),
+                };
+                if let Some(position) = position {
+                    let session = session_id(run_id, position);
+                    if let Some(open) = self.index.session(&session) {
+                        drain_active_lend(&open).await?;
+                        let effect = match open.life.apply(SessionEvent::Retire, None) {
+                            Ok(effect) => effect,
+                            Err(error) => {
+                                self.index.unretire_pool_session(run_id, pooled);
+                                return Err(error);
+                            }
+                        };
+                        self.end_session(&open, &session, effect, context).await?;
+                        // Also clear persisted state when `effect` was `Nothing`
+                        // (e.g. Session was already `Crashed` when retired).
+                        delete_pool_session_state_if_persisted(&open)
+                            .await
+                            .map_err(|error| unavailable_state(&open.run, &error, context))?;
+                        return Ok(());
+                    }
+                }
+                // Pre-reopen retire or in-flight open aborted on `pooled_retired`:
+                // remove any persisted SQLite row when `pooled_states` held one.
+                if had_pending_state && let Ok(run) = live(run_id, context).await {
+                    delete_pool_state_row(&run, pooled)
+                        .await
+                        .map_err(|error| unavailable_state(&run, &error, context))?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Ends the Session `open`, whose table answered `effect` to its
@@ -4774,6 +4986,16 @@ impl Sessions {
             drop(spare);
         }
         if crashed {
+            if open.life.pooled()
+                && let Err(error) = delete_pool_session_state_if_persisted(open).await
+            {
+                tracing::warn!(
+                    run_id = %open.run.identity.id(),
+                    session_id = %session.0,
+                    %error,
+                    "could not delete pool_session_state for crashed pooled Session"
+                );
+            }
             open.owner.stop().await;
             forget_cached(open, session).await;
             return Ok(Ok(()));
@@ -4816,22 +5038,7 @@ impl Sessions {
         open.interception.close();
         open.seat.release_provider_permit().await;
         if open.life.pooled() {
-            if let Some(pool_id) = &open.pool_id
-                && !open.saved_state.lock().await.last_durable.is_empty()
-            {
-                let pool_key = pool_id.0.clone();
-                return open
-                    .run
-                    .state
-                    .write_deferred(move |connection| {
-                        connection
-                            .prepare_cached("DELETE FROM pool_session_state WHERE pool_id = ?1")?
-                            .execute(rusqlite::params![pool_key])
-                            .map(drop)
-                    })
-                    .await;
-            }
-            return Ok(());
+            return delete_pool_session_state_if_persisted(open).await;
         }
         let position = open.position;
         open.run
@@ -4924,10 +5131,10 @@ impl Sessions {
 
     /// Captures and persists a crawl pool Session's cookies and current-origin
     /// `localStorage` from `page_id` to `pool_session_state` (ADRs 0056, 0092;
-    /// #1615). Runs at pool page release/close, after `Set-Cookie` navigation
-    /// responses, and after login-recovery success so pool pages incur zero
-    /// per-`page.evaluate` / per-action persistence overhead while surviving
-    /// crawl resume.
+    /// #1615). Triggered only on cookie/storage mutations (`Set-Cookie`
+    /// responses, main-world `page.evaluate`, `page.local_storage` writes,
+    /// program `page.goto`, and login-recovery success), issuing zero CDP
+    /// commands on clean/anonymous pool page releases (ADR 0140, ADR 0143).
     pub(crate) fn persist_pool_page_state<'a>(
         &'a self,
         page_id: &'a PageId,
@@ -5797,6 +6004,8 @@ impl Sessions {
             default: Arc::new(OnceCell::new()),
             closed: BTreeSet::new(),
             pooled: BTreeMap::new(),
+            pooled_retired: BTreeSet::new(),
+            pooled_positions: BTreeMap::new(),
             pooled_states: recorded.pooled_states,
             borrowed_contexts: BTreeMap::new(),
             human_input: Arc::new(OnceCell::new()),
@@ -6989,13 +7198,74 @@ async fn opened_pool_state(
     pool_id: &SessionId,
     run: &Arc<BrowserRun>,
     context: &CallContext,
-) -> Result<Carried, CallError> {
+) -> Result<PersistedPoolSessionState, CallError> {
     let bytes = run
         .keys
         .open(&POOL_SESSION_STATE, &pool_id.0, sealed)
         .await
         .map_err(|error| no_source(run, error, context))?;
-    Carried::from_bytes(&bytes).map_err(|error| unavailable(run, &error, context))
+    serde_json::from_slice(&bytes).map_err(|error| unavailable(run, &error, context))
+}
+
+/// Deletes `pool_id`'s row from `pool_session_state` via deferred write.
+async fn delete_pool_state_row(run: &BrowserRun, pool_id: &SessionId) -> Result<(), RunStateError> {
+    let pool_key = pool_id.0.clone();
+    run.state
+        .write_deferred(move |connection| {
+            connection
+                .prepare_cached("DELETE FROM pool_session_state WHERE pool_id = ?1")?
+                .execute(rusqlite::params![pool_key])
+                .map(drop)
+        })
+        .await
+}
+
+/// Deletes `pool_id`'s row from `pool_session_state` only when it currently
+/// exists, keeping cookieless pool retirement at zero commits before `reach`.
+async fn delete_pool_state_row_if_exists(
+    run: &Arc<BrowserRun>,
+    pool_id: &SessionId,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let pool_key = pool_id.0.clone();
+    let exists: bool = run
+        .state
+        .read(move |connection| {
+            use rusqlite::OptionalExtension as _;
+            connection
+                .prepare_cached("SELECT 1 FROM pool_session_state WHERE pool_id = ?1")?
+                .query_row(rusqlite::params![pool_key], |_| Ok(()))
+                .optional()
+                .map(|row| row.is_some())
+        })
+        .await
+        .map_err(|error| unavailable_state(run, &error, context))?;
+    if exists {
+        delete_pool_state_row(run, pool_id)
+            .await
+            .map_err(|error| unavailable_state(run, &error, context))?;
+    }
+    Ok(())
+}
+
+/// Deletes a pooled Session's `pool_session_state` row if one was persisted,
+/// resetting its in-memory `has_persisted_row` flag. Performs zero SQLite
+/// commits for cookieless pool Sessions (#1615, #2168).
+async fn delete_pool_session_state_if_persisted(open: &Session) -> Result<(), RunStateError> {
+    if !open.life.pooled() {
+        return Ok(());
+    }
+    let Some(pool_id) = &open.pool_id else {
+        return Ok(());
+    };
+    let mut saved = open.saved_state.lock().await;
+    if !saved.has_persisted_row {
+        return Ok(());
+    }
+    delete_pool_state_row(&open.run, pool_id).await?;
+    saved.has_persisted_row = false;
+    saved.last_durable = Carried::default();
+    Ok(())
 }
 
 /// What the run state records of a Session as it opens: its position,
@@ -7586,6 +7856,7 @@ async fn reopened_session(
         saved_was_lent: reopened_source.lent.inherited,
         identity_narrowing,
         pool_id: None,
+        pool_identity: None,
         close_lend: crate::sync::Mutex::new(None),
         external_driver: tokio::sync::OnceCell::new(),
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),
@@ -8073,19 +8344,20 @@ async fn opening_source(
     })
 }
 
-/// Reopens a crawl pool Session from its persisted `carried` cookies and
-/// storage without re-reading disk-backed run-only imports (`state_file`,
-/// `cookie_header`, `installed_browser`), while keeping `reimport_source` and
-/// `source_domains` intact so lost-login recovery Step 2 (`reimport`) still
-/// works if the site revoked the persisted cookies (ADRs 0006, 0056, 0092;
-/// #1615).
+/// Reopens a crawl pool Session from its persisted `persisted` cookies,
+/// storage, and source identity metadata without re-reading disk-backed
+/// run-only imports (`state_file`, `cookie_header`, `installed_browser`) or a
+/// deleted `saved_identity`, while keeping `reimport_source`, `source_domains`,
+/// `locale`, `timezone_id`, and `machine_binding` intact (ADRs 0006, 0035,
+/// 0056, 0092; #1615).
 async fn reopening_pool_source(
     run: &Arc<BrowserRun>,
     own: &Values,
     named: Option<NamedSource>,
-    carried: Carried,
+    persisted: PersistedPoolSessionState,
     context: &CallContext,
 ) -> Result<ResolvedSource, CallError> {
+    let PersistedPoolSessionState { carried, identity } = persisted;
     let Some(NamedSource {
         source,
         layer,
@@ -8107,15 +8379,47 @@ async fn reopening_pool_source(
         SourceDomains::for_navigation(&source, acting_for_model || is_recipe_run).map(Arc::new);
     let reimport_source = reimportable_source(&source, layer);
     let opened = match &source {
-        SessionSource::SavedIdentity { name } => {
-            let mut loaded =
-                crate::saved_identity::load_for_session(name, run.identity.id(), context).await?;
-            loaded.carried = carried;
-            OpenedSource::SavedIdentity(Box::new(loaded))
-        }
+        SessionSource::SavedIdentity { name } => match identity {
+            Some(PersistedPoolIdentity::SavedIdentity(saved)) if saved.name == *name => {
+                OpenedSource::SavedIdentity(Box::new(crate::saved_identity::LoadedForSession {
+                    name: saved.name,
+                    access_mode: saved.access_mode,
+                    browser_family: saved.browser_family,
+                    user_agent: saved.user_agent,
+                    identity_seed: IdentitySeed(saved.identity_seed),
+                    locale: saved.locale,
+                    timezone_id: saved.timezone_id,
+                    proxy_binding: saved.proxy_binding,
+                    narrowing: saved.narrowing,
+                    machine_binding: saved.machine_binding,
+                    was_lent: saved.was_lent,
+                    carried,
+                }))
+            }
+            _ => {
+                let mut loaded =
+                    crate::saved_identity::load_for_session(name, run.identity.id(), context)
+                        .await?;
+                loaded.carried = carried;
+                OpenedSource::SavedIdentity(Box::new(loaded))
+            }
+        },
+        SessionSource::InstalledBrowser { .. } => match identity {
+            Some(PersistedPoolIdentity::Imported {
+                locale,
+                timezone_id,
+                machine_binding,
+            }) => OpenedSource::Imported(Box::new(ImportedSession {
+                carried,
+                locale,
+                timezone_id,
+                machine_binding,
+                warnings: Vec::new(),
+            })),
+            _ => OpenedSource::Carried(carried),
+        },
         SessionSource::StateFile { .. }
         | SessionSource::CookieHeader { .. }
-        | SessionSource::InstalledBrowser { .. }
         | SessionSource::CdpUrl { .. }
         | SessionSource::RunningBrowser { .. }
         | SessionSource::ProfileDirectory { .. } => OpenedSource::Carried(carried),

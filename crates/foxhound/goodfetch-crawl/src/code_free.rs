@@ -168,10 +168,18 @@ pub(crate) fn record(
             "INSERT OR REPLACE INTO code_free_extraction (id, extraction) VALUES (1, ?1)",
             serde_json::to_string(extraction).expect("invariant: an extraction encodes as JSON"),
         ),
-        Some(CodeFreeCrawl::Declaration(declaration)) => (
-            "INSERT OR REPLACE INTO code_free_declaration (id, declaration) VALUES (1, ?1)",
-            serde_json::to_string(declaration).expect("invariant: a declaration encodes as JSON"),
-        ),
+        Some(CodeFreeCrawl::Declaration(declaration)) => {
+            let mut sanitized = declaration.clone();
+            crate::labels::redact_settings_map(&mut sanitized.settings);
+            for label in &mut sanitized.labels {
+                crate::labels::redact_settings_map(&mut label.settings);
+            }
+            (
+                "INSERT OR REPLACE INTO code_free_declaration (id, declaration) VALUES (1, ?1)",
+                serde_json::to_string(&sanitized)
+                    .expect("invariant: a declaration encodes as JSON"),
+            )
+        }
     };
     connection
         .prepare_cached(statement)

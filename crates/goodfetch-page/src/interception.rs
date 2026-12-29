@@ -812,6 +812,12 @@ pub(super) struct PageState {
     /// cookie-setting response into the `public` Response cache partition
     /// (ADR 0046; issue 795).
     set_cookie_headers: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+    /// Set whenever any response on this page (main document, redirect hop,
+    /// or subresource) delivered a `Set-Cookie` header via
+    /// `Network.responseReceivedExtraInfo`, so pool Session state persistence
+    /// runs only on cookie-mutating pages with zero CDP commands on clean
+    /// releases (ADR 0140, ADR 0143; #1615).
+    set_cookie_observed: AtomicBool,
     /// Its Product's Block classifier, which keeps blocked responses out of
     /// the Response cache (ADR 0046).
     blocks: Arc<dyn BlockClassifier>,
@@ -977,6 +983,7 @@ fn worker_page_state(
         pending_cache: Mutex::owned(None, owner.clone()),
         wall_refetch_domain: Mutex::owned(None, owner.clone()),
         set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
+        set_cookie_observed: AtomicBool::new(false),
         blocks: shared.blocks(),
         navigation_cache_hit: AtomicBool::new(false),
         navigation_observations: Mutex::owned(std::collections::VecDeque::new(), owner.clone()),
@@ -1355,6 +1362,9 @@ impl PageState {
     /// immediately to any matching pending main-frame cache store or keeping
     /// them (bounded to 256 entries) for `answered_from_store`.
     pub(super) fn note_set_cookie(&self, network_id: String, values: Vec<String>) {
+        if !values.is_empty() {
+            self.set_cookie_observed.store(true, Ordering::Release);
+        }
         if let Some(pending) = lock(&self.pending_cache).as_mut()
             && pending.network_id.as_deref() == Some(network_id.as_str())
         {
@@ -2158,6 +2168,7 @@ impl Interception {
             pending_cache: Mutex::owned(None, owner.clone()),
             wall_refetch_domain: Mutex::owned(None, owner.clone()),
             set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
+            set_cookie_observed: AtomicBool::new(false),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
             navigation_observations: Mutex::owned(std::collections::VecDeque::new(), owner.clone()),
@@ -2882,6 +2893,13 @@ impl PageInterception {
         }
     }
 
+    /// Returns whether any response on this page observed a `Set-Cookie`
+    /// header since the last check or request replacement, clearing the flag.
+    pub(crate) fn take_set_cookie_observed(&self) -> bool {
+        self.held()
+            .is_some_and(|state| state.set_cookie_observed.swap(false, Ordering::AcqRel))
+    }
+
     /// Its page's request part was replaced (ADR 0146): the earlier
     /// request's routes' subscriptions end, the failure a handler left for
     /// its next call goes, and a navigation pending on its page gives back
@@ -2902,6 +2920,7 @@ impl PageInterception {
             state.navigation_cache_hit.store(false, Ordering::Release);
             lock(&state.navigation_observations).clear();
             lock(&state.set_cookie_headers).clear();
+            state.set_cookie_observed.store(false, Ordering::Release);
             lock(&state.discovery).take();
         }
     }

@@ -65,6 +65,9 @@ struct HopSpy {
     /// When true, the next `Fetch.continueRequest` on a hidden hop page fails
     /// with `net::ERR_CONNECTION_RESET`.
     fail_next_hop: Arc<AtomicBool>,
+    /// When true, hidden hop responses include a `Set-Cookie` header and
+    /// `Storage.getCookies` returns that cookie (#1615).
+    send_set_cookie_on_hop: Arc<AtomicBool>,
     /// When true, hold `Fetch.continueRequest` on hidden hop pages until
     /// `release_held` is called (used to test concurrent hops in flight).
     hold_hops: Arc<AtomicBool>,
@@ -479,6 +482,22 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     (json!({ "frameId": frame_id, "loaderId": url }), Vec::new())
                 }
             }
+            "Storage.getCookies" if spy.send_set_cookie_on_hop.load(Ordering::SeqCst) => (
+                json!({
+                    "cookies": [{
+                        "name": "aborted_tok",
+                        "value": "from-aborted-hop",
+                        "domain": "192.0.2.1",
+                        "path": "/",
+                        "expires": -1,
+                        "size": 27,
+                        "httpOnly": true,
+                        "secure": false,
+                        "session": true,
+                    }]
+                }),
+                Vec::new(),
+            ),
             "Network.getResponseBody" => (
                 json!({ "body": "hello-hop-ok", "base64Encoded": false }),
                 Vec::new(),
@@ -567,6 +586,16 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     },
                 }));
             } else if *hidden {
+                let mut headers = vec![
+                    json!({ "name": "Content-Type", "value": "text/html" }),
+                    json!({ "name": "Content-Length", "value": "12" }),
+                ];
+                if spy.send_set_cookie_on_hop.load(Ordering::SeqCst) {
+                    headers.push(json!({
+                        "name": "Set-Cookie",
+                        "value": "aborted_tok=from-aborted-hop; Path=/; HttpOnly",
+                    }));
+                }
                 events.push(json!({
                     "method": "Fetch.requestPaused",
                     "sessionId": sid,
@@ -583,10 +612,7 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                         "resourceType": "Document",
                         "networkId": req_id,
                         "responseStatusCode": 200,
-                        "responseHeaders": [
-                            { "name": "Content-Type", "value": "text/html" },
-                            { "name": "Content-Length", "value": "12" },
-                        ],
+                        "responseHeaders": headers,
                     },
                 }));
                 if spy.hold_hops.load(Ordering::SeqCst) {
@@ -1939,6 +1965,85 @@ fn hop_page_closes_past_cumulative_retained_body_ceiling_and_caps_durable_buffer
             assert_eq!(
                 spy.durable_configs(),
                 vec![(Some(30), Some(30)), (Some(30), Some(30))],
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+/// Aborting an unread paused `browser_fetch` response carrying `Set-Cookie`
+/// still persists the Session's updated cookies to `pool_session_state`,
+/// while an unread abort without `Set-Cookie` sends zero `Storage.getCookies`
+/// commands (#1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn aborted_unread_hop_with_set_cookie_persists_pool_session_cookies() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine(
+        home.path(),
+        metrics,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Unread abort WITHOUT `Set-Cookie` must not query `Storage.getCookies`.
+            client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({
+                        "run_id": RUN,
+                        "url": URL_A,
+                        "pooled": "s-abort-cookie",
+                        "page_reuse": true,
+                        "abort": true,
+                    }),
+                )
+                .await;
+            spy.wait_for_closes(1).await;
+            assert_eq!(
+                spy.commands
+                    .lock()
+                    .expect("spy lock")
+                    .iter()
+                    .filter(|m| m.as_str() == "Storage.getCookies")
+                    .count(),
+                0,
+                "unread abort without Set-Cookie must send 0 Storage.getCookies commands"
+            );
+
+            // Unread abort WITH `Set-Cookie` must capture cookies for persistence.
+            spy.send_set_cookie_on_hop.store(true, Ordering::SeqCst);
+            client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({
+                        "run_id": RUN,
+                        "url": URL_B,
+                        "pooled": "s-abort-cookie",
+                        "page_reuse": true,
+                        "abort": true,
+                    }),
+                )
+                .await;
+            spy.wait_for_closes(2).await;
+            assert_eq!(
+                spy.commands
+                    .lock()
+                    .expect("spy lock")
+                    .iter()
+                    .filter(|m| m.as_str() == "Storage.getCookies")
+                    .count(),
+                1,
+                "unread abort with Set-Cookie must persist cookies via Storage.getCookies"
             );
 
             client.close().await;

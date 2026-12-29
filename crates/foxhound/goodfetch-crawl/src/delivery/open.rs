@@ -520,11 +520,23 @@ async fn recover_resumed_state(
     settings: &RunSettings,
     retry_max: u32,
     resumed_at: std::time::SystemTime,
-) -> Result<RecoveredResumedState, goodfetch_engine::run_state::RunStateError> {
+) -> Result<RecoveredResumedState, String> {
     let bounds = Bounds::of_settings(settings.resolved());
     let resolved = settings.resolved().clone();
     let lost = Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
-    run.state()
+    let (
+        left,
+        recovered_leases,
+        has_scheduled_revisits,
+        raw_labels,
+        fragments,
+        choices,
+        code_free,
+        datasets,
+        invariants,
+        yield_policy,
+    ) = run
+        .state()
         .write(move |connection| {
             bounds.record(connection)?;
             goodfetch_frontier::payload::record_max_size(connection, &resolved)?;
@@ -542,20 +554,34 @@ async fn recover_resumed_state(
             let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
                 && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
             let yield_policy = crate::yield_check::YieldPolicy::read_from_run_row(connection)?;
-            Ok(RecoveredResumedState {
-                left: work_items::left(connection)?,
+            Ok((
+                work_items::left(connection)?,
                 recovered_leases,
                 has_scheduled_revisits,
-                declared: labels::read(connection)?,
+                labels::read_raw(connection)?,
                 fragments,
-                choices: tier_choice::read(connection)?,
-                code_free: code_free::read(connection)?,
-                datasets: Datasets::read(connection)?,
+                tier_choice::read(connection)?,
+                code_free::read(connection)?,
+                Datasets::read(connection)?,
                 invariants,
                 yield_policy,
-            })
+            ))
         })
         .await
+        .map_err(|error| error.to_string())?;
+    let declared = labels::open_raw(raw_labels, run.keys()).await?;
+    Ok(RecoveredResumedState {
+        left,
+        recovered_leases,
+        has_scheduled_revisits,
+        declared,
+        fragments,
+        choices,
+        code_free,
+        datasets,
+        invariants,
+        yield_policy,
+    })
 }
 
 /// Records the redone-lease count and `nothingDone` warning for a resumed crawl.

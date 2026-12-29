@@ -1764,6 +1764,11 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
             {
                 pending.abort(engine_page.driver()).await;
                 engine_page.close().await;
+                if self.has_set_cookie {
+                    self.sessions
+                        .persist_pool_session_cookies(&self.session)
+                        .await;
+                }
             }
         })
     }
@@ -1943,13 +1948,6 @@ impl Opener {
             drop(sent);
             match navigated {
                 Ok(navigated) => {
-                    if navigated
-                        .response
-                        .as_ref()
-                        .is_some_and(|response| has_set_cookie_header(&response.headers))
-                    {
-                        self.pages.sessions.persist_pool_page_state(&page_id).await;
-                    }
                     closing.disarm();
                     Ok((page_id, navigated))
                 }
@@ -2031,10 +2029,14 @@ impl BrowserPages for Opener {
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         Box::pin(async move {
+            let mut set_cookie_observed = false;
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
+                set_cookie_observed = owner.take_set_cookie_observed();
             }
-            self.pages.sessions.persist_pool_page_state(page_id).await;
+            if set_cookie_observed {
+                self.pages.sessions.persist_pool_page_state(page_id).await;
+            }
             self.pages.sessions.close_page_detached(page_id);
         })
     }
@@ -2045,10 +2047,14 @@ impl BrowserPages for Opener {
         options: crate::page_value::ReleaseOptions,
     ) -> Opening<'a, ()> {
         Box::pin(async move {
+            let mut set_cookie_observed = false;
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
+                set_cookie_observed = owner.take_set_cookie_observed();
             }
-            self.pages.sessions.persist_pool_page_state(page_id).await;
+            if set_cookie_observed {
+                self.pages.sessions.persist_pool_page_state(page_id).await;
+            }
             self.pages.sessions.release_pool_page(page_id, options);
         })
     }
@@ -3061,6 +3067,14 @@ impl Pages {
             applied_scriptlets,
         )
         .await;
+        let saw_set_cookie = navigated
+            .response
+            .as_ref()
+            .is_some_and(|response| has_set_cookie_header(&response.headers))
+            || page.owner.take_set_cookie_observed();
+        if saw_set_cookie {
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
         self.sessions
             .persist_page_state(
                 page,
@@ -3546,6 +3560,11 @@ impl Pages {
         };
         page.owner
             .keep_requested_body(fetched.response.request_id.clone(), kept);
+        if has_set_cookie_header(&fetched.response.headers) {
+            self.sessions
+                .persist_pool_session_cookies(&page.session)
+                .await;
+        }
         self.sessions
             .persist_page_state(
                 &page,
@@ -3638,6 +3657,11 @@ impl Pages {
                 )),
             )
             .await?;
+        if prepared.world() == World::Main {
+            self.sessions
+                .persist_pool_page_state(&locator.page_id)
+                .await;
+        }
         self.sessions
             .persist_page_state(
                 &page,
@@ -3684,6 +3708,9 @@ impl Pages {
                     .await
             })
             .await?;
+        if prepared.world() == World::Main {
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
         self.sessions
             .persist_page_state(
                 &page,

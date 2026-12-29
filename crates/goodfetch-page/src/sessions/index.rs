@@ -12,7 +12,7 @@
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
@@ -22,7 +22,8 @@ use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId};
 use tokio::sync::OnceCell;
 
 use super::{
-    BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key, session_id,
+    BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key, session_closed,
+    session_id,
 };
 use crate::cdp::live_view::WatchedTabs;
 use crate::errors::page_closed;
@@ -46,6 +47,19 @@ pub(super) enum RelayedOpen {
     Existing(SessionId, Arc<Session>),
     /// A fresh relayed Session was registered under this browser context.
     Opened(SessionId, Arc<Session>),
+}
+
+/// Outcome of [`Index::retire_pool_session`].
+pub(super) enum RetirePoolPlan {
+    /// `run_id` is not reached in this engine's membership table.
+    RunNotReached,
+    /// `run_id` is reached; `pooled` is marked retired, any pre-reopen
+    /// `pooled_states` entry was removed (`had_pending_state`), and `cell` is
+    /// `Some` when an open started or completed for `pooled`.
+    Reached {
+        cell: Option<Arc<OnceCell<u32>>>,
+        had_pending_state: bool,
+    },
 }
 
 /// Outcome of [`Index::run_ended`].
@@ -80,6 +94,10 @@ pub(super) struct Entries {
     /// (ADRs 0056 and 0085), shared across every `run.upload_file`,
     /// `locator.set_input_files`, and `file_chooser.set_files` call of a Run.
     uploads: BTreeMap<RunId, crate::uploads::RunUploads>,
+    /// Pool Session IDs retired before their Run was reached in this engine,
+    /// drained into `RunSessions::pooled_retired` (and pruned from
+    /// `RunSessions::pooled_states`) if `reach_run` completes later (#1615).
+    pre_reach_retired: BTreeMap<RunId, BTreeSet<SessionId>>,
 }
 
 impl Entries {
@@ -249,29 +267,72 @@ impl Index {
             .is_some_and(|cell| cell.initialized())
     }
 
-    /// The initialization cell for the pooled Session `pooled` in `identity`.
+    /// The initialization cell for the pooled Session `pooled` in `identity`,
+    /// refusing with `closed` if `pooled` was already retired (#1615).
     pub(super) fn pool_session_cell(
         &self,
         identity: &RunIdentity,
         pooled: &SessionId,
     ) -> Result<Arc<OnceCell<u32>>, CallError> {
-        Ok(Arc::clone(
-            self.entries()
-                .reached(identity)?
-                .pooled
-                .entry(pooled.clone())
-                .or_default(),
-        ))
+        let mut entries = self.entries();
+        let runs = entries.reached(identity)?;
+        if runs.pooled_retired.contains(pooled) {
+            return Err(session_closed(pooled));
+        }
+        Ok(Arc::clone(runs.pooled.entry(pooled.clone()).or_default()))
     }
 
-    /// The recorded position of the pooled Session `pooled` in `run_id`, if
-    /// initialized.
-    pub(super) fn pool_session_position(&self, run_id: &RunId, pooled: &SessionId) -> Option<u32> {
+    /// Marks `pooled` retired in `run_id`, removes any waiting pre-reopen
+    /// `pooled_states` entry, and returns any existing initialization cell so
+    /// [`Sessions::retire`] can serialize with an in-flight `get_or_try_init`
+    /// (#1615).
+    pub(super) fn retire_pool_session(&self, run_id: &RunId, pooled: &SessionId) -> RetirePoolPlan {
+        let mut entries = self.entries();
+        let Some(runs) = entries.runs.get_mut(run_id) else {
+            entries
+                .pre_reach_retired
+                .entry(run_id.clone())
+                .or_default()
+                .insert(pooled.clone());
+            return RetirePoolPlan::RunNotReached;
+        };
+        runs.pooled_retired.insert(pooled.clone());
+        let had_pending_state = runs.pooled_states.remove(pooled).is_some();
+        let cell = runs.pooled.get(pooled).cloned();
+        RetirePoolPlan::Reached {
+            cell,
+            had_pending_state,
+        }
+    }
+
+    /// Clears a retirement mark if `SessionLife` refused `Retire` (e.g. on a
+    /// Borrowed or Profile-directory exempt pool Session).
+    pub(super) fn unretire_pool_session(&self, run_id: &RunId, pooled: &SessionId) {
+        if let Some(runs) = self.entries().runs.get_mut(run_id) {
+            runs.pooled_retired.remove(pooled);
+        }
+    }
+
+    /// Returns whether `pooled` in `run_id` has been marked retired.
+    pub(super) fn is_pool_retired(&self, run_id: &RunId, pooled: &SessionId) -> bool {
         self.entries()
             .runs
             .get(run_id)
-            .and_then(|runs| runs.pooled.get(pooled))
-            .and_then(|cell| cell.get().copied())
+            .is_some_and(|runs| runs.pooled_retired.contains(pooled))
+    }
+
+    /// The position registered for `pooled` in `run_id` once its `Session` was
+    /// inserted into the membership table (fallback if an in-flight open was
+    /// cancelled after registration before populating `OnceCell`).
+    pub(super) fn pool_session_registered_position(
+        &self,
+        run_id: &RunId,
+        pooled: &SessionId,
+    ) -> Option<u32> {
+        self.entries()
+            .runs
+            .get(run_id)
+            .and_then(|runs| runs.pooled_positions.get(pooled).copied())
     }
 
     /// Returns the sealed state loaded from `pool_session_state` waiting to
@@ -393,25 +454,37 @@ impl Index {
         self.entries().sessions.get(session).cloned()
     }
 
-    /// Atomically verifies `identity`'s Run is still live, claims `borrowed`
-    /// if present, builds the [`Session`] via `build`, and indexes it under
+    /// Atomically verifies `identity`'s Run is still live (and, for a pooled
+    /// Session, that `pool_id` has not been retired), claims `borrowed` if
+    /// present, builds the [`Session`] via `build`, and indexes it under
     /// `session`. Notifies [`WatchedTabs`] strictly outside the lock.
     pub(super) fn open_session<T>(
         &self,
         identity: &RunIdentity,
         session: &SessionId,
+        pool_id: Option<&SessionId>,
         borrowed: Option<&BorrowedTarget>,
         build: impl FnOnce(&RunSessions, Option<String>) -> (Arc<Session>, T),
     ) -> Result<(Arc<Session>, T), CallError> {
         let result = {
             let mut entries = self.entries();
-            let _ = entries.reached(identity)?;
+            {
+                let runs = entries.reached(identity)?;
+                if let Some(pooled) = pool_id
+                    && runs.pooled_retired.contains(pooled)
+                {
+                    return Err(session_closed(pooled));
+                }
+            }
             let borrowed_browser_key = match borrowed {
                 Some(target) => entries.claim_borrowed_browser(identity.id(), target)?,
                 None => None,
             };
             let runs = entries.reached(identity)?;
             let (open, extra) = build(runs, borrowed_browser_key);
+            if let Some(pooled) = pool_id {
+                runs.pooled_positions.insert(pooled.clone(), open.position);
+            }
             entries.sessions.insert(session.clone(), Arc::clone(&open));
             (open, extra)
         };
@@ -466,7 +539,7 @@ impl Index {
     pub(super) fn reach_run(
         &self,
         run_id: &RunId,
-        runs: RunSessions,
+        mut runs: RunSessions,
         reopened: Vec<Session>,
     ) -> Option<Vec<(SessionId, Arc<Session>, bool)>> {
         let registered = {
@@ -477,6 +550,12 @@ impl Index {
                 drop(reopened);
                 drop(runs);
                 return None;
+            }
+            if let Some(retired) = entries.pre_reach_retired.remove(run_id) {
+                for id in retired {
+                    runs.pooled_states.remove(&id);
+                    runs.pooled_retired.insert(id);
+                }
             }
             let mut registered = Vec::with_capacity(reopened.len());
             for mut open in reopened {
@@ -577,6 +656,7 @@ impl Index {
         let (runs, removed_uploads, ended, removed_holders, removed_crashed, removed_panicked) = {
             let mut entries = self.entries();
             let runs = entries.runs.remove(run);
+            entries.pre_reach_retired.remove(run);
             let removed_uploads = entries.uploads.remove(run);
             entries.borrowed_browsers.retain(|_, (r, _)| r != run);
 

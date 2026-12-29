@@ -135,7 +135,8 @@ INSERT INTO "key_values" VALUES('note',NULL,X'6869','text/plain',NULL);
 INSERT INTO "key_values" VALUES('archive',NULL,NULL,'application/octet-stream',1);
 CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
-            declaration TEXT NOT NULL
+            declaration TEXT NOT NULL,
+            sealed_declaration BLOB
         ) STRICT;
 CREATE TABLE learned_identities (
             identity TEXT NOT NULL PRIMARY KEY,

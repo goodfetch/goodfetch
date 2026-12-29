@@ -21,6 +21,7 @@ use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::run_state::RunState;
+use goodfetch_engine::runs::RunKeys;
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
@@ -299,6 +300,7 @@ impl Redeclared {
         &self,
         run_id: &RunId,
         state: &RunState,
+        keys: Option<&RunKeys>,
     ) -> Vec<CrawlHookDeclaration> {
         let Some((
             _,
@@ -313,11 +315,21 @@ impl Redeclared {
         else {
             return Vec::new();
         };
+        let sealed_labels = match keys {
+            Some(keys) => match labels::seal_map(keys, &labels).await {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    tracing::warn!(%error, run_id = %run_id, "the resumed crawl's sensitive Labels could not be sealed");
+                    return hooks;
+                }
+            },
+            None => BTreeMap::new(),
+        };
         let recorded = hooks.clone();
         if let Err(error) = state
             .write(move |connection| {
                 datasets.record_again(connection)?;
-                labels::record_again(connection, &labels)?;
+                labels::record_again_with_sealed(connection, &labels, &sealed_labels)?;
                 payloads.record_labels_again(connection)?;
                 code_free::record_again(connection, crawl.as_ref())?;
                 hooks::record(connection, &recorded)
@@ -410,9 +422,9 @@ mod tests {
 
             first.unwrap().deliver();
             assert!(redeclared.claim(&run_id).is_none());
-            let recorded = redeclared.record(&run_id, &state).await;
+            let recorded = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&recorded), ["stamp"]);
-            let again = redeclared.record(&run_id, &state).await;
+            let again = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&again), Vec::<&str>::new());
         });
     }
@@ -442,7 +454,7 @@ mod tests {
             again.restore();
 
             redeclared.claim(&run_id).unwrap().deliver();
-            let recorded = redeclared.record(&run_id, &state).await;
+            let recorded = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&recorded), ["second"]);
         });
     }
@@ -463,7 +475,7 @@ mod tests {
             drop(claim);
 
             redeclared.claim(&run_id).unwrap().deliver();
-            let recorded = redeclared.record(&run_id, &state).await;
+            let recorded = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&recorded), ["stamp"]);
         });
     }
@@ -484,7 +496,7 @@ mod tests {
             assert!(redeclared.claim(&run_id).is_none());
             pending.cancel();
             assert_eq!(
-                hook_names(&redeclared.record(&run_id, &state).await),
+                hook_names(&redeclared.record(&run_id, &state, None).await),
                 Vec::<&str>::new()
             );
 
@@ -495,7 +507,7 @@ mod tests {
                 .unwrap();
             drop(dropped);
             assert_eq!(
-                hook_names(&redeclared.record(&run_id, &state).await),
+                hook_names(&redeclared.record(&run_id, &state, None).await),
                 Vec::<&str>::new()
             );
 
@@ -507,18 +519,18 @@ mod tests {
                 .unwrap();
             ended.move_to_kept();
             assert_eq!(
-                hook_names(&redeclared.record(&run_id, &state).await),
+                hook_names(&redeclared.record(&run_id, &state, None).await),
                 Vec::<&str>::new()
             );
             redeclared.claim(&run_id).unwrap().deliver();
             // A driver that fails before `record` returns the entry to `kept`.
             redeclared.restore_delivering(&run_id);
             assert_eq!(
-                hook_names(&redeclared.record(&run_id, &state).await),
+                hook_names(&redeclared.record(&run_id, &state, None).await),
                 Vec::<&str>::new()
             );
             redeclared.claim(&run_id).unwrap().deliver();
-            let recorded = redeclared.record(&run_id, &state).await;
+            let recorded = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&recorded), ["ended"]);
         });
     }

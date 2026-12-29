@@ -273,6 +273,18 @@ const POOL_SESSION_STATE_PERSISTS_ACROSS_RESUME: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOL_SESSION_RETIRE_CLEANS_ALL_PATHS: Operation = Operation {
+    name: "test.pool_session_retire_cleans_all_paths",
+    description: "Verifies Sessions::retire cleans pool_session_state across pre-reopen (before and after reach), crashed sessions, end_session_with(crashed), and concurrent open races.",
+    ..STOPPED_OPEN
+};
+
+const POOL_SESSION_PRESERVES_IDENTITY_ACROSS_RESUME: Operation = Operation {
+    name: "test.pool_session_preserves_identity_across_resume",
+    description: "Verifies pool_session_state preserves InstalledBrowser locale/timezone/machine_binding and deleted SavedIdentity metadata across resume and enforces session_bound_to_machine.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -962,6 +974,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &POOL_SESSION_STATE_PERSISTS_ACROSS_RESUME,
                     pool_session_state_persists_across_resume,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_RETIRE_CLEANS_ALL_PATHS,
+                    pool_session_retire_cleans_all_paths,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_PRESERVES_IDENTITY_ACROSS_RESUME,
+                    pool_session_preserves_identity_across_resume,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -8202,5 +8222,697 @@ fn pool_session_state_survives_resume_and_retire_clears_it() {
     assert!(
         leaks.is_empty(),
         "pool Session state leaked plaintext onto disk: {leaks:?}"
+    );
+}
+
+async fn pool_session_retire_cleans_all_paths(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::storage::NewCookie;
+
+    use super::PooledSession;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake1 = start_fake_storage_cdp("https://app.example");
+    let fake2 = start_fake_storage_cdp("https://app.example");
+    let fake3 = start_fake_storage_cdp("https://app.example");
+    let make_sessions = |url: &str| {
+        Sessions::new(
+            (Vec::new(), Launcher::cdp_endpoint(url, None)),
+            Interception::default(),
+            Dialogs::default(),
+            Approvals::default(),
+            Arc::new(ProgramPages),
+        )
+    };
+    let pooled_of = |id: &str| PooledSession {
+        id: SessionId(id.to_owned()),
+        source: Some(None),
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+
+    let read_persisted_ids = || {
+        let state = run.state.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            state
+                .read(|connection| {
+                    let mut stmt = connection.prepare_cached(
+                        "SELECT pool_id FROM pool_session_state ORDER BY pool_id",
+                    )?;
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let pre_before = pooled_of("pre_before.session-1");
+    let pre_after = pooled_of("pre_after.session-1");
+    let crashed = pooled_of("crashed.session-1");
+    let panicked = pooled_of("panicked.session-1");
+    let raced = pooled_of("raced.session-1");
+
+    let outcome: Result<Value, CallError> = async {
+        // Phase 1: seed persisted state for all 5 pool Sessions.
+        {
+            let sessions1 = make_sessions(fake1.url());
+            sessions1.reach(&browser, &context).await?;
+            for (idx, pool) in [&pre_before, &pre_after, &crashed, &panicked, &raced]
+                .into_iter()
+                .enumerate()
+            {
+                let sid = sessions1
+                    .pool_session(&run_id, pool, super::PageOpening::own(None), &context)
+                    .await?;
+                sessions1
+                    .add_cookies(
+                        &sid,
+                        vec![NewCookie {
+                            name: format!("tok_{idx}"),
+                            value: format!("val_{idx}"),
+                            url: None,
+                            domain: Some("app.example".to_owned()),
+                            path: Some("/".to_owned()),
+                            expires: None,
+                            http_only: Some(true),
+                            secure: Some(true),
+                            same_site: None,
+                        }],
+                        &context,
+                    )
+                    .await?;
+            }
+        }
+        assert_eq!(read_persisted_ids().await.len(), 5);
+
+        // Path 1: pre-reopen retire BEFORE `reach`.
+        {
+            let sessions_unreached = make_sessions(fake2.url());
+            sessions_unreached
+                .retire(&run_id, &pre_before.id, &context)
+                .await?;
+            assert!(
+                !read_persisted_ids()
+                    .await
+                    .contains(&pre_before.id.0),
+                "retire before reach must delete pool_session_state row"
+            );
+            sessions_unreached.reach(&browser, &context).await?;
+            assert!(
+                sessions_unreached
+                    .index
+                    .peek_pool_session_state(&run_id, &pre_before.id)
+                    .is_none(),
+                "pre_before must not reappear in pooled_states on reach"
+            );
+        }
+
+        // Paths 2, 3, 4 on resumed `sessions2`:
+        {
+            let sessions2 = make_sessions(fake2.url());
+            sessions2.reach(&browser, &context).await?;
+
+            // Path 2: pre-reopen retire AFTER `reach`.
+            assert!(
+                sessions2
+                    .index
+                    .peek_pool_session_state(&run_id, &pre_after.id)
+                    .is_some()
+            );
+            sessions2.retire(&run_id, &pre_after.id, &context).await?;
+            assert!(
+                sessions2
+                    .index
+                    .peek_pool_session_state(&run_id, &pre_after.id)
+                    .is_none(),
+                "pre-reopen retire must clear runs.pooled_states"
+            );
+            assert!(
+                !read_persisted_ids().await.contains(&pre_after.id.0),
+                "pre-reopen retire must delete pool_session_state row"
+            );
+
+            // Path 3: Crashed session retired via `Sessions::retire`.
+            let crashed_sid = sessions2
+                .pool_session(&run_id, &crashed, super::PageOpening::own(None), &context)
+                .await?;
+            let crashed_open = sessions2.index.session(&crashed_sid).expect("crashed open");
+            let _ = crashed_open
+                .life
+                .apply(super::SessionEvent::BrowserCrash, None)?;
+            sessions2.retire(&run_id, &crashed.id, &context).await?;
+            assert!(
+                !read_persisted_ids().await.contains(&crashed.id.0),
+                "retiring a Crashed pool Session must delete pool_session_state row"
+            );
+
+            // Path 4: `end_session_with` with `crashed == true` (`SessionEffect::Release`).
+            let panicked_sid = sessions2
+                .pool_session(&run_id, &panicked, super::PageOpening::own(None), &context)
+                .await?;
+            let panicked_open = sessions2
+                .index
+                .session(&panicked_sid)
+                .expect("panicked open");
+            let _ = panicked_open
+                .life
+                .apply(super::SessionEvent::BrowserCrash, None)?;
+            let release_effect = panicked_open.life.apply(super::SessionEvent::Close, None)?;
+            assert_eq!(release_effect, super::SessionEffect::Release);
+            sessions2
+                .end_session_with(
+                    &panicked_open,
+                    &panicked_sid,
+                    release_effect,
+                    &Ending::Closed(goodfetch_protocol::connection::ClosedValue::Session),
+                )
+                .await?
+                .unwrap();
+            assert!(
+                !read_persisted_ids().await.contains(&panicked.id.0),
+                "end_session_with(crashed=true) on pooled Session must delete pool_session_state row"
+            );
+        }
+
+        // Path 5: concurrent retire racing in-flight `cell.get_or_try_init`.
+        {
+            let sessions3 = make_sessions(fake3.url());
+            sessions3.reach(&browser, &context).await?;
+
+            let cell = sessions3
+                .index
+                .pool_session_cell(&browser.identity, &raced.id)?;
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+
+            let entered_task = Arc::clone(&entered);
+            let release_task = Arc::clone(&release);
+            let sessions3_open = sessions3.clone();
+            let browser_open = Arc::clone(&browser);
+            let context_open = context.clone();
+            let raced_open = PooledSession {
+                id: raced.id.clone(),
+                source: Some(None),
+                source_origin: None,
+                address_ordinal: None,
+                proxy_kind: None,
+                place: HeldPlace::default(),
+                local_cdp: None,
+            };
+            let init_task = tokio::spawn(async move {
+                cell.get_or_try_init(|| async move {
+                    entered_task.notify_one();
+                    release_task.notified().await;
+                    let sealed = sessions3_open
+                        .index
+                        .peek_pool_session_state(browser_open.identity.id(), &raced_open.id);
+                    let carried = match sealed {
+                        Some(s) => {
+                            super::opened_pool_state(&s, &raced_open.id, &browser_open, &context_open)
+                                .await?
+                                .carried
+                        }
+                        None => crate::cdp::carried::Carried::default(),
+                    };
+                    let resolved = ResolvedSource {
+                        opened: super::OpenedSource::Carried(carried),
+                        source_domains: None,
+                        login_audit: None,
+                        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+                        reimport_source: None,
+                        source_layer: None,
+                    };
+                    let (identity, emulation) = super::session_plans(
+                        &super::Values::default(),
+                        &browser_open.identity,
+                        None,
+                        &context_open,
+                    )?;
+                    sessions3_open
+                        .open_held_with_settings(
+                            &browser_open,
+                            &resolved,
+                            super::SessionPlans {
+                                identity: &identity,
+                                emulation: &emulation,
+                            },
+                            super::HeldSettings {
+                                own: &super::Values::default(),
+                                own_source: Some(None),
+                                restored_from_state: true,
+                            },
+                            super::Opener::Pool {
+                                id: raced_open.id.clone(),
+                                address_ordinal: None,
+                                proxy_kind: None,
+                                local_cdp: None,
+                            },
+                            &context_open,
+                        )
+                        .await
+                })
+                .await
+                .copied()
+            });
+
+            entered.notified().await;
+            let sessions3_retire = sessions3.clone();
+            let run_id_retire = run_id.clone();
+            let raced_id_retire = raced.id.clone();
+            let context_retire = context.clone();
+            let retire_task = tokio::spawn(async move {
+                sessions3_retire
+                    .retire(&run_id_retire, &raced_id_retire, &context_retire)
+                    .await
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !retire_task.is_finished(),
+                "retire must wait for in-flight get_or_try_init rather than returning early"
+            );
+            release.notify_one();
+            let init_res = init_task.await.unwrap();
+            let retire_res = retire_task.await.unwrap();
+            assert!(retire_res.is_ok(), "retire failed: {retire_res:?}");
+            if let Ok(pos) = init_res {
+                let sid = super::session_id(&run_id, pos);
+                assert!(
+                    sessions3.index.session(&sid).is_none(),
+                    "raced Session must be closed after concurrent retire"
+                );
+            }
+        }
+
+        let remaining = read_persisted_ids().await;
+        Ok(json!({ "remaining": remaining }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake1.shutdown();
+    fake2.shutdown();
+    fake3.shutdown();
+    outcome
+}
+
+/// `Sessions::retire` cleans up `runs.pooled_states` and `pool_session_state`
+/// across pre-reopen retire (before and after `reach`), `Crashed` pool
+/// Sessions, `end_session_with` with `crashed == true`, and concurrent
+/// `cell.get_or_try_init` races (ADR 0056; #1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn pool_session_retire_cleans_pre_reopen_crash_and_concurrent_open() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_retire_cleans_all_paths",
+        json!({ "run_id": "pool-retire-all-paths" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "remaining": [] }), "{reply}");
+}
+
+async fn pool_session_preserves_identity_across_resume(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    use super::PooledSession;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let current_machine = context.runs().machine().await.unwrap();
+
+    let fake1 = start_fake_storage_cdp("https://app.example");
+    let fake2 = start_fake_storage_cdp("https://app.example");
+    let make_sessions = |url: &str| {
+        Sessions::new(
+            (Vec::new(), Launcher::cdp_endpoint(url, None)),
+            Interception::default(),
+            Dialogs::default(),
+            Approvals::default(),
+            Arc::new(ProgramPages),
+        )
+    };
+    let carried_cookie = |name: &str, value: &str| {
+        crate::cdp::carried::Carried::from_imported(crate::state_import::ImportedState {
+            cookies: vec![crate::state_import::ImportedCookie {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                domain: "app.example".to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            }],
+            origins: Vec::new(),
+            virtual_authenticators: None,
+        })
+    };
+
+    let installed_source = SessionSource::InstalledBrowser {
+        browser: BrowserName::Chromium,
+        chromium_profile: None,
+        domains: vec!["app.example".to_owned()],
+        path: Some("/nonexistent/profile/must-not-be-read".to_owned()),
+        executable: Some("/nonexistent/chrome".to_owned()),
+    };
+    let saved_source = SessionSource::SavedIdentity {
+        name: "deleted-alice".to_owned(),
+    };
+    let pooled_of = |id: &str, source: SessionSource| PooledSession {
+        id: SessionId(id.to_owned()),
+        source: Some(Some(source)),
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+
+    let imported_pool = pooled_of("installed.session-1", installed_source.clone());
+    let wrong_machine_pool = pooled_of("wrong_machine.session-1", installed_source);
+    let saved_del_pool = pooled_of("saved_del.session-1", saved_source);
+
+    let outcome: Result<Value, CallError> = async {
+        // Engine 1: persist all 3 pool Sessions via `open_held_with_settings`.
+        {
+            let sessions1 = make_sessions(fake1.url());
+            sessions1.reach(&browser, &context).await?;
+            let (identity, emulation) =
+                super::session_plans(&super::Values::default(), &browser.identity, None, &context)?;
+
+            let imported_resolved = ResolvedSource {
+                opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+                    carried: carried_cookie("who", "imp_fr"),
+                    locale: Some("fr-FR".to_owned()),
+                    timezone_id: Some("Europe/Paris".to_owned()),
+                    machine_binding: current_machine.clone(),
+                    warnings: Vec::new(),
+                })),
+                source_domains: None,
+                login_audit: None,
+                presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+                reimport_source: None,
+                source_layer: Some(SettingsLayer::Run),
+            };
+            sessions1
+                .open_held_with_settings(
+                    &browser,
+                    &imported_resolved,
+                    super::SessionPlans {
+                        identity: &identity,
+                        emulation: &emulation,
+                    },
+                    super::HeldSettings {
+                        own: &super::Values::default(),
+                        own_source: imported_pool.source.clone(),
+                        restored_from_state: false,
+                    },
+                    super::Opener::Pool {
+                        id: imported_pool.id.clone(),
+                        address_ordinal: None,
+                        proxy_kind: None,
+                        local_cdp: None,
+                    },
+                    &context,
+                )
+                .await?;
+
+            let wrong_machine_resolved = ResolvedSource {
+                opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+                    carried: carried_cookie("who", "bound_other"),
+                    locale: Some("fr-FR".to_owned()),
+                    timezone_id: Some("Europe/Paris".to_owned()),
+                    machine_binding: "other-machine-xyz".to_owned(),
+                    warnings: Vec::new(),
+                })),
+                source_domains: None,
+                login_audit: None,
+                presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+                reimport_source: None,
+                source_layer: Some(SettingsLayer::Run),
+            };
+            // Persist `wrong_machine.session-1` directly via `write_session_state`
+            // (bypassing open-time check on Engine 1, simulating a Run started on
+            // `other-machine-xyz` and resumed on `current_machine`).
+            let wrong_cell_pos = sessions1
+                .open_held_with_settings(
+                    &browser,
+                    &ResolvedSource {
+                        opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+                            carried: carried_cookie("who", "bound_other"),
+                            locale: Some("fr-FR".to_owned()),
+                            timezone_id: Some("Europe/Paris".to_owned()),
+                            machine_binding: current_machine.clone(),
+                            warnings: Vec::new(),
+                        })),
+                        source_domains: None,
+                        login_audit: None,
+                        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+                        reimport_source: None,
+                        source_layer: Some(SettingsLayer::Run),
+                    },
+                    super::SessionPlans {
+                        identity: &identity,
+                        emulation: &emulation,
+                    },
+                    super::HeldSettings {
+                        own: &super::Values::default(),
+                        own_source: wrong_machine_pool.source.clone(),
+                        restored_from_state: false,
+                    },
+                    super::Opener::Pool {
+                        id: wrong_machine_pool.id.clone(),
+                        address_ordinal: None,
+                        proxy_kind: None,
+                        local_cdp: None,
+                    },
+                    &context,
+                )
+                .await?;
+            let _ = wrong_cell_pos;
+            // Overwrite `wrong_machine.session-1`'s sealed row with `other-machine-xyz` binding.
+            let wrong_payload = super::PersistedPoolSessionState {
+                carried: wrong_machine_resolved.opened.carried().unwrap().clone(),
+                identity: super::PersistedPoolIdentity::from_opened(&wrong_machine_resolved.opened),
+            };
+            let wrong_bytes = serde_json::to_vec(&wrong_payload).unwrap();
+            let wrong_sealed = browser
+                .keys
+                .seal(
+                    &super::POOL_SESSION_STATE,
+                    &wrong_machine_pool.id.0,
+                    &wrong_bytes,
+                )
+                .await
+                .unwrap();
+            let wrong_key = wrong_machine_pool.id.0.clone();
+            run.state
+                .write(move |connection| {
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO pool_session_state (pool_id, state) VALUES (?1, ?2) \
+                             ON CONFLICT(pool_id) DO UPDATE SET state = excluded.state",
+                        )?
+                        .execute(rusqlite::params![wrong_key, wrong_sealed])
+                        .map(drop)
+                })
+                .await
+                .unwrap();
+
+            let saved_resolved = ResolvedSource {
+                opened: super::OpenedSource::SavedIdentity(Box::new(
+                    crate::saved_identity::LoadedForSession {
+                        name: "deleted-alice".to_owned(),
+                        access_mode: "standard".to_owned(),
+                        browser_family: "chromium".to_owned(),
+                        user_agent: Some("PoolSavedUA/1.0".to_owned()),
+                        identity_seed: super::IdentitySeed(42_4242),
+                        locale: Some("de-DE".to_owned()),
+                        timezone_id: Some("Europe/Berlin".to_owned()),
+                        proxy_binding: None,
+                        narrowing: None,
+                        machine_binding: Some(current_machine.clone()),
+                        was_lent: false,
+                        carried: carried_cookie("who", "saved_de"),
+                    },
+                )),
+                source_domains: None,
+                login_audit: None,
+                presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+                reimport_source: None,
+                source_layer: Some(SettingsLayer::Run),
+            };
+            sessions1
+                .open_held_with_settings(
+                    &browser,
+                    &saved_resolved,
+                    super::SessionPlans {
+                        identity: &identity,
+                        emulation: &emulation,
+                    },
+                    super::HeldSettings {
+                        own: &super::Values::default(),
+                        own_source: saved_del_pool.source.clone(),
+                        restored_from_state: false,
+                    },
+                    super::Opener::Pool {
+                        id: saved_del_pool.id.clone(),
+                        address_ordinal: None,
+                        proxy_kind: None,
+                        local_cdp: None,
+                    },
+                    &context,
+                )
+                .await?;
+
+            run.state.write(|_| Ok(())).await.unwrap();
+        }
+
+        // Engine 2 (resume): reopen all 3 from `pool_session_state`.
+        let sessions2 = make_sessions(fake2.url());
+        sessions2.reach(&browser, &context).await?;
+
+        let imp_sid = sessions2
+            .pool_session(
+                &run_id,
+                &imported_pool,
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        let imp_open = sessions2.index.session(&imp_sid).expect("imported open");
+        let imp_locale = imp_open.effective_locale.clone();
+        let imp_tz = imp_open.effective_timezone.clone();
+        let imp_binding = imp_open.machine_binding.clone();
+        let imp_cookies: Vec<(String, String)> = sessions2
+            .get_cookies(&imp_sid, &context)
+            .await?
+            .into_iter()
+            .map(|c| (c.name, c.value))
+            .collect();
+
+        let saved_sid = sessions2
+            .pool_session(
+                &run_id,
+                &saved_del_pool,
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        let saved_open = sessions2.index.session(&saved_sid).expect("saved open");
+        let saved_locale = saved_open.effective_locale.clone();
+        let saved_tz = saved_open.effective_timezone.clone();
+        let saved_ua = saved_open.effective_user_agent.clone();
+        let saved_seed = saved_open.identity_seed.0;
+        let saved_cookies: Vec<(String, String)> = sessions2
+            .get_cookies(&saved_sid, &context)
+            .await?
+            .into_iter()
+            .map(|c| (c.name, c.value))
+            .collect();
+
+        let wrong_err = sessions2
+            .pool_session(
+                &run_id,
+                &wrong_machine_pool,
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await
+            .expect_err("mismatched machine_binding must be refused")
+            .code()
+            .to_owned();
+
+        Ok(json!({
+            "imp_locale": imp_locale,
+            "imp_tz": imp_tz,
+            "imp_binding_matches": imp_binding.as_deref() == Some(current_machine.as_str()),
+            "imp_has_cookie": imp_cookies.iter().any(|(n, v)| n == "who" && v == "imp_fr"),
+            "saved_locale": saved_locale,
+            "saved_tz": saved_tz,
+            "saved_ua": saved_ua,
+            "saved_seed": saved_seed,
+            "saved_has_cookie": saved_cookies.iter().any(|(n, v)| n == "who" && v == "saved_de"),
+            "wrong_err": wrong_err,
+        }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake1.shutdown();
+    fake2.shutdown();
+    outcome
+}
+
+/// Persisted `pool_session_state` preserves `InstalledBrowser` `locale`,
+/// `timezone_id`, and `machine_binding` (enforcing `session_bound_to_machine`
+/// on mismatched machines) as well as `SavedIdentity` metadata even when the
+/// Saved identity was deleted from disk before resume (ADR 0056; #1615).
+///
+/// Covers: `story:6-255`, `error:session_bound_to_machine`
+#[test]
+fn pool_session_preserves_installed_browser_identity_and_deleted_saved_identity_across_resume() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_preserves_identity_across_resume",
+        json!({ "run_id": "pool-identity-resume" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "imp_locale": "fr-FR",
+            "imp_tz": "Europe/Paris",
+            "imp_binding_matches": true,
+            "imp_has_cookie": true,
+            "saved_locale": "de-DE",
+            "saved_tz": "Europe/Berlin",
+            "saved_ua": "PoolSavedUA/1.0",
+            "saved_seed": 42_4242,
+            "saved_has_cookie": true,
+            "wrong_err": "session_bound_to_machine",
+        }),
+        "{reply}"
     );
 }

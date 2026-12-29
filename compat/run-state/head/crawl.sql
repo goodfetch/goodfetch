@@ -136,13 +136,14 @@ CREATE TABLE host_lastmod_trust (
 CREATE TABLE key_values (key TEXT NOT NULL PRIMARY KEY, value TEXT, content BLOB, content_type TEXT, file INTEGER, CHECK ((value IS NULL) <> (content_type IS NULL)), CHECK (content_type IS NULL OR ((content IS NULL) <> (file IS NULL)))) STRICT;
 CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
-            declaration TEXT NOT NULL
+            declaration TEXT NOT NULL,
+            sealed_declaration BLOB
         ) STRICT;
-INSERT INTO "labels" VALUES('archived','{}');
-INSERT INTO "labels" VALUES('guarded','{}');
-INSERT INTO "labels" VALUES('home','{"payload":{"type":["object","null"]}}');
-INSERT INTO "labels" VALUES('listed','{}');
-INSERT INTO "labels" VALUES('product','{}');
+INSERT INTO "labels" VALUES('archived','{}',NULL);
+INSERT INTO "labels" VALUES('guarded','{}',NULL);
+INSERT INTO "labels" VALUES('home','{"payload":{"type":["object","null"]}}',NULL);
+INSERT INTO "labels" VALUES('listed','{}',NULL);
+INSERT INTO "labels" VALUES('product','{}',NULL);
 CREATE TABLE learned_identities (
             identity TEXT NOT NULL PRIMARY KEY,
             rule INTEGER NOT NULL,

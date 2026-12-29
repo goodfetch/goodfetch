@@ -434,6 +434,12 @@ impl PageOwner {
         owner
     }
 
+    /// Returns whether any response on this page observed a `Set-Cookie`
+    /// header since the last check or release, clearing the flag (#1615).
+    pub(crate) fn take_set_cookie_observed(&self) -> bool {
+        self.parts.request.interception.take_set_cookie_observed()
+    }
+
     /// Closes this Page's parts in fixed teardown order: Consent prompt
     /// walls, events, dialog handlers, then Interception state. Shared by
     /// open-page close and Spare-page eviction (ADR 0143, ADR 0146).

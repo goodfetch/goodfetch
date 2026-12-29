@@ -74,3 +74,134 @@ fn label_declaring_login_step_marks_pool_as_holding_a_login() {
     assert!(declared.login("public").is_none());
     assert!(!declared.pool_holds_login(&PoolKey::Run));
 }
+
+/// `labels::record` never writes raw `cookie_header` secrets (nested or dotted,
+/// under `session.source` or `session.pool.sources`) or `cdp_url` tokens in
+/// plaintext into SQLite `labels.declaration` (ADR 0015, ADR 0056; #1615).
+///
+/// Covers: `story:5-136`, `setting:session.source`
+#[test]
+fn record_redacts_cookie_header_and_cdp_url_in_plaintext_labels_table() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to inspect persisted labels column"
+    )]
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in TABLES.statements {
+        connection.execute_batch(statement).unwrap();
+    }
+    let secret_nested = "sid=nested-secret-cookie-1";
+    let secret_dotted = "sid=dotted-secret-cookie-2";
+    let secret_pool = "sid=pool-secret-cookie-3";
+    let secret_cdp = "wss://provider.example/connect?token=cdp-secret-4";
+
+    let declared = BTreeMap::from([
+        (
+            "nested".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({
+                    "session": {
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": secret_nested,
+                            "domain": "example.com",
+                        }
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            },
+        ),
+        (
+            "dotted".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({
+                    "session.source": {
+                        "kind": "cookie_header",
+                        "header": secret_dotted,
+                        "domain": "example.com",
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            },
+        ),
+        (
+            "pool".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({
+                    "session": {
+                        "pool": {
+                            "sources": [
+                                {
+                                    "kind": "cookie_header",
+                                    "header": secret_pool,
+                                    "domain": "example.com",
+                                }
+                            ]
+                        }
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            },
+        ),
+        (
+            "borrowed".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({
+                    "session": {
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": secret_cdp,
+                            "domains": ["example.com"],
+                        }
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            },
+        ),
+    ]);
+
+    record(&connection, &declared).unwrap();
+
+    let stored: Vec<String> = connection
+        .prepare("SELECT declaration FROM labels ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let joined = stored.join("\n");
+    for secret in [secret_nested, secret_dotted, secret_pool, secret_cdp] {
+        assert!(
+            !joined.contains(secret),
+            "labels.declaration leaked raw secret `{secret}`: {joined}"
+        );
+    }
+    // Redacted rows still parse as valid LabelDeclarations for sync reopen_check.
+    let parsed = read(&connection).unwrap();
+    assert_eq!(parsed.len(), 4);
+    let pools = goodfetch_session_pool::LabelPools::of(&parsed).unwrap();
+    assert!(
+        pools
+            .source(&goodfetch_session_pool::PoolKey::Label("nested".to_owned()))
+            .is_some()
+    );
+    assert!(
+        pools
+            .source(&goodfetch_session_pool::PoolKey::Label(
+                "borrowed".to_owned()
+            ))
+            .is_some()
+    );
+}

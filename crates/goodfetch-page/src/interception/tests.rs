@@ -81,6 +81,7 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         pending_cache: Mutex::new(None),
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        set_cookie_observed: AtomicBool::new(false),
         blocks: Arc::new(crate::blocks::NoBlocks),
         fetch_wanted: AtomicBool::new(true),
         fetch_active: tokio::sync::OnceCell::from(()),

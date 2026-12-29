@@ -56,8 +56,9 @@ use goodfetch_engine::run::{
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RecordedResume, ReopenRedeclared,
-    RunError, Start, StartError, Started,
+    RunError, RunKeyError, Start, StartError, Started,
 };
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
@@ -969,7 +970,9 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
             return;
         }
     };
-    let hooks = redeclared.record(run.identity().id(), run.state()).await;
+    let hooks = redeclared
+        .record(run.identity().id(), run.state(), Some(run.keys()))
+        .await;
     // Boxed: the resumed delivery's future is large.
     Box::pin(delivery::resume(
         delivery::Launch {
@@ -2088,6 +2091,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 opening: declarations.opening,
                 partition,
                 tiers,
+                declared: declarations.declared,
                 labels: declarations.labels,
                 crawl: declarations.crawl,
                 hooks: declarations.hooks,
@@ -2309,6 +2313,7 @@ struct StartNewArgs<'a> {
     opening: Datasets,
     partition: PartitionTarget,
     tiers: FetchTiers,
+    declared: BTreeMap<String, LabelDeclaration>,
     labels: labels::Declared,
     crawl: Option<CodeFreeCrawl>,
     hooks: Vec<CrawlHookDeclaration>,
@@ -2336,6 +2341,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
                 start_resume_attach: _,
             },
         tiers,
+        declared,
         labels,
         crawl,
         hooks,
@@ -2359,6 +2365,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         &own_sinks,
     )
     .await?;
+    seal_sensitive_labels(&run, &declared).await?;
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {
@@ -2403,6 +2410,39 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         seeds,
         partitions: Vec::new(),
     })
+}
+
+/// Seals any Label declarations carrying sensitive `session.source` /
+/// `session.pool.sources` fields under `run`'s data key, failing `run` cleanly
+/// if sealing fails (ADRs 0015, 0056; #1615).
+async fn seal_sensitive_labels(
+    run: &CrawlRun,
+    declared: &BTreeMap<String, LabelDeclaration>,
+) -> Result<(), CallError> {
+    let Err(error) = labels::seal_sensitive(run.state(), run.keys(), declared).await else {
+        return Ok(());
+    };
+    let call_error = match error {
+        RunKeyError::Secret(secret) => secret_error(&secret),
+        RunKeyError::State(state_err) => CallError::new(
+            &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
+            format!("Could not seal sensitive Label declarations: {state_err}"),
+            &RunDetails {
+                run_id: run.identity().id().clone(),
+                path: Some(run.identity().folder().display().to_string()),
+            },
+        ),
+        RunKeyError::Key(key_err) => CallError::new(
+            &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
+            format!("Could not seal sensitive Label declarations: {key_err}"),
+            &RunDetails {
+                run_id: run.identity().id().clone(),
+                path: Some(run.identity().folder().display().to_string()),
+            },
+        ),
+    };
+    run.end(delivery::failed(run.identity(), &call_error)).await;
+    Err(call_error)
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task

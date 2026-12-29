@@ -16,8 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use goodfetch_engine::run_state::RunStateTables;
-use goodfetch_engine::runs::FixedSettingChanged;
+use goodfetch_engine::run_key::Sealed;
+use goodfetch_engine::run_state::{RunState, RunStateTables, SecretColumn};
+use goodfetch_engine::runs::{FixedSettingChanged, RunKeyError, RunKeys};
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError};
@@ -579,13 +580,27 @@ impl TrapLinksAvoidance {
     }
 }
 
+/// Placeholder substituted for sensitive fields (`cookie_header.header`,
+/// `cdp_url.url`) in the plaintext `labels.declaration` and
+/// `code_free_declaration.declaration` SQLite columns (ADRs 0015, 0056, 0092).
+const REDACTED_SECRET: &str = "[REDACTED]";
+
+/// A declared Label's full JSON declaration sealed under the Run's data key
+/// whenever it carries a sensitive `session.source` or `session.pool.sources`
+/// entry (`cookie_header` or `cdp_url`, ADRs 0015 and 0056; #1615).
+const SEALED_LABEL_DECLARATION: SecretColumn = SecretColumn {
+    table: "labels",
+    column: "sealed_declaration",
+};
+
 /// The table that keeps a crawl's declared Labels in every run file.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
     name: "goodfetch-crawl-labels",
     statements: &[
         "CREATE TABLE IF NOT EXISTS labels (
             name TEXT NOT NULL PRIMARY KEY,
-            declaration TEXT NOT NULL
+            declaration TEXT NOT NULL,
+            sealed_declaration BLOB
         ) STRICT",
         "CREATE TABLE IF NOT EXISTS url_fragments (
             scope TEXT NOT NULL PRIMARY KEY,
@@ -594,7 +609,172 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
     ],
 };
 
-/// Records `labels`, the Labels the crawl's start declares.
+/// Redacts sensitive fields (`cookie_header.header` and `cdp_url.url`) in a
+/// single `session.source` JSON value, returning `true` if the value carried
+/// sensitive source fields that must be sealed under `RunKeys`.
+fn redact_persisted_source_value(value: &mut serde_json::Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    match object.get("kind").and_then(serde_json::Value::as_str) {
+        Some("cookie_header") => {
+            if object.contains_key("header") {
+                object.insert(
+                    "header".to_owned(),
+                    serde_json::Value::String(REDACTED_SECRET.to_owned()),
+                );
+            }
+            true
+        }
+        Some("cdp_url") => {
+            if object.contains_key("url") {
+                object.insert(
+                    "url".to_owned(),
+                    serde_json::Value::String(REDACTED_SECRET.to_owned()),
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Redacts sensitive entries in a `session.pool.sources` JSON array value,
+/// returning `true` if any entry carried sensitive source fields.
+fn redact_persisted_source_list(value: &mut serde_json::Value) -> bool {
+    let Some(items) = value.as_array_mut() else {
+        return redact_persisted_source_value(value);
+    };
+    let mut sensitive = false;
+    for item in items {
+        if redact_persisted_source_value(item) {
+            sensitive = true;
+        }
+    }
+    sensitive
+}
+
+/// Redacts sensitive `session.source` and `session.pool.sources` fields in a
+/// nested or dotted settings JSON map, returning `true` if any sensitive
+/// source was found (ADRs 0015 and 0056; #1615).
+pub(crate) fn redact_settings_map(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let mut sensitive = false;
+    if let Some(value) = settings.get_mut("session.source")
+        && redact_persisted_source_value(value)
+    {
+        sensitive = true;
+    }
+    if let Some(value) = settings.get_mut("session.pool.sources")
+        && redact_persisted_source_list(value)
+    {
+        sensitive = true;
+    }
+    if let Some(pool) = settings
+        .get_mut("session.pool")
+        .and_then(serde_json::Value::as_object_mut)
+        && let Some(value) = pool.get_mut("sources")
+        && redact_persisted_source_list(value)
+    {
+        sensitive = true;
+    }
+    if let Some(session) = settings
+        .get_mut("session")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(value) = session.get_mut("source")
+            && redact_persisted_source_value(value)
+        {
+            sensitive = true;
+        }
+        if let Some(value) = session.get_mut("pool.sources")
+            && redact_persisted_source_list(value)
+        {
+            sensitive = true;
+        }
+        if let Some(pool) = session
+            .get_mut("pool")
+            .and_then(serde_json::Value::as_object_mut)
+            && let Some(value) = pool.get_mut("sources")
+            && redact_persisted_source_list(value)
+        {
+            sensitive = true;
+        }
+    }
+    sensitive
+}
+
+/// Returns a copy of `declaration` safe to write into the plaintext
+/// `labels.declaration` column alongside whether the original carries
+/// sensitive source fields that must be sealed in `labels.sealed_declaration`.
+fn redact_label_declaration(declaration: &LabelDeclaration) -> (LabelDeclaration, bool) {
+    let mut redacted = declaration.clone();
+    let sensitive = redact_settings_map(&mut redacted.settings);
+    (redacted, sensitive)
+}
+
+/// Seals every declared Label that carries a sensitive `session.source` or
+/// `session.pool.sources` entry (`cookie_header` or `cdp_url`) under `keys`.
+/// Returns an empty map without touching `keys` when no Label is sensitive
+/// (ADR 0015).
+///
+/// # Errors
+///
+/// As [`RunKeys::seal`].
+pub(crate) async fn seal_map(
+    keys: &RunKeys,
+    labels: &BTreeMap<String, LabelDeclaration>,
+) -> Result<BTreeMap<String, Sealed>, RunKeyError> {
+    let mut sealed = BTreeMap::new();
+    for (name, declaration) in labels {
+        let (_, sensitive) = redact_label_declaration(declaration);
+        if !sensitive {
+            continue;
+        }
+        let bytes = serde_json::to_vec(declaration)
+            .expect("invariant: a Label's declaration encodes as JSON");
+        let ciphertext = keys.seal(&SEALED_LABEL_DECLARATION, name, &bytes).await?;
+        sealed.insert(name.clone(), ciphertext);
+    }
+    Ok(sealed)
+}
+
+/// Seals sensitive declared Labels into `labels.sealed_declaration` after the
+/// initial `labels::record` wrote their redacted plaintext copies. Does zero
+/// work and creates no data key when no Label carries sensitive sources.
+///
+/// # Errors
+///
+/// As [`RunKeys::seal`] or [`RunState::write`].
+pub(crate) async fn seal_sensitive(
+    state: &RunState,
+    keys: &RunKeys,
+    labels: &BTreeMap<String, LabelDeclaration>,
+) -> Result<(), RunKeyError> {
+    let sealed = seal_map(keys, labels).await?;
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    state
+        .write(move |connection| {
+            let mut update = connection
+                .prepare_cached("UPDATE labels SET sealed_declaration = ?1 WHERE name = ?2")?;
+            for (name, ciphertext) in sealed {
+                update.execute(params![ciphertext, name])?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Records `labels`, the Labels the crawl's start declares, redacting any
+/// sensitive `session.source` / `session.pool.sources` fields in plaintext
+/// `labels.declaration` so raw secrets never touch SQLite or its WAL
+/// (ADR 0015; #1615). Sensitive declarations are sealed in
+/// `labels.sealed_declaration` via [`seal_sensitive`] or
+/// [`record_again_with_sealed`].
 ///
 /// # Errors
 ///
@@ -603,36 +783,51 @@ pub(crate) fn record(
     connection: &Connection,
     labels: &BTreeMap<String, LabelDeclaration>,
 ) -> rusqlite::Result<()> {
-    let mut insert = connection
-        .prepare_cached("INSERT OR REPLACE INTO labels (name, declaration) VALUES (?1, ?2)")?;
+    record_with_sealed(connection, labels, &BTreeMap::new())
+}
+
+fn record_with_sealed(
+    connection: &Connection,
+    labels: &BTreeMap<String, LabelDeclaration>,
+    sealed: &BTreeMap<String, Sealed>,
+) -> rusqlite::Result<()> {
+    let mut insert = connection.prepare_cached(
+        "INSERT OR REPLACE INTO labels (name, declaration, sealed_declaration) VALUES (?1, ?2, ?3)",
+    )?;
     for (name, declaration) in labels {
-        let declaration = serde_json::to_string(declaration)
+        let (redacted, _) = redact_label_declaration(declaration);
+        let declaration = serde_json::to_string(&redacted)
             .expect("invariant: a Label's declaration encodes as JSON");
-        insert.execute(params![name, declaration])?;
+        let ciphertext = sealed.get(name);
+        insert.execute(params![name, declaration, ciphertext])?;
     }
     Ok(())
 }
 
 /// Records `labels`, the Labels a start under the ID of a Run declares as
-/// the Run resumes, in place of those recorded before, so each works under
+/// the Run resumes, in place of those recorded before, alongside any
+/// pre-sealed sensitive declarations from [`seal_map`], so each works under
 /// its latest declaration, here and in an engine that reopens the Run
-/// (#2825).
+/// (#2825, #1615).
 ///
 /// # Errors
 ///
 /// The run file's, when the rows cannot be written.
-pub(crate) fn record_again(
+pub(crate) fn record_again_with_sealed(
     connection: &Connection,
     labels: &BTreeMap<String, LabelDeclaration>,
+    sealed: &BTreeMap<String, Sealed>,
 ) -> rusqlite::Result<()> {
     connection
         .prepare_cached("DELETE FROM labels")?
         .execute([])?;
-    record(connection, labels)
+    record_with_sealed(connection, labels, sealed)
 }
 
-/// The Labels the crawl's latest start declared, as [`record`] or
-/// [`record_again`] kept them; a row that no longer reads is left out.
+/// The redacted Labels the crawl's latest start declared, suitable for
+/// synchronous pre-key reopen checks (`reopen_check`) that inspect only
+/// non-secret metadata (tier, fragments, source kinds); a row that no longer
+/// reads is left out.
 ///
 /// # Errors
 ///
@@ -648,6 +843,70 @@ pub(crate) fn read(
     let mut labels = BTreeMap::new();
     for row in rows {
         let (name, declaration) = row?;
+        match serde_json::from_str(&declaration) {
+            Ok(declaration) => {
+                labels.insert(name, declaration);
+            }
+            Err(error) => {
+                tracing::warn!(%error, label = %name, "a declared Label in the run file no longer reads");
+            }
+        }
+    }
+    Ok(labels)
+}
+
+/// Raw persisted Label rows `(name, redacted_json, sealed_declaration)` read
+/// inside a SQLite transaction so [`open_raw`] can unseal sensitive entries
+/// asynchronously under `RunKeys` (ADR 0015; #1615).
+///
+/// # Errors
+///
+/// The run file's, when the rows cannot be read.
+pub(crate) fn read_raw(
+    connection: &Connection,
+) -> rusqlite::Result<Vec<(String, String, Option<Sealed>)>> {
+    let mut select = connection
+        .prepare_cached("SELECT name, declaration, sealed_declaration FROM labels ORDER BY name")?;
+    let rows = select.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<Sealed>>(2)?,
+        ))
+    })?;
+    rows.collect()
+}
+
+/// Decodes raw persisted Label rows from [`read_raw`], opening any sealed
+/// sensitive declarations under `keys` so `run.resume`, replacement pool
+/// Sessions, and lost-login recovery Step 2 (`reimport`) receive the real
+/// `cookie_header` / `cdp_url` source without storing plaintext in SQLite.
+/// Fails closed if a sealed declaration cannot be opened or decoded.
+///
+/// # Errors
+///
+/// Returns an error string if a sealed Label declaration fails to open or
+/// decode under `keys`.
+pub(crate) async fn open_raw(
+    rows: Vec<(String, String, Option<Sealed>)>,
+    keys: &RunKeys,
+) -> Result<BTreeMap<String, LabelDeclaration>, String> {
+    let mut labels = BTreeMap::new();
+    for (name, declaration, sealed) in rows {
+        if let Some(ciphertext) = sealed {
+            let plaintext = keys
+                .open(&SEALED_LABEL_DECLARATION, &name, &ciphertext)
+                .await
+                .map_err(|error| {
+                    format!("sealed Label `{name}` declaration could not be opened: {error}")
+                })?;
+            let decoded: LabelDeclaration =
+                serde_json::from_slice(&plaintext).map_err(|error| {
+                    format!("sealed Label `{name}` declaration could not be decoded: {error}")
+                })?;
+            labels.insert(name, decoded);
+            continue;
+        }
         match serde_json::from_str(&declaration) {
             Ok(declaration) => {
                 labels.insert(name, declaration);

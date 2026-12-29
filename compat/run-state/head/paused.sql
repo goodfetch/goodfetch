@@ -124,8 +124,10 @@ INSERT INTO "host_lastmod_trust" VALUES('shop.test','shop.test',0,1,1,0,0,0,'1')
 CREATE TABLE key_values (key TEXT NOT NULL PRIMARY KEY, value TEXT, content BLOB, content_type TEXT, file INTEGER, CHECK ((value IS NULL) <> (content_type IS NULL)), CHECK (content_type IS NULL OR ((content IS NULL) <> (file IS NULL)))) STRICT;
 CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
-            declaration TEXT NOT NULL
+            declaration TEXT NOT NULL,
+            sealed_declaration BLOB
         ) STRICT;
+INSERT INTO "labels" VALUES('sealed_member','{"settings":{"session":{"source":{"domain":"shop.test","header":"[REDACTED]","kind":"cookie_header"}}}}',X'0100478ED51C63AAF1387FC60D549BE22970B7FE458CD31A61A8EF367DC40B5299E0276EB5FC438AD1185FA6ED347BC2095097DE256CB3FA4188CF165DA4EB3279C0074E95DC236AB1F83F86CD145BA2E93077BE054C93DA2168AFF63D84CB1259A0E72E75BC034A91');
 CREATE TABLE learned_identities (
             identity TEXT NOT NULL PRIMARY KEY,
             rule INTEGER NOT NULL,

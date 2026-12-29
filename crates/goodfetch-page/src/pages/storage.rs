@@ -218,6 +218,10 @@ async fn page_web_storage(
     {
         pages
             .sessions
+            .persist_pool_page_state(&params.page_id)
+            .await;
+        pages
+            .sessions
             .persist_page_state(
                 &page,
                 crate::sessions::PersistContext::after_input(PAGE_LOCAL_STORAGE.name),

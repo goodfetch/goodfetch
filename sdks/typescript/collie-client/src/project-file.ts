@@ -15,6 +15,7 @@ import {
   SettingInvalidError,
   type ProjectSettings,
 } from "./generated/index.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /** The project file a connection read: where it is, its settings, and the `timeout.connect` it sets. */
 export interface ProjectFile {
@@ -116,11 +117,13 @@ async function read(file: string): Promise<string> {
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") {
       const reason = "the file is not there";
-      throw new SettingInvalidError(`The project file ${file} cannot be read: ${reason}.`, {
-        fix: `Create it, or ${PROJECT_FIX}.`,
-        details: { key: file, layer: LAYER, reason },
-        cause: error,
-      });
+      throw markLocalValidation(
+        new SettingInvalidError(`The project file ${file} cannot be read: ${reason}.`, {
+          fix: `Create it, or ${PROJECT_FIX}.`,
+          details: { key: file, layer: LAYER, reason },
+          cause: error,
+        }),
+      );
     }
     throw invalidFile(file, error instanceof Error ? error.message : String(error), error);
   }
@@ -234,29 +237,35 @@ function formatRefused(
           `this ${PROJECT_FORMAT} file is ${found}, newer than this engine reads; upgrade Goodfetch to read it`,
           `Upgrade Goodfetch to a version that reads ${PROJECT_FORMAT} ${found}.`,
         ];
-  return new FormatVersionUnsupportedError(`The project file ${file} cannot be read: ${message}`, {
-    fix,
-    details: { format: PROJECT_FORMAT, found, supported: PROJECT_FORMAT_VERSION, fix },
-  });
+  return markLocalValidation(
+    new FormatVersionUnsupportedError(`The project file ${file} cannot be read: ${message}`, {
+      fix,
+      details: { format: PROJECT_FORMAT, found, supported: PROJECT_FORMAT_VERSION, fix },
+    }),
+  );
 }
 
 /** The `setting_invalid` of the project file at `file`, which does not read for `reason`. */
 function invalidFile(file: string, reason: string, cause?: unknown): SettingInvalidError {
-  return new SettingInvalidError(`The project file ${file} cannot be read: ${reason}.`, {
-    fix: `Fix the project file at ${file}, or ${PROJECT_FIX}.`,
-    details: { key: file, layer: LAYER, reason },
-    cause,
-  });
+  return markLocalValidation(
+    new SettingInvalidError(`The project file ${file} cannot be read: ${reason}.`, {
+      fix: `Fix the project file at ${file}, or ${PROJECT_FIX}.`,
+      details: { key: file, layer: LAYER, reason },
+      cause,
+    }),
+  );
 }
 
 /** The `setting_invalid` when the working directory, which the project file is found or named from, cannot be read. */
 function noWorkingDirectory(error: unknown): SettingInvalidError {
   const reason = `the working directory cannot be read (${error instanceof Error ? error.message : String(error)})`;
-  return new SettingInvalidError(`No project file can be found: ${reason}.`, {
-    fix: "Name the project file by its absolute path with `project`, or read none with `project: null`.",
-    details: { key: "project", layer: LAYER, reason },
-    cause: error,
-  });
+  return markLocalValidation(
+    new SettingInvalidError(`No project file can be found: ${reason}.`, {
+      fix: "Name the project file by its absolute path with `project`, or read none with `project: null`.",
+      details: { key: "project", layer: LAYER, reason },
+      cause: error,
+    }),
+  );
 }
 
 /** The value of `key` in `settings`, written whole as one dotted key, or nested as a file nests it. */
@@ -293,13 +302,15 @@ function connectTimeoutOf(file: string, value: TomlValue | undefined): number | 
       : "it is no whole number of milliseconds";
   const fix = `set \`${TIMEOUT_CONNECT}\` in the project file to at least 1 ms, or remove it for 30 s`;
   const shown = jsonValue(file, value);
-  throw new SettingInvalidError(
-    `The project file's \`${TIMEOUT_CONNECT}\`, ${JSON.stringify(shown)}: ${reason}; ${fix}.`,
-    {
-      fix,
-      limit: { key: TIMEOUT_CONNECT, value: shown, layer: LAYER },
-      details: { key: TIMEOUT_CONNECT, layer: LAYER, reason },
-    },
+  throw markLocalValidation(
+    new SettingInvalidError(
+      `The project file's \`${TIMEOUT_CONNECT}\`, ${JSON.stringify(shown)}: ${reason}; ${fix}.`,
+      {
+        fix,
+        limit: { key: TIMEOUT_CONNECT, value: shown, layer: LAYER },
+        details: { key: TIMEOUT_CONNECT, layer: LAYER, reason },
+      },
+    ),
   );
 }
 

@@ -8,6 +8,7 @@ import type { RawHost } from "./raw-call.ts";
 // The errors module itself, not the package index, which re-exports the
 // handles that import this module.
 import { SettingInvalidError } from "./generated/errors.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /** The narrow stream handle `saveFile` and Run copies read from a Connection. */
 export interface HandleStream {
@@ -169,12 +170,14 @@ export function timeoutOf<Timeout extends number | null | undefined>(
     timeout === 0
       ? "a timeout of 0 ms would end the call at once"
       : `a timeout of ${String(timeout)} ms is no whole number of milliseconds of 1 or more`;
-  throw new SettingInvalidError(
-    `The call's \`timeout\`, its \`${setting}\`: ${reason}; ${TIMEOUT_FIX}.`,
-    {
-      fix: TIMEOUT_FIX,
-      limit: { key: setting, value: timeout, layer: "run", origin: "argument" },
-      details: { key: setting, layer: "run", reason },
-    },
+  throw markLocalValidation(
+    new SettingInvalidError(
+      `The call's \`timeout\`, its \`${setting}\`: ${reason}; ${TIMEOUT_FIX}.`,
+      {
+        fix: TIMEOUT_FIX,
+        limit: { key: setting, value: timeout, layer: "run", origin: "argument" },
+        details: { key: setting, layer: "run", reason },
+      },
+    ),
   );
 }

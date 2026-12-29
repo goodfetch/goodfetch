@@ -10,7 +10,12 @@
 // are read at `connect()` from globals and the environment map, with no Node
 // built-in, since an edge runtime has none.
 import type { EngineChoice } from "./engine-choice.ts";
-import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
+import {
+  markLocalValidation,
+  runtimeMessage,
+  spelledOperation,
+  type OperationNames,
+} from "./goodfetch-error.ts";
 import { CapabilityUnavailableError, EdgeHandlersUnsupportedError } from "./generated/errors.ts";
 import type { EdgeHandlerKind, EdgeRuntime } from "./generated/types.ts";
 
@@ -165,16 +170,18 @@ export function refuseHandlersOnEdge(input: HandlersCall, globals: EdgeGlobals =
   if (runtime === undefined) {
     return;
   }
-  throw new EdgeHandlersUnsupportedError(
-    runtimeMessage(
-      `${handlers} would run after the request, which ${RUNTIME_NAMES[runtime]} ends with what it runs`,
-      { operation: spelledOperation(names, operation), fix: FIX },
+  throw markLocalValidation(
+    new EdgeHandlersUnsupportedError(
+      runtimeMessage(
+        `${handlers} would run after the request, which ${RUNTIME_NAMES[runtime]} ends with what it runs`,
+        { operation: spelledOperation(names, operation), fix: FIX },
+      ),
+      {
+        operation,
+        fix: FIX,
+        details: { handler_kind: handlerKind, runtime, operation },
+      },
     ),
-    {
-      operation,
-      fix: FIX,
-      details: { handler_kind: handlerKind, runtime, operation },
-    },
   );
 }
 

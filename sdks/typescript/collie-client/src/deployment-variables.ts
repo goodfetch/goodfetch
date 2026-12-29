@@ -8,6 +8,7 @@ import { isIPv4, isIPv6 } from "node:net";
 import { editDistance } from "./edit-distance.ts";
 import { CHANNELS, DEPLOYMENT_PREFIX, DEPLOYMENT_VARIABLES } from "./generated/connection.ts";
 import { SettingInvalidError, SettingUnknownError } from "./generated/index.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 const deploymentVariables: ReadonlySet<string> = new Set(DEPLOYMENT_VARIABLES);
 const channels: ReadonlySet<string> = new Set(CHANNELS);
@@ -51,10 +52,12 @@ export function checkDeploymentVariables(env: Readonly<Record<string, string>>):
     }
     const reason = invalidReason(name, env[name] ?? "");
     if (reason !== undefined) {
-      throw new SettingInvalidError(`\`${name}\` is not valid in the environment: ${reason}`, {
-        fix: `Set ${name} to ${takenValue(name)}, or unset it.`,
-        details: { key: name, reason },
-      });
+      throw markLocalValidation(
+        new SettingInvalidError(`\`${name}\` is not valid in the environment: ${reason}`, {
+          fix: `Set ${name} to ${takenValue(name)}, or unset it.`,
+          details: { key: name, reason },
+        }),
+      );
     }
   }
 }
@@ -118,14 +121,18 @@ function takenValue(name: string): string {
 function unknownVariable(name: string): SettingUnknownError {
   const closest = nearest(name);
   if (closest === undefined) {
-    return new SettingUnknownError(`\`${name}\` in the environment is no deployment variable.`, {
-      fix: `Unset ${name}: the ${DEPLOYMENT_PREFIX} prefix is reserved for the deployment variables, ${DEPLOYMENT_VARIABLES.join(", ")}.`,
-      details: { key: name },
-    });
+    return markLocalValidation(
+      new SettingUnknownError(`\`${name}\` in the environment is no deployment variable.`, {
+        fix: `Unset ${name}: the ${DEPLOYMENT_PREFIX} prefix is reserved for the deployment variables, ${DEPLOYMENT_VARIABLES.join(", ")}.`,
+        details: { key: name },
+      }),
+    );
   }
-  return new SettingUnknownError(
-    `\`${name}\` in the environment is no deployment variable; did you mean \`${closest}\`?`,
-    { fix: `Rename ${name} to ${closest}, or unset it.`, details: { key: name, closest } },
+  return markLocalValidation(
+    new SettingUnknownError(
+      `\`${name}\` in the environment is no deployment variable; did you mean \`${closest}\`?`,
+      { fix: `Rename ${name} to ${closest}, or unset it.`, details: { key: name, closest } },
+    ),
   );
 }
 

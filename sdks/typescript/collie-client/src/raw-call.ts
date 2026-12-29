@@ -12,6 +12,7 @@
 // since no catalog entry shapes it.
 import type { CallOptions } from "./caller.ts";
 import { ProgramError } from "./generated/errors.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 import type { Form } from "./generated/types.ts";
 import type { JSONValue } from "./json.ts";
 import { META } from "./framing.ts";
@@ -67,13 +68,15 @@ interface RawValue {
 
 /** The program's error for a raw call refused before it is sent. */
 function refused(operation: string, reason: string, fix: string): ProgramError {
-  return new ProgramError(`${operation}: ${reason}`, {
-    code: "invalid_params",
-    group: "program",
-    retryable: false,
-    fix,
-    details: { operation },
-  });
+  return markLocalValidation(
+    new ProgramError(`${operation}: ${reason}`, {
+      code: "invalid_params",
+      group: "program",
+      retryable: false,
+      fix,
+      details: { operation },
+    }),
+  );
 }
 
 /** The method `JSON.stringify` calls to replace the value it serializes. */

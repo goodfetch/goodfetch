@@ -19,7 +19,12 @@
 // `connection_lost`, never sent again (ADR 0079).
 import type { CallDeadline } from "./caller.ts";
 import { replyOfError } from "./errors.ts";
-import { inCall, type ErrorLimit, type OperationNames } from "./goodfetch-error.ts";
+import {
+  inCall,
+  markLocalValidation,
+  type ErrorLimit,
+  type OperationNames,
+} from "./goodfetch-error.ts";
 import { encodeMessage, isRecord, LineDecoder, type Message, type MessageId } from "./framing.ts";
 import {
   DEFAULT_MAX_PENDING_CALLS,
@@ -233,10 +238,12 @@ export function wholeBound(bound: Bound, given: unknown): number {
   }
   const shown = typeof value === "number" ? String(value) : (JSON.stringify(value) ?? typeof value);
   const reason = `${shown} is no whole number of 1 or more`;
-  throw new SettingInvalidError(`\`${bound.spelled}\` is not valid: ${reason}`, {
-    fix: `Set \`${bound.spelled}\` in connect()'s settings to a whole number of 1 or more, or leave it out for its default of ${bound.fallback}.`,
-    details: { key: bound.key, layer: "run", reason },
-  });
+  throw markLocalValidation(
+    new SettingInvalidError(`\`${bound.spelled}\` is not valid: ${reason}`, {
+      fix: `Set \`${bound.spelled}\` in connect()'s settings to a whole number of 1 or more, or leave it out for its default of ${bound.fallback}.`,
+      details: { key: bound.key, layer: "run", reason },
+    }),
+  );
 }
 
 interface Waiting {

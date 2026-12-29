@@ -22,6 +22,7 @@ import {
 import {
   alsoInNamespace,
   fromWire,
+  markLocalValidation,
   openEngine,
   openOver,
   refuseHandlersOnEdge,
@@ -421,22 +422,26 @@ export class Foxhound extends BaseConnection<
     }
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {
-      throw new CrawlNotImportableError(
-        "a code-free crawl runs inside the engine and cannot be spread across worker processes",
-        {
-          fix: "Omit `workers` (or set `workers: 1`) when starting a CrawlDeclaration or CrawlExtraction.",
-          details: { module: workerPlan.module, export: workerPlan.exportName },
-        },
+      throw markLocalValidation(
+        new CrawlNotImportableError(
+          "a code-free crawl runs inside the engine and cannot be spread across worker processes",
+          {
+            fix: "Omit `workers` (or set `workers: 1`) when starting a CrawlDeclaration or CrawlExtraction.",
+            details: { module: workerPlan.module, export: workerPlan.exportName },
+          },
+        ),
       );
     }
     const workerTarget = workerPlan === undefined ? undefined : this.#connection.workerTarget();
     if (workerPlan !== undefined && workerTarget === undefined) {
-      throw new CrawlNotImportableError(
-        "this Connection has no private endpoint or Daemon address for extra worker processes",
-        {
-          fix: "Connect to an Attached engine or a Daemon before starting a crawl with workers > 1.",
-          details: { module: workerPlan.module, export: workerPlan.exportName },
-        },
+      throw markLocalValidation(
+        new CrawlNotImportableError(
+          "this Connection has no private endpoint or Daemon address for extra worker processes",
+          {
+            fix: "Connect to an Attached engine or a Daemon before starting a crawl with workers > 1.",
+            details: { module: workerPlan.module, export: workerPlan.exportName },
+          },
+        ),
       );
     }
     if (crawl !== undefined) {

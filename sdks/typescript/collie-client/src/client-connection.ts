@@ -12,6 +12,7 @@ import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
 import { isRecord, type MessageId } from "./framing.ts";
 import {
+  markLocalValidation,
   runtimeMessage,
   spelledOperation,
   type ErrorLimit,
@@ -1531,15 +1532,17 @@ async function prepareRecording(
   if (recording.mode === "strict_replay") {
     if (isRemote) {
       if (recording.allowRemoteTransfer !== true) {
-        throw new ReplayNotAllowedError(
-          "Strict replay refuses transferring a local Response recording to a remote engine unless `allowRemoteTransfer: true` is explicitly set.",
-          {
-            details: {
-              reason: "remote_transfer_not_allowed",
-              service: "remote_engine",
-              fix: "Run strict replay locally, or set `allowRemoteTransfer: true` on `recording` to explicitly transfer the archive.",
+        throw markLocalValidation(
+          new ReplayNotAllowedError(
+            "Strict replay refuses transferring a local Response recording to a remote engine unless `allowRemoteTransfer: true` is explicitly set.",
+            {
+              details: {
+                reason: "remote_transfer_not_allowed",
+                service: "remote_engine",
+                fix: "Run strict replay locally, or set `allowRemoteTransfer: true` on `recording` to explicitly transfer the archive.",
+              },
             },
-          },
+          ),
         );
       }
       return readRecordingBytes(recording);
@@ -1562,13 +1565,15 @@ async function readRecordingBytes(recording: Recording): Promise<PreparedRecordi
     return { recording, recordingBytes: bytes.toString("base64") };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new RecordingInvalidError(
-      `Could not read the Response recording \`${recording.path}\`: ${reason}`,
-      {
-        details: { recording: recording.path, reason },
-        fix: "Record the file again, or name another.",
-        cause: error,
-      },
+    throw markLocalValidation(
+      new RecordingInvalidError(
+        `Could not read the Response recording \`${recording.path}\`: ${reason}`,
+        {
+          details: { recording: recording.path, reason },
+          fix: "Record the file again, or name another.",
+          cause: error,
+        },
+      ),
     );
   }
 }

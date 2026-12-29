@@ -9,7 +9,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SettingInvalidError } from "@goodfetch/collie-client";
-import type { WorkerTarget } from "@goodfetch/collie-client/runtime";
+import { markLocalValidation, type WorkerTarget } from "@goodfetch/collie-client/runtime";
 import { Crawl } from "./crawl.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 
@@ -92,12 +92,14 @@ export async function prepareWorkers(
   if (typeof workers === "number") {
     checkWorkerCount(workers);
     if (workers === 1) return undefined;
-    throw new CrawlNotImportableError(
-      `cannot start ${String(workers)} worker processes without a module exporting the Crawl`,
-      {
-        fix: "Define the Crawl at module level and pass workers: { count, module, export? } naming the module that exports it.",
-        details: { module: null, export: null },
-      },
+    throw markLocalValidation(
+      new CrawlNotImportableError(
+        `cannot start ${String(workers)} worker processes without a module exporting the Crawl`,
+        {
+          fix: "Define the Crawl at module level and pass workers: { count, module, export? } naming the module that exports it.",
+          details: { module: null, export: null },
+        },
+      ),
     );
   }
   checkWorkerCount(workers.count);
@@ -274,12 +276,14 @@ export function waitForSignal(
       if (raw.type === "error") {
         if (raw.kind === "not_importable") {
           finish(
-            new CrawlNotImportableError(raw.message, {
-              fix:
-                raw.fix ??
-                "Define the Crawl at module level and pass workers: { count, module, export? } naming the module that exports it.",
-              details: { module: raw.module ?? null, export: raw.exportName ?? null },
-            }),
+            markLocalValidation(
+              new CrawlNotImportableError(raw.message, {
+                fix:
+                  raw.fix ??
+                  "Define the Crawl at module level and pass workers: { count, module, export? } naming the module that exports it.",
+                details: { module: raw.module ?? null, export: raw.exportName ?? null },
+              }),
+            ),
           );
           return;
         }
@@ -366,12 +370,11 @@ function waitOrTimeout(promise: Promise<void>, ms: number): Promise<boolean> {
 
 function checkWorkerCount(count: number): void {
   if (!Number.isInteger(count) || count < 1) {
-    throw new SettingInvalidError(
-      `workers must be a whole number of 1 or more, got ${String(count)}`,
-      {
+    throw markLocalValidation(
+      new SettingInvalidError(`workers must be a whole number of 1 or more, got ${String(count)}`, {
         fix: "Pass 1 or more for workers.",
         details: { key: "workers", reason: "must be a whole number of 1 or more" },
-      },
+      }),
     );
   }
 }
@@ -382,11 +385,13 @@ function notImportable(
   message: string,
   cause?: unknown,
 ): CrawlNotImportableError {
-  return new CrawlNotImportableError(message, {
-    fix: "Define the Crawl at module level and pass workers: { count, module, export? } naming the module and export that hold it.",
-    details: { module: moduleName, export: exportName },
-    cause,
-  });
+  return markLocalValidation(
+    new CrawlNotImportableError(message, {
+      fix: "Define the Crawl at module level and pass workers: { count, module, export? } naming the module and export that hold it.",
+      details: { module: moduleName, export: exportName },
+      cause,
+    }),
+  );
 }
 
 function toModuleUrl(specifier: string): string {

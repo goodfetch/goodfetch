@@ -17,7 +17,7 @@ import { isRecord } from "./framing.ts";
 import { ProgramError, WebhookInvalidError } from "./generated/errors.ts";
 import type { NotificationPayload, WebhookInvalidReason } from "./generated/types.ts";
 import { collieWire } from "./generated/wire.ts";
-import { runtimeMessage } from "./goodfetch-error.ts";
+import { markLocalValidation, runtimeMessage } from "./goodfetch-error.ts";
 import { fromWire } from "./wire.ts";
 
 /** How far a delivery's timestamp may be from now, either way, by default. */
@@ -448,13 +448,15 @@ async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayB
 
 /** A call refused before it is checked, as a raw call's params are. */
 function refused(reason: string, fix: string): ProgramError {
-  return new ProgramError(`${OPERATION}: ${reason}`, {
-    code: "invalid_params",
-    group: "program",
-    retryable: false,
-    fix,
-    details: { operation: OPERATION },
-  });
+  return markLocalValidation(
+    new ProgramError(`${OPERATION}: ${reason}`, {
+      code: "invalid_params",
+      group: "program",
+      retryable: false,
+      fix,
+      details: { operation: OPERATION },
+    }),
+  );
 }
 
 const FIXES: Readonly<Record<WebhookInvalidReason, string>> = {
@@ -475,8 +477,10 @@ function malformed(whatFailed: string): WebhookInvalidError {
 /** `webhook_invalid` for `reason`, saying what failed. */
 function invalid(reason: WebhookInvalidReason, whatFailed: string): WebhookInvalidError {
   const fix = FIXES[reason];
-  return new WebhookInvalidError(
-    runtimeMessage(`${whatFailed}, so it is no verified \`webhook\` delivery`, { fix }),
-    { fix, details: { reason } },
+  return markLocalValidation(
+    new WebhookInvalidError(
+      runtimeMessage(`${whatFailed}, so it is no verified \`webhook\` delivery`, { fix }),
+      { fix, details: { reason } },
+    ),
   );
 }

@@ -4,11 +4,13 @@
 // `catalog_run.start`, `run.list`, `run.report`, `run.stop`) without inventing
 // hidden retries or leaking inaccessible Run data.
 import type { Connection } from "./connection.ts";
+import { errorOfReply } from "./errors.ts";
 import {
   CallCancelledError,
   ConnectionLostError,
   DeadlineExceededError,
   ProgramError,
+  collieErrorClasses,
   type CatalogTarget,
   type Recording,
   type RunIndexRow,
@@ -17,16 +19,25 @@ import {
 } from "./generated/index.ts";
 import type { RunSettings } from "./generated/settings.ts";
 import { collieWire } from "./generated/wire.ts";
-import { isEngineReplyError, isGoodfetchError, type GoodfetchError } from "./goodfetch-error.ts";
+import {
+  isEngineReplyError,
+  isGoodfetchError,
+  isLocalValidationError,
+  markLocalValidation,
+  type GoodfetchError,
+} from "./goodfetch-error.ts";
 import type { Limits } from "./limits.ts";
 import type { Run } from "./run.ts";
 import { fromWire } from "./wire.ts";
 
+/** Maximum number of deduplicated Run IDs per `run.list` batch (ADR 0102). */
+const RUN_LIST_REPORT_LIMIT = 256;
+
 /** Options for inspecting a list of Run IDs (`inspectRuns`). */
 export interface InspectRunsOptions {
-  /** Also read each ended Run's `RunReport` through `RunView.report()`. */
+  /** Also request each ended Run's stored `RunReport` in the batched `run.list` calls (ADR 0102). */
   readonly includeReport?: boolean | undefined;
-  /** Cancels inspection; remaining IDs are classified as `cancelled` without sending more calls. */
+  /** Cancels inspection; remaining batches are classified as `cancelled` without sending more calls. */
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -142,11 +153,25 @@ function isStopRefusal(error: unknown): error is GoodfetchError {
   );
 }
 
+function dedupRunIds(runIds: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const runId of runIds) {
+    if (!seen.has(runId)) {
+      seen.add(runId);
+      unique.push(runId);
+    }
+  }
+  return unique;
+}
+
 /**
- * Inspects each Run ID in `runIds` using an authorized, filter-independent
- * `run.list` lookup (`run_ids`) — preserving `missing` and `erased` rows and
- * reporting `lifecycle`, `verdict`, and `completeness` separately with zero
- * Run starts. Empty input sends zero wire calls.
+ * Inspects each Run ID in `runIds` using bounded, authorized,
+ * filter-independent `run.list` batches (at most 256 deduplicated IDs per
+ * batch, ADR 0102) — preserving caller order, duplicate IDs, `missing` and
+ * `erased` rows, and reporting `lifecycle`, `verdict`, and `completeness`
+ * separately with zero Run starts and zero `run.report` calls. Empty input
+ * sends zero wire calls.
  */
 export async function inspectRuns(
   connection: Connection,
@@ -161,54 +186,68 @@ export async function inspectRuns(
     return runIds.map((runId) => ({ kind: "cancelled", runId, reason: signal?.reason }));
   }
 
-  let rowsById: Map<string, RunIndexRow>;
-  try {
-    const raw = await connection.call("run.list", { run_ids: [...runIds] }, { signal });
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine answers are trusted per protocol version (STYLE.md)
-    const listed = fromWire(raw, collieWire.results["run.list"], collieWire.types) as RunList;
-    rowsById = new Map(listed.runs.map((row) => [row.runId, row]));
-  } catch (error) {
+  const unique = dedupRunIds(runIds);
+  const resolved = new Map<string, InspectRunOutcome>();
+  for (let offset = 0; offset < unique.length; offset += RUN_LIST_REPORT_LIMIT) {
+    const remaining = unique.slice(offset);
     if (isAborted(signal)) {
-      return runIds.map((runId) => ({ kind: "cancelled", runId, reason: signal?.reason }));
+      for (const runId of remaining) {
+        resolved.set(runId, { kind: "cancelled", runId, reason: signal?.reason });
+      }
+      break;
     }
-    if (isAuthorizationRefusal(error)) {
-      return runIds.map((runId) => ({ kind: "denied", runId, error }));
+    const chunk = unique.slice(offset, offset + RUN_LIST_REPORT_LIMIT);
+    const params = includeReport ? { run_ids: chunk, include_report: true } : { run_ids: chunk };
+    let listed: RunList;
+    try {
+      const raw = await connection.call("run.list", params, { signal });
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine answers are trusted per protocol version (STYLE.md)
+      listed = fromWire(raw, collieWire.results["run.list"], collieWire.types) as RunList;
+    } catch (error) {
+      for (const runId of remaining) {
+        if (isAborted(signal)) {
+          resolved.set(runId, { kind: "cancelled", runId, reason: signal?.reason });
+        } else if (isAuthorizationRefusal(error)) {
+          resolved.set(runId, { kind: "denied", runId, error });
+        } else {
+          resolved.set(runId, { kind: "failed", runId, error });
+        }
+      }
+      break;
     }
-    return runIds.map((runId) => ({ kind: "failed", runId, error }));
+
+    const rowsById = new Map(listed.runs.map((row) => [row.runId, row]));
+    const reports = listed.reports;
+    for (const runId of chunk) {
+      const row = rowsById.get(runId);
+      if (row === undefined) {
+        resolved.set(runId, { kind: "notFound", runId });
+        continue;
+      }
+      if (!includeReport || row.lifecycle === "running") {
+        resolved.set(runId, { kind: "inspected", runId, row });
+        continue;
+      }
+      const entry =
+        reports !== undefined && Object.hasOwn(reports, runId) ? reports[runId] : undefined;
+      if (entry === undefined) {
+        resolved.set(runId, { kind: "inspected", runId, row });
+      } else if (entry.status === "available") {
+        resolved.set(runId, { kind: "inspected", runId, row, report: entry.report });
+      } else {
+        const reportError = errorOfReply(entry.error, collieErrorClasses);
+        if (isAuthorizationRefusal(reportError)) {
+          resolved.set(runId, { kind: "denied", runId, error: reportError });
+        } else {
+          resolved.set(runId, { kind: "inspected", runId, row, reportError });
+        }
+      }
+    }
   }
 
-  const outcomes: InspectRunOutcome[] = [];
-  for (const runId of runIds) {
-    if (isAborted(signal)) {
-      outcomes.push({ kind: "cancelled", runId, reason: signal?.reason });
-      continue;
-    }
-    const row = rowsById.get(runId);
-    if (row === undefined) {
-      outcomes.push({ kind: "notFound", runId });
-      continue;
-    }
-    if (!includeReport || row.lifecycle === "running") {
-      outcomes.push({ kind: "inspected", runId, row });
-      continue;
-    }
-    const view = await connection.openRun(runId);
-    try {
-      const report = await view.report({ signal });
-      outcomes.push({ kind: "inspected", runId, row, report });
-    } catch (reportError) {
-      if (isAborted(signal)) {
-        outcomes.push({ kind: "cancelled", runId, reason: signal?.reason });
-      } else if (isAuthorizationRefusal(reportError)) {
-        outcomes.push({ kind: "denied", runId, error: reportError });
-      } else {
-        outcomes.push({ kind: "inspected", runId, row, reportError });
-      }
-    } finally {
-      await view.close();
-    }
-  }
-  return outcomes;
+  return runIds.map(
+    (runId) => resolved.get(runId) ?? { kind: "cancelled", runId, reason: signal?.reason },
+  );
 }
 
 /**
@@ -459,13 +498,15 @@ export function invalidSelectionParams(
   message: string,
   fix: string,
 ): ProgramError<"invalid_params"> {
-  return new ProgramError(message, {
-    code: "invalid_params",
-    group: "program",
-    retryable: false,
-    operation,
-    fix,
-  });
+  return markLocalValidation(
+    new ProgramError(message, {
+      code: "invalid_params",
+      group: "program",
+      retryable: false,
+      operation,
+      fix,
+    }),
+  );
 }
 
 /** Copies a credential map into a fresh isolated plain object. */
@@ -497,21 +538,10 @@ export type StartFailureClassification =
   | { readonly kind: "refused"; readonly error: GoodfetchError }
   | { readonly kind: "uncertain" };
 
-const LOCAL_INVALID_INPUT_CODES: ReadonlySet<string> = new Set([
-  "setting_invalid",
-  "setting_not_applicable",
-  "recording_invalid",
-  "invalid_params",
-  "label_unhandled",
-  "label_unknown",
-  "payload_invalid",
-  "crawl_not_importable",
-  "edge_handlers_unsupported",
-]);
-
 /**
- * Classifies a failed start call using protocol error codes, `waited_for`,
- * engine-reply origin, and whether the request was written to the wire.
+ * Classifies a failed start call using the internal local-validation origin
+ * marker (ADR 0095), protocol error codes, `waited_for`, engine-reply origin,
+ * and whether the request was written to the wire.
  */
 export function classifyStartError(
   error: unknown,
@@ -529,7 +559,7 @@ export function classifyStartError(
       }
     }
     const fromEngine = isEngineReplyError(error);
-    if (!fromEngine && !dispatched && LOCAL_INVALID_INPUT_CODES.has(error.code)) {
+    if (!fromEngine && !dispatched && isLocalValidationError(error)) {
       return { kind: "unsent", reason: { kind: "invalidInput" } };
     }
     if (!fromEngine && !dispatched && error.code === "call_cancelled") {

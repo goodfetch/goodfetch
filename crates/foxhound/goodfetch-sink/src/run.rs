@@ -257,6 +257,24 @@ impl Sinks {
     }
 }
 
+/// Probed Sink outcomes held between [`Delivery::probe`] and
+/// [`Delivery::activate`] so a resumed Crawl can commit redeclared Dataset
+/// schemas and keys after every Sink probe passes and before all-Dataset
+/// subscriptions register or background delivery tasks start.
+pub struct ProbedDelivery {
+    outcomes: Vec<ProbedSink>,
+}
+
+enum ProbedSink {
+    Skip,
+    Inactive,
+    Ready {
+        initial: SinkStateRow,
+        notifications: Vec<SinkNotification>,
+        failed_cause: Option<String>,
+    },
+}
+
 /// The deliveries of one Run to its Sinks.
 pub struct Delivery {
     sinks: Vec<Arc<Sink>>,
@@ -312,36 +330,101 @@ impl Delivery {
     /// queued Notifications may still commit. A probe already on its blocking
     /// thread runs to its end.
     pub async fn start(&self) -> Result<(), CallError> {
-        if let Err(error) = self.probe_all().await {
-            // The crawl calls finish even on a refused start.
-            for sink in &self.sinks {
-                sink.stop();
-            }
-            return Err(error);
-        }
-        for sink in &self.sinks {
-            if sink.phase.send_if_modified(|phase| {
-                if *phase == SinkPhase::Pending {
-                    *phase = SinkPhase::Running;
-                    true
-                } else {
-                    false
-                }
-            }) {
-                sink.identity.spawn(keep_delivering(Arc::clone(sink)));
-            }
-        }
+        let probed = self.probe().await?;
+        self.activate(probed).await;
         Ok(())
     }
 
-    async fn probe_all(&self) -> Result<(), CallError> {
-        self.notifications.start(!self.sinks.is_empty()).await?;
-        for sink in &self.sinks {
-            sink.notifier.start().await?;
-            self.probe_and_record(sink).await?;
-            self.notifications.ensure_live()?;
+    /// Probes every active Sink against `crawl.min_sink_guarantee` (ADR 0026)
+    /// without registering Dataset subscriptions or spawning background
+    /// delivery tasks yet. Call [`Self::activate`] once any redeclared Dataset
+    /// declarations have been committed to the run file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`]. On error, stops every Sink so `finish` is a no-op.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future leaves no Dataset delivery started; an in-flight
+    /// probe on its blocking thread runs to its end.
+    pub async fn probe(&self) -> Result<ProbedDelivery, CallError> {
+        if let Err(error) = self.notifications.start(!self.sinks.is_empty()).await {
+            self.stop_all();
+            return Err(error);
         }
-        Ok(())
+        let mut outcomes = Vec::with_capacity(self.sinks.len());
+        for sink in &self.sinks {
+            if let Err(error) = sink.notifier.start().await {
+                self.stop_all();
+                return Err(error);
+            }
+            let outcome = match self.probe_one(sink).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.stop_all();
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.notifications.ensure_live() {
+                self.stop_all();
+                return Err(error);
+            }
+            outcomes.push(outcome);
+        }
+        Ok(ProbedDelivery { outcomes })
+    }
+
+    /// Persists initial Sink states, registers Dataset subscriptions (reading
+    /// committed Dataset declarations for all-Dataset Sinks), and spawns
+    /// background delivery tasks for each active Sink in `probed`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future leaves any unactivated Sinks in `Pending`; calling
+    /// [`Self::finish`] handles them cleanly.
+    pub async fn activate(&self, probed: ProbedDelivery) {
+        if self.notifications.ensure_live().is_err() {
+            self.stop_all();
+            return;
+        }
+        for (sink, outcome) in self.sinks.iter().zip(probed.outcomes) {
+            match outcome {
+                ProbedSink::Skip => {}
+                ProbedSink::Inactive => {
+                    Self::record_inactive(sink).await;
+                }
+                ProbedSink::Ready {
+                    initial,
+                    notifications,
+                    failed_cause,
+                } => {
+                    let persisted = sink
+                        .persist_state(initial, Vec::new(), notifications, BTreeMap::new(), true)
+                        .await;
+                    sink.notifier.spawn(persisted);
+                    if let Some(cause) = failed_cause {
+                        sink.stop();
+                        sink.note_failure(&cause);
+                    } else if sink.phase.send_if_modified(|phase| {
+                        if *phase == SinkPhase::Pending {
+                            *phase = SinkPhase::Running;
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        sink.identity.spawn(keep_delivering(Arc::clone(sink)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn stop_all(&self) {
+        for sink in &self.sinks {
+            sink.stop();
+        }
     }
 
     async fn record_inactive(sink: &Sink) {
@@ -426,13 +509,12 @@ impl Delivery {
         (state_row, side_effects.notifications, failed_cause)
     }
 
-    async fn probe_and_record(&self, sink: &Sink) -> Result<(), CallError> {
+    async fn probe_one(&self, sink: &Sink) -> Result<ProbedSink, CallError> {
         if *sink.phase.borrow() == SinkPhase::Stopped {
-            return Ok(());
+            return Ok(ProbedSink::Skip);
         }
         if !sink.inactive_undeclared.is_empty() {
-            Self::record_inactive(sink).await;
-            return Ok(());
+            return Ok(ProbedSink::Inactive);
         }
         let probed = match sink.probe().await {
             Ok(ProbeOutcome::Ready(class)) => Ok(class),
@@ -443,7 +525,7 @@ impl Delivery {
                     "a later copy of the Run delivers to this Sink: this copy stops"
                 );
                 sink.stop();
-                return Ok(());
+                return Ok(ProbedSink::Skip);
             }
             Err(ProbeError::Refused(error)) => return Err(error),
             Err(ProbeError::Failed { cause, failure }) => Err((cause, failure)),
@@ -512,15 +594,11 @@ impl Delivery {
                 )
             }
         };
-        let persisted = sink
-            .persist_state(initial, Vec::new(), notifications, BTreeMap::new(), true)
-            .await;
-        sink.notifier.spawn(persisted);
-        if let Some(cause) = failed_cause {
-            sink.stop();
-            sink.note_failure(&cause);
-        }
-        Ok(())
+        Ok(ProbedSink::Ready {
+            initial,
+            notifications,
+            failed_cause,
+        })
     }
 
     /// Writes the run file's open batch, then delivers once more to each

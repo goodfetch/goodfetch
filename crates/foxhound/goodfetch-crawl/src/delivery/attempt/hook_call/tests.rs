@@ -252,3 +252,51 @@ fn count_hook_wire_message_distinguishes_matched_and_unmatched_stages() {
         1
     );
 }
+
+/// Label-level `timeout.hook` builds a Run-layer `Deadline` with
+/// `RunOrigin::Settings` (matching live `hooks::Hooks::new`), while Labels
+/// without an override fall back to the Run's resolved `timeout.hook`.
+#[test]
+fn single_hook_deadline_marks_label_override_with_run_settings_origin() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_fetch_tier::LabelSettings;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use goodfetch_protocol::settings::{RunOrigin, SettingsLayer, TIMEOUT_HOOK};
+
+    let mut item_settings = Map::new();
+    item_settings.insert("timeout".to_owned(), json!({ "hook": 250 }));
+    let labels = BTreeMap::from([
+        (
+            "item".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: item_settings,
+            },
+        ),
+        ("plain".to_owned(), LabelDeclaration::default()),
+    ]);
+    let label_settings = LabelSettings::of(&labels).unwrap();
+    let layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({ "timeout": { "hook": 1500 } }).as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+
+    assert_eq!(
+        super::single_hook_deadline("item", &label_settings, &resolved),
+        Some(Deadline::set(&TIMEOUT_HOOK, 250, RunOrigin::Settings))
+    );
+    assert_eq!(
+        super::single_hook_deadline("plain", &label_settings, &resolved),
+        Deadline::of(&resolved, &TIMEOUT_HOOK)
+    );
+}

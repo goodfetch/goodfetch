@@ -35,7 +35,7 @@ use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::group::{ErasureTarget, LEAD_UNREACHABLE};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    Checkpoint, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
+    Checkpoint, EndingError, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
 };
 use goodfetch_protocol::run::{RESERVED_TAG_PREFIX, Tags};
 use goodfetch_protocol::run::{
@@ -79,7 +79,7 @@ use crate::recipe::validate_manifest as validate_recipe_manifest;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
-    Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
+    Aborter, Behind, EndedBy, Ending, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
     RecordedResume, ReopenRedeclared, Resume, Resumed, RollbackBy, RunError, SafeStop, Start,
     StartError, Started, StopTimeout, StorageExhausted, UnsupportedFolder,
 };
@@ -1300,13 +1300,15 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .map_err(start_error)?;
     let started = match started {
         Started::New(run) => {
-            prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
-            RunStarted {
+            let started = RunStarted {
                 run_id: run.identity.id().clone(),
                 started_as: StartedAs::New,
                 lifecycle: goodfetch_protocol::run::Lifecycle::Running,
                 needs: run_product,
-            }
+            };
+            install_start_limits_or_fail(&run, &started, limits, &context).await?;
+            prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
+            started
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
@@ -1321,14 +1323,17 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                     detached: false,
                     recorded: None,
                     recording: prepared,
+                    limits,
                 })),
                 params.accept_plugin_change,
             )
             .await?
         }
-        Started::Ended(ended) => ended,
+        Started::Ended(ended) => {
+            limits.give(&ended, &context).await?;
+            ended
+        }
     };
-    limits.give(&started, &context).await?;
     Ok(started)
 }
 
@@ -2288,8 +2293,13 @@ pub struct StartResume {
     /// A local Checkpoint already checked against the start's recording.
     pub recorded: Option<RecordedResume>,
     /// Prepared Response recording attached only after exclusive Run ownership
-    /// is acquired (`Resumed::New`) and before any resumed driver starts.
+    /// is acquired (`Resumed::New`) and Limits are installed, before any
+    /// resumed driver starts.
     pub recording: PreparedRecording,
+    /// Run Limits checked at start, installed inside exclusive `Resumed::New`
+    /// activation before attaching `recording` or spawning any resumed driver
+    /// (and on `Resumed::Unchanged`, ADR 0102).
+    pub limits: StartLimits,
 }
 
 /// How [`resume_run`] was reached: directly from `run.resume` (which uses the
@@ -2306,6 +2316,100 @@ pub enum ResumeSource {
     /// `reopen_check` according to `redeclared`, and detaches the resumed Run
     /// from its Connection when `detached` is `true`.
     Start(Box<StartResume>),
+}
+
+async fn install_start_limits_or_fail(
+    run: &crate::runs::RunParts,
+    started: &RunStarted,
+    limits: StartLimits,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    if let Err(error) = limits.give(started, context).await {
+        run.end
+            .end(Ending::Failed(EndingError {
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+                details: error.details().cloned().unwrap_or_default(),
+            }))
+            .await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn resume_accepted_by(
+    context: &CallContext,
+    accept_plugin_change: &[String],
+) -> Option<RollbackBy> {
+    (!accept_plugin_change.is_empty()).then(|| RollbackBy {
+        actor: if context.answers_as_a_person() {
+            Actor::Person {
+                name: context.person(),
+            }
+        } else {
+            Actor::ClientSurface {
+                surface: context.surface(),
+            }
+        },
+        surface: context.surface(),
+    })
+}
+
+async fn reopen_resume_source(
+    context: &CallContext,
+    checkpoint: Option<FromCheckpoint>,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
+) -> Result<(Reopened, Option<(PreparedRecording, StartLimits)>), CallError> {
+    let accepted_by = resume_accepted_by(context, &accept_plugin_change);
+    match source {
+        ResumeSource::Resume(checked) => Ok((
+            checked
+                .reopen(
+                    context,
+                    ReopenOptions {
+                        checkpoint,
+                        retry_failed: false,
+                        redeclared: ReopenRedeclared::NONE,
+                        detached: false,
+                        accept_plugin_change,
+                        accepted_by,
+                    },
+                )
+                .await?,
+            None,
+        )),
+        ResumeSource::Start(start) => {
+            let StartResume {
+                run_id,
+                settings,
+                timeout,
+                redeclared,
+                detached,
+                recorded,
+                recording,
+                limits,
+            } = *start;
+            let request = Resume {
+                run_id,
+                checkpoint,
+                checkpoint_interval: checkpoint_interval(settings.resolved()),
+                timeout,
+                settings: Some(settings.clone()),
+                retry_failed: false,
+                redeclared,
+                detached,
+                accept_plugin_change,
+                accepted_by,
+            };
+            let resumed = context
+                .runs()
+                .resume_checked(request, recorded)
+                .await
+                .map_err(|error| run_error(error, context))?;
+            Ok((Reopened { resumed, settings }, Some((recording, limits))))
+        }
+    }
 }
 
 /// Resumes the Run named by `source` from its run file, or the Checkpoint at
@@ -2331,65 +2435,8 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
-    let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
-        actor: if context.answers_as_a_person() {
-            Actor::Person {
-                name: context.person(),
-            }
-        } else {
-            Actor::ClientSurface {
-                surface: context.surface(),
-            }
-        },
-        surface: context.surface(),
-    });
-    let (Reopened { resumed, settings }, start_recording) = match source {
-        ResumeSource::Resume(checked) => (
-            checked
-                .reopen(
-                    context,
-                    ReopenOptions {
-                        checkpoint,
-                        retry_failed: false,
-                        redeclared: ReopenRedeclared::NONE,
-                        detached: false,
-                        accept_plugin_change,
-                        accepted_by,
-                    },
-                )
-                .await?,
-            None,
-        ),
-        ResumeSource::Start(start) => {
-            let StartResume {
-                run_id,
-                settings,
-                timeout,
-                redeclared,
-                detached,
-                recorded,
-                recording,
-            } = *start;
-            let request = Resume {
-                run_id,
-                checkpoint,
-                checkpoint_interval: checkpoint_interval(settings.resolved()),
-                timeout,
-                settings: Some(settings.clone()),
-                retry_failed: false,
-                redeclared,
-                detached,
-                accept_plugin_change,
-                accepted_by,
-            };
-            let resumed = context
-                .runs()
-                .resume_checked(request, recorded)
-                .await
-                .map_err(|error| run_error(error, context))?;
-            (Reopened { resumed, settings }, Some(recording))
-        }
-    };
+    let (Reopened { resumed, settings }, start_payload) =
+        reopen_resume_source(context, checkpoint, source, accept_plugin_change).await?;
     match resumed {
         Resumed::New {
             run, kind, needs, ..
@@ -2401,9 +2448,15 @@ pub async fn resume_run(
                 lifecycle: Lifecycle::Running,
                 needs,
             };
+            let recording = if let Some((recording, limits)) = start_payload {
+                install_start_limits_or_fail(&run, &started, limits, context).await?;
+                Some(recording)
+            } else {
+                None
+            };
             let driver =
                 prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?;
-            if let Some(recording) = start_recording {
+            if let Some(recording) = recording {
                 recording.attach(
                     context,
                     identity.id(),
@@ -2422,12 +2475,18 @@ pub async fn resume_run(
             run_id,
             lifecycle,
             needs,
-        } => Ok(RunStarted {
-            run_id,
-            started_as: StartedAs::Ended,
-            lifecycle,
-            needs,
-        }),
+        } => {
+            let started = RunStarted {
+                run_id,
+                started_as: StartedAs::Ended,
+                lifecycle,
+                needs,
+            };
+            if let Some((_, limits)) = start_payload {
+                limits.give(&started, context).await?;
+            }
+            Ok(started)
+        }
     }
 }
 

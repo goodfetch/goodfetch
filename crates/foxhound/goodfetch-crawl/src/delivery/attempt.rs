@@ -58,16 +58,17 @@ use crate::work_items::Leased;
 mod decoy;
 mod hook_call;
 pub use hook_call::count_hook_wire_message;
-pub(crate) use hook_call::{
-    hook_raised_failure, invalid_hook_change_failure, unexpected_ending_failure,
-    validate_before_request_headers,
-};
 mod learning;
 mod lease;
 mod permit;
 mod plan;
 mod race;
 mod record_stage;
+mod single;
+pub(crate) use single::{
+    SavedDocument, SingleAskDrain, SingleHandlerArgs, SingleHookArgs, SingleHookPageContext,
+    execute_single_handler, execute_single_hook,
+};
 mod site_preferences;
 mod source_fetch;
 mod tier_driver;

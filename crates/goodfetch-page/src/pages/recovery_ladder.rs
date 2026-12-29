@@ -257,6 +257,7 @@ impl Pages {
                             None,
                         )
                         .await;
+                        self.sessions.persist_pool_page_state(page_id).await;
                         return Ok(navigated);
                     }
                     Err(RejudgeError::Fatal(error)) => return Err(error),
@@ -380,6 +381,7 @@ impl Pages {
                                         None,
                                     )
                                     .await;
+                                    self.sessions.persist_pool_page_state(page_id).await;
                                     return Ok(navigated);
                                 }
                                 Err(RejudgeError::Fatal(error)) => return Err(error),
@@ -507,6 +509,7 @@ impl Pages {
                                 login_error.as_deref(),
                             )
                             .await;
+                            self.sessions.persist_pool_page_state(page_id).await;
                             return Ok(navigated);
                         }
                         Err(RejudgeError::Fatal(error)) => return Err(error),

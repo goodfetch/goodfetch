@@ -370,7 +370,8 @@ impl Declared {
 }
 
 /// The Run's `session.pool.sources` or `session.source` under `settings`, when
-/// it gives the Run's pool a login.
+/// it gives the Run's pool a login. Redacts raw `cookie_header` values before
+/// placing them in [`SettingLimit`] error details (ADRs 0056 and 0092).
 fn run_login(settings: &Resolved) -> Option<SettingLimit> {
     if let Some(effective) = settings
         .effective(&SESSION_POOL_SOURCES)
@@ -381,9 +382,15 @@ fn run_login(settings: &Resolved) -> Option<SettingLimit> {
                 .is_some_and(|items| !items.is_empty())
         })
     {
+        let value = match &effective.value {
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items.iter().map(SessionSource::redact_json_value).collect(),
+            ),
+            other => SessionSource::redact_json_value(other),
+        };
         return Some(SettingLimit {
             key: SESSION_POOL_SOURCES.name.to_owned(),
-            value: effective.value.clone(),
+            value,
             layer: effective.layer,
             origin: effective.origin,
         });
@@ -393,7 +400,7 @@ fn run_login(settings: &Resolved) -> Option<SettingLimit> {
         .filter(|effective| !effective.value.is_null())
         .map(|effective| SettingLimit {
             key: SESSION_SOURCE.name.to_owned(),
-            value: effective.value.clone(),
+            value: SessionSource::redact_json_value(&effective.value),
             layer: effective.layer,
             origin: effective.origin,
         })

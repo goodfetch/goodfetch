@@ -15,7 +15,8 @@ use goodfetch_protocol::home::RUN_TRACE_CDP_COMMANDS;
 use goodfetch_test_client::Attached;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache, chrome_for_testing_debugged,
+    BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache, chrome_for_testing,
+    chrome_for_testing_debugged,
 };
 use serde_json::{Value, json};
 
@@ -870,6 +871,11 @@ fn borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_
         ),
         "seen: {seen:?}"
     );
+    assert_eq!(
+        pool_session_rows_for(&env, "exempt-borrowed", "borrowed"),
+        vec![(1, None)],
+        "cdp_url Borrowed Label pool must never Retire its Session"
+    );
     let _ = debugged.process.stop();
 }
 
@@ -1705,5 +1711,874 @@ fn borrowed_browser_human_pause_updates_progress_and_outlasts_short_handler_time
             served("borrowed", "borrowed.session-1", "browser", "who=borrowed"),
             served("borrowed", "borrowed.session-1", "browser", "who=borrowed"),
         ]
+    );
+}
+
+/// Resumed crawl pool Sessions reopen their browser contexts with their
+/// persisted cookies — both for a fresh Label pool (`session.source: null`)
+/// whose handler set `document.cookie` and for a `state_file` Label pool
+/// whose file on disk is deleted before `run.resume` — while keeping all
+/// cookies sealed on disk (ADRs 0002, 0056, 0093; #1615).
+///
+/// Covers: `story:6-255`, `story:5-136`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test writes and removes a temporary state_file outside any async worker"
+)]
+fn label_pool_sessions_keep_cookies_across_crawl_resume() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut canaries = goodfetch_test_support::Canaries::new(env.seed());
+    let acct_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+    let file_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+    let extra_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "from_file",
+                "value": file_canary,
+                "domain": HOST,
+                "path": "/",
+            }],
+            "origins": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["run_state"] = json!({ "durability": "full" });
+    run_settings["crawl"] = json!({ "handler": { "concurrency": 1 } });
+
+    let labels = json!({
+        "account": { "settings": { "session": { "source": null } } },
+        "imported": {
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "state_file",
+                        "path": state_path,
+                        "domains": [HOST],
+                    }
+                }
+            }
+        },
+    });
+    let seeds = [
+        seed(&proving_ground, "/corpus/article?n=1", "account"),
+        seed(&proving_ground, "/corpus/article?n=2", "imported"),
+        seed(&proving_ground, "/corpus/article?n=3", "account"),
+        seed(&proving_ground, "/corpus/article?n=4", "imported"),
+    ];
+    let run_id = "label-pool-resume-cookies";
+
+    // Phase 1: run the first two requests (setting cookies in each Label pool)
+    // and kill the engine as soon as the 3rd request arrives.
+    let mut killed = engine(&env);
+    killed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": labels,
+            "settings": run_settings,
+        },
+    }));
+    let mut before_count = 0_usize;
+    while before_count < 3 {
+        let message = killed.next().expect("engine open before kill");
+        if message["method"] == "crawl_request.handle" {
+            before_count += 1;
+            if before_count < 3 {
+                let handle = &message["params"];
+                let label = handle["crawl_request"]["label"].as_str().unwrap();
+                let cookie = if label == "account" {
+                    format!("acct_tok={acct_canary}")
+                } else {
+                    format!("extra_tok={extra_canary}")
+                };
+                let eval_id = format!("eval-before-{before_count}");
+                killed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": eval_id,
+                    "method": "page.evaluate",
+                    "params": {
+                        "page_id": handle["page_id"],
+                        "function": "(c) => { document.cookie = c; return document.cookie; }",
+                        "arg": cookie,
+                    },
+                }));
+                loop {
+                    let reply = killed.next().expect("eval reply");
+                    if reply["id"] == eval_id {
+                        assert!(reply.get("error").is_none(), "{reply}");
+                        break;
+                    }
+                }
+                killed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {},
+                }));
+            }
+        }
+    }
+    killed.kill();
+
+    // Remove state_file before resume to prove run-only import cookies live
+    // sealed in run state rather than requiring the file on disk.
+    std::fs::remove_file(&state_path).unwrap();
+
+    // Phase 2: resume and read document.cookie on both remaining requests.
+    let mut resumed = engine(&env);
+    resumed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "run.resume",
+        "params": { "run_id": run_id, "settings": run_settings },
+    }));
+    let mut seen_after = Vec::new();
+    let mut eval_calls = 0_u64;
+    let mut finish_sent = false;
+    let finished = loop {
+        let message = resumed.next().expect("resumed engine open");
+        if message["id"] == "resume" {
+            assert!(
+                message.get("error").is_none(),
+                "run.resume failed: {message}"
+            );
+            if !finish_sent {
+                finish_sent = true;
+                resumed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+        } else if message["id"] == "finish" {
+            assert!(
+                message.get("error").is_none(),
+                "run.finish failed: {message}"
+            );
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let session = handle["session"]["id"].as_str().unwrap().to_owned();
+            let tier = handle["tier"].clone();
+            eval_calls += 1;
+            let eval_id = format!("eval-after-{eval_calls}");
+            resumed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": eval_id,
+                "method": "page.evaluate",
+                "params": {
+                    "page_id": handle["page_id"],
+                    "function": "() => document.cookie",
+                },
+            }));
+            let cookies = loop {
+                let reply = resumed.next().expect("eval reply");
+                if reply["id"] == eval_id {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    break reply["result"]["value"].clone();
+                }
+            };
+            seen_after.push(Served {
+                label,
+                session,
+                tier,
+                cookies,
+            });
+            resumed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    };
+    assert!(resumed.finished());
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(seen_after.len(), 2, "resumed requests: {seen_after:?}");
+
+    let account = seen_after
+        .iter()
+        .find(|s| s.label == "account")
+        .unwrap_or_else(|| panic!("missing account resumed request: {seen_after:?}"));
+    assert_eq!(account.session, "account.session-1");
+    assert!(
+        account
+            .cookies
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!("acct_tok={acct_canary}")),
+        "account pool lost its cookie across resume: {account:?}"
+    );
+
+    let imported = seen_after
+        .iter()
+        .find(|s| s.label == "imported")
+        .unwrap_or_else(|| panic!("missing imported resumed request: {seen_after:?}"));
+    assert_eq!(imported.session, "imported.session-1");
+    let imp_cookies = imported.cookies.as_str().unwrap_or_default();
+    assert!(
+        imp_cookies.contains(&format!("from_file={file_canary}"))
+            && imp_cookies.contains(&format!("extra_tok={extra_canary}")),
+        "imported pool lost state_file or updated cookies across resume: {imported:?}"
+    );
+
+    let leaks = canaries
+        .leaks(&[goodfetch_test_support::Output::Path(env.home())])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "resumed pool Session cookies leaked plaintext onto disk: {leaks:?}"
+    );
+}
+
+/// Reads `(position, retired_because)` rows for `pool` from `pool_sessions`
+/// in `run_id`'s run file.
+fn pool_session_rows_for(env: &TestEnv, run_id: &str, pool: &str) -> Vec<(i64, Option<String>)> {
+    let conn = crate::run_file(env, run_id);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT position, retired_because FROM pool_sessions WHERE pool = ?1 ORDER BY position",
+        )
+        .unwrap();
+    stmt.query_map([pool], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Reads `(username, password)` of the `login/3` task (`3.login.test`) from
+/// `proving_ground`'s `/tasks` endpoint.
+fn login3_credentials(proving_ground: &ProvingGround) -> (String, String) {
+    let url = format!("http://{}/tasks", proving_ground.address());
+    let body = ureq::get(&url)
+        .call()
+        .expect("GET /tasks succeeds")
+        .into_body()
+        .read_to_string()
+        .expect("GET /tasks body reads");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let account = &parsed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "login/3")
+        .expect("login/3 task listed")["account"];
+    (
+        account["username"].as_str().unwrap().to_owned(),
+        account["password"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// A `browser_fetch` Label pool Session that acquires a `Set-Cookie` login
+/// during a redirect hop (`POST /login` -> `302 /account`) persists that
+/// cookie in `pool_session_state` and reopens with it on `run.resume`,
+/// serving subsequent protected order pages on `browser_fetch` without
+/// needing a Human pause (ADRs 0002, 0056, 0093; #1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn browser_fetch_pool_session_keeps_set_cookie_across_crawl_resume() {
+    const LOGIN_HOST: &str = "3.login.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let (username, password) = login3_credentials(&proving_ground);
+    let form_body =
+        data_encoding::BASE64.encode(format!("username={username}&password={password}").as_bytes());
+
+    let mut run_settings = settings(&proving_ground, "browser_fetch");
+    run_settings["run_state"] = json!({ "durability": "full" });
+    run_settings["crawl"] = json!({ "handler": { "concurrency": 1 } });
+    run_settings["session"]["recovery"] = json!({ "human_pause": false });
+
+    let labels = json!({
+        "account": { "settings": { "session": { "source": null } } },
+    });
+    let seeds = [
+        json!({
+            "url": proving_ground.url(LOGIN_HOST, "/login"),
+            "label": "account",
+            "method": "POST",
+            "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+            "body": form_body,
+        }),
+        json!({
+            "url": proving_ground.url(LOGIN_HOST, "/account/orders/O-01"),
+            "label": "account",
+        }),
+        json!({
+            "url": proving_ground.url(LOGIN_HOST, "/account/orders/O-02"),
+            "label": "account",
+        }),
+    ];
+    let run_id = "bfetch-pool-resume-set-cookie";
+
+    // Phase 1: complete Request 1 (POST /login setting `Set-Cookie`), then kill
+    // as soon as Request 2 arrives (before answering Request 2).
+    let mut killed = engine(&env);
+    killed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": labels,
+            "settings": run_settings,
+        },
+    }));
+    let mut seen_before = 0_usize;
+    while seen_before < 2 {
+        let message = killed.next().expect("engine open before kill");
+        if message["method"] == "crawl_request.handle" {
+            seen_before += 1;
+            if seen_before == 1 {
+                killed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {},
+                }));
+            }
+        }
+    }
+    killed.kill();
+
+    // Phase 2: resume; both protected order pages must load on browser_fetch
+    // without redirecting to `/login`.
+    let mut resumed = engine(&env);
+    resumed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "run.resume",
+        "params": { "run_id": run_id, "settings": run_settings },
+    }));
+    let mut handled_after = Vec::new();
+    let mut finish_sent = false;
+    let finished = loop {
+        let message = resumed.next().expect("resumed engine open");
+        if message["id"] == "resume" {
+            assert!(
+                message.get("error").is_none(),
+                "run.resume failed: {message}"
+            );
+            if !finish_sent {
+                finish_sent = true;
+                resumed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+        } else if message["id"] == "finish" {
+            assert!(
+                message.get("error").is_none(),
+                "run.finish failed: {message}"
+            );
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let params = &message["params"];
+            let url = params["response"]["url"]
+                .as_str()
+                .or_else(|| params["crawl_request"]["url"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            handled_after.push((
+                params["session"]["id"].as_str().unwrap().to_owned(),
+                params["tier"].clone(),
+                url,
+            ));
+            resumed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    };
+    assert!(resumed.finished());
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(
+        handled_after.len(),
+        2,
+        "resumed browser_fetch pages: {handled_after:?}"
+    );
+    assert_eq!(handled_after[0].0, "account.session-1");
+    assert_eq!(handled_after[0].1, json!("browser_fetch"));
+    assert!(
+        handled_after[0].2.ends_with("/account/orders/O-01"),
+        "expected O-01 with restored Set-Cookie, got: {:?}",
+        handled_after[0]
+    );
+    assert_eq!(handled_after[1].0, "account.session-1");
+    assert_eq!(handled_after[1].1, json!("browser_fetch"));
+    assert!(
+        handled_after[1].2.ends_with("/account/orders/O-02"),
+        "expected O-02 with restored Set-Cookie, got: {:?}",
+        handled_after[1]
+    );
+}
+
+/// Labels declaring `saved_identity`, `state_file`, and `cookie_header` as
+/// their `session.source` each open their own pool's Sessions from that source,
+/// keeping every Label's cookies isolated from the other Labels and from the
+/// Run's anonymous pool (ADRs 0056 and 0093; #1615).
+///
+/// Covers: `story:5-136`, `setting:session.source`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test writes a temporary state_file outside any async worker"
+)]
+fn label_session_source_opens_from_saved_identity_state_file_and_cookie_header() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    import_saved_identity(&mut engine, "import-alice", "alice", "who=saved_alice");
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "who",
+                "value": "state_file_bob",
+                "domain": HOST,
+                "path": "/",
+            }],
+            "origins": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["crawl"] = json!({ "handler": { "concurrency": 1 } });
+
+    let set = |_: &str, _: usize| None;
+    let mut seen = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "label-sources-three-kinds",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "saved"),
+            seed(&proving_ground, "/corpus/article?n=2", "file"),
+            seed(&proving_ground, "/corpus/article?n=3", "header"),
+            seed(&proving_ground, "/corpus/article?n=4", "public"),
+        ],
+        &json!({
+            "saved": {
+                "settings": {
+                    "session": {
+                        "source": { "kind": "saved_identity", "name": "alice" }
+                    }
+                }
+            },
+            "file": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "state_file",
+                            "path": state_path,
+                            "domains": [HOST],
+                        }
+                    }
+                }
+            },
+            "header": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "who=hdr_carol",
+                            "domain": HOST,
+                        }
+                    }
+                }
+            },
+            "public": {},
+        }),
+        &run_settings,
+        &mut handler(&mut seen, &set),
+    );
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(
+        &seen[0..3],
+        &[
+            served("saved", "saved.session-1", "browser", "who=saved_alice"),
+            served("file", "file.session-1", "browser", "who=state_file_bob"),
+            served("header", "header.session-1", "browser", "who=hdr_carol"),
+        ]
+    );
+    assert_eq!(seen[3].label, "public");
+    assert!(
+        seen[3].session.starts_with("session-"),
+        "public Label must use the Run pool, got: {:?}",
+        seen[3]
+    );
+    assert_eq!(seen[3].tier, json!("browser"));
+    assert_eq!(seen[3].cookies, json!(""));
+}
+
+/// A Label declaring `installed_browser` as its `session.source` imports
+/// cookies from that closed non-default Chromium profile over CDP and opens
+/// its pool's Sessions with those cookies while keeping the Run's pool clean
+/// (ADRs 0056 and 0093; #1615).
+///
+/// Covers: `story:5-136`, `setting:session.source`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test prepares a temporary Chromium profile directory outside any async worker"
+)]
+fn label_session_source_opens_from_installed_browser() {
+    let env = TestEnv::new();
+    prepare_macos_profile_keychain(&env);
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let executable = chrome_for_testing(&cache);
+
+    let source_profile = tempfile::tempdir().unwrap();
+    let prefs = source_profile.path().join("Default").join("Preferences");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
+    std::fs::write(source_profile.path().join("Last Version"), "135.0.0.0").unwrap();
+
+    // Seed a persistent cookie into `source_profile` using real Chrome for
+    // Testing, then finish that Run cleanly so the profile lock is released.
+    {
+        let mut seeder = engine(&env);
+        let resolve: serde_json::Map<String, Value> = proving_ground
+            .description()
+            .resolve
+            .iter()
+            .map(|(host, address)| (host.clone(), json!([address])))
+            .collect();
+        let collie_settings = json!({
+            "network": { "resolve": resolve },
+            "egress": { "private_ranges": resolve.keys().collect::<Vec<_>>() },
+        });
+        let started = seeder.ask(
+            "seed-start",
+            "run.start",
+            &json!({ "run_id": "seed-installed-profile", "settings": collie_settings }),
+        );
+        assert!(started.get("error").is_none(), "{started}");
+        let opened = seeder.ask(
+            "seed-session",
+            "run.new_session",
+            &json!({
+                "run_id": "seed-installed-profile",
+                "source": {
+                    "kind": "profile_directory",
+                    "path": source_profile.path(),
+                    "browser": "chromium",
+                    "domains": [HOST],
+                }
+            }),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        let sid = opened["result"]["session_id"].as_str().unwrap();
+        let added = seeder.ask(
+            "seed-cookies",
+            "session.add_cookies",
+            &json!({
+                "session_id": sid,
+                "cookies": [{
+                    "name": "who",
+                    "value": "installed_dave",
+                    "domain": HOST,
+                    "path": "/",
+                    "expires": "2030-01-01T00:00:00Z",
+                }]
+            }),
+        );
+        assert!(added.get("error").is_none(), "{added}");
+        let finished = seeder.ask(
+            "seed-finish",
+            "run.finish",
+            &json!({ "run_id": "seed-installed-profile" }),
+        );
+        assert!(finished.get("error").is_none(), "{finished}");
+        assert!(seeder.finished());
+    }
+
+    let mut crawl_engine = engine(&env);
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["crawl"] = json!({ "handler": { "concurrency": 1 } });
+
+    let set = |_: &str, _: usize| None;
+    let mut seen = Vec::new();
+    let finished = crawl_declaring(
+        &mut crawl_engine,
+        "label-source-installed-browser",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "installed"),
+            seed(&proving_ground, "/corpus/article?n=2", "public"),
+        ],
+        &json!({
+            "installed": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "installed_browser",
+                            "browser": "chromium",
+                            "path": source_profile.path(),
+                            "executable": executable,
+                            "domains": [HOST],
+                        }
+                    }
+                }
+            },
+            "public": {},
+        }),
+        &run_settings,
+        &mut handler(&mut seen, &set),
+    );
+    assert!(crawl_engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        seen[0],
+        served(
+            "installed",
+            "installed.session-1",
+            "browser",
+            "who=installed_dave"
+        )
+    );
+    assert_eq!(seen[1].label, "public");
+    assert!(
+        seen[1].session.starts_with("session-"),
+        "public Label must use the Run pool, got: {:?}",
+        seen[1]
+    );
+    assert_eq!(seen[1].tier, json!("browser"));
+    assert_eq!(seen[1].cookies, json!(""));
+}
+
+/// A Label declaring `running_browser` as its `session.source` discovers the
+/// browser's `DevToolsActivePort`, opens its pool's Session on that Borrowed
+/// browser, raises a Human pause rather than `Retire` on a 403 `ip_block`,
+/// and stays isolated from a non-exempt Label in the same crawl (ADRs 0056,
+/// 0088, 0093; #1615).
+///
+/// Covers: `story:5-136`, `story:6-254`, `setting:session.source`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test prepares a debugged browser user-data directory outside any async worker"
+)]
+fn label_session_source_opens_from_running_browser_and_raises_human_pause_without_retire() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let debugged_profile = env.home().join("running-browser-label-profile");
+    std::fs::create_dir_all(&debugged_profile).expect("running browser profile directory");
+    let host_ip = &proving_ground.description().resolve[HOST];
+    let host_rule = format!("--host-resolver-rules=MAP {HOST} {host_ip}");
+    let debugged =
+        chrome_for_testing_debugged(&env, &cache, &debugged_profile, &[host_rule.as_str()])
+            .expect("debugged Chrome for Testing starts and writes DevToolsActivePort");
+    let mut engine = cli_engine(&env);
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["session"]["pool"]["max_uses"] = json!(1);
+
+    let set_cookie = |label: &str, served_count: usize| match (label, served_count) {
+        ("running", 0) => Some("who=running_eve".to_owned()),
+        ("public", 3) => Some("who=public".to_owned()),
+        _ => None,
+    };
+
+    let (finished, pauses, seen) = crawl_answering_pauses(
+        &mut engine,
+        "label-source-running-browser",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "running"),
+            seed(&proving_ground, "/corpus/ip-block", "running"),
+            seed(&proving_ground, "/corpus/article?n=2", "running"),
+            seed(&proving_ground, "/corpus/article?n=3", "public"),
+            seed(&proving_ground, "/corpus/ip-block", "public"),
+            seed(&proving_ground, "/corpus/vendor-script", "public"),
+        ],
+        &json!({
+            "running": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "running_browser",
+                            "browser": "chromium",
+                            "path": debugged_profile,
+                            "domains": [HOST],
+                        }
+                    }
+                }
+            },
+            "public": {},
+        }),
+        &run_settings,
+        &set_cookie,
+    );
+    assert!(engine.finished());
+    let _ = debugged.process.stop();
+
+    assert_eq!(pauses.len(), 1, "expected 1 Human pause: {pauses:?}");
+    assert_eq!(
+        pauses[0]["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" })
+    );
+    let running_sessions: std::collections::BTreeSet<&str> = seen
+        .iter()
+        .filter(|entry| entry.label == "running")
+        .map(|entry| entry.session.as_str())
+        .collect();
+    let running_last_cookie = seen
+        .iter()
+        .rfind(|entry| entry.label == "running")
+        .map(|entry| entry.cookies.clone());
+    let public_entries: Vec<&Served> = seen
+        .iter()
+        .filter(|entry| entry.label == "public")
+        .collect();
+    assert_eq!(public_entries.len(), 2, "seen: {seen:?}");
+    assert_ne!(public_entries[0].session, public_entries[1].session);
+    assert_eq!(
+        (
+            running_sessions,
+            running_last_cookie,
+            public_entries[0].cookies.clone(),
+            public_entries[1].cookies.clone(),
+            &finished["result"]["lifecycle"],
+        ),
+        (
+            ["running.session-1"].into(),
+            Some(json!("who=running_eve")),
+            json!("who=public"),
+            json!(""),
+            &json!("finished"),
+        ),
+        "seen: {seen:?}"
+    );
+    assert_eq!(
+        pool_session_rows_for(&env, "label-source-running-browser", "running"),
+        vec![(1, None)],
+        "running_browser Borrowed Label pool must never Retire its Session"
+    );
+}
+
+/// A `cdp_url` (Borrowed) Label pool running on `browser_fetch` escalates a
+/// retiring 403 `ip_block` to the browser and raises a `challenge_ladder`
+/// Human pause rather than `Retire`, keeping one unretired Session row in
+/// `pool_sessions` (ADRs 0056 and 0088; #1615).
+///
+/// Covers: `story:6-254`, `setting:session.source`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test prepares a debugged browser user-data directory outside any async worker"
+)]
+fn borrowed_cdp_url_on_browser_fetch_raises_human_pause_rather_than_retire() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let debugged_profile = env.home().join("debugged-borrowed-bfetch-profile");
+    std::fs::create_dir_all(&debugged_profile).expect("debugged profile directory");
+    let host_ip = &proving_ground.description().resolve[HOST];
+    let host_rule = format!("--host-resolver-rules=MAP {HOST} {host_ip}");
+    let debugged =
+        chrome_for_testing_debugged(&env, &cache, &debugged_profile, &[host_rule.as_str()])
+            .expect("debugged Chrome for Testing starts");
+    let mut engine = cli_engine(&env);
+
+    let mut run_settings = settings(&proving_ground, "browser_fetch");
+    run_settings["session"]["pool"]["max_uses"] = json!(1);
+
+    let no_cookie = |_: &str, _: usize| None;
+    let (finished, pauses, seen) = crawl_answering_pauses(
+        &mut engine,
+        "exempt-borrowed-bfetch",
+        &[
+            seed(&proving_ground, "/corpus/article?n=1", "borrowed"),
+            seed(&proving_ground, "/corpus/ip-block", "borrowed"),
+            seed(&proving_ground, "/corpus/article?n=2", "borrowed"),
+        ],
+        &json!({
+            "borrowed": {
+                "settings": {
+                    "session": {
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": debugged.url,
+                            "domains": [HOST],
+                        }
+                    }
+                }
+            },
+        }),
+        &run_settings,
+        &no_cookie,
+    );
+    assert!(engine.finished());
+    let _ = debugged.process.stop();
+
+    assert_eq!(
+        pauses.len(),
+        1,
+        "expected 1 challenge_ladder Human pause on browser_fetch ip_block: {pauses:?}"
+    );
+    assert_eq!(
+        pauses[0]["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" })
+    );
+    let borrowed_sessions: std::collections::BTreeSet<&str> =
+        seen.iter().map(|entry| entry.session.as_str()).collect();
+    assert_eq!(
+        borrowed_sessions,
+        ["borrowed.session-1"].into(),
+        "cdp_url Borrowed Session must never rotate or retire: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|entry| entry.tier == json!("browser_fetch")),
+        "expected non-blocked pages to serve on browser_fetch: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|entry| entry.tier == json!("browser")),
+        "expected blocked page to escalate to browser for Human pause: {seen:?}"
+    );
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(
+        pool_session_rows_for(&env, "exempt-borrowed-bfetch", "borrowed"),
+        vec![(1, None)],
+        "cdp_url Borrowed Label pool must never Retire its Session on browser_fetch"
     );
 }

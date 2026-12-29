@@ -221,6 +221,7 @@ CREATE TABLE pool_blocked_address_blocks (
             block TEXT NOT NULL,
             PRIMARY KEY (domain_key, block)
         ) STRICT;
+CREATE TABLE pool_session_state (pool_id TEXT NOT NULL PRIMARY KEY, state BLOB NOT NULL) STRICT;
 CREATE TABLE pool_sessions (
             pool TEXT NOT NULL,
             position INTEGER NOT NULL,

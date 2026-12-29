@@ -272,6 +272,7 @@ CREATE TABLE pool_blocked_address_blocks (
             PRIMARY KEY (domain_key, block)
         ) STRICT;
 INSERT INTO "pool_blocked_address_blocks" VALUES('guarded.test','ipv4/24:8323072');
+CREATE TABLE pool_session_state (pool_id TEXT NOT NULL PRIMARY KEY, state BLOB NOT NULL) STRICT;
 CREATE TABLE pool_sessions (
             pool TEXT NOT NULL,
             position INTEGER NOT NULL,

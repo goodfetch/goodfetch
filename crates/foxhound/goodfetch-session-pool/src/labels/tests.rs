@@ -410,3 +410,64 @@ fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {
         ])
     );
 }
+
+/// Every Session source kind Collie reads parses on a Label's `session.source`,
+/// gives that Label a pool of its own, marks it as holding a login, and
+/// redacts raw `cookie_header` secrets from `SettingLimit` and error messages
+/// (ADRs 0056, 0092, 0093; #1615).
+///
+/// Covers: `story:5-136`, `setting:session.source`
+#[rstest]
+#[case::saved_identity(json!({ "kind": "saved_identity", "name": "alice" }), "saved_identity", false)]
+#[case::state_file(json!({ "kind": "state_file", "path": "/tmp/state.json", "domains": ["example.com"] }), "state_file", false)]
+#[case::cookie_header(json!({ "kind": "cookie_header", "header": "sid=top-secret-token", "domain": "example.com" }), "cookie_header", false)]
+#[case::profile_directory(json!({ "kind": "profile_directory", "path": "/tmp/profile", "browser": "chromium", "domains": ["example.com"] }), "profile_directory", true)]
+#[case::installed_browser(json!({ "kind": "installed_browser", "browser": "chrome", "domains": ["example.com"] }), "installed_browser", false)]
+#[case::running_browser(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["example.com"] }), "running_browser", true)]
+#[case::cdp_url(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1", "domains": ["example.com"] }), "cdp_url", true)]
+fn every_session_source_kind_opens_a_labels_pool_and_redacts_cookie_headers(
+    #[case] source: Value,
+    #[case] expected_kind: &str,
+    #[case] expected_exempt: bool,
+) {
+    let pools = LabelPools::of(&declared(&json!({ "session": { "source": source } }))).unwrap();
+    let key = PoolKey::Label("account".to_owned());
+    assert_eq!(pools.pool("account"), key);
+    let parsed = pools
+        .source(&key)
+        .flatten()
+        .expect("Label source must be present");
+    assert_eq!(parsed.kind(), expected_kind);
+    assert_eq!(pools.exempt_pools(None).contains(&key), expected_exempt);
+
+    let login = pools
+        .login(&key)
+        .expect("every non-null Label session.source marks pool as holding a login");
+    assert_eq!(login.key, "session.source");
+    let serialized = serde_json::to_string(&login.value).unwrap();
+    assert!(
+        !serialized.contains("top-secret-token"),
+        "cookie_header must be redacted in SettingLimit: {serialized}"
+    );
+}
+
+/// Covers: `setting:session.source`, `error:setting_invalid`
+#[test]
+fn invalid_cookie_header_label_source_redacts_secret_in_error_message() {
+    let error = LabelPools::of(&declared(&json!({
+        "session": {
+            "source": {
+                "kind": "cookie_header",
+                "header": "sid=never-leak-this",
+            }
+        }
+    })))
+    .expect_err("cookie_header missing domain must be refused");
+
+    assert_eq!(error.code(), SETTING_INVALID.name);
+    assert!(
+        !error.message().contains("never-leak-this"),
+        "error message leaked raw cookie_header: {}",
+        error.message()
+    );
+}

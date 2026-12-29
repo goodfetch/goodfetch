@@ -1598,17 +1598,94 @@ impl Drop for ClosingOnDrop {
     }
 }
 
+fn has_set_cookie_header(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("set-cookie"))
+}
+
+/// Converts a completed or paused browser-fetch hop into [`EngineFetched`],
+/// releasing or deferring its [`EnginePage`] and persisting cookies when the
+/// response carried `Set-Cookie`.
+async fn finish_opened_hop(
+    sessions: &crate::sessions::Sessions,
+    session: SessionId,
+    engine_page: crate::sessions::EnginePage,
+    reuse: crate::page_value::ReleaseOptions,
+    opened: browser_fetch::Opened,
+) -> EngineFetched {
+    let (response, body, forwarded, observation) = match opened {
+        browser_fetch::Opened::Ready { fetched, forwarded } => {
+            let has_set_cookie = has_set_cookie_header(&fetched.response.headers);
+            let body = finish_hop_body(
+                sessions,
+                &session,
+                engine_page,
+                reuse,
+                fetched.body,
+                has_set_cookie,
+            )
+            .await;
+            (fetched.response, body, forwarded, fetched.observation)
+        }
+        browser_fetch::Opened::Paused {
+            response,
+            forwarded,
+            pending,
+        } => {
+            let has_set_cookie = has_set_cookie_header(&response.headers);
+            (
+                response,
+                FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
+                    EnginePendingBody {
+                        sessions: sessions.clone(),
+                        session,
+                        reuse,
+                        has_set_cookie,
+                        unread: Some(UnreadPage {
+                            engine_page,
+                            pending: *pending,
+                        }),
+                    },
+                ))),
+                forwarded,
+                crate::page_value::FetchObservation::Live,
+            )
+        }
+    };
+    let headers = response
+        .headers
+        .iter()
+        .flat_map(|(name, values)| {
+            values
+                .split('\n')
+                .map(move |value| (name.clone(), value.to_owned()))
+        })
+        .collect();
+    EngineFetched {
+        url: response.url,
+        status: response.status,
+        headers,
+        body,
+        forwarded,
+        observation,
+    }
+}
+
 /// Completes a browser-fetch hop's [`EnginePage`] after its body finishes:
 /// records retained bytes and releases healthy whole-body hops back to the
-/// Session, or closes cut hops immediately.
+/// Session, or closes cut hops immediately. When `has_set_cookie` is true,
+/// persists updated cookies from the Session's browser context to
+/// `pool_session_state` outside `counted_as_hop` (#1615).
 async fn finish_hop_body(
     sessions: &crate::sessions::Sessions,
     session: &SessionId,
     mut engine_page: crate::sessions::EnginePage,
     reuse: crate::page_value::ReleaseOptions,
     body: browser_fetch::Body,
+    has_set_cookie: bool,
 ) -> FetchedBody {
-    match body {
+    let fetched = match body {
         browser_fetch::Body::Whole(bytes) => {
             engine_page.record_retained_body(bytes.len());
             sessions.release_hop_page(session, engine_page, reuse);
@@ -1618,7 +1695,11 @@ async fn finish_hop_body(
             engine_page.close().await;
             FetchedBody::Cut { received, expected }
         }
+    };
+    if has_set_cookie {
+        sessions.persist_pool_session_cookies(session).await;
     }
+    fetched
 }
 
 /// Owns the [`crate::sessions::EnginePage`] and paused [`browser_fetch::PendingBody`]
@@ -1628,6 +1709,7 @@ struct EnginePendingBody {
     sessions: crate::sessions::Sessions,
     session: SessionId,
     reuse: crate::page_value::ReleaseOptions,
+    has_set_cookie: bool,
     unread: Option<UnreadPage>,
 }
 
@@ -1662,6 +1744,7 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     engine_page,
                     self.reuse,
                     body,
+                    self.has_set_cookie,
                 )
                 .await),
                 Err(error) => {
@@ -1860,6 +1943,13 @@ impl Opener {
             drop(sent);
             match navigated {
                 Ok(navigated) => {
+                    if navigated
+                        .response
+                        .as_ref()
+                        .is_some_and(|response| has_set_cookie_header(&response.headers))
+                    {
+                        self.pages.sessions.persist_pool_page_state(&page_id).await;
+                    }
                     closing.disarm();
                     Ok((page_id, navigated))
                 }
@@ -1944,6 +2034,7 @@ impl BrowserPages for Opener {
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
             }
+            self.pages.sessions.persist_pool_page_state(page_id).await;
             self.pages.sessions.close_page_detached(page_id);
         })
     }
@@ -1957,6 +2048,7 @@ impl BrowserPages for Opener {
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
             }
+            self.pages.sessions.persist_pool_page_state(page_id).await;
             self.pages.sessions.release_pool_page(page_id, options);
         })
     }
@@ -2098,56 +2190,14 @@ impl BrowserPages for Opener {
                     return Err(error);
                 }
             };
-            let (response, body, forwarded, observation) = match opened {
-                browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    let body = finish_hop_body(
-                        &self.pages.sessions,
-                        &session,
-                        engine_page,
-                        request.reuse,
-                        fetched.body,
-                    )
-                    .await;
-                    (fetched.response, body, forwarded, fetched.observation)
-                }
-                browser_fetch::Opened::Paused {
-                    response,
-                    forwarded,
-                    pending,
-                } => (
-                    response,
-                    FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
-                        EnginePendingBody {
-                            sessions: self.pages.sessions.clone(),
-                            session,
-                            reuse: request.reuse,
-                            unread: Some(UnreadPage {
-                                engine_page,
-                                pending: *pending,
-                            }),
-                        },
-                    ))),
-                    forwarded,
-                    crate::page_value::FetchObservation::Live,
-                ),
-            };
-            let headers = response
-                .headers
-                .iter()
-                .flat_map(|(name, values)| {
-                    values
-                        .split('\n')
-                        .map(move |value| (name.clone(), value.to_owned()))
-                })
-                .collect();
-            Ok(EngineFetched {
-                url: response.url,
-                status: response.status,
-                headers,
-                body,
-                forwarded,
-                observation,
-            })
+            Ok(finish_opened_hop(
+                &self.pages.sessions,
+                session,
+                engine_page,
+                request.reuse,
+                opened,
+            )
+            .await)
         })
     }
 
@@ -3044,7 +3094,7 @@ impl Pages {
         // Capture cookies and localStorage for the departed origin before
         // navigating away so updates or removals made on the current origin
         // survive cross-origin navigation and recovery (#4784).
-        self.persist_departed_before_goto(page_id, page, destination.operation())
+        self.persist_departed_before_goto(page_id, page, navigating, destination.operation())
             .await?;
         Ok(run_hooks)
     }
@@ -3056,12 +3106,16 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
+        navigating: Navigating,
         operation: &'static str,
     ) -> Result<(), CallError> {
         if self.in_flight_gestures.is_active(page_id) {
             return Ok(());
         }
         if page.owner.current_document().is_some() {
+            if navigating == Navigating::Program {
+                self.sessions.persist_pool_page_state(page_id).await;
+            }
             self.sessions
                 .persist_page_state(
                     page,

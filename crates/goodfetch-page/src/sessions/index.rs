@@ -274,6 +274,27 @@ impl Index {
             .and_then(|cell| cell.get().copied())
     }
 
+    /// Returns the sealed state loaded from `pool_session_state` waiting to
+    /// restore `pooled` in `run_id` on crawl resume, if any (ADR 0056; #1615).
+    pub(super) fn peek_pool_session_state(
+        &self,
+        run_id: &RunId,
+        pooled: &SessionId,
+    ) -> Option<goodfetch_engine::run_key::Sealed> {
+        self.entries()
+            .runs
+            .get(run_id)
+            .and_then(|runs| runs.pooled_states.get(pooled).cloned())
+    }
+
+    /// Removes the sealed state waiting to restore `pooled` in `run_id` once
+    /// its browser context has opened.
+    pub(super) fn take_pool_session_state(&self, run_id: &RunId, pooled: &SessionId) {
+        if let Some(runs) = self.entries().runs.get_mut(run_id) {
+            runs.pooled_states.remove(pooled);
+        }
+    }
+
     /// Allocates the next Session position of `identity`'s Run and returns it
     /// with the Run's pool and human-input cell.
     pub(super) fn take_position(

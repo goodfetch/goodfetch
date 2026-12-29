@@ -115,15 +115,17 @@ impl LabelPools {
             let sources = parse_label_pool_sources(name, set_sources)?;
             let login = match (set_sources, set, at(&declaration.settings, &[LOGIN])) {
                 (Some(value), _, _) if !sources.is_empty() => {
-                    Some((SESSION_POOL_SOURCES.name, value))
+                    Some((SESSION_POOL_SOURCES.name, redact_source_list(value)))
                 }
-                (_, Some(value), _) if source.is_some() => Some((SESSION_SOURCE.name, value)),
-                (_, _, Some(value)) => Some((LOGIN, value)),
+                (_, Some(value), _) if source.is_some() => {
+                    Some((SESSION_SOURCE.name, SessionSource::redact_json_value(value)))
+                }
+                (_, _, Some(value)) => Some((LOGIN, value.clone())),
                 _ => None,
             }
             .map(|(key, value)| SettingLimit {
                 key: key.to_owned(),
-                value: value.clone(),
+                value,
                 layer: SettingsLayer::Run,
                 origin: Some(RunOrigin::Settings),
             });
@@ -263,15 +265,25 @@ fn pick_source(sources: &[SessionSource], source_ordinal: Option<u64>) -> Sessio
     sources[ordinal % sources.len()].clone()
 }
 
+fn redact_source_list(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(SessionSource::redact_json_value).collect())
+        }
+        other => SessionSource::redact_json_value(other),
+    }
+}
+
 fn parse_label_source(name: &str, set: Option<&Value>) -> Result<Option<SessionSource>, CallError> {
     let Some(value) = set.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
     let source = serde_json::from_value::<SessionSource>(value.clone()).map_err(|error| {
+        let redacted = SessionSource::redact_json_value(value);
         invalid_source(
             SESSION_SOURCE.name,
             format!(
-                "The Label `{name}` sets `session.source` to {value}, which is no Session source: {error}."
+                "The Label `{name}` sets `session.source` to {redacted}, which is no Session source: {error}."
             ),
             error.to_string(),
         )
@@ -289,10 +301,11 @@ fn parse_label_pool_sources(
     };
     let sources =
         serde_json::from_value::<Vec<SessionSource>>(value.clone()).map_err(|error| {
+            let redacted = redact_source_list(value);
             invalid_source(
                 SESSION_POOL_SOURCES.name,
                 format!(
-                    "The Label `{name}` sets `session.pool.sources` to {value}, which is no list of Session sources: {error}."
+                    "The Label `{name}` sets `session.pool.sources` to {redacted}, which is no list of Session sources: {error}."
                 ),
                 error.to_string(),
             )

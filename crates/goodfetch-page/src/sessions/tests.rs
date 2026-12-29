@@ -267,6 +267,12 @@ const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOL_SESSION_STATE_PERSISTS_ACROSS_RESUME: Operation = Operation {
+    name: "test.pool_session_state_persists_across_resume",
+    description: "Verifies pool Session cookies and storage are sealed in pool_session_state, restored on resume even if a state_file is removed, and deleted on retirement.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -952,6 +958,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &MODEL_SESSION_PROXY_ISOLATION,
                     model_session_proxy_isolation,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_STATE_PERSISTS_ACROSS_RESUME,
+                    pool_session_state_persists_across_resume,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1526,6 +1536,7 @@ async fn unsupported_page_check_open(
             super::HeldSettings {
                 own: &bad_regex_own,
                 own_source: None,
+                restored_from_state: false,
             },
             Opener::Default,
             &context,
@@ -1548,6 +1559,7 @@ async fn unsupported_page_check_open(
             super::HeldSettings {
                 own: &valid_glob_own,
                 own_source: None,
+                restored_from_state: false,
             },
             Opener::Default,
             &context,
@@ -7889,4 +7901,306 @@ fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
         "subsequent reads must panic instead of reading interrupted membership state"
     );
     rt.block_on(owner.stop());
+}
+
+async fn pool_session_state_persists_across_resume(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::storage::NewCookie;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    use super::PooledSession;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let state_file = params["state_file"].as_str().unwrap().to_owned();
+    let acct_canary = params["acct_canary"].as_str().unwrap().to_owned();
+    let imp_canary = params["imp_canary"].as_str().unwrap().to_owned();
+    let gone_canary = params["gone_canary"].as_str().unwrap().to_owned();
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake1 = start_fake_storage_cdp("https://app.example");
+    let fake2 = start_fake_storage_cdp("https://app.example");
+    let launcher1 = Launcher::cdp_endpoint(fake1.url(), None);
+    let launcher2 = Launcher::cdp_endpoint(fake2.url(), None);
+
+    let pooled_of = |id: &str, source: Option<Option<SessionSource>>| PooledSession {
+        id: SessionId(id.to_owned()),
+        source,
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+
+    let account_pool = pooled_of("account.session-1", Some(None));
+    let imported_pool = pooled_of(
+        "imported.session-1",
+        Some(Some(SessionSource::StateFile {
+            path: state_file.clone(),
+            format: None,
+            key: None,
+            domains: None,
+        })),
+    );
+    let retired_pool = pooled_of("retired.session-1", Some(None));
+
+    let outcome: Result<Value, CallError> = async {
+        // Engine 1: open three pool Sessions, mutate cookies, retire one, then drop engine 1.
+        {
+            let sessions1 = Sessions::new(
+                (Vec::new(), launcher1),
+                Interception::default(),
+                Dialogs::default(),
+                Approvals::default(),
+                Arc::new(ProgramPages),
+            );
+            sessions1.reach(&browser, &context).await?;
+
+            let account_sid = sessions1
+                .pool_session(&run_id, &account_pool, super::PageOpening::own(None), &context)
+                .await?;
+            sessions1
+                .add_cookies(
+                    &account_sid,
+                    vec![NewCookie {
+                        name: "acct_tok".to_owned(),
+                        value: acct_canary.clone(),
+                        url: None,
+                        domain: Some("app.example".to_owned()),
+                        path: Some("/".to_owned()),
+                        expires: None,
+                        http_only: Some(true),
+                        secure: Some(true),
+                        same_site: None,
+                    }],
+                    &context,
+                )
+                .await?;
+
+            let imported_sid = sessions1
+                .pool_session(&run_id, &imported_pool, super::PageOpening::own(None), &context)
+                .await?;
+            let imported_before = sessions1.get_cookies(&imported_sid, &context).await?;
+            assert!(
+                imported_before
+                    .iter()
+                    .any(|c| c.name == "imp_tok" && c.value == imp_canary),
+                "initial state_file cookie missing: {imported_before:?}"
+            );
+
+            let retired_sid = sessions1
+                .pool_session(&run_id, &retired_pool, super::PageOpening::own(None), &context)
+                .await?;
+            sessions1
+                .add_cookies(
+                    &retired_sid,
+                    vec![NewCookie {
+                        name: "gone_tok".to_owned(),
+                        value: gone_canary.clone(),
+                        url: None,
+                        domain: Some("app.example".to_owned()),
+                        path: Some("/".to_owned()),
+                        expires: None,
+                        http_only: Some(false),
+                        secure: Some(true),
+                        same_site: None,
+                    }],
+                    &context,
+                )
+                .await?;
+            sessions1.retire(&run_id, &retired_pool.id, &context).await?;
+
+            // Flush deferred writes before simulating engine restart.
+            run.state.write(|_| Ok(())).await.unwrap();
+        }
+
+        // Inspect the persisted SQLite table directly: `retired.session-1` must
+        // be gone while `account.session-1` and `imported.session-1` remain.
+        let persisted_ids: Vec<String> = run
+            .state
+            .read(|connection| {
+                let mut stmt = connection
+                    .prepare_cached("SELECT pool_id FROM pool_session_state ORDER BY pool_id")?;
+                stmt.query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+
+        // Delete the state_file on disk before resuming to prove run-only import
+        // cookies are reopened from sealed run state, not re-read from disk.
+        std::fs::remove_file(&state_file).unwrap();
+
+        // Engine 2 (resume): reach the Run against a brand-new empty browser
+        // and reopen the pool Sessions.
+        let sessions2 = Sessions::new(
+            (Vec::new(), launcher2),
+            Interception::default(),
+            Dialogs::default(),
+            Approvals::default(),
+            Arc::new(ProgramPages),
+        );
+        sessions2.reach(&browser, &context).await?;
+
+        let durable_cookie_pairs = |sid: &SessionId| {
+            let sessions2 = sessions2.clone();
+            let sid = sid.clone();
+            async move {
+                let open = sessions2.index.session(&sid).expect("session open");
+                let durable = open.saved_state.lock().await.last_durable.clone();
+                let parsed: Value = serde_json::from_slice(&durable.to_bytes().unwrap()).unwrap();
+                parsed["cookies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        (
+                            c["name"].as_str().unwrap().to_owned(),
+                            c["value"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let account_sid2 = sessions2
+            .pool_session(&run_id, &account_pool, super::PageOpening::own(None), &context)
+            .await?;
+        let account_live: Vec<(String, String)> = sessions2
+            .get_cookies(&account_sid2, &context)
+            .await?
+            .into_iter()
+            .map(|c| (c.name, c.value))
+            .collect();
+        let account_durable = durable_cookie_pairs(&account_sid2).await;
+
+        let imported_sid2 = sessions2
+            .pool_session(&run_id, &imported_pool, super::PageOpening::own(None), &context)
+            .await?;
+        let imported_live: Vec<(String, String)> = sessions2
+            .get_cookies(&imported_sid2, &context)
+            .await?
+            .into_iter()
+            .map(|c| (c.name, c.value))
+            .collect();
+        let imported_durable = durable_cookie_pairs(&imported_sid2).await;
+
+        let retired_sid2 = sessions2
+            .pool_session(&run_id, &retired_pool, super::PageOpening::own(None), &context)
+            .await?;
+        let retired_durable = durable_cookie_pairs(&retired_sid2).await;
+
+        Ok(json!({
+            "persisted_ids": persisted_ids,
+            "account_durable": account_durable,
+            "account_live_has_acct": account_live.iter().any(|(n, v)| n == "acct_tok" && v == &acct_canary),
+            "imported_durable": imported_durable,
+            "imported_live_has_imp": imported_live.iter().any(|(n, v)| n == "imp_tok" && v == &imp_canary),
+            "retired_durable": retired_durable,
+        }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake1.shutdown();
+    fake2.shutdown();
+    outcome
+}
+
+/// Pool Session cookies and storage are sealed in run state (`pool_session_state`),
+/// restored into the reopened browser context across resume (even when a
+/// `state_file` is deleted after run start), absent in plaintext on disk, and
+/// cleared when the pool Session retires (ADR 0056; #1615).
+///
+/// Covers: `story:6-255`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test writes a temporary state_file and inspects run-state files outside async workers"
+)]
+fn pool_session_state_survives_resume_and_retire_clears_it() {
+    let env = TestEnv::new();
+    let mut canaries = goodfetch_test_support::Canaries::new(env.seed());
+    let acct_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+    let imp_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+    let gone_canary = canaries
+        .plant(goodfetch_test_support::SecretKind::TypedPassword)
+        .value()
+        .to_owned();
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+    std::fs::write(
+        &state_file,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "imp_tok",
+                "value": imp_canary,
+                "domain": "app.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Lax",
+            }],
+            "origins": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reply = call_live(
+        &env,
+        "test.pool_session_state_persists_across_resume",
+        json!({
+            "run_id": "pool-state-resume",
+            "state_file": state_file.to_string_lossy(),
+            "acct_canary": acct_canary,
+            "imp_canary": imp_canary,
+            "gone_canary": gone_canary,
+        }),
+    );
+
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "persisted_ids": ["account.session-1", "imported.session-1"],
+            "account_durable": [["acct_tok", acct_canary]],
+            "account_live_has_acct": true,
+            "imported_durable": [["imp_tok", imp_canary]],
+            "imported_live_has_imp": true,
+            "retired_durable": [],
+        }),
+        "{reply}"
+    );
+
+    let leaks = canaries
+        .leaks(&[goodfetch_test_support::Output::Path(env.home())])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "pool Session state leaked plaintext onto disk: {leaks:?}"
+    );
 }

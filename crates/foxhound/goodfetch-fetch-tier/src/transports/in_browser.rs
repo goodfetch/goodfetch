@@ -23,8 +23,8 @@ use bytes::Bytes;
 use goodfetch_engine::CallContext;
 use goodfetch_engine::egress::{self, Policy, RequestKind};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchObservation, FetchedBody, PageValue, PooledSession,
-    ReleaseOptions,
+    BrowserPages, EngineFetch, FetchObservation, FetchedBody, FinishedBody, PageValue,
+    PooledSession, ReleaseOptions,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
@@ -133,21 +133,21 @@ struct Handed {
 impl Body for Handed {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
         Box::pin(async move {
-            let body = match self.body.take() {
+            let finished = match self.body.take() {
                 None => return Ok(None),
+                Some(FetchedBody::Whole(bytes)) => FinishedBody::Whole(bytes),
+                Some(FetchedBody::Cut { received, expected }) => {
+                    FinishedBody::Cut { received, expected }
+                }
                 Some(FetchedBody::Pending(pending)) => pending
                     .read()
                     .await
                     .map_err(|error| TransportFailure::Browser(CallFailure(error)))?,
-                Some(ready) => ready,
             };
-            match body {
-                FetchedBody::Whole(bytes) => Ok(Some(Bytes::from(bytes))),
+            match finished {
+                FinishedBody::Whole(bytes) => Ok(Some(Bytes::from(bytes))),
                 // The driver names the body cut (ADR 0118).
-                FetchedBody::Cut { .. } => Err(TransportFailure::ConnectionClosed),
-                FetchedBody::Pending(_) => {
-                    unreachable!("invariant: PendingBody::read returns a finished body")
-                }
+                FinishedBody::Cut { .. } => Err(TransportFailure::ConnectionClosed),
             }
         })
     }
@@ -167,19 +167,29 @@ impl Body for Handed {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
+    use bytes::Bytes;
+    use goodfetch_engine::CallError;
     use goodfetch_engine::clock::Clock;
     use goodfetch_engine::deadline::Deadline;
     use goodfetch_engine::response_limits::Limits;
-    use goodfetch_page::page_value::{EngineFetched, FetchObservation, FetchedBody};
+    use goodfetch_page::page_value::{
+        EngineFetched, FetchObservation, FetchedBody, FinishedBody, Opening, PendingBody,
+        PendingBodyDriver,
+    };
     use goodfetch_protocol::foxhound::fetch::FetchTier;
     use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
     use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
     use url::Url;
 
     use super::sent_from_engine_fetched;
-    use crate::driver::{FetchBounds, Hop, Reuse, Sending, Sent, Transport, fetch};
+    use crate::driver::{
+        FetchBounds, Hop, Reuse, Sending, Sent, Transport, TransportFailure, fetch,
+    };
+    use crate::sync::{AtomicBool, AtomicU64, Ordering};
 
     struct HandedTransport(FetchObservation);
 
@@ -272,5 +282,253 @@ mod tests {
             "live browser_fetch observation {live_observed:?} should be near {live_now:?}"
         );
         assert_eq!(live.origin, None);
+    }
+
+    #[derive(Default)]
+    struct PendingSpy {
+        reads: AtomicU64,
+        aborts: AtomicU64,
+        dropped_unread: AtomicBool,
+    }
+
+    struct ScriptedPendingDriver {
+        outcome: Option<Result<FinishedBody, CallError>>,
+        spy: Arc<PendingSpy>,
+    }
+
+    impl ScriptedPendingDriver {
+        fn new(outcome: Result<FinishedBody, CallError>) -> (PendingBody, Arc<PendingSpy>) {
+            let spy = Arc::new(PendingSpy::default());
+            let driver = Self {
+                outcome: Some(outcome),
+                spy: Arc::clone(&spy),
+            };
+            (PendingBody::new(Box::new(driver)), spy)
+        }
+    }
+
+    impl PendingBodyDriver for ScriptedPendingDriver {
+        fn read(mut self: Box<Self>) -> Opening<'static, Result<FinishedBody, CallError>> {
+            self.spy.reads.fetch_add(1, Ordering::AcqRel);
+            let outcome = self
+                .outcome
+                .take()
+                .expect("invariant: scripted pending driver read at most once");
+            Box::pin(async move { outcome })
+        }
+
+        fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
+            self.spy.aborts.fetch_add(1, Ordering::AcqRel);
+            let _ = self.outcome.take();
+            Box::pin(async {})
+        }
+    }
+
+    impl Drop for ScriptedPendingDriver {
+        fn drop(&mut self) {
+            if self.outcome.is_some() {
+                self.spy.dropped_unread.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn engine_fetched(body: FetchedBody, observation: FetchObservation) -> EngineFetched {
+        EngineFetched {
+            url: "https://example.test/hop".to_owned(),
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+            body,
+            forwarded: false,
+            observation,
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory Handed body without I/O"
+    )]
+    #[tokio::test]
+    async fn handed_ready_whole_and_cut_bodies_map_to_bytes_and_connection_closed() {
+        let mut whole = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Whole(b"<p>ready</p>".to_vec()),
+            FetchObservation::Live,
+        ));
+        assert_eq!(
+            whole.body.chunk().await.expect("ready whole returns bytes"),
+            Some(Bytes::from_static(b"<p>ready</p>"))
+        );
+        assert_eq!(
+            whole.body.chunk().await.expect("second chunk ends stream"),
+            None
+        );
+        whole.body.abort().await;
+
+        let mut cut = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Cut {
+                received: 12,
+                expected: Some(100),
+            },
+            FetchObservation::Live,
+        ));
+        assert!(matches!(
+            cut.body.chunk().await,
+            Err(TransportFailure::ConnectionClosed)
+        ));
+        assert_eq!(
+            cut.body.chunk().await.expect("exhausted cut ends stream"),
+            None
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory PendingBodyDriver with deterministic Clock::paused()"
+    )]
+    #[tokio::test]
+    async fn handed_paused_whole_and_cut_bodies_resolve_through_pending_body_read() {
+        struct PausedTransport {
+            pending: crate::sync::Mutex<Option<PendingBody>>,
+            observation: FetchObservation,
+        }
+
+        impl Transport for PausedTransport {
+            fn tier(&self) -> FetchTier {
+                FetchTier::BrowserFetch
+            }
+
+            fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+                let pending = self
+                    .pending
+                    .lock()
+                    .take()
+                    .expect("invariant: PausedTransport called once");
+                let observation = self.observation;
+                let url = hop.url.to_string();
+                Box::pin(async move {
+                    Ok(sent_from_engine_fetched(EngineFetched {
+                        url,
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                        body: FetchedBody::Pending(pending),
+                        forwarded: true,
+                        observation,
+                    }))
+                })
+            }
+        }
+
+        let live_now = UNIX_EPOCH + Duration::from_hours(500_000);
+        let recorded_at = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        let clock = Clock::paused(live_now);
+        let bounds = FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        };
+        let hop = Hop::get(Url::parse("https://example.test/paused").unwrap());
+
+        let (pending_whole, whole_spy) =
+            ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"<p>paused</p>".to_vec())));
+        let transport = PausedTransport {
+            pending: crate::sync::Mutex::new(Some(pending_whole)),
+            observation: FetchObservation::At(recorded_at),
+        };
+        let fetched = fetch(&transport, &hop, &bounds, &clock)
+            .await
+            .expect("paused whole fetch succeeds");
+        assert_eq!(fetched.body.as_ref(), b"<p>paused</p>");
+        assert_eq!(fetched.observed_at, Some(recorded_at));
+        assert_eq!(
+            fetched.origin,
+            Some(ResponseOrigin::ResponseRecording { recorded_at })
+        );
+        assert!(fetched.forwarded);
+        assert_eq!(whole_spy.reads.load(Ordering::Acquire), 1);
+        assert_eq!(whole_spy.aborts.load(Ordering::Acquire), 0);
+        assert!(!whole_spy.dropped_unread.load(Ordering::Acquire));
+
+        let (pending_cut, cut_spy) = ScriptedPendingDriver::new(Ok(FinishedBody::Cut {
+            received: 5,
+            expected: Some(50),
+        }));
+        let mut sent_cut = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Pending(pending_cut),
+            FetchObservation::Live,
+        ));
+        assert!(matches!(
+            sent_cut.body.chunk().await,
+            Err(TransportFailure::ConnectionClosed)
+        ));
+        assert_eq!(cut_spy.reads.load(Ordering::Acquire), 1);
+        assert_eq!(cut_spy.aborts.load(Ordering::Acquire), 0);
+        assert!(!cut_spy.dropped_unread.load(Ordering::Acquire));
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory PendingBodyDriver without I/O"
+    )]
+    #[tokio::test]
+    async fn handed_paused_read_error_propagates_as_browser_transport_failure() {
+        let (pending, spy) = ScriptedPendingDriver::new(Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "browser body decode failed",
+        )));
+        let mut sent = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Pending(pending),
+            FetchObservation::Live,
+        ));
+        let err = sent
+            .body
+            .chunk()
+            .await
+            .expect_err("read error must propagate");
+        match err {
+            TransportFailure::Browser(failure) => {
+                assert_eq!(failure.0.message(), "browser body decode failed");
+            }
+            other => panic!("expected TransportFailure::Browser, got {other:?}"),
+        }
+        assert_eq!(spy.reads.load(Ordering::Acquire), 1);
+        assert_eq!(spy.aborts.load(Ordering::Acquire), 0);
+        assert!(!spy.dropped_unread.load(Ordering::Acquire));
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory PendingBodyDriver without I/O"
+    )]
+    #[tokio::test]
+    async fn handed_paused_explicit_abort_and_unread_drop_cleanup_without_reading() {
+        let (pending_abort, abort_spy) =
+            ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"never-read".to_vec())));
+        let mut sent_abort = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Pending(pending_abort),
+            FetchObservation::Live,
+        ));
+        sent_abort.body.abort().await;
+        assert_eq!(abort_spy.reads.load(Ordering::Acquire), 0);
+        assert_eq!(abort_spy.aborts.load(Ordering::Acquire), 1);
+        assert!(!abort_spy.dropped_unread.load(Ordering::Acquire));
+        assert_eq!(
+            sent_abort
+                .body
+                .chunk()
+                .await
+                .expect("chunk after abort ends stream"),
+            None
+        );
+        assert_eq!(abort_spy.reads.load(Ordering::Acquire), 0);
+
+        let (pending_drop, drop_spy) =
+            ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"dropped-unread".to_vec())));
+        let sent_drop = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Pending(pending_drop),
+            FetchObservation::Live,
+        ));
+        drop(sent_drop);
+        assert_eq!(drop_spy.reads.load(Ordering::Acquire), 0);
+        assert_eq!(drop_spy.aborts.load(Ordering::Acquire), 0);
+        assert!(drop_spy.dropped_unread.load(Ordering::Acquire));
     }
 }

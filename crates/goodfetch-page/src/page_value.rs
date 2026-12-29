@@ -744,25 +744,56 @@ pub struct EngineFetched {
     pub observation: FetchObservation,
 }
 
-/// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays
-/// decoupled from `browser_fetch` and `sessions` (ADR 0126).
-pub(crate) trait PendingBodyDriver: Send {
-    fn read(self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>>;
+/// A finished browser-fetch body whose transfer has ended, either whole or cut
+/// before completion (ADR 0118). Returned by [`PendingBody::read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishedBody {
+    /// Whole: its bytes after any content coding.
+    Whole(Vec<u8>),
+    /// Broken off after `received` bytes of the `expected` its
+    /// `Content-Length` declared (ADR 0118).
+    Cut {
+        /// The bytes that arrived.
+        received: u64,
+        /// What its `Content-Length` declared, if it declared one.
+        expected: Option<u64>,
+    },
+}
+
+impl From<FinishedBody> for FetchedBody {
+    fn from(body: FinishedBody) -> Self {
+        match body {
+            FinishedBody::Whole(bytes) => Self::Whole(bytes),
+            FinishedBody::Cut { received, expected } => Self::Cut { received, expected },
+        }
+    }
+}
+
+/// Driver backing a [`PendingBody`], owned by `pages` in production so
+/// `page_value` stays decoupled from `browser_fetch` and `sessions` (ADR 0126).
+pub trait PendingBodyDriver: Send {
+    /// Reads the paused response's body to a terminal [`FinishedBody`] and
+    /// disposes of its engine page.
+    fn read(self: Box<Self>) -> Opening<'static, Result<FinishedBody, CallError>>;
+
+    /// Fails the paused response unread and closes its engine page.
     fn abort(self: Box<Self>) -> Opening<'static, ()>;
 }
 
 /// A response body still paused at the browser's response stage: reading it
-/// reads the whole body and closes the page; aborting or dropping it fails
-/// the paused response unread and closes the page (issue 1632).
+/// reads the whole body and releases or closes the page; aborting or dropping
+/// it fails the paused response unread and closes the page (issue 1632).
 pub struct PendingBody(Box<dyn PendingBodyDriver>);
 
 impl PendingBody {
-    pub(crate) fn new(driver: Box<dyn PendingBodyDriver>) -> Self {
+    /// Wraps `driver` as a paused [`PendingBody`].
+    #[must_use]
+    pub fn new(driver: Box<dyn PendingBodyDriver>) -> Self {
         Self(driver)
     }
 
-    /// Reads the paused response's body whole from the browser and closes its
-    /// page.
+    /// Reads the paused response's body to a terminal [`FinishedBody`] and
+    /// disposes of its page.
     ///
     /// # Errors
     ///
@@ -774,7 +805,7 @@ impl PendingBody {
     ///
     /// Not cancel safe: dropping the future mid-await leaves the paused
     /// response unread and its engine page open until the driver or Run drops.
-    pub async fn read(self) -> Result<FetchedBody, CallError> {
+    pub async fn read(self) -> Result<FinishedBody, CallError> {
         self.0.read().await
     }
 

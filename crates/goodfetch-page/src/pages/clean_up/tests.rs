@@ -9,8 +9,13 @@ use goodfetch_protocol::page::{FormatsRequest, PageId};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{ReadRequest, ShareMeasure, read, read_with_options};
+use super::{FormatsRead, ReadRequest, ShareMeasure, read_with_options};
 use crate::cdp::SerializedDocument;
+
+fn read(req: ReadRequest<'_>) -> (goodfetch_protocol::page::PageFormats, Option<FormatsRead>) {
+    read_with_options(req, None, None)
+        .expect("invariant: read without resolve cannot fail passage resolution")
+}
 
 /// An article with an ad the Consent prompt runner's selector hides.
 const ARTICLE: &str = "<!doctype html><html><head><title>Lines</title></head><body><article>\

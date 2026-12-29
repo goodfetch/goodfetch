@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_counted_work::{ParsedHtml, Row};
+use goodfetch_counted_work::Row;
 use goodfetch_engine::browser_cache::PinnedArtifact;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::{self, Navigator};
@@ -132,8 +132,8 @@ use crate::page_owner::VerdictWait;
 use crate::page_reads;
 use crate::page_value::{
     BeforeNavigate, BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking,
-    EngineFetch, EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch,
-    PageOpening, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
+    EngineFetch, EngineFetched, FetchedBody, FinishedBody, HandlerPages, HeldPlace, Opening,
+    OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -1404,16 +1404,16 @@ async fn finish_hop_body(
     mut engine_page: crate::sessions::EnginePage,
     reuse: crate::page_value::ReleaseOptions,
     body: browser_fetch::Body,
-) -> FetchedBody {
+) -> FinishedBody {
     match body {
         browser_fetch::Body::Whole(bytes) => {
             engine_page.record_retained_body(bytes.len());
             sessions.release_hop_page(session, engine_page, reuse);
-            FetchedBody::Whole(bytes)
+            FinishedBody::Whole(bytes)
         }
         browser_fetch::Body::Cut { received, expected } => {
             engine_page.close().await;
-            FetchedBody::Cut { received, expected }
+            FinishedBody::Cut { received, expected }
         }
     }
 }
@@ -1435,7 +1435,7 @@ struct UnreadPage {
 }
 
 impl crate::page_value::PendingBodyDriver for EnginePendingBody {
-    fn read(mut self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>> {
+    fn read(mut self: Box<Self>) -> Opening<'static, Result<FinishedBody, CallError>> {
         Box::pin(async move {
             let Some(UnreadPage {
                 mut engine_page,
@@ -1898,14 +1898,16 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded, observation) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    let body = finish_hop_body(
-                        &self.pages.sessions,
-                        &session,
-                        engine_page,
-                        request.reuse,
-                        fetched.body,
-                    )
-                    .await;
+                    let body = FetchedBody::from(
+                        finish_hop_body(
+                            &self.pages.sessions,
+                            &session,
+                            engine_page,
+                            request.reuse,
+                            fetched.body,
+                        )
+                        .await,
+                    );
                     (fetched.response, body, forwarded, fetched.observation)
                 }
                 browser_fetch::Opened::Paused {
@@ -2045,18 +2047,13 @@ impl BrowserPages for Opener {
         label: Option<BuiltIn>,
     ) -> Opening<'a, Option<Arc<dyn ServedFormatsAhead>>> {
         Box::pin(async move {
-            let cosmetic = self
-                .pages
-                .interception
-                .served_cosmetic(&interception_run(run))
-                .await;
-            let reader = served_formats::ServedFormatsReader::of(
-                &run.identity,
-                run.trace.logs_provenance(),
+            let reader = served_formats::ServedFormatsReader::prepare_ahead(
+                &self.pages.interception,
+                run,
                 request,
                 label,
-                cosmetic,
-            );
+            )
+            .await;
             Some(Arc::new(reader) as Arc<dyn ServedFormatsAhead>)
         })
     }
@@ -3610,91 +3607,16 @@ impl Pages {
         selection: Option<&goodfetch_protocol::page::PassageSelection>,
         served: &crate::page_value::ServedDocument,
     ) -> Result<PageFormats, CallError> {
-        let identity = &served.run.identity;
-        tracing::Span::current().record("run_id", identity.id().as_str());
-        // Formats read ahead in the document's hand-off answer a call
-        // asking for them (issue 2189).
-        if resolve.is_none()
-            && selection.is_none()
-            && let Some(ahead) = &served.formats
-            && let Some(formats) = ahead.answers(request)
-        {
-            served.removed_fields.record(ahead.removed_fields());
-            if served.run.trace.logs_provenance()
-                && let Some(entry) = ahead.entry(page_id)
-            {
-                trace::provenance(&served.run.trace, entry).await;
-            }
-            return Ok(formats.clone());
-        }
-        let document = SerializedDocument {
-            html: served.html.clone(),
-            url: served.url.as_str().to_owned(),
-            base_url: served.base_url.as_str().to_owned(),
-        };
-        let resolved = identity.settings().map(RunSettings::resolved);
-        let extractor = extractor::served(resolved, served.extractor);
-        let measure = served
-            .run
-            .trace
-            .logs_provenance()
-            .then(|| clean_up::ShareMeasure::of(resolved));
-        let reads_nothing =
-            clean_up::reads_nothing(&request) && resolve.is_none() && selection.is_none();
-        // A request that reads nothing takes no cosmetic rule, so it
-        // loads no Filter list (#2573).
-        let cosmetic = if reads_nothing {
-            None
-        } else {
-            self.interception
-                .served_cosmetic(&interception_run(&served.run))
-                .await
-        };
-        let work = identity.metrics().counted_work().clone();
-        let resolve_owned = resolve.cloned();
-        let selection_owned = selection.cloned();
-        let read = move |kept: Option<&ParsedHtml>| {
-            clean_up::read_with_options(
-                clean_up::ReadRequest {
-                    document: &document,
-                    kept,
-                    serialization: Serialization::Served,
-                    request,
-                    extractor: extractor.extractor(),
-                    measure,
-                    cosmetic: cosmetic.as_ref(),
-                    hidden: &[],
-                    work: &work,
-                },
-                resolve_owned.as_ref(),
-                selection_owned.as_ref(),
-            )
-        };
-        // A page whose handler's reads keep its untouched tree reads a
-        // copy of it, on its owner (ADR 0138); any other parses it.
-        let read_result = match &served.tree {
-            // A request that reads nothing of the page needs no tree
-            // and no blocking thread (issue 2189).
-            _ if reads_nothing => read(None),
-            // Its tree is gone only as its Run stops, or after a read
-            // of it panicked.
-            Some(tree) => tree
-                .read(move |kept| read(Some(kept)))
-                .await
-                .ok_or_else(|| sessions::page_closed(page_id))?,
-            None => {
-                let counted = identity.metrics().counted_work();
-                identity.owner().analysis(counted, move || read(None)).await
-            }
-        };
-        let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
-        if let Some(read) = read {
-            served.removed_fields.record(read.removed_fields());
-            if let Some(entry) = read.entry(page_id, None) {
-                trace::provenance(&served.run.trace, entry).await;
-            }
-        }
-        Ok(formats)
+        tracing::Span::current().record("run_id", served.run.identity.id().as_str());
+        served_formats::read(
+            &self.interception,
+            page_id,
+            request,
+            resolve,
+            selection,
+            served,
+        )
+        .await
     }
 
     /// The fields `params` declares, read from the browser page's document

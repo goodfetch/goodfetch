@@ -4459,6 +4459,290 @@ async fn secret_transports_preserve_session_locale_when_fetch_backend_is_configu
     live.finish().await;
 }
 
+async fn live_backend_tier() -> (LiveRun, super::http_tier::HttpTier) {
+    use goodfetch_engine::browser_cache::BuildPlatform;
+    use goodfetch_page::document_request::DocumentRequest;
+    use goodfetch_page::page_value::BrowserPages;
+    use serde_json::json;
+
+    let live = LiveRun::start_with(Some(json!({
+        "fetch": { "backend": "stub-backend" }
+    })))
+    .await;
+    let resolved = live.browser.identity.settings().unwrap().resolved();
+    let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
+    let pages: Arc<dyn BrowserPages> = Arc::new(CountingDocumentRequestPages {
+        calls: Arc::new(crate::sync::AtomicU64::new(0)),
+        document: Some(doc),
+    });
+    let tier = super::http_tier::HttpTier::build(
+        Some(&pages),
+        None,
+        &live.browser,
+        &live.context,
+        resolved,
+        None,
+    )
+    .await
+    .expect("HttpTier::build succeeds");
+    assert!(tier.has_backend());
+    (live, tier)
+}
+
+#[derive(Debug)]
+struct StaticLiveLease;
+
+impl goodfetch_engine::lease::LeaseCheck for StaticLiveLease {
+    fn check(&self) -> Result<(), goodfetch_engine::lease::LeaseEnded> {
+        Ok(())
+    }
+
+    fn withheld(
+        &self,
+        _ended: goodfetch_engine::lease::LeaseEnded,
+        _method: &str,
+    ) -> goodfetch_engine::CallError {
+        unreachable!()
+    }
+}
+
+/// Calling [`HttpTier::of_session`] with `locale: None` on a tier carrying a
+/// prior Session `Accept-Language` override and `fetch.backend` clears
+/// `Accept-Language` across ordinary, secret, attempt-bound, `without_backend`,
+/// and engine transports (spec #5181 / #5183).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
+)]
+#[tokio::test]
+async fn backend_http_tier_clears_locale_on_none() {
+    use goodfetch_engine::lease::LeaseCheck;
+    use goodfetch_engine::settings::Values;
+    use url::Url;
+
+    let (live, tier) = live_backend_tier().await;
+    let sid = session("s-backend-clear");
+    let lease: Arc<dyn LeaseCheck> = Arc::new(StaticLiveLease);
+    let label_values = Values::default();
+    let url = Url::parse("https://canaries.test/api").unwrap();
+    let default_lang = tier
+        .engine_transport()
+        .presents(&url)
+        .get("accept-language")
+        .expect("default browser document request presents Accept-Language")
+        .to_owned();
+    assert_ne!(default_lang, "fr-FR");
+
+    let cleared = tier
+        .of_session(&sid, None, None, Some("fr-FR"))
+        .unwrap()
+        .keeping_cookies_of(&sid)
+        .with_attempt(lease, &label_values)
+        .of_session(&sid, None, None, None)
+        .unwrap();
+
+    let (deferred, _) = cleared.deferred_transport(cleared.following());
+    let engine = cleared.engine_transport();
+    let secret_pr = cleared.secret_page_request_transport();
+    let secret_hop = cleared.secret_hop_transport(&engine);
+    let no_backend = cleared.without_backend();
+    assert!(!no_backend.has_backend());
+    for transport in [
+        deferred,
+        engine,
+        secret_pr,
+        secret_hop,
+        no_backend.engine_transport(),
+    ] {
+        assert_eq!(
+            transport.presents(&url).get("accept-language"),
+            Some(default_lang.as_str())
+        );
+    }
+
+    drop((no_backend, cleared, tier));
+    live.finish().await;
+}
+
+/// Builder call order of `of_session`, `keeping_cookies_of`,
+/// `with_warc_capture`, `with_attempt`, and `without_backend` yields identical
+/// transport composition, and distinct `with_attempt` bindings invalidate the
+/// cached per-Session `WithJar` chain (spec #5181 / #5183).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
+)]
+#[tokio::test]
+async fn backend_http_tier_is_builder_order_invariant_and_invalidates_per_attempt() {
+    use goodfetch_engine::lease::LeaseCheck;
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::settings::Values;
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+    use url::Url;
+
+    let (live, tier) = live_backend_tier().await;
+    let sid = session("s-backend-order");
+    let lease: Arc<dyn LeaseCheck> = Arc::new(StaticLiveLease);
+    let label_values = Values::default();
+    let url = Url::parse("https://canaries.test/api").unwrap();
+    let masks = Masks::new();
+    let cap = warc_capture(WarcContent::All, &masks, live.browser.identity.clock());
+
+    let order_a = tier
+        .of_session(&sid, None, None, Some("de-DE"))
+        .unwrap()
+        .keeping_cookies_of(&sid)
+        .with_warc_capture(cap.clone())
+        .with_attempt(Arc::clone(&lease), &label_values)
+        .without_backend();
+    let order_b = tier
+        .without_backend()
+        .with_attempt(Arc::clone(&lease), &label_values)
+        .with_warc_capture(cap)
+        .keeping_cookies_of(&sid)
+        .of_session(&sid, None, None, Some("de-DE"))
+        .unwrap();
+    assert!(!order_a.has_backend());
+    assert!(!order_b.has_backend());
+    assert_eq!(
+        order_a
+            .engine_transport()
+            .presents(&url)
+            .get("accept-language"),
+        Some("de-DE")
+    );
+    assert_eq!(
+        order_b
+            .engine_transport()
+            .presents(&url)
+            .get("accept-language"),
+        Some("de-DE")
+    );
+
+    let attempt_1 = tier
+        .of_session(&sid, None, None, Some("de-DE"))
+        .unwrap()
+        .keeping_cookies_of(&sid)
+        .with_attempt(Arc::clone(&lease), &label_values);
+    let attempt_2 = tier
+        .of_session(&sid, None, None, Some("de-DE"))
+        .unwrap()
+        .keeping_cookies_of(&sid)
+        .with_attempt(lease, &label_values);
+    assert!(!Arc::ptr_eq(
+        &attempt_1.deferred_transport(attempt_1.following()).0,
+        &attempt_2.deferred_transport(attempt_2.following()).0
+    ));
+
+    drop((attempt_1, attempt_2, order_a, order_b, tier));
+    live.finish().await;
+}
+
+/// [`HttpTier::in_browser`] excludes Response caching, cookie jars, locale
+/// overrides, and Fetch backends while preserving `other_code_may_read` and
+/// WARC capture regardless of `with_warc_capture` call order (spec #5181 / #5183).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::in_browser with ServeFixture"
+)]
+#[tokio::test]
+async fn in_browser_excludes_cache_cookies_and_backend_while_preserving_warc_and_guard() {
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_page::page_value::{HeldPlace, PooledSession, ReleaseOptions};
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+    use url::Url;
+
+    #[derive(Debug)]
+    struct LiveLease;
+    impl LeaseCheck for LiveLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+        fn withheld(&self, _ended: LeaseEnded, _method: &str) -> goodfetch_engine::CallError {
+            unreachable!()
+        }
+    }
+
+    let fx = ServeFixture::start(false).await;
+    let (of_run, second_copies) = test_run_hand_over(&fx.live);
+    let hand_over = test_hand_over(&of_run, &second_copies, "req-bf", 1, Arc::new(LiveLease));
+    let pages: Arc<dyn goodfetch_page::page_value::BrowserPages> = Arc::new(
+        CountingDocumentRequestPages::none(Arc::new(crate::sync::AtomicU64::new(0))),
+    );
+    let sid = session("s-in-browser-exclusions");
+    let pooled = PooledSession {
+        id: sid.clone(),
+        source: Some(Some(SessionSource::RunningBrowser {
+            browser: BrowserName::Chrome,
+            domains: vec!["shop.test".to_owned()],
+            path: None,
+        })),
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+    let masks = Masks::new();
+    let cap_before = warc_capture(WarcContent::All, &masks, fx.live.browser.identity.clock());
+    let cap_after = warc_capture(WarcContent::All, &masks, fx.live.browser.identity.clock());
+
+    let prepared = fx
+        .http
+        .of_session(&sid, None, None, Some("fr-FR"))
+        .unwrap()
+        .keeping_cookies_of(&sid);
+    let warc_then_browser = prepared.with_warc_capture(cap_before).in_browser(
+        Arc::clone(&pages),
+        &fx.live.browser.identity,
+        &pooled,
+        &hand_over,
+        &fx.live.context,
+        ReleaseOptions::default(),
+    );
+    let browser_then_warc = prepared
+        .in_browser(
+            pages,
+            &fx.live.browser.identity,
+            &pooled,
+            &hand_over,
+            &fx.live.context,
+            ReleaseOptions::default(),
+        )
+        .with_warc_capture(cap_after);
+
+    let url = Url::parse("https://shop.test/ok").unwrap();
+    for tier in [&warc_then_browser, &browser_then_warc] {
+        assert!(!tier.has_backend());
+        assert!(!tier.replaying());
+        assert_eq!(tier.sent_on(FetchTier::Http), FetchTier::BrowserFetch);
+        assert!(tier.secret_hop_access(&url).other_code_may_read);
+        assert_eq!(tier.engine_transport().presents(&url).get("cookie"), None);
+        assert_eq!(
+            tier.engine_transport()
+                .presents(&url)
+                .get("accept-language"),
+            None
+        );
+        // `deferred_transport` and `engine_transport` share the single `WarcTap`.
+        let (deferred, _) = tier.deferred_transport(tier.following());
+        assert!(Arc::ptr_eq(&tier.engine_transport(), &deferred));
+    }
+
+    drop((
+        warc_then_browser,
+        browser_then_warc,
+        prepared,
+        hand_over,
+        of_run,
+        second_copies,
+    ));
+    fx.live.finish().await;
+}
+
 fn warc_run_tier() -> (super::HttpTier, crate::driver::FetchBounds) {
     use bytes::Bytes;
     use goodfetch_engine::settings::{Layers, resolve};

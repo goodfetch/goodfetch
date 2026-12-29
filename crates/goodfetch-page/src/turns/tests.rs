@@ -1,5 +1,5 @@
-//! Unit tests for the turn-taking main-frame navigation watch (ADR 0114;
-//! ticket #752).
+//! Unit tests for the turn-taking main-frame navigation watch (ADR 0114,
+//! ADR 0146; ticket #752, #5214).
 
 use std::sync::Arc;
 
@@ -7,54 +7,33 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::mask::{Masks, Redaction};
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-use serde_json::json;
+use goodfetch_protocol::page::PageId;
+use tokio::sync::watch;
 
-use super::{NavigatedDuringCall, TurnWatch, page_navigated_during_call_error};
-
-fn main_frame_navigated(frame_id: &str, url: &str) -> serde_json::Value {
-    json!({
-        "frame": {
-            "id": frame_id,
-            "url": url,
-        }
-    })
-}
-
-fn subframe_navigated(frame_id: &str, parent_id: &str, url: &str) -> serde_json::Value {
-    json!({
-        "frame": {
-            "id": frame_id,
-            "parentId": parent_id,
-            "url": url,
-        }
-    })
-}
+use super::{FrameNavigation, NavigatedDuringCall, TurnWatch, page_navigated_during_call_error};
 
 /// Covers: `story:5-107`, `error:page_navigated_during_call`
 #[test]
 fn shared_page_detects_cross_document_main_frame_navigation_and_ignores_same_doc_and_subframes() {
-    let mut watch = TurnWatch::detached("https://site.test/a", "frame-main", true);
+    let mut watch = TurnWatch::detached("https://site.test/a", true);
     assert!(watch.is_active());
 
     // Subframe navigation is ignored.
-    watch.observe_cdp_event(
-        "Page.frameNavigated",
-        &subframe_navigated("frame-child", "frame-main", "https://site.test/embed"),
-    );
+    watch.observe_navigation(FrameNavigation::Subframe(
+        "https://site.test/embed".to_owned(),
+    ));
     assert!(watch.take_navigation().is_none());
 
     // Same-document navigation is ignored.
-    watch.observe_cdp_event(
-        "Page.navigatedWithinDocument",
-        &json!({ "frameId": "frame-main", "url": "https://site.test/a#section" }),
-    );
+    watch.observe_navigation(FrameNavigation::SameDocument(
+        "https://site.test/a#section".to_owned(),
+    ));
     assert!(watch.take_navigation().is_none());
 
     // Cross-document main-frame navigation is reported with both addresses.
-    watch.observe_cdp_event(
-        "Page.frameNavigated",
-        &main_frame_navigated("frame-main", "https://site.test/b"),
-    );
+    watch.observe_navigation(FrameNavigation::CrossDocument(
+        "https://site.test/b".to_owned(),
+    ));
     let nav = watch
         .take_navigation()
         .expect("cross-document main-frame navigation must be reported");
@@ -75,22 +54,20 @@ fn shared_page_detects_cross_document_main_frame_navigation_and_ignores_same_doc
 #[test]
 fn engine_only_page_never_reports_navigation_and_act_disarms_on_first_input() {
     // Page only the engine drives: inactive.
-    let mut engine_only = TurnWatch::detached("https://site.test/a", "frame-main", false);
+    let mut engine_only = TurnWatch::detached("https://site.test/a", false);
     assert!(!engine_only.is_active());
-    engine_only.observe_cdp_event(
-        "Page.frameNavigated",
-        &main_frame_navigated("frame-main", "https://site.test/b"),
-    );
+    engine_only.observe_navigation(FrameNavigation::CrossDocument(
+        "https://site.test/b".to_owned(),
+    ));
     assert!(engine_only.take_navigation().is_none());
 
     // `act` is watched only until its first input is sent.
-    let mut act_watch = TurnWatch::detached("https://site.test/a", "frame-main", true);
+    let mut act_watch = TurnWatch::detached("https://site.test/a", true);
     act_watch.disarm_on_input();
     assert!(!act_watch.is_active());
-    act_watch.observe_cdp_event(
-        "Page.frameNavigated",
-        &main_frame_navigated("frame-main", "https://site.test/after-click"),
-    );
+    act_watch.observe_navigation(FrameNavigation::CrossDocument(
+        "https://site.test/after-click".to_owned(),
+    ));
     assert!(act_watch.take_navigation().is_none());
 }
 
@@ -108,11 +85,10 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             true,
         );
 
-        let mut watch = TurnWatch::detached("https://site.test/start", "frame-main", true);
-        watch.observe_cdp_event(
-            "Page.frameNavigated",
-            &main_frame_navigated("frame-main", "https://site.test/other"),
-        );
+        let mut watch = TurnWatch::detached("https://site.test/start", true);
+        watch.observe_navigation(FrameNavigation::CrossDocument(
+            "https://site.test/other".to_owned(),
+        ));
         let err = watch
             .check(&run_trace, "page.extract")
             .await
@@ -120,11 +96,10 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
         assert_eq!(err.code(), "page_navigated_during_call");
 
         // Agent live loop receives it as a step outcome (Ok(Some)); frozen/no-model fails.
-        let mut agent_live = TurnWatch::detached("https://site.test/s1", "frame-main", true);
-        agent_live.observe_cdp_event(
-            "Page.frameNavigated",
-            &main_frame_navigated("frame-main", "https://site.test/s2"),
-        );
+        let mut agent_live = TurnWatch::detached("https://site.test/s1", true);
+        agent_live.observe_navigation(FrameNavigation::CrossDocument(
+            "https://site.test/s2".to_owned(),
+        ));
         let outcome = agent_live
             .check_agent_step(&run_trace, false)
             .await
@@ -137,11 +112,10 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             })
         );
 
-        let mut agent_frozen = TurnWatch::detached("https://site.test/s1", "frame-main", true);
-        agent_frozen.observe_cdp_event(
-            "Page.frameNavigated",
-            &main_frame_navigated("frame-main", "https://site.test/s2"),
-        );
+        let mut agent_frozen = TurnWatch::detached("https://site.test/s1", true);
+        agent_frozen.observe_navigation(FrameNavigation::CrossDocument(
+            "https://site.test/s2".to_owned(),
+        ));
         let frozen_err = agent_frozen
             .check_agent_step(&run_trace, true)
             .await
@@ -164,4 +138,187 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             && content.contains("https://site.test/other"),
         "Run trace must record page_navigated_during_call with both addresses: {content}"
     );
+}
+
+/// Live `watch` streams ignore the document generation already present when
+/// `TurnWatch::start` runs and report only commits past `baseline_generation`.
+/// Covers: `story:5-107`
+#[test]
+fn watch_streams_ignore_baseline_navigation_and_report_later_commit() {
+    let (nav_tx, nav_rx) = watch::channel(Some((3_u64, "https://site.test/initial".to_owned())));
+    let (_lost_tx, lost_rx) = watch::channel(false);
+
+    let mut watch = TurnWatch::start(
+        "https://site.test/initial",
+        PageId("page-base".to_owned()),
+        true,
+        Some((nav_rx, lost_rx)),
+    );
+    assert!(watch.is_active());
+    assert!(!watch.is_events_lost());
+    assert!(
+        watch.take_navigation().is_none(),
+        "pre-existing baseline generation must not trigger a navigation"
+    );
+
+    nav_tx.send_replace(Some((4_u64, "https://site.test/next".to_owned())));
+    assert_eq!(
+        watch.take_navigation(),
+        Some(NavigatedDuringCall {
+            url: "https://site.test/initial".to_owned(),
+            navigated_to: "https://site.test/next".to_owned(),
+        })
+    );
+}
+
+/// `TurnWatch` surfaces `page_events_lost` from `check` and `check_agent_step`
+/// when the page event reader fell behind and no navigation was captured, lets
+/// an already-captured cross-document navigation take precedence over
+/// `page_events_lost`, ignores `Detached`/`Disconnected` channel drops, and
+/// stops tracking after `disarm_on_input` (ADR 0146; `#5214`).
+/// Covers: `story:5-107`, `error:page_events_lost`
+#[test]
+fn events_lost_precedence_and_detached_disconnected_handling() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let run_trace = RunTrace::new(
+            Arc::clone(&owner),
+            dir.path(),
+            Masks::new().for_run(Redaction::On),
+            CountedWork::default(),
+            true,
+        );
+
+        // 1. `lost == true` with no captured navigation -> `page_events_lost`
+        //    on `check` and both `check_agent_step` modes.
+        let (_nav_tx, nav_rx) = watch::channel(None);
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let page_id = PageId("page-lost".to_owned());
+        let mut watch = TurnWatch::start(
+            "https://site.test/a",
+            page_id.clone(),
+            true,
+            Some((nav_rx, lost_rx)),
+        );
+        lost_tx.send_replace(true);
+        assert!(watch.is_events_lost());
+        assert!(watch.take_navigation().is_none());
+
+        let check_err = watch
+            .check(&run_trace, "page.extract")
+            .await
+            .expect_err("lost stream must fail check with page_events_lost");
+        assert_eq!(check_err.code(), "page_events_lost");
+        assert_eq!(
+            check_err.details().and_then(|d| d.get("page_id")),
+            Some(&serde_json::json!("page-lost"))
+        );
+
+        let live_step_err = watch
+            .check_agent_step(&run_trace, false)
+            .await
+            .expect_err("lost stream must fail live check_agent_step with page_events_lost");
+        assert_eq!(live_step_err.code(), "page_events_lost");
+
+        let frozen_step_err = watch
+            .check_agent_step(&run_trace, true)
+            .await
+            .expect_err("lost stream must fail frozen check_agent_step with page_events_lost");
+        assert_eq!(frozen_step_err.code(), "page_events_lost");
+
+        // 2. Cross-document navigation captured before (or alongside) `lost == true`
+        //    takes precedence over `page_events_lost`.
+        let (nav_tx2, nav_rx2) = watch::channel(None);
+        let (lost_tx2, lost_rx2) = watch::channel(false);
+        let mut nav_wins_check = TurnWatch::start(
+            "https://site.test/a",
+            page_id.clone(),
+            true,
+            Some((nav_rx2.clone(), lost_rx2.clone())),
+        );
+        let mut nav_wins_agent = TurnWatch::start(
+            "https://site.test/a",
+            page_id.clone(),
+            true,
+            Some((nav_rx2, lost_rx2)),
+        );
+        nav_tx2.send_replace(Some((1_u64, "https://site.test/b".to_owned())));
+        lost_tx2.send_replace(true);
+        assert!(nav_wins_check.is_events_lost());
+        let check_nav_err = nav_wins_check
+            .check(&run_trace, "page.observe")
+            .await
+            .expect_err("captured navigation takes precedence over page_events_lost");
+        assert_eq!(check_nav_err.code(), "page_navigated_during_call");
+
+        let agent_outcome = nav_wins_agent
+            .check_agent_step(&run_trace, false)
+            .await
+            .expect("captured navigation takes precedence in live agent step");
+        assert_eq!(
+            agent_outcome,
+            Some(NavigatedDuringCall {
+                url: "https://site.test/a".to_owned(),
+                navigated_to: "https://site.test/b".to_owned(),
+            })
+        );
+
+        // 3. Detached/Disconnected channel drop without `lost == true` leaves
+        //    lifecycle handling to `closed`/`page_crashed`.
+        let (nav_tx3, nav_rx3) = watch::channel(None);
+        let (lost_tx3, lost_rx3) = watch::channel(false);
+        let mut detached_end = TurnWatch::start(
+            "https://site.test/a",
+            page_id.clone(),
+            true,
+            Some((nav_rx3, lost_rx3)),
+        );
+        drop((nav_tx3, lost_tx3));
+        assert!(!detached_end.is_events_lost());
+        assert!(detached_end.check(&run_trace, "page.extract").await.is_ok());
+        assert_eq!(
+            detached_end
+                .check_agent_step(&run_trace, false)
+                .await
+                .expect("disconnected without FellBehind must not fail with page_events_lost"),
+            None
+        );
+
+        // 4. `disarm_on_input` ignores subsequent `lost == true`, while
+        //    retaining `lost == true` observed prior to disarm.
+        let (_nav_tx4, nav_rx4) = watch::channel(None);
+        let (lost_tx4, lost_rx4) = watch::channel(false);
+        let mut disarmed_before_loss = TurnWatch::start(
+            "https://site.test/a",
+            page_id.clone(),
+            true,
+            Some((nav_rx4.clone(), lost_rx4.clone())),
+        );
+        disarmed_before_loss.disarm_on_input();
+        lost_tx4.send_replace(true);
+        assert!(!disarmed_before_loss.is_events_lost());
+        assert!(
+            disarmed_before_loss
+                .check(&run_trace, "page.act")
+                .await
+                .is_ok()
+        );
+
+        let mut lost_before_disarm = TurnWatch::start(
+            "https://site.test/a",
+            page_id,
+            true,
+            Some((nav_rx4, lost_rx4)),
+        );
+        lost_before_disarm.disarm_on_input();
+        assert!(lost_before_disarm.is_events_lost());
+        let prior_loss_err = lost_before_disarm
+            .check(&run_trace, "page.act")
+            .await
+            .expect_err("loss before disarm_on_input must still surface page_events_lost");
+        assert_eq!(prior_loss_err.code(), "page_events_lost");
+
+        owner.stop().await;
+    });
 }

@@ -222,19 +222,6 @@ pub fn browser_host_contribution(
     }
 }
 
-/// Adapts a live `PageDriver` raw CDP subscription for [`crate::turns::TurnWatch`].
-struct DriverNavigationEvents(crate::cdp::driver::RawCdpSubscription);
-
-impl crate::turns::NavigationEvents for DriverNavigationEvents {
-    fn try_next(&mut self) -> Option<(String, Value)> {
-        use futures_util::FutureExt as _;
-        match self.0.next().now_or_never() {
-            Some(Some(event)) => Some((event.method.clone(), event.raw_params())),
-            _ => None,
-        }
-    }
-}
-
 /// Ensures `page` runs on a Chromium-family browser before exposing CDP
 /// (`page.new_cdp_session` and `page.lend`; ADRs 0085 and 0089).
 pub(super) fn check_chromium_family(
@@ -1783,17 +1770,17 @@ impl BrowserPages for Opener {
         Box::pin(async move {
             let page = self.pages.sessions.page(page_id).await?;
             let active = page.driver.access_info().other_code_may_read;
-            let subscription: Option<Box<dyn crate::turns::NavigationEvents>> = active.then(|| {
-                Box::new(DriverNavigationEvents(
-                    page.driver
-                        .subscribe_raw_cdp(crate::cdp::driver::RawCdpTarget::Page),
-                )) as Box<dyn crate::turns::NavigationEvents>
-            });
+            let (current_page_id, streams) = if active {
+                let (id, navigations, lost) = page.owner.turn_watch_streams();
+                (id, Some((navigations, lost)))
+            } else {
+                (page_id.clone(), None)
+            };
             Ok(crate::turns::TurnWatch::start(
                 initial_url,
-                page.driver.main_frame().clone(),
+                current_page_id,
                 active,
-                subscription,
+                streams,
             ))
         })
     }

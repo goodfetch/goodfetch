@@ -316,6 +316,19 @@ impl PageOwner {
             .await;
     }
 
+    /// Subscribes [`crate::turns::TurnWatch`] to this Page's single-reader
+    /// cross-document main-frame navigation and event-loss streams
+    /// (ADR 0114, ADR 0140, ADR 0146).
+    pub(crate) fn turn_watch_streams(
+        &self,
+    ) -> (
+        PageId,
+        watch::Receiver<Option<(u64, String)>>,
+        watch::Receiver<bool>,
+    ) {
+        self.parts.request.events.turn_watch_streams()
+    }
+
     /// Disables `Runtime` on release into `Spare` if a listener enabled it.
     pub(crate) async fn disable_runtime_for_release(&self) -> bool {
         self.parts

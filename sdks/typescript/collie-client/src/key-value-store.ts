@@ -231,7 +231,7 @@ export class KeyValueStore {
       );
     });
     if (schema !== undefined) {
-      const parsed = await parse(schema, value);
+      const parsed = await parse(schema, value, { localValidation: true });
       if ("issues" in parsed) {
         throw schemaRefusal(key, "given", parsed.issues);
       }

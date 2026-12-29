@@ -9,6 +9,7 @@
 // hand-written JSON Schema types both as a JSON value.
 
 import { SchemaValidatorFailedError } from "./generated/errors.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 import { pointerToken, type JSONObject, type JSONValue } from "./json.ts";
 import { thrownException } from "./thrown.ts";
 
@@ -123,11 +124,14 @@ export type Parsed<Output> =
  * or each issue with its path as a JSON Pointer. A hand-written JSON Schema
  * has no parse in the program, so the value stays the JSON it is. A
  * validation that throws rather than giving issues fails with
- * `schema_validator_failed`, the thrown value as its cause.
+ * `schema_validator_failed`, the thrown value as its cause; pass
+ * `{ localValidation: true }` on pre-send paths to mark it as client-side
+ * pre-send validation (ADR 0095).
  */
 export async function parse<S extends Schema>(
   schema: S,
   value: JSONValue,
+  options?: { readonly localValidation?: boolean | undefined },
 ): Promise<Parsed<SchemaOutput<S>>> {
   if (!isTyped(schema)) {
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a hand-written schema's output type is `JSONValue`, which `value` is.
@@ -141,7 +145,8 @@ export async function parse<S extends Schema>(
     // validation throws is the program's bug, so the call stops here. Zod
     // runs a check that threw once more, asynchronously, before it rejects,
     // so a throwing check may have run twice by now.
-    throw validatorFailed(schema, thrown);
+    const error = validatorFailed(schema, thrown);
+    throw options?.localValidation === true ? markLocalValidation(error) : error;
   }
   if (result.issues) {
     return {

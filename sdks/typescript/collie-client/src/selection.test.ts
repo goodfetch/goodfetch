@@ -8,6 +8,7 @@ import { refuseHandlersOnEdge } from "./edge-runtime.ts";
 import { errorOfReply } from "./errors.ts";
 import { isRecord } from "./framing.ts";
 import {
+  SchemaValidatorFailedError,
   SettingInvalidError,
   ValueInvalidError,
   collieErrorClasses,
@@ -15,6 +16,8 @@ import {
   collieOperationNames,
 } from "./generated/index.ts";
 import { inCall, isLocalValidationError, markLocalValidation, withFix } from "./goodfetch-error.ts";
+import { KeyValueStore, type KeyValueStoreHost } from "./key-value-store.ts";
+import { parse, type TypedSchema } from "./schema.ts";
 import {
   RunSelection,
   classifyStartError,
@@ -453,6 +456,84 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     );
     expect(isLocalValidationError(fromEngine)).toBe(false);
     expect(classifyStartError(fromEngine, true, false)).toMatchObject({ kind: "refused" });
+  });
+
+  test("parse and KeyValueStore mark pre-send SchemaValidatorFailedError as local validation while leaving post-receive unmarked", async () => {
+    const throwingSchema: TypedSchema<{ readonly a: number }, { readonly a: number }> = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        validate: () => {
+          throw new Error("validator exploded");
+        },
+        jsonSchema: {
+          input: () => ({ type: "object", title: "ThrowingStoreValue" }),
+          output: () => ({ type: "object", title: "ThrowingStoreValue" }),
+        },
+      },
+    };
+
+    let preSendError: unknown;
+    try {
+      await parse(throwingSchema, { a: 1 }, { localValidation: true });
+    } catch (error) {
+      preSendError = error;
+    }
+    expect(preSendError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(preSendError)).toBe(true);
+    expect(classifyStartError(preSendError, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    let postReceiveError: unknown;
+    try {
+      await parse(throwingSchema, { a: 1 });
+    } catch (error) {
+      postReceiveError = error;
+    }
+    expect(postReceiveError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(postReceiveError)).toBe(false);
+    expect(classifyStartError(postReceiveError, false, false)).toEqual({ kind: "uncertain" });
+
+    let setCalled = false;
+    const host: KeyValueStoreHost = {
+      get: async () => ({ a: 1 }),
+      set: async () => {
+        setCalled = true;
+      },
+      getBytes: async () => null,
+      setBytes: async () => {},
+      delete: async () => false,
+      keys: () => {
+        throw new Error("unexpected keys");
+      },
+    };
+    const store = new KeyValueStore(host, "run-1", () => {});
+
+    let kvSetError: unknown;
+    try {
+      await store.set("k", { a: 1 }, throwingSchema);
+    } catch (error) {
+      kvSetError = error;
+    }
+    expect(setCalled).toBe(false);
+    expect(kvSetError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(kvSetError)).toBe(true);
+    expect(classifyStartError(kvSetError, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    let kvGetError: unknown;
+    try {
+      await store.get("k", throwingSchema);
+    } catch (error) {
+      kvGetError = error;
+    }
+    expect(kvGetError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(kvGetError)).toBe(false);
+    expect(classifyStartError(kvGetError, false, false)).toEqual({ kind: "uncertain" });
   });
 
   test("stopRuns preserves finished reports, rejects continuity mismatch, and distinguishes unsent on midway cancel with zero starts or retries", async () => {

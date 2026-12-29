@@ -142,6 +142,16 @@ impl From<FamilyUnavailable> for CallError {
     }
 }
 
+/// Why a race over pre-resolved addresses connected nothing, together with the
+/// last failed attempt's [`io::Error`] when at least one attempt ran.
+#[derive(Debug)]
+pub struct ResolvedRaceError {
+    /// The race outcome (`FamilyUnavailable` or `Unreachable { tried }`).
+    pub error: RaceError,
+    /// The last failed attempt's [`io::Error`], when at least one ran.
+    pub last_io: Option<io::Error>,
+}
+
 type InFlight<F> = Vec<(SocketAddr, Pin<Box<F>>)>;
 
 impl Race {
@@ -164,7 +174,7 @@ impl Race {
         port: u16,
         ipv6: Ipv6,
         ipv4: Ipv4,
-        mut attempt: Attempt,
+        attempt: Attempt,
     ) -> Result<Won<C>, RaceError>
     where
         Ipv6: Future<Output = Result<Vec<IpAddr>, LookupError>>,
@@ -172,15 +182,99 @@ impl Race {
         Attempt: FnMut(SocketAddr) -> Attempting,
         Attempting: Future<Output = io::Result<C>>,
     {
+        let ipv6 = async move {
+            ipv6.await.map(|found| {
+                found
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect()
+            })
+        };
+        let ipv4 = async move {
+            ipv4.await.map(|found| {
+                found
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect()
+            })
+        };
+        self.run(name, Addresses::default(), false, ipv6, ipv4, attempt)
+            .await
+            .map_err(|failed| failed.error)
+    }
+
+    /// Connects to `name` across pre-resolved `found` socket addresses
+    /// (preserving each address's port and IPv6 scope ID), each attempt made
+    /// by `attempt`, preserving the last failed attempt's [`io::Error`].
+    ///
+    /// # Errors
+    ///
+    /// [`ResolvedRaceError`]: `FamilyUnavailable` when `self.families` holds
+    /// only one family and `found` carries only the other, or `Unreachable`
+    /// with every tried address and the last failed attempt's [`io::Error`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future drops every attempt in flight.
+    pub async fn connect_addresses<C, Attempt, Attempting>(
+        &self,
+        name: &str,
+        found: &[SocketAddr],
+        attempt: Attempt,
+    ) -> Result<Won<C>, ResolvedRaceError>
+    where
+        Attempt: FnMut(SocketAddr) -> Attempting,
+        Attempting: Future<Output = io::Result<C>>,
+    {
+        let mut preloaded = Addresses::default();
+        let mut other_ipv6 = Vec::new();
+        let mut other_ipv4 = Vec::new();
+        for &address in found {
+            let family = family_of(address.ip());
+            if self.families.hold(family) {
+                preloaded.add_socket(family, address);
+            } else {
+                match family {
+                    IpFamily::Ipv6 => other_ipv6.push(address),
+                    IpFamily::Ipv4 => other_ipv4.push(address),
+                }
+            }
+        }
+        self.run(
+            name,
+            preloaded,
+            true,
+            std::future::ready(Ok(other_ipv6)),
+            std::future::ready(Ok(other_ipv4)),
+            attempt,
+        )
+        .await
+    }
+
+    async fn run<C, Ipv6, Ipv4, Attempt, Attempting>(
+        &self,
+        name: &str,
+        mut addresses: Addresses,
+        preloaded_done: bool,
+        ipv6: Ipv6,
+        ipv4: Ipv4,
+        mut attempt: Attempt,
+    ) -> Result<Won<C>, ResolvedRaceError>
+    where
+        Ipv6: Future<Output = Result<Vec<SocketAddr>, LookupError>>,
+        Ipv4: Future<Output = Result<Vec<SocketAddr>, LookupError>>,
+        Attempt: FnMut(SocketAddr) -> Attempting,
+        Attempting: Future<Output = io::Result<C>>,
+    {
         let clock = self.clock;
         let mut ipv6 = pin!(ipv6);
         let mut ipv4 = pin!(ipv4);
-        let mut awaiting_ipv6 = self.families.hold(IpFamily::Ipv6);
-        let mut awaiting_ipv4 = self.families.hold(IpFamily::Ipv4);
-        let mut addresses = Addresses::default();
+        let mut awaiting_ipv6 = !preloaded_done && self.families.hold(IpFamily::Ipv6);
+        let mut awaiting_ipv4 = !preloaded_done && self.families.hold(IpFamily::Ipv4);
         let mut errors: Vec<LookupError> = Vec::new();
         let mut in_flight: InFlight<Attempting> = Vec::new();
         let mut tried = Vec::new();
+        let mut last_io = None;
         let mut started_any = false;
         let mut ipv6_awaited_until = None;
         let mut next_start = clock.now();
@@ -208,23 +302,26 @@ impl Race {
                 biased;
                 (index, connected) = finished(&mut in_flight), if !in_flight.is_empty() => {
                     let (address, _) = in_flight.swap_remove(index);
-                    if let Ok(connection) = connected {
-                        return Ok(Won { connection, address });
+                    match connected {
+                        Ok(connection) => return Ok(Won { connection, address }),
+                        Err(error) => {
+                            last_io = Some(error);
+                            tried.push(address);
+                            next_start = clock.now();
+                        }
                     }
-                    tried.push(address);
-                    next_start = clock.now();
                 }
                 answer = &mut ipv6, if awaiting_ipv6 => {
                     awaiting_ipv6 = false;
                     match answer {
-                        Ok(found) => addresses.add(IpFamily::Ipv6, &found, port),
+                        Ok(found) => addresses.add_sockets(IpFamily::Ipv6, &found),
                         Err(error) => errors.push(error),
                     }
                 }
                 answer = &mut ipv4, if awaiting_ipv4 => {
                     awaiting_ipv4 = false;
                     match answer {
-                        Ok(found) => addresses.add(IpFamily::Ipv4, &found, port),
+                        Ok(found) => addresses.add_sockets(IpFamily::Ipv4, &found),
                         Err(error) => errors.push(error),
                     }
                     if awaiting_ipv6 && !started_any && !addresses.is_empty() {
@@ -235,7 +332,10 @@ impl Race {
             }
         }
         if !tried.is_empty() {
-            return Err(RaceError::Unreachable { tried });
+            return Err(ResolvedRaceError {
+                error: RaceError::Unreachable { tried },
+                last_io,
+            });
         }
         if let Families::Only(held) = self.families {
             let other = match held {
@@ -243,16 +343,23 @@ impl Race {
                 IpFamily::Ipv6 => ipv4.await,
             };
             if other.is_ok_and(|found| !found.is_empty()) {
-                return Err(RaceError::FamilyUnavailable(FamilyUnavailable {
-                    name: name.to_owned(),
-                    held,
-                }));
+                return Err(ResolvedRaceError {
+                    error: RaceError::FamilyUnavailable(FamilyUnavailable {
+                        name: name.to_owned(),
+                        held,
+                    }),
+                    last_io: None,
+                });
             }
         }
-        match errors.into_iter().reduce(LookupError::or) {
-            Some(error) => Err(RaceError::Lookup(error)),
-            None => Err(RaceError::Unreachable { tried }),
-        }
+        let error = match errors.into_iter().reduce(LookupError::or) {
+            Some(error) => RaceError::Lookup(error),
+            None => RaceError::Unreachable { tried },
+        };
+        Err(ResolvedRaceError {
+            error,
+            last_io: None,
+        })
     }
 }
 
@@ -282,17 +389,20 @@ struct Addresses {
 }
 
 impl Addresses {
-    fn add(&mut self, family: IpFamily, found: &[IpAddr], port: u16) {
-        let queue = match family {
-            IpFamily::Ipv6 => &mut self.ipv6,
-            IpFamily::Ipv4 => &mut self.ipv4,
-        };
-        queue.extend(
-            found
-                .iter()
-                .filter(|address| family_of(**address) == family)
-                .map(|address| SocketAddr::new(*address, port)),
-        );
+    fn add_socket(&mut self, family: IpFamily, address: SocketAddr) {
+        if family_of(address.ip()) != family {
+            return;
+        }
+        match family {
+            IpFamily::Ipv6 => self.ipv6.push_back(address),
+            IpFamily::Ipv4 => self.ipv4.push_back(address),
+        }
+    }
+
+    fn add_sockets(&mut self, family: IpFamily, found: &[SocketAddr]) {
+        for &address in found {
+            self.add_socket(family, address);
+        }
     }
 
     fn is_empty(&self) -> bool {

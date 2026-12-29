@@ -20,8 +20,7 @@ use secrecy::ExposeSecret;
 
 use super::errors::{internal, lead_cannot_leave, not_lead, revoked, store_failed};
 use super::identity::{KeptIdentity, renew_at};
-use super::leadership::OPERATOR_CONFIRM_WARNING;
-use super::peering::{self, Asking};
+use super::peering::{self, Asking, PeerHost};
 use super::{GroupAuthority, GroupMemberKey, GroupMemberName, JoinToken, store};
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::known_certificates::KeyHash;
@@ -66,8 +65,8 @@ async fn init(params: GroupInitParams, context: CallContext) -> Result<GroupForm
     else {
         return Err(group_exists());
     };
-    peering::start(
-        context.engine(),
+    let _ = peering::start(
+        peer_host_of(&context),
         context.identity().clone(),
         store,
         listener,
@@ -168,8 +167,8 @@ async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoin
     {
         return Err(group_exists());
     }
-    peering::start(
-        context.engine(),
+    let _ = peering::start(
+        peer_host_of(&context),
         context.identity().clone(),
         store,
         listener,
@@ -199,11 +198,9 @@ async fn leave(_: GroupLeaveParams, context: CallContext) -> Result<GroupLeft, C
     let summary = if let Some(peering) = peering::running(context.engine()) {
         let machine = context.engine().settings().snapshot().await;
         let grace: std::time::Duration = get_or_default(machine.resolved().ok(), &DRAIN_GRACE);
-        peering
-            .drain_and_handoff_for_removal(context.runs(), grace)
-            .await
+        peering.drain_and_handoff_for_removal(grace).await
     } else {
-        peering::RemovalSummary::default()
+        crate::engine_context::GroupRemovalSummary::default()
     };
     let opening_timeout = context.engine().waits().await.peer_opening_timeout;
     peering::ask_to_leave(
@@ -253,20 +250,21 @@ async fn lead(params: GroupLeadParams, context: CallContext) -> Result<GroupLead
     let Some(peering) = peering::running(context.engine()) else {
         return Err(not_lead());
     };
-    let snapshot = if params.confirm {
-        peering.confirm_by_operator()?
-    } else {
-        peering.lead_status()?
-    };
-    Ok(GroupLeadStatus {
-        name: peering.name().to_owned(),
-        lead_epoch: snapshot.lead_epoch,
-        confirmed: snapshot.confirmed,
-        confirmed_by_operator: snapshot.confirmed_by_operator,
-        warning: snapshot
-            .confirmed_by_operator
-            .then(|| OPERATOR_CONFIRM_WARNING.to_owned()),
-    })
+    peering.lead_status(params.confirm)
+}
+
+/// Builds a complete typed [`PeerHost`] from the active call's runtime handles.
+fn peer_host_of(context: &CallContext) -> PeerHost {
+    let engine = context.engine().clone();
+    let local_dispatcher = engine
+        .local_dispatcher()
+        .expect("invariant: engine startup wires local_dispatcher before accepting calls");
+    PeerHost {
+        engine,
+        runs: context.runs().clone(),
+        live_view: context.daemon_live_view(),
+        local_dispatcher,
+    }
 }
 
 /// The refusal of a Daemon in no group.

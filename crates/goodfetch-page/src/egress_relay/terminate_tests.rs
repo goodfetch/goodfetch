@@ -1013,6 +1013,7 @@ fn a_stopped_connection_is_told_before_the_browser_sees_it_end() {
         bypasses: Box::new(|_| false),
         terminating: Some(Arc::new(terminating)),
         clock: Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
         connect_deadline: std::time::Duration::from_secs(10),
     };
     let ended = Arc::new(AtomicBool::new(false));

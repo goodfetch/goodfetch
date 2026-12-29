@@ -222,6 +222,9 @@ fn navigated_to(shared: &Shared, state: &mut State, frame: FrameNavigated) {
         document.network_idle = false;
         document.quiet_since = quiet_since;
     });
+    shared
+        .navigations
+        .send_replace(Some((generation, state.url.clone())));
     answer_url_waiters(state, UrlReached::Committed(generation));
 }
 

@@ -16,6 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, PathNotWritableDetails, WriteSide};
+use goodfetch_protocol::saved_file::{SaveTargetKind, render_call_path_fix};
 use goodfetch_saved_file::{
     FolderBundleDecoder, FolderError, PartialFolder, PartialSave, PathShape, blames_path,
     check_path, os_code, reason_of, sync_folder, unix_code,
@@ -192,55 +193,17 @@ fn classify(error: io::Error, path: &Path, call: &str, doing: &str) -> Error {
     failure(reason, os_code, path, call, &detail, Some(error))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum SaveTargetKind {
-    File,
-    Folder,
+const fn target_noun(kind: SaveTargetKind) -> &'static str {
+    match kind {
+        SaveTargetKind::File => "file",
+        SaveTargetKind::Folder => "folder",
+    }
 }
 
-impl SaveTargetKind {
-    const fn noun(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Folder => "folder",
-        }
-    }
-
-    const fn sync_folder_label(self) -> &'static str {
-        match self {
-            Self::File => "its folder",
-            Self::Folder => "its parent folder",
-        }
-    }
-
-    fn path_fix(self, reason: &'static str, call: &str) -> String {
-        match (self, reason) {
-            (Self::File, "is_a_directory") => {
-                format!("Give `{call}` a file name, not a folder.")
-            }
-            (Self::File, "not_a_directory") => {
-                format!("Give `{call}` a path whose parent folders are folders, not files.")
-            }
-            (Self::Folder, "not_a_directory") => format!(
-                "Give `{call}` a folder path whose target and parent folders are folders, not files or links."
-            ),
-            (_, "invalid_filename") => {
-                format!(
-                    "Give `{call}` a {} name this filesystem accepts.",
-                    self.noun()
-                )
-            }
-            (_, "file_too_large") => format!(
-                "Give `{call}` a path on a filesystem that holds a {} this size.",
-                self.noun()
-            ),
-            (Self::File, _) => {
-                format!("Give `{call}` a path in a folder this user can write.")
-            }
-            (Self::Folder, _) => {
-                format!("Give `{call}` a folder path in a parent folder this user can write.")
-            }
-        }
+const fn sync_folder_label(kind: SaveTargetKind) -> &'static str {
+    match kind {
+        SaveTargetKind::File => "its folder",
+        SaveTargetKind::Folder => "its parent folder",
     }
 }
 
@@ -260,7 +223,7 @@ fn path_not_writable_error(
             reason: reason.to_owned(),
             os_code: os_code.map(str::to_owned),
             path: shown.to_string(),
-            fix: kind.path_fix(reason, call),
+            fix: render_call_path_fix(kind, call, reason),
         },
         format!("The path `{shown}` cannot be written ({detail}); nothing was written there."),
         cause,
@@ -288,7 +251,7 @@ fn storage_write_failed_error(
         ),
         format!(
             "The {} could not be written at `{shown}` ({detail}); the path holds what it held before.",
-            kind.noun()
+            target_noun(kind)
         ),
         format!("Free space where `{shown}` is, then call `{call}` again."),
         cause,
@@ -310,8 +273,8 @@ fn replaced_durability_uncertain_error(
     let shown = path.display();
     let message = format!(
         "The {} replaced `{shown}`, but synchronizing {} failed ({detail}); survival of a power cut is not confirmed, and a later writer may have changed that path since.",
-        kind.noun(),
-        kind.sync_folder_label()
+        target_noun(kind),
+        sync_folder_label(kind)
     );
     let fix = format!("Inspect `{shown}` or issue an explicit new `{call}` call.");
     Error::file_write_failed(

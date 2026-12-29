@@ -276,3 +276,294 @@ fn a_start_refuses_two_limits_on_one_usage_kind_and_currency_as_invalid_params()
         json!(-32602)
     );
 }
+
+/// A `run.start` on `Started::New` whose `StartLimits::give` fails ends the
+/// newly created Run `failed` cleanly without leaving it running unheld or
+/// attaching its Response recording (#5192).
+#[test]
+fn run_start_new_ends_run_failed_without_recording_when_limits_give_fails() {
+    let env = TestEnv::new();
+    let home = crate::home::Home::new(env.home().to_owned());
+    let ledger_path = home.usage_ledger();
+    let rec_path = env.folder().join("should-not-record.warc");
+    let rec_path_str = rec_path.display().to_string();
+    let engine = super::engine(Product::Collie);
+
+    let (started, report) = super::attached_on(&engine, &env, |mut client| async move {
+        client.send(&[super::hello("collie", "0.1")]).await;
+        assert!(client.next().await.unwrap().get("result").is_some());
+        // Initialize the Usage ledger so `Runs::start` and `StartLimits::checked`
+        // succeed, then arm a trigger that fails only `INSERT INTO run_limits`
+        // inside `StartLimits::give` after `Started::New`.
+        let init = super::run::call(
+            &mut client,
+            1,
+            "run.start",
+            json!({
+                "run_id": "seed-ledger",
+                "limits": [{ "usage_kind": "requests", "amount": 5 }],
+            }),
+        )
+        .await;
+        assert_eq!(init["result"]["started_as"], json!("new"), "{init}");
+        let _ = super::run::call(
+            &mut client,
+            2,
+            "run.finish",
+            json!({ "run_id": "seed-ledger" }),
+        )
+        .await;
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_run_limits_insert
+             BEFORE INSERT ON run_limits
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected limits.give failure');
+             END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let started = super::run::call(
+            &mut client,
+            3,
+            "run.start",
+            json!({
+                "run_id": "new-refused",
+                "limits": [{ "usage_kind": "requests", "amount": 5 }],
+                "recording": {
+                    "mode": "record",
+                    "path": rec_path_str,
+                }
+            }),
+        )
+        .await;
+        let report = super::run::call(
+            &mut client,
+            4,
+            "run.report",
+            json!({ "run_id": "new-refused" }),
+        )
+        .await;
+        client.close().await;
+        (started, report)
+    });
+
+    assert!(
+        started.get("error").is_some(),
+        "run.start must fail when limits.give fails: {started:#?}"
+    );
+    assert_eq!(
+        report["result"]["lifecycle"],
+        json!("failed"),
+        "failed limits.give on Started::New must end the Run failed: {report:#?}"
+    );
+    assert!(
+        !rec_path.exists(),
+        "Response recording must not be attached or written when limits.give fails"
+    );
+}
+
+/// A late `StartLimits::give` refusal (`limit_raise_refused` after a concurrent
+/// lowering between `StartLimits::checked` and `resume_run`) inside exclusive
+/// `Resumed::New` activation ends the Run `failed` cleanly without spawning
+/// its driver or attaching its Response recording (#5192).
+#[test]
+fn resume_run_late_limits_give_refusal_ends_run_failed_without_driver_or_recording() {
+    use std::sync::Arc;
+
+    use crate::sync::{AtomicBool, Ordering};
+
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::run::{Recording, RecordingMode, RunId, RunKind, RunLimit};
+    use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_RUN};
+
+    const LATE_REFUSAL: Operation = Operation {
+        name: "test.late_limit_refusal_resume",
+        description: "Checks StartLimits, lowers the standing limit, then invokes resume_run.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let driver_invoked = Arc::new(AtomicBool::new(false));
+    let recording_attached = Arc::new(AtomicBool::new(false));
+    let driver_flag = Arc::clone(&driver_invoked);
+    let rec_flag = Arc::clone(&recording_attached);
+    let rec_path = env.folder().join("late-refusal.warc");
+    let rec_path_str = rec_path.display().to_string();
+
+    let contribution = crate::composition::Contribution::new("test-late-refusal")
+        .with_driver(
+            RunKind::Collie,
+            Arc::new(move |_run, _context, _settings| {
+                driver_flag.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            }),
+            crate::runs::Driving::default(),
+        )
+        .with_handler(crate::composition::Handler::new(
+            &LATE_REFUSAL,
+            move |params: Value, context: crate::composition::CallContext| {
+                let rec_flag = Arc::clone(&rec_flag);
+                let rec_path_str = rec_path_str.clone();
+                async move {
+                    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                    let given = vec![RunLimit {
+                        usage_kind: "requests".to_owned(),
+                        currency: None,
+                        amount: 4,
+                    }];
+                    // Passes checked because standing Limit is 5.
+                    let limits =
+                        crate::run::StartLimits::checked(given, Some(&run_id), &context).await?;
+                    // Simulate a concurrent lowering to 2 before resume_run installs limits.
+                    let now = context.engine().now();
+                    let lowered = vec![RunLimit {
+                        usage_kind: "requests".to_owned(),
+                        currency: None,
+                        amount: 2,
+                    }];
+                    context
+                        .engine()
+                        .ledger()
+                        .give_run_limits(run_id.as_str(), &lowered, false, now)
+                        .unwrap()
+                        .unwrap();
+
+                    let (settings, _) = context
+                        .engine()
+                        .settings()
+                        .open(crate::settings::Opening {
+                            run: Some(Product::Collie),
+                            project: None,
+                            recipe: None,
+                            settings: serde_json::Map::new(),
+                            origin: Some(RunOrigin::Settings),
+                            registered: context.registered_settings().clone(),
+                            acting_for_model: context.surface().acts_for_model(),
+                            exposed: context.exposed(),
+                        })
+                        .await
+                        .unwrap();
+                    let recording = Recording {
+                        mode: RecordingMode::Record,
+                        path: rec_path_str,
+                        allow_remote_transfer: false,
+                    };
+                    let prepared = crate::run::prepare_recording(
+                        Some(&recording),
+                        None,
+                        settings.resolved(),
+                        None,
+                        &context,
+                    )
+                    .await?;
+                    let timeout = settings.resolved().get(&TIMEOUT_RUN);
+                    let outcome = crate::run::resume_run(
+                        &context,
+                        None,
+                        crate::run::ResumeSource::Start(Box::new(crate::run::StartResume {
+                            run_id: run_id.clone(),
+                            settings,
+                            timeout,
+                            redeclared: crate::runs::ReopenRedeclared::ALL,
+                            detached: false,
+                            recorded: None,
+                            recording: prepared,
+                            limits,
+                        })),
+                        Vec::new(),
+                    )
+                    .await;
+                    if context.engine().recordings().get(&run_id).is_some()
+                        || context.engine().recordings().recorder(&run_id).is_some()
+                    {
+                        rec_flag.store(true, Ordering::SeqCst);
+                    }
+                    outcome
+                }
+            },
+        ));
+
+    let engine = super::engine_with(Product::Collie, Some(contribution));
+    let (resumed, report) = super::attached_on(&engine, &env, |mut client| async move {
+        client.send(&[super::hello("collie", "0.1")]).await;
+        assert!(client.next().await.unwrap().get("result").is_some());
+        let started = super::run::call(
+            &mut client,
+            1,
+            "run.start",
+            json!({
+                "run_id": "late-limit",
+                "limits": [{ "usage_kind": "requests", "amount": 5 }],
+            }),
+        )
+        .await;
+        assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+        let stopped = super::run::call(
+            &mut client,
+            2,
+            "run.stop",
+            json!({ "run_id": "late-limit" }),
+        )
+        .await;
+        assert_eq!(
+            stopped["result"]["lifecycle"],
+            json!("stopped"),
+            "{stopped}"
+        );
+
+        let resumed = super::run::call(
+            &mut client,
+            3,
+            "test.late_limit_refusal_resume",
+            json!({ "run_id": "late-limit" }),
+        )
+        .await;
+        let report = super::run::call(
+            &mut client,
+            4,
+            "run.report",
+            json!({ "run_id": "late-limit" }),
+        )
+        .await;
+        client.close().await;
+        (resumed, report)
+    });
+
+    assert_eq!(
+        resumed["error"]["data"]["code"],
+        json!("limit_raise_refused"),
+        "{resumed:#?}"
+    );
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            &report["result"]["error"]["code"],
+        ),
+        (&json!("failed"), &json!("limit_raise_refused")),
+        "{report:#?}"
+    );
+    assert!(
+        !driver_invoked.load(Ordering::SeqCst),
+        "resumed driver must not be spawned when limits.give refuses"
+    );
+    assert!(
+        !recording_attached.load(Ordering::SeqCst),
+        "Response recording must not remain attached when limits.give refuses"
+    );
+    assert!(!rec_path.exists());
+}

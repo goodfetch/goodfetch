@@ -1,0 +1,27 @@
+[package]
+name = "goodfetch-endpoint-guard"
+description = "Pure synchronous HTTP endpoint guards (tokens, Host/Origin checks, trusted proxies, TLS ClientHello peek) shared by goodfetch-engine and goodfetch-mcp (ADRs 0017 and 0049)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Pure synchronous leaf crate (`xtask dependency-direction`): depends on no
+# workspace crate besides `goodfetch-protocol` and never takes `tokio`,
+# `hyper`, `rustls`, or `goodfetch-runtime`.
+[dependencies]
+getrandom.workspace = true
+goodfetch-protocol.workspace = true
+http.workspace = true
+subtle.workspace = true
+url.workspace = true
+goodfetch-workspace-hack.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

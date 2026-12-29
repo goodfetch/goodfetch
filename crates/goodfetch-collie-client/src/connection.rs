@@ -911,6 +911,7 @@ impl Core {
             reply,
             notified: None,
             on_sent: None,
+            dispatched: None,
             streams_itself: false,
             resend: true,
         });

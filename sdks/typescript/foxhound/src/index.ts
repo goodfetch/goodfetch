@@ -77,14 +77,13 @@ export {
   type RequestOptions,
   type ResponseChange,
 } from "./crawl.ts";
-export {
-  CrawlRun,
-  type FailedRequestsOptions,
-  type OutcomesOptions,
-  type RecordsOptions,
-  type RejectedRecordsOptions,
-  type RetryFailedOptions,
-} from "./crawl-run.ts";
+export { CrawlRun, type RetryFailedOptions } from "./crawl-run.ts";
+export type {
+  FailedRequestsOptions,
+  OutcomesOptions,
+  RecordsOptions,
+  RejectedRecordsOptions,
+} from "./crawl-reads.ts";
 export { CrawlRunView } from "./crawl-run-view.ts";
 export {
   CrawlSelection,

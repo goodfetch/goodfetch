@@ -831,7 +831,7 @@ class AsyncCommittedReads(Protocol):
         ...
 
     def records(
-        self, dataset: Dataset[R], after: int | None
+        self, dataset: Dataset[R], after: int | None, *, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
         ...
@@ -870,7 +870,7 @@ class CommittedReads(Protocol):
         ...
 
     def records(
-        self, dataset: Dataset[R], after: int | None
+        self, dataset: Dataset[R], after: int | None, *, fresh: bool = False
     ) -> ReadSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
         ...

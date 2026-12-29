@@ -27,6 +27,7 @@ pub mod checkpoint_storage;
 pub mod children;
 pub mod client;
 pub mod clock;
+pub mod code_source_endpoint;
 mod composition;
 mod config;
 pub mod control_state;
@@ -73,6 +74,7 @@ mod needs_you_operations;
 pub mod net_error;
 pub mod notification;
 pub mod notification_endpoint;
+pub mod object_storage;
 pub mod ops;
 pub mod otlp;
 pub mod parsed_url;
@@ -154,10 +156,11 @@ pub mod wire;
 pub use call_error::{CallError, named};
 pub use composition::{
     AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, Composition,
-    CompositionError, Contribution, Driver, Enclose, GroupMembershipContext, GroupMembershipHook,
-    GroupRuntimeHandles, Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator,
-    Params, PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
-    SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
+    CompositionError, Contribution, Driver, Enclose, GroupHostHandles, GroupMembershipContext,
+    GroupMembershipHook, Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator,
+    Params, PeerExtensionAnswer, PeerExtensionContext, PeerExtensionHandler, ReadParams,
+    RunAdoptHook, RunOfCall, SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo,
+    StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{

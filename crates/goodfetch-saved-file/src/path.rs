@@ -7,52 +7,10 @@
 use std::fmt;
 use std::path::Path;
 
+use goodfetch_protocol::saved_file::{
+    FORBIDDEN_BYTES, NAME_MAX_BYTES, WINDOWS_RESERVED_DEVICE_NAMES,
+};
 use icu_normalizer::ComposingNormalizerBorrowed;
-
-/// The most bytes one part of a path holds: a file system's name.
-const NAME_MAX_BYTES: usize = 255;
-
-/// The ASCII bytes Windows forbids in a name, beside the separators and the
-/// colon, which the checks name on their own.
-const FORBIDDEN_BYTES: [u8; 6] = *b"<>\"|?*";
-
-/// The device names Windows reserves, in upper case, alone or before an
-/// extension: the console's, the ports, with their superscript digits, and
-/// the console's input and output.
-const RESERVED: [&str; 32] = [
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    "COM0",
-    "COM1",
-    "COM2",
-    "COM3",
-    "COM4",
-    "COM5",
-    "COM6",
-    "COM7",
-    "COM8",
-    "COM9",
-    "COM\u{b9}",
-    "COM\u{b2}",
-    "COM\u{b3}",
-    "LPT0",
-    "LPT1",
-    "LPT2",
-    "LPT3",
-    "LPT4",
-    "LPT5",
-    "LPT6",
-    "LPT7",
-    "LPT8",
-    "LPT9",
-    "LPT\u{b9}",
-    "LPT\u{b2}",
-    "LPT\u{b3}",
-    "CONIN$",
-    "CONOUT$",
-];
 
 /// What kind of path or name from outside input is being checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,7 +289,7 @@ pub fn is_windows_device_name(part: &[u8]) -> bool {
         .map_or(0, |index| index + 1);
     std::str::from_utf8(&stem[..end]).is_ok_and(|text| {
         let upper = text.to_uppercase();
-        RESERVED.contains(&upper.as_str())
+        WINDOWS_RESERVED_DEVICE_NAMES.contains(&upper.as_str())
     })
 }
 

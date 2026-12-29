@@ -287,19 +287,12 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
             spec = entry.spec
             common = _start_call_spec(entry, opts, on_dispatch)
             if isinstance(spec.crawl, CrawlDeclaration | CrawlExtraction):
-                warn_entry(
-                    "crawl.start",
-                    FOXHOUND_EXPERIMENTAL_OPERATIONS,
-                    FOXHOUND_DEPRECATED_OPERATIONS,
-                )
-                warn_deprecated_settings(spec.settings, FOXHOUND_DEPRECATED_SETTINGS)
-                return await crawls.start_threaded(
-                    loop,
-                    spec.crawl,
-                    detached=spec.detached,
-                    **common,
-                )
-            if not isinstance(spec.crawl, Crawl):
+                detached = spec.detached
+                workers = 1
+            elif isinstance(spec.crawl, Crawl):
+                detached = False
+                workers = spec.workers
+            else:
                 raise invalid_selection_params(
                     "selection.start",
                     "`CrawlSelection.start` requires a sync `Crawl` or code-free crawl",
@@ -315,8 +308,8 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
             return await crawls.start_threaded(
                 loop,
                 spec.crawl,
-                detached=False,
-                workers=spec.workers,
+                detached=detached,
+                workers=workers,
                 **common,
             )
 

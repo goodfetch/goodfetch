@@ -177,6 +177,15 @@ impl RouteTable {
         self.closed.send_replace(true);
     }
 
+    /// Like [`Self::close`], for `Drop` clean-up guards: skips clearing routes
+    /// if the mutex was interrupted by an earlier panic (ADR 0148).
+    pub(super) fn close_on_drop(&self) {
+        if let Some(mut routes) = self.routes.lock_on_drop() {
+            routes.clear();
+        }
+        self.closed.send_replace(true);
+    }
+
     /// Ends the routes its page's earlier request armed, as its request
     /// part is replaced (ADR 0146): each subscription ends, and the next
     /// request arms its own.

@@ -14,7 +14,6 @@ use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Product, SettingScope};
@@ -42,41 +41,17 @@ use crate::host::{HeldRun, Host, Kept};
 use crate::limits::Limits;
 use crate::logging::{self, engine_log_level};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
-use crate::sync::AtomicBool;
 
-/// Shared flag flipped once a Run-opening RPC request has been written to the
-/// connection (used by multi-Run selection starts to distinguish queued
-/// cancellation from in-flight cancellation, ADR 0081).
-#[doc(hidden)]
-#[derive(Clone, Debug, Default)]
-pub struct DispatchFlag(Arc<AtomicBool>);
-
-impl DispatchFlag {
-    /// Creates an unmarked flag.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Records that the request has been written to the connection.
-    pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    /// Returns whether the request was written to the connection.
-    #[must_use]
-    pub fn is_marked(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
+pub use crate::call::DispatchEvidence;
 
 /// Internal transport-dispatch controls for Run-opening calls (`run.start`,
 /// `recipe.start`, `catalog_run.start`, `crawl.start`).
 ///
 /// Ordinary single starts keep [`StartDispatch::default`] (`resend = true`,
-/// `timeout = None`, `on_dispatch = None`) with zero extra allocation;
+/// `timeout = None`, `evidence = None`) with zero extra allocation;
 /// multi-Run selection starts disable automatic transport replay (`no_resend`)
-/// and may attach a queued-wait deadline or dispatch observer (ADR 0081).
+/// and may attach a queued-wait deadline or authoritative dispatch evidence
+/// (ADR 0081).
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct StartDispatch {
@@ -84,8 +59,8 @@ pub struct StartDispatch {
     pub resend: bool,
     /// Optional client-side wait/dispatch timeout for the start RPC call.
     pub timeout: Option<Duration>,
-    /// Flag set once the start request has been written to the connection.
-    pub on_dispatch: Option<DispatchFlag>,
+    /// Authoritative dispatch evidence updated under the RPC admission mutex.
+    pub evidence: Option<DispatchEvidence>,
 }
 
 impl Default for StartDispatch {
@@ -93,7 +68,7 @@ impl Default for StartDispatch {
         Self {
             resend: true,
             timeout: None,
-            on_dispatch: None,
+            evidence: None,
         }
     }
 }
@@ -115,10 +90,11 @@ macro_rules! impl_start_dispatch_methods {
             self
         }
 
-        /// Sets `flag` once the start request has been written to the connection.
+        /// Attaches authoritative Connection dispatch evidence updated
+        /// synchronously when RPC admission transitions this start to sent.
         #[doc(hidden)]
-        pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
-            self.dispatch.on_dispatch = Some(flag);
+        pub fn dispatch_evidence(mut self, evidence: DispatchEvidence) -> Self {
+            self.dispatch.evidence = Some(evidence);
             self
         }
     };
@@ -490,11 +466,8 @@ where
     if !dispatch.resend {
         call = call.no_resend();
     }
-    if let Some(flag) = dispatch.on_dispatch {
-        call = call.while_waiting(move || {
-            flag.mark();
-            std::future::pending::<()>()
-        });
+    if let Some(evidence) = dispatch.evidence {
+        call = call.record_dispatch(evidence);
     }
     let answer: T = call.await?;
     let (started, extra) = split(answer);

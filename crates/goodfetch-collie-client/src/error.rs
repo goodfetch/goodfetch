@@ -421,6 +421,13 @@ impl Error {
         }
     }
 
+    /// The JSON-RPC wire error object representing this error.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn to_error_object(&self) -> ErrorObject {
+        self.to_object()
+    }
+
     /// A program asked AI work for an output its checks did not prove:
     /// `not_verified`, with `details` (ADR 0079).
     pub(crate) fn not_verified(details: &NotVerifiedDetails) -> Self {

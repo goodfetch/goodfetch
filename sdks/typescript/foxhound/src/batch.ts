@@ -21,7 +21,7 @@ import {
   type RunHost,
   type Sequence,
 } from "@goodfetch/collie-client/runtime";
-import { crawlRunHost, type CrawlHost } from "./crawl-run.ts";
+import { crawlRunHost, type CrawlReadHost } from "./crawl-reads.ts";
 import type { FoxhoundLimits } from "./foxhound.ts";
 import {
   foxhoundOperations,
@@ -187,7 +187,7 @@ async function readBatchSnapshot(
 /** Sends `batch.start` on `connection` and returns a live `BatchRun` handle. */
 export async function startBatchRun(
   connection: ClientConnection,
-  crawlHost: CrawlHost,
+  crawlHost: CrawlReadHost,
   inputs: readonly BatchInput[],
   options: StartBatchOptions,
 ): Promise<BatchRun> {
@@ -232,7 +232,7 @@ export async function startBatchRun(
  * (ADR 0103, spec #4753, #4819, #4820).
  */
 export class BatchRun extends Run {
-  readonly #crawlHost: CrawlHost;
+  readonly #crawlHost: CrawlReadHost;
   readonly #started: BatchStarted;
 
   /** @internal `Foxhound.startBatch()` opens a batch Run; a program never constructs one. */
@@ -240,7 +240,7 @@ export class BatchRun extends Run {
     host: RunHost,
     runStarted: RunStarted,
     started: BatchStarted,
-    crawlHost: CrawlHost,
+    crawlHost: CrawlReadHost,
     detached = false,
     recordPath?: string,
   ) {
@@ -442,10 +442,10 @@ export class BatchRun extends Run {
  * pinned snapshots without starting or resuming execution.
  */
 export class BatchView extends RunView {
-  readonly #crawlHost: CrawlHost;
+  readonly #crawlHost: CrawlReadHost;
 
   /** @internal `Foxhound.openBatch()` opens a view; a program never constructs one. */
-  constructor(host: RunHost, id: string, crawlHost: CrawlHost) {
+  constructor(host: RunHost, id: string, crawlHost: CrawlReadHost) {
     super(crawlRunHost(host), id);
     this.#crawlHost = crawlHost;
   }

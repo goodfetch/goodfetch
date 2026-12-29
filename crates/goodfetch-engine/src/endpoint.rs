@@ -18,13 +18,17 @@
 //! HTTP, the Live view, raw CDP, the peer link) are wrapped with this
 //! module by their own tickets.
 
-use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::sync::Mutex;
 
+pub use goodfetch_endpoint_guard::{
+    Authorities, BearerRefusal, Hosts, OriginScheme, Origins, REFUSAL_TARGET, Refusal,
+    TLS_HANDSHAKE_RECORD_TYPE, bearer_token, check_bearer_token, is_tls_client_hello, new_token,
+    query_carries_token, refusal, same_token, trusts_proxy,
+};
 use goodfetch_protocol::audit::{
     AUDIT_REFUSALS_PER_MINUTE, Actor, ENDPOINT_AUTHENTICATION_FAILED, ENDPOINT_REFUSALS_FOLDED,
     EndpointRefusal, FoldedRefusals, Listener, RefusalReason, TLS_TERMINATED_UPSTREAM,
@@ -32,7 +36,6 @@ use goodfetch_protocol::audit::{
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::daemon::TrustedProxy;
 use jiff::Timestamp;
-use subtle::ConstantTimeEq as _;
 use tokio::time::Instant;
 
 use crate::audit::{AuditLog, Origin};
@@ -40,182 +43,6 @@ use crate::clock::Clock;
 use crate::settings::{Settings, get_or_default};
 use crate::tasks::TaskOwner;
 use crate::tls::ServingCertificate;
-
-/// The `tracing` target of a listener's refusals.
-pub const REFUSAL_TARGET: &str = "goodfetch::rpc::refusal";
-
-/// How many bytes of the OS generator a token takes: 256 bits.
-const TOKEN_BYTES: usize = 32;
-
-/// A new token from the OS generator, never from `Entropy` (ADR 0059): 32
-/// bytes, in lowercase hex.
-///
-/// # Errors
-///
-/// When the OS generator gives nothing.
-pub fn new_token() -> Result<String, getrandom::Error> {
-    let mut bytes = [0; TOKEN_BYTES];
-    getrandom::fill(&mut bytes)?;
-    Ok(bytes.iter().fold(String::new(), |mut token, byte| {
-        let _ = write!(token, "{byte:02x}");
-        token
-    }))
-}
-
-/// Whether `given` is the secret `expected`, such as a token or a MAC, in
-/// time that depends only on their lengths, so a Client cannot guess one
-/// byte at a time.
-///
-/// Accumulates XOR differences branchlessly with [`std::hint::black_box`] and
-/// converts to `bool` once at the end, avoiding per-byte `Choice::from`
-/// `debug_assert!` branches under debug-assertion builds (`[profile.ci-test]`)
-/// that LLVM lowers to secret-dependent branches on `aarch64`.
-pub fn same_token(given: &str, expected: &str) -> bool {
-    let (given, expected) = (given.as_bytes(), expected.as_bytes());
-    if given.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&left, &right) in given.iter().zip(expected.iter()) {
-        diff = std::hint::black_box(diff | (left ^ right));
-    }
-    bool::from(std::hint::black_box(diff).ct_eq(&0))
-}
-
-/// The names a listener is reached at, as `host:port`, or `host` for a
-/// default port: a request's `Host` names one of them, and its `Origin`
-/// one of them over `http`, or over `https` on a Connection the listener
-/// terminated TLS on (ADRs 0017 and 0049).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Authorities {
-    names: Vec<String>,
-    /// What its `Origin` starts with: `http://`, or `https://` over TLS.
-    origin_scheme: &'static str,
-}
-
-impl Authorities {
-    /// The names of a listener at the loopback `address`: the address
-    /// itself and `localhost`, each with its port.
-    pub fn loopback(address: SocketAddr) -> Self {
-        let port = address.port();
-        Self {
-            names: vec![address.to_string(), format!("localhost:{port}")],
-            origin_scheme: "http://",
-        }
-    }
-
-    /// These names on a Connection the listener terminated TLS on, which
-    /// reached `local` naming `server_name` in its handshake: also that
-    /// address and that name with its port, or bare at `443`, its `Origin`
-    /// over `https`. A DNS-rebinding page cannot reach them, since its
-    /// browser does not take the listener's certificate for its own name.
-    pub(crate) fn over_tls(&self, server_name: Option<&str>, local: Option<SocketAddr>) -> Self {
-        let mut names = self.names.clone();
-        if let Some(local) = local {
-            names.push(local.to_string());
-            if let Some(server_name) = server_name {
-                names.push(match local.port() {
-                    443 => server_name.to_owned(),
-                    port => format!("{server_name}:{port}"),
-                });
-            }
-        }
-        Self {
-            names,
-            origin_scheme: "https://",
-        }
-    }
-
-    /// These names on a request a trusted proxy forwarded with `host` and
-    /// `proto`, its `X-Forwarded-Host` and `X-Forwarded-Proto`, each read
-    /// for its first value: when `proto` is `https`, also `host`, its
-    /// `Origin` over `https`. A name forwarded over plain HTTP joins
-    /// nothing, since a DNS-rebinding page could have sent it; over `https`
-    /// the proxy served it a certificate for that name, which the page's
-    /// browser takes for no other name.
-    pub(crate) fn forwarded(&self, host: Option<&str>, proto: Option<&str>) -> Self {
-        let first = |value: &str| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        };
-        if !proto.is_some_and(|proto| first(proto).eq_ignore_ascii_case("https")) {
-            return self.clone();
-        }
-        let mut names = self.names.clone();
-        names.extend(host.map(first).filter(|host| !host.is_empty()));
-        Self {
-            names,
-            origin_scheme: "https://",
-        }
-    }
-
-    /// Whether `host`, a request's `Host`, is one of these names.
-    pub fn admits_host(&self, host: &str) -> bool {
-        self.names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(host))
-    }
-
-    /// Whether `origin`, a request's `Origin`, is one of these names over
-    /// its scheme.
-    pub fn admits_origin(&self, origin: &str) -> bool {
-        origin
-            .strip_prefix(self.origin_scheme)
-            .is_some_and(|authority| self.admits_host(authority))
-    }
-
-    /// An external authority (`host:port` or `host`) for building URLs that
-    /// remote callers fetch (such as thin webhook `fetch_url`, ADR 0027):
-    /// prefers an explicit non-loopback hostname, then a non-loopback IP, and
-    /// avoids unspecified wildcard bind addresses (`0.0.0.0`, `[::]`).
-    pub(crate) fn advertised(&self, bound: SocketAddr) -> String {
-        fn host_part(name: &str) -> &str {
-            if let Some(rest) = name.strip_prefix('[') {
-                rest.split(']').next().unwrap_or(name)
-            } else {
-                name.split(':').next().unwrap_or(name)
-            }
-        }
-        let is_unspecified = |name: &str| {
-            name == "0.0.0.0"
-                || name.starts_with("0.0.0.0:")
-                || name == "[::]"
-                || name.starts_with("[::]:")
-                || name == "::"
-        };
-        let is_loopback_name = |name: &str| {
-            name.starts_with("127.")
-                || name.starts_with("[::1]")
-                || name == "localhost"
-                || name.starts_with("localhost:")
-        };
-        if let Some(hostname) = self.names.iter().find(|name| {
-            !is_unspecified(name)
-                && !is_loopback_name(name)
-                && host_part(name).parse::<IpAddr>().is_err()
-        }) {
-            return hostname.clone();
-        }
-        if let Some(public_ip) = self
-            .names
-            .iter()
-            .find(|name| !is_unspecified(name) && !is_loopback_name(name))
-        {
-            return public_ip.clone();
-        }
-        if !bound.ip().is_unspecified() {
-            return bound.to_string();
-        }
-        if let Some(non_wild) = self.names.iter().find(|name| !is_unspecified(name)) {
-            return non_wild.clone();
-        }
-        format!("localhost:{}", bound.port())
-    }
-}
 
 /// How an Exposed Daemon's address is reached (ADR 0049): the names its
 /// WebSocket handshakes may carry, and where TLS is terminated.
@@ -231,7 +58,11 @@ impl Exposure {
     /// Records in `audit` at `now`, when TLS is terminated in front of the
     /// Daemon at `address`, that choice and the proxies it trusts, as
     /// `tls_terminated_upstream` (ADR 0049).
-    pub(crate) async fn record_upstream(&self, audit: &AuditLog, address: String, now: Timestamp) {
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the entry recorded or unrecorded.
+    pub async fn record_upstream(&self, audit: &AuditLog, address: String, now: Timestamp) {
         let Termination::Upstream(proxies) = &self.termination else {
             return;
         };
@@ -281,115 +112,10 @@ impl Termination {
     /// from a proxy the Daemon trusts, behind TLS terminated upstream.
     pub(crate) fn trusts(&self, peer: Option<SocketAddr>) -> bool {
         match self {
-            Self::Upstream(proxies) => {
-                peer.is_some_and(|peer| proxies.iter().any(|proxy| proxy.holds(peer.ip())))
-            }
+            Self::Upstream(proxies) => trusts_proxy(proxies, peer),
             Self::Plain | Self::Tls(_) => false,
         }
     }
-}
-
-/// What a listener admits as a request's `Host`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Hosts<'a> {
-    /// An IP address or `localhost`, with any port: a listener whose names
-    /// its operator chooses, such as the ops listener a pod's address
-    /// reaches.
-    Address,
-    /// One of the names it is reached at.
-    Named(&'a Authorities),
-}
-
-/// What a listener admits as a request's `Origin`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Origins<'a> {
-    /// None: no browser page calls the listener.
-    Forbidden,
-    /// Missing `Origin` is accepted (for requests carrying a header token
-    /// that a browser page cannot send cross-site); when present, it must
-    /// match one of these names over its scheme.
-    Optional(&'a [&'a Authorities]),
-    /// One of these names over `http`, and a missing one is refused: a
-    /// request a page of another origin could send, such as a WebSocket
-    /// handshake.
-    Required(&'a [&'a Authorities]),
-}
-
-/// Why a request was refused for its `Host` or its `Origin`, by its
-/// endpoint table's rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    HostForeign,
-    OriginMissing,
-    OriginForeign,
-}
-
-impl Refusal {
-    /// The rule, whose name the refusal's log record and Audit log entry
-    /// carry.
-    pub(crate) fn reason(self) -> RefusalReason {
-        match self {
-            Self::HostForeign => RefusalReason::HostForeign,
-            Self::OriginMissing => RefusalReason::OriginMissing,
-            Self::OriginForeign => RefusalReason::OriginForeign,
-        }
-    }
-}
-
-/// The rule a request with `host` and `origin` breaks at a listener that
-/// admits `hosts` and `origins`, if any: its `Host` first, then its
-/// `Origin`.
-pub(crate) fn refusal(
-    host: Option<&str>,
-    origin: Option<&str>,
-    hosts: Hosts<'_>,
-    origins: Origins<'_>,
-) -> Option<Refusal> {
-    let host_admitted = match hosts {
-        Hosts::Address => names_an_address(host),
-        Hosts::Named(authorities) => host.is_some_and(|host| authorities.admits_host(host)),
-    };
-    if !host_admitted {
-        return Some(Refusal::HostForeign);
-    }
-    let admitted = |origin: &str, among: &[&Authorities]| {
-        among
-            .iter()
-            .any(|authorities| authorities.admits_origin(origin))
-    };
-    match (origins, origin) {
-        (Origins::Forbidden | Origins::Optional(_), None) => None,
-        (Origins::Required(_), None) => Some(Refusal::OriginMissing),
-        (Origins::Forbidden, Some(_)) => Some(Refusal::OriginForeign),
-        (Origins::Optional(among) | Origins::Required(among), Some(origin)) => {
-            (!admitted(origin, among)).then_some(Refusal::OriginForeign)
-        }
-    }
-}
-
-/// The bearer token of a request's `Authorization` header, if any.
-pub(crate) fn bearer(headers: &hyper::header::HeaderMap) -> Option<&str> {
-    let value = headers.get(hyper::header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let trimmed = token.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
-/// Whether an HTTP request's `Host`, with or without a port, names an IP
-/// address or `localhost`: a name a DNS-rebinding page could point at the
-/// listener does not, and neither does a missing one.
-fn names_an_address(host: Option<&str>) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    let name = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
-    };
-    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
 }
 
 /// Where a listener records its refusals: the user's Audit log, each entry

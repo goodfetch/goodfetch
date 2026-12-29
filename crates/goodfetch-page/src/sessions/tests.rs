@@ -59,7 +59,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
-use super::{EngineWork, Opener, ResolvedSource, Sessions, held_browser, set_outside_code};
+use super::opening::settings::set_outside_code;
+use super::opening::setup::{OpeningGuard, held_browser};
+use super::{EngineWork, Opener, ResolvedSource, SessionPlans, Sessions};
 use crate::access_mode::{AccessMode, SessionIdentityPlan};
 use crate::approvals::Approvals;
 use crate::browser_run::BrowserRun;
@@ -102,6 +104,12 @@ const STOPPED_OPEN: Operation = Operation {
 const CANCELLED_BORROWED_OPEN: Operation = Operation {
     name: "test.cancelled_borrowed_open",
     description: "Cancels open_held while record() is pending on a borrowed cdp_url and verifies a second Run can borrow it immediately.",
+    ..STOPPED_OPEN
+};
+
+const OPENING_GUARD_UNWIND: Operation = Operation {
+    name: "test.opening_guard_unwind",
+    description: "Drops an armed OpeningGuard while unwinding past interrupted borrowed_browser_key and Index::entries mutexes without aborting.",
     ..STOPPED_OPEN
 };
 
@@ -162,6 +170,18 @@ const PAGE_OPEN_BOUNDED: Operation = Operation {
 const UNSUPPORTED_PAGE_CHECK_OPEN: Operation = Operation {
     name: "test.unsupported_page_check_open",
     description: "Refuses unsupported session.page_check at Session open without leaking claims or rows.",
+    ..STOPPED_OPEN
+};
+
+const HELD_BORROWED_REFUSAL_NO_ORPHAN: Operation = Operation {
+    name: "test.held_borrowed_refusal_no_orphan",
+    description: "Verifies open_held_with_settings leaves zero SQLite page_sessions rows on browser_borrowed refusal.",
+    ..STOPPED_OPEN
+};
+
+const HELD_HTTP_AND_EXT_DRIVER_ROLLBACK: Operation = Operation {
+    name: "test.held_http_and_ext_driver_rollback",
+    description: "Verifies open_held_with_settings handles HTTP-discovery borrowed conflicts and ensure_external_driver failures with full rollback before SQLite record.",
     ..STOPPED_OPEN
 };
 
@@ -395,7 +415,10 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
         let mut open = std::pin::pin!(sessions.open_held(
             &browser,
             &fresh,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context
         ));
@@ -441,7 +464,10 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             opener,
             &context,
         )
@@ -473,7 +499,10 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             &context,
         )
@@ -544,7 +573,10 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -627,7 +659,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -878,11 +913,16 @@ fn engine() -> Engine {
                     &UNSUPPORTED_PAGE_CHECK_OPEN,
                     unsupported_page_check_open,
                 ))
+                .with_handler(Handler::new(
+                    &HELD_BORROWED_REFUSAL_NO_ORPHAN,
+                    held_borrowed_refusal_no_orphan,
+                ))
                 .with_handler(Handler::new(&POOLED_SOURCE_ORIGIN, pooled_source_origin))
                 .with_handler(Handler::new(
                     &CANCELLED_BORROWED_OPEN,
                     cancelled_borrowed_open,
                 ))
+                .with_handler(Handler::new(&OPENING_GUARD_UNWIND, opening_guard_unwind))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
                     teardown_flushes_late_failed,
@@ -942,6 +982,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP,
                     writer_panic_still_unavailable_and_cleans_up,
+                ))
+                .with_handler(Handler::new(
+                    &HELD_HTTP_AND_EXT_DRIVER_ROLLBACK,
+                    held_http_and_ext_driver_rollback,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1500,7 +1544,7 @@ async fn unsupported_page_check_open(
     sessions.reach(&browser, &context).await?;
 
     let borrowed_source = exclusive_borrowed_source();
-    let bad_regex_own = super::own_settings(
+    let bad_regex_own = super::opening::settings::own_settings(
         &page_check_settings(&json!({ "login_page": { "kind": "regex", "pattern": "a(?=b)" } })),
         &browser,
         &context,
@@ -1526,7 +1570,8 @@ async fn unsupported_page_check_open(
     let valid_glob_map = page_check_settings(
         &json!({ "login_page": { "kind": "glob", "pattern": "https://example.test/login" } }),
     );
-    let valid_glob_own = super::own_settings(&valid_glob_map, &browser, &context)?;
+    let valid_glob_own =
+        super::opening::settings::own_settings(&valid_glob_map, &browser, &context)?;
     let held_position = sessions
         .open_held_with_settings(
             &browser,
@@ -1900,7 +1945,10 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             &context,
         )
@@ -3074,7 +3122,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
         let mut open = std::pin::pin!(sessions.open_held(
             &browser1,
             &borrowed,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context
         ));
@@ -3097,7 +3148,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
         .open_held(
             &browser2,
             &borrowed,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -3125,6 +3179,95 @@ fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
     assert_eq!(reply["result"]["run2_err"], json!(null), "{reply}");
 }
 
+async fn opening_guard_unwind(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let run1 = started(&run1_id, &context).await?;
+    let run2 = started(&run2_id, &context).await?;
+    let emulation = super::SessionEmulation::default();
+
+    // Case 1: unwinding while `borrowed_browser_key` is interrupted.
+    let sessions1 = table();
+    let browser1 = browser_run(&run1, &context);
+    sessions1.reach(&browser1, &context).await?;
+    let pos1 = sessions1
+        .open_held(
+            &browser1,
+            &fresh_source(),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let sid1 = super::session_id(&run1_id, pos1);
+    let open1 = sessions1.index.session(&sid1).unwrap();
+    let caught_key = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = OpeningGuard::new(&sessions1, sid1.clone(), Arc::clone(&open1), false);
+        let _key_lock = open1.borrowed.borrowed_browser_key.lock();
+        panic!("interrupted borrowed_browser_key while OpeningGuard armed");
+    }))
+    .is_err();
+    let removed_after_key_unwind = sessions1.index.session(&sid1).is_none();
+
+    // Case 2: unwinding while `Index::entries` is interrupted.
+    let sessions2 = table();
+    let browser2 = browser_run(&run2, &context);
+    sessions2.reach(&browser2, &context).await?;
+    let pos2 = sessions2
+        .open_held(
+            &browser2,
+            &fresh_source(),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let sid2 = super::session_id(&run2_id, pos2);
+    let open2 = sessions2.index.session(&sid2).unwrap();
+    let caught_entries = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = OpeningGuard::new(&sessions2, sid2.clone(), Arc::clone(&open2), false);
+        let _entries_lock = sessions2.index.entries();
+        panic!("interrupted Index::entries while OpeningGuard armed");
+    }))
+    .is_err();
+
+    let_go(&run1).await;
+    let_go(&run2).await;
+    Ok(json!({
+        "caught_key": caught_key,
+        "removed_after_key_unwind": removed_after_key_unwind,
+        "caught_entries": caught_entries,
+    }))
+}
+
+/// An armed [`OpeningGuard`] dropped during stack unwinding when either
+/// `borrowed_browser_key` or `Index::entries` is already interrupted must use
+/// `lock_on_drop` and unwind cleanly without aborting the process (ADR 0148).
+///
+/// Covers: `story:5-71`
+#[test]
+fn opening_guard_drop_survives_unwind_past_interrupted_locks() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.opening_guard_unwind",
+        json!({ "run1": "guard-unwind-1", "run2": "guard-unwind-2" }),
+    );
+    assert_eq!(reply["result"]["caught_key"], json!(true), "{reply}");
+    assert_eq!(
+        reply["result"]["removed_after_key_unwind"],
+        json!(true),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["caught_entries"], json!(true), "{reply}");
+}
+
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:
 /// operator/user/group layers default exclusive, Recipes are always shared,
 /// and run/project/default layers honour `exclusive: true` only for the
@@ -3138,10 +3281,19 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
         SettingsLayer::UserConfiguration,
         SettingsLayer::GroupMember,
     ] {
-        assert!(super::cdp_url_is_exclusive(layer, None, false, false));
-        assert!(super::cdp_url_is_exclusive(layer, None, true, true));
-        assert!(super::cdp_url_is_exclusive(layer, Some(true), true, true));
-        assert!(!super::cdp_url_is_exclusive(
+        assert!(super::opening::source::cdp_url_is_exclusive(
+            layer, None, false, false
+        ));
+        assert!(super::opening::source::cdp_url_is_exclusive(
+            layer, None, true, true
+        ));
+        assert!(super::opening::source::cdp_url_is_exclusive(
+            layer,
+            Some(true),
+            true,
+            true
+        ));
+        assert!(!super::opening::source::cdp_url_is_exclusive(
             layer,
             Some(false),
             false,
@@ -3152,7 +3304,7 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
     for exclusive in [None, Some(true), Some(false)] {
         for acting_for_model in [false, true] {
             for is_recipe_run in [false, true] {
-                assert!(!super::cdp_url_is_exclusive(
+                assert!(!super::opening::source::cdp_url_is_exclusive(
                     SettingsLayer::Recipe,
                     exclusive,
                     acting_for_model,
@@ -3167,12 +3319,34 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
         SettingsLayer::Run,
         SettingsLayer::Default,
     ] {
-        assert!(!super::cdp_url_is_exclusive(layer, None, false, false));
-        assert!(super::cdp_url_is_exclusive(layer, Some(true), false, false));
-        assert!(!super::cdp_url_is_exclusive(layer, Some(true), true, false));
-        assert!(!super::cdp_url_is_exclusive(layer, Some(true), false, true));
-        assert!(!super::cdp_url_is_exclusive(layer, Some(true), true, true));
-        assert!(!super::cdp_url_is_exclusive(
+        assert!(!super::opening::source::cdp_url_is_exclusive(
+            layer, None, false, false
+        ));
+        assert!(super::opening::source::cdp_url_is_exclusive(
+            layer,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!super::opening::source::cdp_url_is_exclusive(
+            layer,
+            Some(true),
+            true,
+            false
+        ));
+        assert!(!super::opening::source::cdp_url_is_exclusive(
+            layer,
+            Some(true),
+            false,
+            true
+        ));
+        assert!(!super::opening::source::cdp_url_is_exclusive(
+            layer,
+            Some(true),
+            true,
+            true
+        ));
+        assert!(!super::opening::source::cdp_url_is_exclusive(
             layer,
             Some(false),
             false,
@@ -3238,7 +3412,7 @@ fn recorded_source_blob_preserves_source_authority_and_consent_scope() {
         },
         SettingsLayer::Run,
     );
-    let encoded = super::encode_session_source_blob(
+    let encoded = super::persistence::encode_session_source_blob(
         &super::RecordedSourceBase::default(),
         own_source.as_ref(),
         Some("machine-1"),
@@ -3403,7 +3577,10 @@ async fn run_stop_flushes_open_page_provenance(
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -3522,7 +3699,7 @@ fn run_stop_flushes_pending_provenance_for_open_pages() {
 
 #[test]
 fn audit_consent_domains_scopes_entries_per_session_with_legacy_fallback() {
-    let mut domains = super::AuditConsentDomains::default();
+    let mut domains = super::opening::reopen::AuditConsentDomains::default();
     let s1 = goodfetch_protocol::page::SessionId("run-1.session-1".to_owned());
     let s2 = goodfetch_protocol::page::SessionId("run-1.session-2".to_owned());
     domains
@@ -3569,7 +3746,7 @@ async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<V
     // Insert two recorded open Sessions whose `Declared::of` fails on reopen:
     // 1) Normal savable Session (position 1)
     // 2) Borrowed Session (position 2, static `session_not_savable` must still win on save_identity)
-    let borrowed_source = super::encode_session_source_blob(
+    let borrowed_source = super::persistence::encode_session_source_blob(
         &super::RecordedSourceBase {
             borrowed: Some(super::BorrowedTarget {
                 cdp_url: CdpUrl {
@@ -4054,7 +4231,7 @@ async fn profile_directory_reopen(params: Value, context: CallContext) -> Result
     let reopened_locale = open1.effective_locale.clone();
     let reopened_is_profile = open1.is_profile_directory;
     let reopened_s1_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
-    super::update_recorded_source_open(&open1)
+    super::persistence::update_recorded_source_open(&open1)
         .await
         .expect("re-seal reopened profile_directory source");
     let source_after_reseal = read_source_json(1).await;
@@ -4261,8 +4438,8 @@ async fn source_identity_and_borrowed_egress_reopen(
     sessions1
         .record(
             &browser,
-            super::SessionRow::opened(1, super::IdentitySeed(7)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(7)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4274,8 +4451,8 @@ async fn source_identity_and_borrowed_egress_reopen(
     sessions1
         .record(
             &browser,
-            super::SessionRow::opened(2, super::IdentitySeed(8)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(2, super::IdentitySeed(8)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4296,12 +4473,12 @@ async fn source_identity_and_borrowed_egress_reopen(
     let s1_tz = open1.effective_timezone.clone();
     let s1_ua = open1.effective_user_agent.clone();
     let s1_saved_was_lent = open1.saved_was_lent;
-    let s1_direct_was_lent = open1.was_lent.get().is_some();
+    let s1_direct_was_lent = open1.lend.was_lent.get().is_some();
     let s1_ever_lent = open1.ever_lent();
     let s1_reopen_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
     let s2_locale = open2.effective_locale.clone();
     let s2_tz = open2.effective_timezone.clone();
-    super::update_recorded_source_open(&open1)
+    super::persistence::update_recorded_source_open(&open1)
         .await
         .expect("re-seal s1 source");
     let sealed_s1: Option<goodfetch_engine::run_key::Sealed> = browser
@@ -4350,8 +4527,8 @@ async fn source_identity_and_borrowed_egress_reopen(
     sessions3
         .record(
             &browser2,
-            super::SessionRow::opened(1, super::IdentitySeed(9)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(9)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4484,8 +4661,8 @@ async fn reopen_saved_case(
     recorder
         .record(
             &browser,
-            super::SessionRow::opened(1, super::IdentitySeed(seed)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(seed)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4833,8 +5010,8 @@ async fn borrowed_browser_reopen_conflict(
     recorder
         .record(
             &browser1,
-            super::SessionRow::opened(1, super::IdentitySeed(11)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(11)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4846,8 +5023,8 @@ async fn borrowed_browser_reopen_conflict(
     recorder
         .record(
             &browser2,
-            super::SessionRow::opened(1, super::IdentitySeed(12)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(12)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4859,8 +5036,8 @@ async fn borrowed_browser_reopen_conflict(
     recorder
         .record(
             &browser3,
-            super::SessionRow::opened(1, super::IdentitySeed(13)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(13)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4872,8 +5049,8 @@ async fn borrowed_browser_reopen_conflict(
     recorder
         .record(
             &browser4,
-            super::SessionRow::opened(1, super::IdentitySeed(14)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(14)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -4901,12 +5078,12 @@ async fn borrowed_browser_reopen_conflict(
     let open4 = reopened.index.session(&s4).expect("s4 reopened");
 
     let s1_reopen_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
-    let s1_key = open1.borrowed_browser_key.lock().clone();
-    let s1_ext_driver = open1.external_driver.get().is_some();
+    let s1_key = open1.borrowed.borrowed_browser_key.lock().clone();
+    let s1_ext_driver = open1.borrowed.external_driver.get().is_some();
 
     let s2_reopen_err = open2.reopen_failed.get().map(|e| e.code().to_owned());
-    let s2_key = open2.borrowed_browser_key.lock().clone();
-    let s2_ext_driver = open2.external_driver.get().is_some();
+    let s2_key = open2.borrowed.borrowed_browser_key.lock().clone();
+    let s2_ext_driver = open2.borrowed.external_driver.get().is_some();
     let s2_get_err = reopened
         .get_cookies(&s2, &context)
         .await
@@ -4914,12 +5091,12 @@ async fn borrowed_browser_reopen_conflict(
         .map(|e| e.code().to_owned());
 
     let s3_reopen_err = open3.reopen_failed.get().map(|e| e.code().to_owned());
-    let s3_key = open3.borrowed_browser_key.lock().clone();
-    let s3_ext_driver = open3.external_driver.get().is_some();
+    let s3_key = open3.borrowed.borrowed_browser_key.lock().clone();
+    let s3_ext_driver = open3.borrowed.external_driver.get().is_some();
 
     let s4_reopen_err = open4.reopen_failed.get().map(|e| e.code().to_owned());
-    let s4_key = open4.borrowed_browser_key.lock().clone();
-    let s4_ext_driver = open4.external_driver.get().is_some();
+    let s4_key = open4.borrowed.borrowed_browser_key.lock().clone();
+    let s4_ext_driver = open4.borrowed.external_driver.get().is_some();
 
     let (shared_owner, shared_count, failed_claimed) = {
         let entries = reopened.index.entries();
@@ -5389,8 +5566,20 @@ async fn reimport_source_off_origin_survives_resume(
         .index
         .session(&opened2.session_id)
         .expect("s2 reopened");
-    let s1_durable = reopened1.saved_state.lock().await.last_durable.clone();
-    let s2_durable = reopened2.saved_state.lock().await.last_durable.clone();
+    let s1_durable = reopened1
+        .persistence
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .clone();
+    let s2_durable = reopened2
+        .persistence
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .clone();
 
     let s1_storage = s1_durable.storage_map();
     let s1_json: Value = serde_json::from_slice(&s1_durable.to_bytes().unwrap()).unwrap();
@@ -5581,8 +5770,8 @@ async fn borrowed_reopen_reject_effect_journal(
     recorder
         .record(
             &browser1,
-            super::SessionRow::opened(1, super::IdentitySeed(21)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(21)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -5594,8 +5783,8 @@ async fn borrowed_reopen_reject_effect_journal(
     recorder
         .record(
             &browser2,
-            super::SessionRow::opened(1, super::IdentitySeed(22)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(22)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -5822,8 +6011,8 @@ async fn borrowed_http_discovery_reopen_ops(
     recorder
         .record(
             &browser1,
-            super::SessionRow::opened(1, super::IdentitySeed(31)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(31)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -5835,8 +6024,8 @@ async fn borrowed_http_discovery_reopen_ops(
     recorder
         .record(
             &browser2,
-            super::SessionRow::opened(1, super::IdentitySeed(32)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(32)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -5848,8 +6037,8 @@ async fn borrowed_http_discovery_reopen_ops(
     recorder
         .record(
             &browser3,
-            super::SessionRow::opened(1, super::IdentitySeed(33)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(33)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -6109,8 +6298,8 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     recorder
         .record(
             &browser1,
-            super::SessionRow::opened(1, super::IdentitySeed(41)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(41)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -6122,8 +6311,8 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     recorder
         .record(
             &browser2,
-            super::SessionRow::opened(1, super::IdentitySeed(42)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(42)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -6135,8 +6324,8 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     recorder
         .record(
             &browser3,
-            super::SessionRow::opened(1, super::IdentitySeed(43)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(1, super::IdentitySeed(43)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -6165,7 +6354,7 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     //    must still observe `reopen_failed` without reclaiming or leaking
     //    effects, leaving `s3` free to claim the browser.
     s2_open.seat.open().await.expect("seat open");
-    let claim_guard = s2_open.borrowed_claim_lock.lock().await;
+    let claim_guard = s2_open.borrowed.borrowed_claim_lock.lock().await;
     let (r_t1, ctx_t1, s2_t1) = (reopened.clone(), context.clone(), s2.clone());
     let t1 = tokio::spawn(async move { r_t1.get_cookies(&s2_t1, &ctx_t1).await });
     for _ in 0..4 {
@@ -6173,7 +6362,7 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     }
     let (r_rel, s1_rel, s2_rel) = (reopened.clone(), s1.clone(), Arc::clone(&s2_open));
     let releaser = tokio::spawn(async move {
-        let _claim = s2_rel.borrowed_claim_lock.lock().await;
+        let _claim = s2_rel.borrowed.borrowed_claim_lock.lock().await;
         if let Some(open1) = r_rel.index.session(&s1_rel) {
             r_rel.release_borrowed_browser_key(&open1);
         }
@@ -6191,8 +6380,8 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     let t1_err = res1.unwrap().err().map(|e| e.code().to_owned());
     let t2_err = res2.unwrap().err().map(|e| e.code().to_owned());
     let s2_reopen_failed = s2_open.reopen_failed.get().map(|e| e.code().to_owned());
-    let s2_has_key = s2_open.borrowed_browser_key.lock().is_some();
-    let s2_has_ext_driver = s2_open.external_driver.initialized();
+    let s2_has_key = s2_open.borrowed.borrowed_browser_key.lock().is_some();
+    let s2_has_ext_driver = s2_open.borrowed.external_driver.initialized();
     let r2_effects_after = read_effect_journal_rows(&run2).await?;
     let s3_get_ok = reopened.get_cookies(&s3, &context).await.is_ok();
     drop(reopened);
@@ -6385,8 +6574,15 @@ async fn reimport_source_additive_merge(
         .index
         .session(&opened.session_id)
         .expect("reopened");
-    let durable_map = reopened.saved_state.lock().await.last_durable.storage_map();
+    let durable_map = reopened
+        .persistence
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .storage_map();
     let latest_map = reopened
+        .persistence
         .saved_state
         .lock()
         .await
@@ -7205,7 +7401,10 @@ async fn setup_seat_race(
         .open_held(
             &browser1,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             context,
         )
@@ -7255,7 +7454,9 @@ where
             .index
             .sessions_of(run_id)
             .into_iter()
-            .find(|(sid, open)| sid != end_sid && open.life.state() == super::SessionState::Open)
+            .find(|(sid, open)| {
+                sid != end_sid && open.life.state() == super::lifecycle::SessionState::Open
+            })
         {
             return found;
         }
@@ -7308,7 +7509,7 @@ async fn seat_and_record_clean_run_stop(
     };
 
     let index_none = fixture.sessions.index.session(&seat_sid).is_none();
-    let life_closed = seat_open.life.state() == super::SessionState::Closed;
+    let life_closed = seat_open.life.state() == super::lifecycle::SessionState::Closed;
     let run2_opened = fixture
         .sessions
         .new_session(
@@ -7324,8 +7525,8 @@ async fn seat_and_record_clean_run_stop(
         .sessions
         .record(
             &fixture.browser1,
-            super::SessionRow::opened(99, super::IdentitySeed(1)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(99, super::IdentitySeed(1)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -7420,7 +7621,7 @@ async fn writer_panic_still_unavailable_and_cleans_up(
     };
 
     let index_none = fixture.sessions.index.session(&seat_sid).is_none();
-    let life_closed = seat_open.life.state() == super::SessionState::Closed;
+    let life_closed = seat_open.life.state() == super::lifecycle::SessionState::Closed;
     let run2_opened = fixture
         .sessions
         .new_session(
@@ -7448,8 +7649,8 @@ async fn writer_panic_still_unavailable_and_cleans_up(
         .sessions
         .record(
             &fixture.browser1,
-            super::SessionRow::opened(99, super::IdentitySeed(1)),
-            super::RecordedSettings {
+            super::persistence::SessionRow::opened(99, super::IdentitySeed(1)),
+            super::persistence::RecordedSettings {
                 settings: &super::Values::default(),
                 own_source: None,
             },
@@ -7565,4 +7766,375 @@ fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
         "subsequent reads must panic instead of reading interrupted membership state"
     );
     rt.block_on(owner.stop());
+}
+
+async fn held_borrowed_refusal_no_orphan(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let (settings1, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let (settings2, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run1 = started_under(&run1_id, &context, Some(settings1)).await?;
+    let run2 = started_under(&run2_id, &context, Some(settings2)).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions = Sessions::new(
+        (Vec::new(), launcher.clone()),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser1 = browser_run(&run1, &context);
+    let browser2 = browser_run(&run2, &context);
+    sessions.reach(&browser1, &context).await?;
+    sessions.reach(&browser2, &context).await?;
+
+    let borrowed_source = exclusive_borrowed_source();
+    let empty_own = goodfetch_engine::settings::Values::default();
+    let pos1 = sessions
+        .open_held_with_settings(
+            &browser1,
+            &borrowed_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+
+    let err2 = sessions
+        .open_held_with_settings(
+            &browser2,
+            &borrowed_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await
+        .expect_err("second Run must be refused with browser_borrowed");
+
+    let run2_rows = super::recorded_sessions(&browser2, &context).await?.len();
+
+    // Simulate run.resume reaching Run 2 on a fresh Sessions instance: zero
+    // orphaned Session rows should be resurrected.
+    let resumed = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    resumed.reach(&browser2, &context).await?;
+    let resurrected = resumed
+        .index
+        .session(&goodfetch_protocol::page::SessionId(format!(
+            "{run2_id}.session-1"
+        )))
+        .is_some();
+
+    let_go(&run2).await;
+    let_go(&run1).await;
+    fake.shutdown();
+    Ok(json!({
+        "pos1": pos1,
+        "err2": err2.code(),
+        "run2_rows": run2_rows,
+        "resurrected": resurrected,
+    }))
+}
+
+/// Refusing a second Run's default Session on a Borrowed browser in
+/// `open_held_with_settings` must leave zero orphaned `page_sessions` rows in
+/// SQLite run state so `reach` on `run.resume` never resurrects it (#5212).
+#[test]
+fn open_held_default_borrowed_refusal_leaves_no_sqlite_row_on_resume() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.held_borrowed_refusal_no_orphan",
+        json!({ "run1": "held-borrow-1", "run2": "held-borrow-2" }),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "pos1": 1,
+            "err2": "browser_borrowed",
+            "run2_rows": 0,
+            "resurrected": false,
+        }),
+        "{reply}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds loopback /json/version HTTP discovery listener (ADR 0060)"
+)]
+async fn held_http_and_ext_driver_rollback(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let run3_id = RunId::parse(params["run3"].as_str().unwrap()).unwrap();
+    let run4_id = RunId::parse(params["run4"].as_str().unwrap()).unwrap();
+    let run1 = context.runs().live(run1_id.clone()).await.expect("run1");
+    let run2 = context.runs().live(run2_id.clone()).await.expect("run2");
+    let run3 = context.runs().live(run3_id.clone()).await.expect("run3");
+    let run4 = context.runs().live(run4_id.clone()).await.expect("run4");
+    let browser1 = browser_run(&run1, &context);
+    let browser2 = browser_run(&run2, &context);
+    let browser3 = browser_run(&run3, &context);
+    let browser4 = browser_run(&run4, &context);
+
+    let fake = CertifiedFakeCdpWs::start_factory(|_| (CertifiedFakeCdp::new(), None))
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback discovery");
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop_http = tokio_util::sync::CancellationToken::new();
+    let http_task = tokio::spawn(serve_http_discovery(
+        listener,
+        fake.url().to_owned(),
+        stop_http.clone(),
+    ));
+
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    for b in [&browser1, &browser2, &browser3, &browser4] {
+        sessions.reach(b, &context).await?;
+    }
+
+    let empty_own = goodfetch_engine::settings::Values::default();
+
+    // 1. HTTP-discovery Borrowed browser on Opener::Default: Run 1 claims it,
+    // Run 2 must fail with `browser_borrowed` BEFORE SQLite `record`, leaving
+    // zero rows and zero active session handles.
+    let http_source = borrowed_resolved_for(&http_url, false);
+    let pos1 = sessions
+        .open_held_with_settings(
+            &browser1,
+            &http_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let err2 = sessions
+        .open_held_with_settings(
+            &browser2,
+            &http_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await
+        .expect_err("second Run on same HTTP-discovered Borrowed browser must fail");
+    let run2_rows = super::recorded_sessions(&browser2, &context).await?.len();
+    let run2_in_index = sessions
+        .index
+        .session(&super::session_id(&run2_id, 1))
+        .is_some();
+
+    // 2. `ensure_external_driver` failure on Run 3 (open Effect + failing
+    // `effect_journal` UPDATE trigger): must roll back index, borrowed key,
+    // and SQLite rows so Run 4 can open on the same `ws://` URL cleanly.
+    run3.state
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_effect_mark BEFORE UPDATE ON effect_journal \
+                 BEGIN SELECT RAISE(ABORT, 'simulated external driver failure'); END;",
+            )
+        })
+        .await
+        .expect("install effect_journal failure trigger");
+    let ws_source =
+        borrowed_resolved_for("ws://127.0.0.1:9229/devtools/browser/ext-rollback", false);
+    let err3 = sessions
+        .open_held_with_settings(
+            &browser3,
+            &ws_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await
+        .expect_err("ensure_external_driver failure must fail open_held_with_settings");
+    let run3_rows = super::recorded_sessions(&browser3, &context).await?.len();
+    let run3_in_index = sessions
+        .index
+        .session(&super::session_id(&run3_id, 1))
+        .is_some();
+    let pos4 = sessions
+        .open_held_with_settings(
+            &browser4,
+            &ws_source,
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &empty_own,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+
+    stop_http.cancel();
+    let _ = http_task.await;
+    fake.shutdown();
+    drop(sessions);
+
+    Ok(json!({
+        "pos1": pos1,
+        "err2": err2.code(),
+        "run2_rows": run2_rows,
+        "run2_in_index": run2_in_index,
+        "err3": err3.code(),
+        "run3_rows": run3_rows,
+        "run3_in_index": run3_in_index,
+        "pos4": pos4,
+    }))
+}
+
+/// Default Session opening on an HTTP-discovered Borrowed browser claims the
+/// reached browser and activates `ensure_external_driver` before inserting the
+/// SQLite `page_sessions` row, and rolls back index, borrowed-browser claim,
+/// and SQLite state on failure (#5212).
+#[test]
+fn open_held_default_http_borrowed_and_external_driver_failure_roll_back_cleanly() {
+    let env = TestEnv::new();
+    let [s1, s2, s3, s4, eff3, checked, f1, f2, f3, f4] = calls_on(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "held-http-r1",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "held-http-r2",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "held-ext-r3",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "held-ext-r4",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "held-ext-r3", "key": "ext-fail" }),
+            ),
+            (
+                "test.held_http_and_ext_driver_rollback",
+                json!({
+                    "run1": "held-http-r1",
+                    "run2": "held-http-r2",
+                    "run3": "held-ext-r3",
+                    "run4": "held-ext-r4",
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "held-http-r1" })),
+            ("run.finish", json!({ "run_id": "held-http-r2" })),
+            ("run.finish", json!({ "run_id": "held-ext-r3" })),
+            ("run.finish", json!({ "run_id": "held-ext-r4" })),
+        ],
+        false,
+    );
+    for r in [&s1, &s2, &s3, &s4, &f1, &f2, &f3, &f4] {
+        assert_eq!(r["error"], Value::Null, "{r}");
+    }
+    assert_eq!(eff3["result"]["answer"], json!("perform"), "{eff3}");
+    assert_eq!(
+        checked["result"],
+        json!({
+            "pos1": 1,
+            "err2": "browser_borrowed",
+            "run2_rows": 0,
+            "run2_in_index": false,
+            "err3": "run_state_unavailable",
+            "run3_rows": 0,
+            "run3_in_index": false,
+            "pos4": 1,
+        }),
+        "{checked}"
+    );
 }

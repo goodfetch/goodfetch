@@ -4318,7 +4318,7 @@ impl PageDriver {
 
     /// Subscribes to raw CDP events on `target` over `goodfetch-cdp`'s
     /// connection (ADR 0089, ticket #749).
-    pub(crate) fn subscribe_raw_cdp(&self, target: RawCdpTarget<'_>) -> Subscription {
+    pub(crate) fn subscribe_raw_cdp(&self, target: RawCdpTarget<'_>) -> RawCdpSubscription {
         let session = self.resolve_raw_target(target);
         self.browser.connection.subscribe(session.as_ref())
     }

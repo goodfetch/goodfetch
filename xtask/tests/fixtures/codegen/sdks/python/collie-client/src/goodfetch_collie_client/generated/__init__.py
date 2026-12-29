@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         models as models,
         operations as operations,
         plugins as plugins,
+        saved_file as saved_file,
         settings as settings,
     )
 
@@ -27,6 +28,7 @@ _SUBMODULES: Final[frozenset[str]] = frozenset({
     "models",
     "operations",
     "plugins",
+    "saved_file",
     "settings",
 })
 

@@ -193,7 +193,7 @@ fn login_recovery_landing_on_target_checks_consent_and_waits_for_verdict() {
             let mut redirects_served = 0usize;
             let mut login_invoked = false;
             let mut login_eval_id: Option<u64> = None;
-            let mut login_wait_id: Option<u64> = None;
+            let mut login_click_id: Option<u64> = None;
             let mut pending_login_req_id: Option<Value> = None;
             let mut pending_route_reply: Option<(u64, Value)> = None;
             let reply = loop {
@@ -230,16 +230,18 @@ fn login_recovery_landing_on_target_checks_consent_and_waits_for_verdict() {
                     Some(m) if m == goodfetch_protocol::page::recovery::SESSION_LOGIN_HANDLE.name => {
                         login_invoked = true;
                         pending_login_req_id = Some(parsed["id"].clone());
-                        // Simulate a form submit / browser redirect during `session.on_login`
-                        // that lands on `target_url` without invoking `page.goto`, so
-                        // `rejudge_after_recovery` takes its `allow_current_page` branch and
-                        // must judge the real consent wall on `consent.test/wall`.
+                        // Simulate a real form submit / link click during `session.on_login`
+                        // that lands on `target_url` without invoking `page.goto` or
+                        // `page.wait_for_url` (which now runs full post-navigation consent
+                        // settlement), so `rejudge_after_recovery` takes its
+                        // `allow_current_page` branch and must judge the real consent wall on
+                        // `consent.test/wall`.
                         let id = client
                             .start(
                                 "page.evaluate",
                                 &json!({
                                     "page_id": page_id,
-                                    "function": "(url) => { window.location.href = url; }",
+                                    "function": "(url) => { const a = document.createElement('a'); a.id = 'post-login-continue'; a.href = url; a.textContent = 'Continue'; a.style.cssText = 'display:block;width:160px;height:40px'; document.body.prepend(a); }",
                                     "arg": target_url,
                                 }),
                             )
@@ -259,19 +261,23 @@ fn login_recovery_landing_on_target_checks_consent_and_waits_for_verdict() {
                                 .write(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))
                                 .await;
                         } else if got == login_eval_id {
+                            assert!(parsed.get("result").is_some(), "login link injection failed: {parsed}");
                             login_eval_id = None;
                             let id = client
                                 .start(
-                                    "page.wait_for_url",
+                                    "locator.click",
                                     &json!({
-                                        "page_id": page_id,
-                                        "url": { "kind": "glob", "pattern": "**/wall" },
+                                        "locator": {
+                                            "page_id": page_id,
+                                            "selector": "#post-login-continue",
+                                        },
                                     }),
                                 )
                                 .await;
-                            login_wait_id = Some(id);
-                        } else if got == login_wait_id {
-                            login_wait_id = None;
+                            login_click_id = Some(id);
+                        } else if got == login_click_id {
+                            assert!(parsed.get("result").is_some(), "login submit click failed: {parsed}");
+                            login_click_id = None;
                             if let Some(req_id) = pending_login_req_id.take() {
                                 client
                                     .write(&json!({

@@ -30,7 +30,7 @@ import {
   wireSchema,
   type SchemaIssue,
 } from "@goodfetch/collie-client/runtime";
-import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
+import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-reads.ts";
 import type {
   AttemptError,
   BlockCause,
@@ -449,10 +449,10 @@ export interface AttemptRun {
   readonly keyValueStore: KeyValueStore;
   /**
    * Reads `dataset`'s Records as the Run's own `records` does, through the
-   * last one committed when the read is sent, then ends (ADR 0103): it
-   * never follows the Run, which cannot end while this attempt holds its
-   * request. It reads only what has committed, never the attempt's own
-   * staged Records.
+   * last one committed when the read is sent (clamping any supplied `through`
+   * option to that committed position), then ends (ADR 0103): it never
+   * follows the Run, which cannot end while this attempt holds its request.
+   * It reads only what has committed, never the attempt's own staged Records.
    *
    * @experimental
    */

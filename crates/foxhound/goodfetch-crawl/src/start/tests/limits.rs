@@ -574,3 +574,115 @@ fn resuming_a_timed_out_crawl_uses_a_fresh_timeout_clock() {
         "first={first_report:#?}\nshort={resumed_short:#?}\nsecond={second_report:#?}\nnull={resumed_null:#?}\nfinal={final_report:#?}"
     );
 }
+
+/// Resuming an interrupted crawl with a lowered Run Limit installs that Limit
+/// inside exclusive activation before the resumed driver spawns, so even under
+/// multi-slot handler concurrency the lowered Limit holds before the first
+/// recovered work item is leased (#5192).
+#[test]
+fn lowered_limit_on_crawl_resume_holds_before_first_recovered_work_item_is_leased() {
+    let env = TestEnv::new();
+    let run_id = "lower-on-resume";
+
+    // Start with Limit 5 and pause after page 1 (1 request charged, 4 pending).
+    crawl(
+        || {
+            super::configure(
+                &env,
+                crate::policy::CrawlPolicy {
+                    handler_concurrency: 1,
+                    ..super::POLICY
+                },
+            );
+            dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if page_of(params).ends_with("/1") {
+                    one_record(params)
+                } else {
+                    Reply::Silent
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(5),
+                        "labels": { "page": {} },
+                        "limits": [{ "usage_kind": "requests", "amount": 5 }],
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            loop {
+                let file = run_file(&env, run_id);
+                let states: Vec<String> = work_items(&file)
+                    .into_iter()
+                    .map(|(_, status, _, _)| status)
+                    .collect();
+                if states.first().map(String::as_str) == Some("succeeded")
+                    && states.get(1).map(String::as_str) == Some("leased")
+                {
+                    break;
+                }
+                let _ = client
+                    .call("run.progress", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+            }
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        },
+    );
+
+    // Resume with concurrency 4 and lowered Limit 2 (1 already charged -> at
+    // most 1 recovered work item may run).
+    let (resumed, report, handled_on_resume) = crawl(
+        || {
+            super::configure(
+                &env,
+                crate::policy::CrawlPolicy {
+                    handler_concurrency: 4,
+                    ..super::POLICY
+                },
+            );
+            dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let resumed = client
+                .call("crawl.start", start_with(run_id, 2), &mut one_record)
+                .await;
+            let report = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut one_record)
+                .await;
+            (resumed, report, client.handled.len())
+        },
+    );
+
+    assert_eq!(
+        (
+            &resumed["result"]["started_as"],
+            &report["result"]["lifecycle"],
+            &report["result"]["stop_reason"],
+        ),
+        (
+            &json!("resumed"),
+            &json!("stopped"),
+            &json!({
+                "kind": "limit",
+                "scope": { "kind": "run", "id": run_id },
+                "usage_kind": "requests",
+            }),
+        ),
+        "resumed={resumed:#?}\nreport={report:#?}"
+    );
+    assert!(
+        handled_on_resume <= 1,
+        "lowered Limit 2 with 1 already charged must admit at most 1 resumed request, handled {handled_on_resume}"
+    );
+}

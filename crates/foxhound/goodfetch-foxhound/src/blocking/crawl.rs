@@ -14,7 +14,7 @@ use std::future::IntoFuture as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_collie_client::{Answer, BoxError, DispatchFlag, Error, Limits};
+use goodfetch_collie_client::{Answer, BoxError, DispatchEvidence, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
@@ -919,11 +919,12 @@ impl StartCrawl {
         }
     }
 
-    /// Sets `flag` once the start request has been written to the connection.
+    /// Attaches authoritative Connection dispatch evidence updated
+    /// synchronously when RPC admission transitions this start to sent.
     #[doc(hidden)]
-    pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
+    pub fn dispatch_evidence(self, evidence: DispatchEvidence) -> Self {
         Self {
-            start: self.start.on_dispatch(flag),
+            start: self.start.dispatch_evidence(evidence),
             ..self
         }
     }

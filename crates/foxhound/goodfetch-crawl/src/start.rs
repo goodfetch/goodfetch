@@ -47,7 +47,6 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
-use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
     checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
@@ -106,8 +105,9 @@ use crate::partition::{
     MembershipWriter, PartitionRouter, PartitionStartOptions, StartResumeAttach,
 };
 use crate::policy::crawl_domain_policy;
+use crate::preflight::{self, PreflightMode, ValidatedPreflight};
 use crate::push;
-use crate::redeclare::Redeclared;
+use crate::redeclare::{BoundDelivery, Redeclared};
 use crate::retry;
 use crate::run_state;
 use crate::seeding;
@@ -912,7 +912,7 @@ struct ResumedCrawlArgs {
     context: CallContext,
     settings: RunSettings,
     sinks: Sinks,
-    redeclared: Redeclared,
+    bound: Option<BoundDelivery>,
     crawls: Crawls,
     tiers: FetchTiers,
     opening: OpeningGuard,
@@ -925,51 +925,65 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
         context,
         settings,
         sinks,
-        redeclared,
+        mut bound,
         crawls,
         tiers,
         opening,
         feed_row_source,
     } = args;
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
-    // meets the Run's minimum ends it. Read the Run's declared Datasets so
-    // inherited Sinks that were inactive for undeclared Datasets stay inactive
-    // on resume (ADR 0103).
-    let declared_datasets: Option<BTreeSet<String>> = match run
-        .state
-        .read(goodfetch_dataset::Declarations::read)
-        .await
-    {
-        Ok(declarations) => Some(
-            declarations
-                .declarations()
-                .iter()
-                .map(|declaration| declaration.name.clone())
-                .collect(),
-        ),
-        Err(error) => {
-            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
-            None
-        }
+    // meets the Run's minimum ends it. Derive effective declared Datasets from
+    // the winning token-owned redeclared Datasets when present, falling back to
+    // persisted declarations only when no redeclared Datasets were attached
+    // (such as `run.resume` or un-redeclared retry reopens), so inherited Sinks
+    // targeting newly added Datasets stay active while genuinely undeclared
+    // Datasets stay inactive (ADR 0103).
+    let (redeclared_datasets, effective_own_sinks) = bound
+        .as_ref()
+        .map_or((None, BTreeSet::new()), BoundDelivery::sink_inputs);
+    let declared_datasets: Option<BTreeSet<String>> = match redeclared_datasets {
+        Some(datasets) => Some(datasets),
+        None => match run.state.read(goodfetch_dataset::Declarations::read).await {
+            Ok(declarations) => Some(
+                declarations
+                    .declarations()
+                    .iter()
+                    .map(|declaration| declaration.name.clone())
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+                None
+            }
+        },
     };
-    let empty_sinks = BTreeSet::new();
-    let run = match CrawlRun::started(
+    let (run, hooks) = match CrawlRun::started_with(
         &run,
         &context,
         (sinks, settings.resolved()),
         declared_datasets.as_ref(),
-        &empty_sinks,
+        &effective_own_sinks,
+        |state| {
+            let bound = bound.take();
+            async move {
+                match bound {
+                    Some(bound) => bound.record(&state).await,
+                    None => Vec::new(),
+                }
+            }
+        },
     )
     .await
     {
         Ok(started) => started,
         Err(error) => {
-            redeclared.restore_delivering(run.identity.id());
+            if let Some(bound) = bound {
+                bound.restore();
+            }
             tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
             return;
         }
     };
-    let hooks = redeclared.record(run.identity().id(), run.state()).await;
     // Boxed: the resumed delivery's future is large.
     Box::pin(delivery::resume(
         delivery::Launch {
@@ -1110,8 +1124,8 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
                 } else if let Some(observer) = context_observer.get() {
                     observer(run.identity.id(), &context, settings.resolved());
                 }
-                let (redeclared, crawls, tiers, feed_row_source) = (
-                    redeclaring.clone(),
+                let bound = redeclaring.bind_for_call(run.identity.id(), &context);
+                let (crawls, tiers, feed_row_source) = (
                     resuming.clone(),
                     tiers.clone(),
                     Arc::clone(&feed_row_source),
@@ -1122,7 +1136,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
                     context,
                     settings,
                     sinks,
-                    redeclared,
+                    bound,
                     crawls,
                     tiers,
                     opening,
@@ -1302,7 +1316,7 @@ impl UnpackedPartitionOptions {
 }
 
 struct ValidatedCrawlConfig {
-    fragments: labels::Fragments,
+    invariants: Invariants,
     avoid_trap_links: labels::TrapLinksAvoidance,
     labels: labels::Declared,
     datasets: Datasets,
@@ -1311,8 +1325,7 @@ struct ValidatedCrawlConfig {
 }
 
 /// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
-/// a crawl Run, returning the resolved Label fragments, trap-link policy,
-/// declared Labels, Dataset declarations, and per-label resolved settings.
+/// a crawl Run, delegating shared Crawl preflight to [`preflight::validate`].
 async fn validate_crawl_config(
     params: &CrawlStartParams,
     settings: &RunSettings,
@@ -1322,31 +1335,29 @@ async fn validate_crawl_config(
     context: &CallContext,
 ) -> Result<ValidatedCrawlConfig, CallError> {
     delivery::check_websub_listener(settings.resolved())?;
-    check_analysis_budget(settings.resolved())?;
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
-    let (label_names, label_resolved) =
-        labels::check_label_session_settings(settings, &label_settings, &label_pools, context)?;
+    let ValidatedPreflight {
+        label_settings: _,
+        label_names,
+        label_resolved,
+        avoid_trap_links,
+        labels,
+        datasets,
+        invariants,
+    } = preflight::validate(
+        settings,
+        &params.labels,
+        &params.datasets,
+        PreflightMode::CrawlStart {
+            hooks: &params.hooks,
+            pages,
+        },
+        context,
+    )?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
-    servable::check(settings.resolved(), &label_settings)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
-    labels.sends_from_login_pools(settings.resolved())?;
-    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    labels.validate_feed_datasets(&datasets)?;
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
-    hooks::validate(
-        &params.hooks,
-        &params.labels,
-        &datasets,
-        &label_settings,
-        settings.resolved(),
-    )?;
-    check_fetch_tiers(settings.resolved(), &label_settings, context).await?;
+    check_fetch_tiers(settings.resolved(), context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()
         .sdk_handlers()
@@ -1365,7 +1376,7 @@ async fn validate_crawl_config(
         &registered_sinks,
     )?;
     Ok(ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1407,7 +1418,7 @@ async fn build_start_setup(
     context: &CallContext,
 ) -> Result<StartSetup, CallError> {
     let ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1423,13 +1434,7 @@ async fn build_start_setup(
     )
     .await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
-    let invariants = Invariants::of_settings(
-        prep.budget.settings.resolved(),
-        &params.labels,
-        fragments,
-        avoid_trap_links.clone(),
-    )?
-    .with_partition_router(unpacked.router.clone());
+    let invariants = invariants.with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
         context,
         prep.run_id.as_ref(),
@@ -1514,6 +1519,7 @@ async fn start_with_options(
             run_id,
             setup,
             prep.budget,
+            prep.own_sinks,
             runtime,
         ))
         .await;
@@ -1559,6 +1565,7 @@ async fn start_from_checkpoint(
     run_id: RunId,
     setup: StartSetup,
     budget: StartBudget,
+    own_sinks: BTreeSet<String>,
     runtime: CrawlRuntime,
 ) -> Result<CrawlStarted, CallError> {
     context
@@ -1586,6 +1593,7 @@ async fn start_from_checkpoint(
         target,
         setup.recording,
         budget,
+        own_sinks,
         runtime.redeclared,
         &runtime.crawls,
         &runtime.start_resume_attachments,
@@ -1651,7 +1659,7 @@ async fn prepare_start_budget(
     let limits =
         StartLimits::checked(std::mem::take(&mut params.limits), run_id.as_ref(), context).await?;
     let pages = code_free::declare(params, pages_pool, work, context).await?;
-    let own_sinks = run_own_sinks(&params.settings);
+    let own_sinks = crate::redeclare::run_own_sinks(&params.settings);
     let budget = open_start_budget(params, given_timeout, limits, context).await?;
     if require_records {
         direct_read::require_records_enabled(budget.settings.resolved())?;
@@ -1673,6 +1681,7 @@ async fn resume_from_checkpoint(
     target: ResumeTarget<'_>,
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
+    own_sinks: BTreeSet<String>,
     redeclared: Redeclared,
     crawls: &Crawls,
     start_resume_attachments: &StartResumeAttachments,
@@ -1685,6 +1694,7 @@ async fn resume_from_checkpoint(
         target,
         recording,
         budget,
+        own_sinks,
         redeclared,
         crawls,
         start_resume_attachments,
@@ -1824,24 +1834,6 @@ async fn prepare_recording_and_egress(
     .await?;
     let egress = crawl_domain_policy(resolved, recording.is_replaying())?;
     Ok((recording, egress))
-}
-
-/// The Sink names explicitly set in the crawl Run's own `settings` map (either
-/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
-fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
-        names.extend(sinks.keys().cloned());
-    }
-    for key in settings.keys() {
-        if let Some(rest) = key.strip_prefix("sinks.")
-            && let Some(name) = rest.split('.').next()
-            && !name.is_empty()
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    names
 }
 
 fn parse_start_identity(
@@ -2109,6 +2101,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 },
                 recording,
                 budget,
+                own_sinks,
                 redeclared,
                 crawls: &crawls,
                 start_resume_attachments: &start_resume_attachments,
@@ -2122,7 +2115,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         Started::Ended(ended) => {
             let (kept, hooks) = declarations.into_kept();
             redeclared
-                .keep(&ended.run_id, kept.into_tuple(), hooks, &crawls)
+                .keep(&ended.run_id, kept.into_tuple(), hooks, own_sinks, &crawls)
                 .await;
             budget.limits.give(&ended, &context).await?;
             Ok(CrawlStarted {
@@ -2279,14 +2272,10 @@ async fn record_label_trap_links_off(
     }
 }
 
-/// Validates `fetch.*` settings and any proved capabilities required by
-/// `fetch.backend_capabilities` (ADRs 0020 and 0033; issue 1124).
-async fn check_fetch_tiers(
-    settings: &Resolved,
-    labels: &goodfetch_fetch_tier::LabelSettings,
-    context: &CallContext,
-) -> Result<(), CallError> {
-    FetchTiers::check(settings, labels, context)?;
+/// Validates any proved capabilities required by `fetch.backend_capabilities`
+/// after [`preflight::validate`] checked `fetch.*` settings (ADRs 0020 and
+/// 0033; issue 1124).
+async fn check_fetch_tiers(settings: &Resolved, context: &CallContext) -> Result<(), CallError> {
     FetchTiers::check_backend_capabilities(
         settings,
         context.engine().home(),
@@ -2431,6 +2420,7 @@ struct ResumeFromStartArgs<'a> {
     target: ResumeTarget<'a>,
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
+    own_sinks: BTreeSet<String>,
     redeclared: Redeclared,
     crawls: &'a Crawls,
     start_resume_attachments: &'a StartResumeAttachments,
@@ -2441,9 +2431,10 @@ struct ResumeFromStartArgs<'a> {
 }
 
 /// Resumes the Run (from its local run file or `checkpoint`), handing its
-/// prepared Response recording to [`resume_run`] so the recording is attached
-/// with live `RunState` bound only after exclusive Run ownership is acquired
-/// and before the resumed driver starts.
+/// prepared Response recording and Run Limits to [`resume_run`] so Limits are
+/// installed and the recording is attached with live `RunState` bound only
+/// after exclusive Run ownership is acquired and before the resumed driver
+/// starts.
 async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
     let ResumeFromStartArgs {
         target:
@@ -2461,6 +2452,7 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
                 limits,
                 timeout,
             },
+        own_sinks,
         redeclared,
         crawls,
         start_resume_attachments,
@@ -2471,11 +2463,15 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
     } = args;
     let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
-    // checked as no start's (ADR 0104's note of #2912). Stage directly for
-    // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
+    // checked as no start's (ADR 0104's note of #2912). Stage directly under a
+    // unique per-activation token so concurrent `crawl.start` calls and
+    // `run.retry_failed` claims cannot overwrite or steal it.
     let pending = redeclared
-        .keep_for_resume(&run_id, kept.into_tuple(), hooks, crawls)
+        .keep_for_resume(&run_id, kept.into_tuple(), hooks, own_sinks, crawls)
         .await;
+    if let Some(pending) = &pending {
+        pending.attach_call(context.clone());
+    }
     // When resuming from a Checkpoint, skip `hooks::undeclared` only when the
     // start kept its declarations AND declared Hooks in code (ADR 0104's note
     // of #3541): a Checkpoint of a crawl with no Hooks still passes
@@ -2505,6 +2501,7 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             detached,
             recorded: recorded.map(|recorded| *recorded),
             recording,
+            limits,
         })),
         Vec::new(),
     )
@@ -2513,10 +2510,11 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
     let resumed = match resume_outcome {
         Ok(resumed) => {
             // `with_driver` already installed the driver's own token-keyed
-            // opening barrier synchronously before `resume_run` returned
-            // `StartedAs::Resumed`, so finishing this caller's guard leaves
-            // the driver's barrier armed until `Crawls::open` (or early exit)
-            // while releasing immediately on `Ended`.
+            // opening barrier and bound its redeclared activation token
+            // synchronously before `resume_run` returned `StartedAs::Resumed`,
+            // so finishing this caller's guard leaves the driver's barrier
+            // armed until `Crawls::open` (or early exit) while releasing
+            // immediately on `Ended`.
             opening_guard.finish();
             if let Some(pending) = pending {
                 match resumed.started_as {
@@ -2535,7 +2533,6 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             return Err(error);
         }
     };
-    limits.give(&resumed, context).await?;
     Ok(CrawlStarted {
         started: resumed,
         seeds,

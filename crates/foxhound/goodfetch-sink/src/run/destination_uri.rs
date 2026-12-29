@@ -19,6 +19,9 @@ pub(super) async fn judge_destination_endpoint_with(
     if let Some(is_srv) = mongodb_uri_scheme(trimmed) {
         return judge_mongodb_uri_with(endpoint, no_private_endpoints, trimmed, is_srv).await;
     }
+    if is_object_store_uri(trimmed) {
+        return judge_object_store_uri_with(endpoint, trimmed).await;
+    }
     let Ok(url) = Url::parse(trimmed) else {
         return judge_libpq_dsn_with(endpoint, trimmed).await;
     };
@@ -53,6 +56,43 @@ pub(super) async fn judge_destination_endpoint_with(
             .judge_host(&named, host, port)
             .await
             .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Returns whether `trimmed` uses an object-storage Sink scheme (`s3://`, `gs://`, `az://`).
+fn is_object_store_uri(trimmed: &str) -> bool {
+    trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        goodfetch_engine::object_storage::Scheme::from_scheme_str(scheme).is_some()
+    })
+}
+
+/// Resolves every concrete HTTP(S) endpoint URL an `s3://`, `gs://`, or `az://`
+/// Sink destination will contact (default endpoints, custom `?endpoint=`, and
+/// GCS `service_account_key` `token_uri`) through `goodfetch_engine::object_storage`
+/// and judges every URL fail-closed before `probe()` (ADRs 0017 and 0026).
+async fn judge_object_store_uri_with(
+    endpoint: &NotificationEndpoint,
+    trimmed: &str,
+) -> Result<(), String> {
+    const REFUSED: &str = "Sink destination endpoint refused by egress policy";
+    let urls = goodfetch_engine::object_storage::sink_endpoint_urls(trimmed)
+        .map_err(|_| REFUSED.to_owned())?;
+    if urls.is_empty() {
+        return Err(REFUSED.to_owned());
+    }
+    for ep_url in urls {
+        endpoint.judge(&ep_url).map_err(|_| REFUSED.to_owned())?;
+        let Some(host) = ep_url.host_str() else {
+            return Err(REFUSED.to_owned());
+        };
+        let Some(port) = ep_url.port_or_known_default() else {
+            return Err(REFUSED.to_owned());
+        };
+        endpoint
+            .judge_host(ep_url.as_str(), host, port)
+            .await
+            .map_err(|_| REFUSED.to_owned())?;
     }
     Ok(())
 }
@@ -601,5 +641,168 @@ mod tests {
                 "hash URI mask leaked `{secret}`: {masked}"
             );
         }
+    }
+
+    const TEST_SERVICE_ACCOUNT_PEM: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../goodfetch-secret-providers/tests/fixtures/service-account-key.pem"
+    ));
+
+    fn strict_resolved_endpoint(resolve_map: &serde_json::Value) -> NotificationEndpoint {
+        let serde_json::Value::Object(policy_obj) = json!({
+            "egress": { "no_private_endpoints": true },
+            "network": { "resolve": resolve_map }
+        }) else {
+            unreachable!("object");
+        };
+        let layers = Layers {
+            operator_policy: Policy {
+                settings: Values::read(
+                    SettingsLayer::OperatorPolicy,
+                    &policy_obj,
+                    Product::Foxhound,
+                )
+                .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+        NotificationEndpoint::of(
+            &resolved,
+            Clock::system(),
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::s3_loopback("s3://bucket/prefix?endpoint=http://127.0.0.1:9000")]
+    #[case::s3_metadata("s3://bucket/prefix?endpoint=http://169.254.169.254:9000")]
+    #[case::s3_not_a_url("s3://bucket/prefix?endpoint=not-a-url")]
+    #[case::s3_non_http_scheme("s3://bucket/prefix?endpoint=ftp://example.com")]
+    #[case::gcs_loopback("gs://bucket/prefix?endpoint=http://127.0.0.1:4443")]
+    #[case::gcs_invalid_service_account("gs://bucket/prefix?service_account_key=not-json")]
+    #[case::azure_emulator("az://container/prefix?use_emulator=true")]
+    #[case::azure_private_endpoint("az://container/prefix?endpoint=http://10.0.0.5:10000/acct")]
+    #[case::azure_missing_account("az://container/prefix")]
+    fn object_store_egress_judge_refuses_private_or_malformed_custom_endpoints(
+        #[case] refused_uri: &str,
+    ) {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict = endpoint_with_policy(true);
+            assert!(
+                judge_destination_endpoint_with(&strict, true, refused_uri)
+                    .await
+                    .is_err(),
+                "must refuse `{refused_uri}` under egress.no_private_endpoints"
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::s3_default("s3://my-bucket/prefix")]
+    #[case::gcs_default("gs://my-bucket/prefix")]
+    #[case::azure_default("az://acct:a2V5@container/prefix")]
+    fn object_store_egress_judge_refuses_default_endpoint_resolved_to_loopback(
+        #[case] default_uri: &str,
+    ) {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict_pinned = strict_resolved_endpoint(&json!({
+                "s3.us-east-1.amazonaws.com": ["127.0.0.1"],
+                "storage.googleapis.com": ["127.0.0.1"],
+                "acct.blob.core.windows.net": ["127.0.0.1"]
+            }));
+            assert!(
+                judge_destination_endpoint_with(&strict_pinned, true, default_uri)
+                    .await
+                    .is_err(),
+                "must refuse default endpoint `{default_uri}` when host resolves to loopback"
+            );
+        });
+    }
+
+    #[test]
+    fn object_store_egress_judge_allows_loopback_custom_endpoint_when_relaxed() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let relaxed = endpoint_with_policy(false);
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "s3://bucket/prefix?endpoint=http://127.0.0.1:9000",
+            )
+            .await
+            .expect("loopback s3 endpoint allowed when no_private_endpoints is false");
+        });
+    }
+
+    fn gcs_uri_with_service_account_token_uri(token_uri: &str) -> String {
+        let sa_json = json!({
+            "type": "service_account",
+            "client_email": "sink@goodfetch.iam.gserviceaccount.com",
+            "private_key": TEST_SERVICE_ACCOUNT_PEM,
+            "token_uri": token_uri,
+        })
+        .to_string();
+        let mut gcs_url = super::Url::parse("gs://my-bucket/prefix").unwrap();
+        gcs_url
+            .query_pairs_mut()
+            .append_pair("service_account_key", &sa_json);
+        gcs_url.into()
+    }
+
+    #[rstest::rstest]
+    #[case::metadata("http://169.254.169.254/token")]
+    #[case::loopback("http://127.0.0.1:9999/token")]
+    fn object_store_egress_judge_refuses_valid_service_account_with_private_token_uri(
+        #[case] private_token_uri: &str,
+    ) {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict_public_storage = strict_resolved_endpoint(&json!({
+                "storage.googleapis.com": ["93.184.216.34"],
+                "oauth2.googleapis.com": ["93.184.216.35"]
+            }));
+            let gcs_uri = gcs_uri_with_service_account_token_uri(private_token_uri);
+            assert!(
+                judge_destination_endpoint_with(&strict_public_storage, true, &gcs_uri)
+                    .await
+                    .is_err(),
+                "must refuse valid service_account_key with private token_uri `{private_token_uri}`"
+            );
+        });
+    }
+
+    #[test]
+    fn object_store_egress_judge_allows_valid_service_account_with_public_token_uri() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict_public_storage = strict_resolved_endpoint(&json!({
+                "storage.googleapis.com": ["93.184.216.34"],
+                "oauth2.googleapis.com": ["93.184.216.35"]
+            }));
+            let public_gcs_uri =
+                gcs_uri_with_service_account_token_uri("https://oauth2.googleapis.com/token");
+            judge_destination_endpoint_with(&strict_public_storage, true, &public_gcs_uri)
+                .await
+                .expect("valid service_account_key with public storage and token_uri must pass");
+        });
     }
 }

@@ -66,7 +66,7 @@ pub use report::{SinkReportPart, SinkStateRow};
 pub use row_store::{
     ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, conflict_key_digest,
 };
-pub use run::{Delivery, DeliveryHost, Sinks, contribution};
+pub use run::{Delivery, DeliveryHost, ProbedDelivery, Sinks, contribution};
 pub use schedule::{
     PAUSE_AFTER, PauseReason, RetryDecision, RetryState, SCHEDULE, SinkNotification,
     SinkNotificationEvent, next_retry,

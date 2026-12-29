@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_collie_client::settings::{RunTimeout, wire_timeout};
-use goodfetch_collie_client::{ClientConnection, DispatchFlag, Error, Limits, StartDispatch};
+use goodfetch_collie_client::{ClientConnection, DispatchEvidence, Error, Limits, StartDispatch};
 use goodfetch_protocol::catalog::SettingScope;
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
@@ -287,10 +287,11 @@ impl StartCrawl {
         self
     }
 
-    /// Sets `flag` once the start request has been written to the connection.
+    /// Attaches authoritative Connection dispatch evidence updated
+    /// synchronously when RPC admission transitions this start to sent.
     #[doc(hidden)]
-    pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
-        self.dispatch.on_dispatch = Some(flag);
+    pub fn dispatch_evidence(mut self, evidence: DispatchEvidence) -> Self {
+        self.dispatch.evidence = Some(evidence);
         self
     }
 }

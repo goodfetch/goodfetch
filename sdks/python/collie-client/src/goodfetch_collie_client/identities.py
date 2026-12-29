@@ -8,16 +8,13 @@ SDK writes clear-text `storageState`). TypeScript's `identities.ts` is its twin.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.markers import warn_experimental
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from pydantic import BaseModel
 
     from goodfetch_collie_client.generated.models import (
@@ -34,7 +31,6 @@ __all__ = [
     "Identities",
 ]
 
-_Result = TypeVar("_Result")
 _TIMEOUT_SETTING = "timeout.wait"
 
 
@@ -138,7 +134,7 @@ class Identities:
         """
         operation = "identity.list"
         warn_experimental(operation)
-        return self._on_loop(operation, functools.partial(_list, self._host))
+        return call_sync(self._loop, operation, functools.partial(_list, self._host))
 
     def import_(self, params: IdentityImportParams) -> SavedIdentityInfo:
         """Imports cookies and storage into the encrypted Saved identity store.
@@ -153,7 +149,9 @@ class Identities:
         """
         operation = "identity.import"
         warn_experimental(operation)
-        return self._on_loop(operation, functools.partial(_import, self._host, params))
+        return call_sync(
+            self._loop, operation, functools.partial(_import, self._host, params)
+        )
 
     def delete(self, name: str) -> IdentityDeleted:
         """Deletes the named Saved identity from this Product major's store.
@@ -166,7 +164,9 @@ class Identities:
         """
         operation = "identity.delete"
         warn_experimental(operation)
-        return self._on_loop(operation, functools.partial(_delete, self._host, name))
+        return call_sync(
+            self._loop, operation, functools.partial(_delete, self._host, name)
+        )
 
     def export(self, params: IdentityExportParams) -> IdentityExported:
         """Exports the named Saved identity as an `age`-encrypted bundle.
@@ -183,16 +183,9 @@ class Identities:
         """
         operation = "identity.export"
         warn_experimental(operation)
-        return self._on_loop(operation, functools.partial(_export, self._host, params))
-
-    def _on_loop(
-        self, operation: str, function: Callable[[], Awaitable[_Result]]
-    ) -> _Result:
-        """Runs `function` on the private loop; `closed` once the loop stopped."""
-        try:
-            return self._loop.call(function)
-        except LoopStopped:
-            raise closed_error(operation) from None
+        return call_sync(
+            self._loop, operation, functools.partial(_export, self._host, params)
+        )
 
 
 async def _list(host: IdentitiesHost) -> list[SavedIdentityInfo]:

@@ -1747,6 +1747,8 @@ def test_sync_selection_closed_connection_and_stateful_cancelled_parity() -> Non
     assert stop_exc.value.operation == "open_run"
 
     closed_starts = sel.start(review, conn)
-    assert [o.kind for o in closed_starts] == ["uncertain"]
+    assert [o.kind for o in closed_starts] == ["unsent"]
+    assert closed_starts[0].reason is None
     assert isinstance(closed_starts[0].error, ClosedError)
     assert closed_starts[0].error.operation == "run.start"
+    assert "run.start" not in peer.written_methods()

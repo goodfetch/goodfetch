@@ -2403,3 +2403,288 @@ fn ended_body_resolves_canonical_encoding_from_headers_meta_and_document_encodin
         tokio::join!(engine, connection);
     });
 }
+
+/// In-flight `answer_waiters` body reads cancel promptly and are
+/// generation-fenced on `clear_for_release`, `replace_request`, and `close` so
+/// a late `Network.getResponseBody` completion never mutates a reused Spare
+/// page's `state.kept` or `state.staged` (ADR 0146; `#5214`).
+#[rstest]
+#[case::clear_for_release(0)]
+#[case::replace_request(1)]
+#[case::close(2)]
+fn in_flight_answer_waiters_body_read_is_cancelled_and_fenced_across_request_boundaries(
+    #[case] boundary: u8,
+) {
+    use data_encoding::BASE64;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let url = "https://site.test/slow-body";
+            let waiter = events.wait_for_request_finished(
+                Some(UrlPattern::glob("**/slow-body").expect("valid glob")),
+                Form::Catalog,
+                deadline(),
+                false,
+            );
+            assert!(
+                played
+                    .send(&network_events(
+                        "req-slow",
+                        url,
+                        &json!({ "Content-Type": "text/plain" }),
+                        16.0,
+                    ))
+                    .await
+            );
+
+            // Wait until `answer_waiters` has entered `read_body` and sent
+            // `Network.getResponseBody` to CDP.
+            let command = played.command().await;
+            assert_eq!(command["method"], json!("Network.getResponseBody"));
+
+            match boundary {
+                0 => events.clear_for_release(),
+                1 => events.replace_request(&cell, PageId("page-2".to_owned())),
+                _ => events.close(),
+            }
+
+            // Waiter resolves promptly with `closed` without waiting on the
+            // unanswered `Network.getResponseBody` command.
+            let err = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("in-flight answer_waiters must cancel immediately on request boundary")
+                .expect_err("cancelled waiter must return closed");
+            assert_eq!(err.code(), goodfetch_protocol::connection::CLOSED.name);
+
+            // Simulate a reused Spare page staging a fresh body under the same
+            // browser `network_id` before the stale CDP response arrives.
+            if boundary != 2 {
+                events.bodies().stage(
+                    "req-slow".to_owned(),
+                    StagedBody::Whole(Bytes::from_static(b"fresh-request-body")),
+                );
+            }
+
+            // Deliver the stale `Network.getResponseBody` answer and yield so
+            // any uncancelled task would run.
+            assert!(
+                played
+                    .send(&[answer(
+                        &command,
+                        json!({
+                            "body": BASE64.encode(b"stale-request-body"),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await
+            );
+            tokio::task::yield_now().await;
+
+            assert!(
+                events.kept("req-slow").is_none(),
+                "stale body read must not populate state.kept after boundary {boundary}"
+            );
+            if boundary != 2 {
+                let staged = lock(&events.shared.state).staged.get("req-slow").cloned();
+                match staged {
+                    Some(StagedBody::Whole(bytes)) => {
+                        assert_eq!(
+                            bytes.as_ref(),
+                            b"fresh-request-body",
+                            "stale body read must not clobber reused request's state.staged"
+                        );
+                    }
+                    _ => panic!("reused request's staged body was unexpectedly removed"),
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `clear_for_release` and `replace_request` purge per-request tables
+/// (`requests`, `redirected`, `sockets`, `judged`) while keeping
+/// `shared.document.generation` strictly monotonic so `SparePageMode::Live`
+/// `SelfNavigation` detection stays intact (ADR 0143, ADR 0146; `#5214`).
+#[test]
+fn clear_for_release_and_replace_request_purge_request_tables_and_keep_document_generation_monotonic()
+ {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let check = async {
+            let mut batch = Vec::new();
+            batch.extend(network_events(
+                "req-doc",
+                "https://site.test/first",
+                &json!({ "Content-Type": "text/html" }),
+                16.0,
+            ));
+            // Trigger a redirect hop so `state.redirected` is populated.
+            batch.push(event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "req-redir",
+                    "loaderId": "loader-1",
+                    "documentURL": "https://site.test/r1",
+                    "request": {
+                        "url": "https://site.test/r1",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "timestamp": 1.0,
+                    "wallTime": 1.0,
+                    "initiator": { "type": "other" },
+                    "redirectHasExtraInfo": false,
+                    "type": "Other",
+                    "frameId": replay::FRAME,
+                }),
+            ));
+            batch.push(event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "req-redir",
+                    "loaderId": "loader-1",
+                    "documentURL": "https://site.test/r2",
+                    "request": {
+                        "url": "https://site.test/r2",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "redirectResponse": {
+                        "url": "https://site.test/r1",
+                        "status": 302,
+                        "statusText": "Found",
+                        "headers": { "location": "https://site.test/r2" },
+                        "mimeType": "text/html",
+                        "charset": "utf-8",
+                        "connectionReused": false,
+                        "connectionId": 1.0,
+                        "encodedDataLength": 10.0,
+                        "securityState": "neutral",
+                    },
+                    "timestamp": 1.1,
+                    "wallTime": 1.1,
+                    "initiator": { "type": "other" },
+                    "redirectHasExtraInfo": false,
+                    "type": "Other",
+                    "frameId": replay::FRAME,
+                }),
+            ));
+            batch.push(event(
+                "Network.webSocketCreated",
+                json!({ "requestId": "ws-1", "url": "wss://site.test/sock" }),
+            ));
+            batch.push(main_frame_navigated("loader-1", "https://site.test/first"));
+            assert!(played.send(&batch).await);
+
+            events.wait_for_document_change_since(0).await;
+            let gen_after_first = events.document_generation();
+            assert_eq!(gen_after_first, 1);
+            events.judged("req-doc");
+
+            {
+                let state = lock(&events.shared.state);
+                assert!(state.requests.get("req-doc").is_some());
+                assert!(state.redirected.get("req-redir").is_some());
+                assert!(state.sockets.contains_key("ws-1"));
+                assert_eq!(state.judged.as_deref(), Some("req-doc"));
+            }
+
+            // 1. Release into Spare purges per-request tables without
+            //    resetting `document.generation`.
+            events.clear_for_release();
+            {
+                let state = lock(&events.shared.state);
+                assert!(state.requests.get("req-doc").is_none());
+                assert!(state.redirected.get("req-redir").is_none());
+                assert!(state.sockets.is_empty());
+                assert!(state.judged.is_none());
+            }
+            assert_eq!(events.document_generation(), gen_after_first);
+
+            // `SparePageMode::Live` SelfNavigation watch still trips past baseline.
+            let self_nav_wait = events.wait_for_document_change_since(gen_after_first);
+            assert!(
+                played
+                    .send(&[main_frame_navigated(
+                        "loader-self",
+                        "https://site.test/self-nav"
+                    )])
+                    .await
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), self_nav_wait)
+                .await
+                .expect("SelfNavigation watch must still trigger after clear_for_release");
+            let gen_after_self = events.document_generation();
+            assert!(gen_after_self > gen_after_first);
+
+            // 2. Repopulate and run `replace_request`: purges again and keeps
+            //    `document.generation` monotonic.
+            let mut batch2 = Vec::new();
+            batch2.extend(network_events(
+                "req-2",
+                "https://site.test/second",
+                &json!({ "Content-Type": "text/html" }),
+                16.0,
+            ));
+            batch2.push(event(
+                "Network.webSocketCreated",
+                json!({ "requestId": "ws-2", "url": "wss://site.test/sock2" }),
+            ));
+            batch2.push(main_frame_navigated("loader-2", "https://site.test/second"));
+            assert!(played.send(&batch2).await);
+            events.wait_for_document_change_since(gen_after_self).await;
+            let gen_before_replace = events.document_generation();
+            assert!(gen_before_replace > gen_after_self);
+            events.judged("req-2");
+
+            events.replace_request(&cell, PageId("page-2".to_owned()));
+            {
+                let state = lock(&events.shared.state);
+                assert!(state.requests.get("req-2").is_none());
+                assert!(state.sockets.is_empty());
+                assert!(state.judged.is_none());
+            }
+            assert_eq!(events.document_generation(), gen_before_replace);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

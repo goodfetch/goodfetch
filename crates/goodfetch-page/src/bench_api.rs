@@ -455,6 +455,7 @@ fn relaying() -> serve::Relaying {
         bypasses: Box::new(|_| false),
         terminating: None,
         clock: goodfetch_engine::clock::Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
         connect_deadline: Duration::from_secs(10),
     }
 }

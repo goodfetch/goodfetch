@@ -216,13 +216,11 @@ impl Peering {
     ) {
         let changes = self
             .services
-            .settings
-            .as_ref()
+            .settings()
             .map(crate::settings::Settings::subscribe_changes);
         let ledger_changes = self
             .services
-            .ledger
-            .as_ref()
+            .ledger()
             .map(crate::ledger::Ledger::subscribe_changes);
         owner.spawn(Arc::clone(&self).run_publish_control_state(
             owner.child_token(),
@@ -445,7 +443,7 @@ impl Peering {
     /// Reads Operator policy and user configuration from disk on the Lead
     /// Daemon and publishes a new version for whichever file changed.
     pub(super) async fn sync_settings_from_disk(&self) -> Result<(), CallError> {
-        let Some(settings) = self.services.settings.clone() else {
+        let Some(settings) = self.services.settings().cloned() else {
             return Ok(());
         };
         let mut first_error: Option<CallError> = None;
@@ -621,7 +619,7 @@ impl Peering {
                 store::save_replicated_store(&self.store, snapshot)
                     .await
                     .map_err(|error| store_failed(&error))?;
-                if let Some(settings) = &self.services.settings
+                if let Some(settings) = self.services.settings()
                     && let Some(layer) = settings_layer_for(&store_name)
                 {
                     settings

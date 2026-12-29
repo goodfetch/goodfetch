@@ -2,6 +2,7 @@
 //! the Group members it signs certificates for: what the tests of renewal
 //! and leaving share.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -11,15 +12,166 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_test_support::TestEnv;
 use secrecy::ExposeSecret;
 
-use super::{PeerServices, Peering};
+use super::{PeerServices, PeerServicesView, Peering};
+use crate::audit::AuditLog;
 use crate::clock::Clock;
+use crate::composition::PeerExtensionHandler;
+use crate::control_state::ControlStateRegistry;
+use crate::endpoint::Refusals;
+use crate::engine_context::{EngineContext, LocalDispatcher};
+use crate::events::Events;
+use crate::governor::Governor;
 use crate::group::identity::KeptIdentity;
 use crate::group::store::{self, Certified, Joining, STORE};
 use crate::group::{GroupAuthority, GroupMemberKey, GroupMemberName, JoinToken};
+use crate::home::Home;
+use crate::ledger::Ledger;
+use crate::live_view::LiveView;
+use crate::metrics::Metrics;
 use crate::product::{Channel, Identity};
+use crate::response_cache::ResponseCache;
+use crate::run_index::RunIndex;
+use crate::runs::Runs;
+use crate::settings::Settings;
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::transport::listen_peer;
 use crate::user_store::UserStore;
+
+/// Minimal test-only loopback fixture for isolated `group::peering` unit tests.
+#[derive(Clone)]
+pub(super) struct LoopbackPeerServices {
+    pub(super) engine: Option<EngineContext>,
+    pub(super) audit: Option<AuditLog>,
+    pub(super) settings: Option<Settings>,
+    pub(super) run_index: Option<RunIndex>,
+    pub(super) refusals: Option<Refusals>,
+    pub(super) control_stores: Arc<ControlStateRegistry>,
+    pub(super) ledger: Option<Ledger>,
+    pub(super) response_cache: Option<ResponseCache>,
+    pub(super) events: Option<Events>,
+    pub(super) metrics: Option<Metrics>,
+    pub(super) home: Option<Home>,
+    pub(super) owner: Option<Arc<TaskOwner>>,
+    pub(super) governor: Option<Governor>,
+    pub(super) runs: Option<Runs>,
+    pub(super) live_view: Option<LiveView>,
+    pub(super) local_dispatcher: Option<Arc<dyn LocalDispatcher>>,
+    pub(super) sigterm_is_removal: bool,
+    pub(super) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
+    pub(super) group_membership_hooks: Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]>,
+}
+
+impl Default for LoopbackPeerServices {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            audit: None,
+            settings: None,
+            run_index: None,
+            refusals: None,
+            control_stores: Arc::new(ControlStateRegistry::with_defaults()),
+            ledger: None,
+            response_cache: None,
+            events: None,
+            metrics: None,
+            home: None,
+            owner: None,
+            governor: None,
+            runs: None,
+            live_view: None,
+            local_dispatcher: None,
+            sigterm_is_removal: false,
+            peer_extensions: Arc::new(BTreeMap::new()),
+            group_membership_hooks: Arc::new([]),
+        }
+    }
+}
+
+impl PeerServicesView for LoopbackPeerServices {
+    fn engine(&self) -> Option<&EngineContext> {
+        self.engine.as_ref()
+    }
+
+    fn audit(&self) -> Option<&AuditLog> {
+        self.audit.as_ref()
+    }
+
+    fn settings(&self) -> Option<&Settings> {
+        self.settings.as_ref()
+    }
+
+    fn run_index(&self) -> Option<&RunIndex> {
+        self.run_index.as_ref()
+    }
+
+    fn refusals(&self) -> Option<Refusals> {
+        self.refusals.clone()
+    }
+
+    fn control_stores(&self) -> &Arc<ControlStateRegistry> {
+        &self.control_stores
+    }
+
+    fn ledger(&self) -> Option<&Ledger> {
+        self.ledger.as_ref()
+    }
+
+    fn response_cache(&self) -> Option<&ResponseCache> {
+        self.response_cache.as_ref()
+    }
+
+    fn events(&self) -> Option<&Events> {
+        self.events.as_ref()
+    }
+
+    fn metrics(&self) -> Option<&Metrics> {
+        self.metrics.as_ref()
+    }
+
+    fn home(&self) -> Option<&Home> {
+        self.home.as_ref()
+    }
+
+    fn owner(&self) -> Option<&Arc<TaskOwner>> {
+        self.owner.as_ref()
+    }
+
+    fn governor(&self) -> Option<&Governor> {
+        self.governor.as_ref()
+    }
+
+    fn runs(&self) -> Option<&Runs> {
+        self.runs.as_ref()
+    }
+
+    fn live_view(&self) -> Option<&LiveView> {
+        self.live_view.as_ref()
+    }
+
+    fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
+        self.local_dispatcher.as_ref()
+    }
+
+    fn sigterm_is_removal(&self) -> bool {
+        self.sigterm_is_removal
+    }
+
+    fn peer_extensions(&self) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
+        &self.peer_extensions
+    }
+
+    fn group_membership_hooks(
+        &self,
+    ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
+        &self.group_membership_hooks
+    }
+}
+
+impl From<LoopbackPeerServices> for PeerServices {
+    fn from(services: LoopbackPeerServices) -> Self {
+        Self(Arc::new(services))
+    }
+}
 
 pub(super) fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_hours(500_000)
@@ -73,14 +225,14 @@ pub(super) struct Lead {
 /// The Lead Daemon `lead` of a group formed at `now()`, its certificate
 /// due for renewal at `renew_at`, serving at `clock`.
 pub(super) async fn lead(clock: Clock, renew_at: SystemTime) -> Lead {
-    lead_with_services(clock, renew_at, PeerServices::default()).await
+    lead_with_services(clock, renew_at, LoopbackPeerServices::default()).await
 }
 
 /// As [`lead`], wired with custom `services` (such as a `RunIndex`).
 pub(super) async fn lead_with_services(
     clock: Clock,
     renew_at: SystemTime,
-    services: PeerServices,
+    services: impl Into<PeerServices>,
 ) -> Lead {
     let env = TestEnv::new();
     let store = opened(&env);
@@ -107,6 +259,7 @@ pub(super) async fn lead_with_services(
         )
         .unwrap(),
     );
+    peering.set_self_peer(Arc::downgrade(&peering));
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     Lead {
@@ -182,19 +335,19 @@ impl Lead {
 
 /// A Group member that joined as `kept`, at `clock`.
 pub(super) struct Member {
-    pub(super) peering: Peering,
+    pub(super) peering: Arc<Peering>,
     pub(super) store: UserStore,
     _env: TestEnv,
 }
 
 pub(super) async fn joined(kept: &KeptIdentity, clock: Clock) -> Member {
-    joined_with_services(kept, clock, PeerServices::default()).await
+    joined_with_services(kept, clock, LoopbackPeerServices::default()).await
 }
 
 pub(super) async fn joined_with_services(
     kept: &KeptIdentity,
     clock: Clock,
-    services: PeerServices,
+    services: impl Into<PeerServices>,
 ) -> Member {
     let env = TestEnv::new();
     let store = opened(&env);
@@ -203,16 +356,19 @@ pub(super) async fn joined_with_services(
             .await
             .unwrap()
     );
-    let peering = Peering::new(
-        identity(),
-        store.clone(),
-        kept,
-        LeadEpoch::new(1),
-        Vec::new(),
-        clock,
-        services,
-    )
-    .unwrap();
+    let peering = Arc::new(
+        Peering::new(
+            identity(),
+            store.clone(),
+            kept,
+            LeadEpoch::new(1),
+            Vec::new(),
+            clock,
+            services,
+        )
+        .unwrap(),
+    );
+    peering.set_self_peer(Arc::downgrade(&peering));
     Member {
         peering,
         store,

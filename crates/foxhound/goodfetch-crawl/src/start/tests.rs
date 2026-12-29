@@ -39,6 +39,7 @@ mod safe_point;
 mod scripted_browser;
 mod sent_from;
 mod sharded_model;
+mod single_attempt_parity;
 mod staging;
 mod start_table;
 mod verdict;

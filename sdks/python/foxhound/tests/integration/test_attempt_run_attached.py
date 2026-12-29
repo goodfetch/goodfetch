@@ -14,15 +14,18 @@ Foxhound's package is its twin.
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
 import anyio.to_thread
 import pytest
+from goodfetch_collie_client.generated.errors import ProgramError
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, Crawl, Foxhound, seed
-from goodfetch_foxhound.generated.errors import RecordInvalidError
+from goodfetch_foxhound.generated.errors import DatasetGapError, RecordInvalidError
 from goodfetch_test_support import Product as ToolProduct
 from goodfetch_test_support import Way, three_ways
 
@@ -335,3 +338,185 @@ async def test_reads_through_ctx_run_what_had_committed_and_ends_while_the_run_i
         ([{"id": "kept"}], [(1, {"name": "keyless"})]),
         "finished",
     ]
+
+
+def _find_run_sqlite(home: str, run_id: str) -> Path:
+    root = Path(home)
+    for child in root.iterdir():
+        candidate = child / "runs" / run_id / "run.sqlite"
+        if candidate.is_file():
+            return candidate
+    direct = root / "runs" / run_id / "run.sqlite"
+    if direct.is_file():
+        return direct
+    msg = f"run.sqlite for {run_id} not found under {home}"
+    raise FileNotFoundError(msg)
+
+
+def _erase_committed_record(run_sqlite: Path, dataset: str, number: int) -> None:
+    conn = sqlite3.connect(run_sqlite, timeout=5.0)
+    try:
+        conn.execute(
+            "DELETE FROM records WHERE dataset = ? AND number = ?",
+            (dataset, number),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def _gap_and_fresh_async(env: Mapping[str, str], start: str) -> dict[str, object]:
+    """Exercises intermediate/tail `dataset_gap` and `fresh=True` in async handler."""
+    calls = 0
+    observed: dict[str, object] = {}
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    notes = crawl.dataset("notes", key=["id"])
+
+    @crawl.handle(page)
+    async def handle(ctx: AsyncCrawlContext[None]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await ctx.push(notes, [{"id": "r1"}, {"id": "r2"}, {"id": "r3"}])
+            await ctx.enqueue(start, page, key="second")
+            return
+        run_sqlite = _find_run_sqlite(env["GOODFETCH_HOME"], ctx.run.id)
+        _erase_committed_record(run_sqlite, "notes", 2)
+
+        leading: list[int] = []
+        try:
+            async with ctx.run.records(notes) as stream:
+                first = await anext(stream)
+                leading.append(first.number)
+                await anext(stream)
+        except DatasetGapError as error:
+            observed["intermediate_gap"] = error.code
+        observed["intermediate_leading"] = leading
+
+        try:
+            async with ctx.run.records(notes, after=1) as stream:
+                _ = [rec.number async for rec in stream]
+        except DatasetGapError as error:
+            observed["after_intermediate_gap"] = error.code
+
+        async with ctx.run.records(notes, fresh=True) as stream:
+            observed["fresh_after_intermediate"] = [rec.number async for rec in stream]
+
+        try:
+            async with ctx.run.records(notes, after=1, fresh=True) as stream:
+                _ = [rec.number async for rec in stream]
+        except ProgramError as error:
+            observed["fresh_with_after"] = error.code
+
+        _erase_committed_record(run_sqlite, "notes", 3)
+
+        try:
+            async with ctx.run.records(notes, after=1) as stream:
+                _ = [rec.number async for rec in stream]
+        except DatasetGapError as error:
+            observed["tail_gap"] = error.code
+
+        async with ctx.run.records(notes, fresh=True) as stream:
+            observed["fresh_after_tail"] = [rec.number async for rec in stream]
+
+    foxhound = await AsyncFoxhound.connect(env=env)
+    run = await foxhound.start_crawl(
+        crawl, seeds=[seed(start, page)], settings=READ_SETTINGS
+    )
+    report = await run.finish()
+    await foxhound.close()
+    observed["calls"] = calls
+    observed["lifecycle"] = report.lifecycle
+    return observed
+
+
+def _gap_and_fresh_sync(env: Mapping[str, str], start: str) -> dict[str, object]:
+    """Exercises intermediate/tail `dataset_gap` and `fresh=True` in sync handler."""
+    calls = 0
+    observed: dict[str, object] = {}
+    crawl = Crawl()
+    page = crawl.label("page")
+    notes = crawl.dataset("notes", key=["id"])
+
+    @crawl.handle(page)
+    def handle(ctx: CrawlContext[None]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            ctx.push(notes, [{"id": "r1"}, {"id": "r2"}, {"id": "r3"}])
+            ctx.enqueue(start, page, key="second")
+            return
+        run_sqlite = _find_run_sqlite(env["GOODFETCH_HOME"], ctx.run.id)
+        _erase_committed_record(run_sqlite, "notes", 2)
+
+        leading: list[int] = []
+        try:
+            with ctx.run.records(notes) as stream:
+                first = next(stream)
+                leading.append(first.number)
+                next(stream)
+        except DatasetGapError as error:
+            observed["intermediate_gap"] = error.code
+        observed["intermediate_leading"] = leading
+
+        try:
+            with ctx.run.records(notes, after=1) as stream:
+                _ = [rec.number for rec in stream]
+        except DatasetGapError as error:
+            observed["after_intermediate_gap"] = error.code
+
+        with ctx.run.records(notes, fresh=True) as stream:
+            observed["fresh_after_intermediate"] = [rec.number for rec in stream]
+
+        try:
+            with ctx.run.records(notes, after=1, fresh=True) as stream:
+                _ = [rec.number for rec in stream]
+        except ProgramError as error:
+            observed["fresh_with_after"] = error.code
+
+        _erase_committed_record(run_sqlite, "notes", 3)
+
+        try:
+            with ctx.run.records(notes, after=1) as stream:
+                _ = [rec.number for rec in stream]
+        except DatasetGapError as error:
+            observed["tail_gap"] = error.code
+
+        with ctx.run.records(notes, fresh=True) as stream:
+            observed["fresh_after_tail"] = [rec.number for rec in stream]
+
+    with Foxhound.connect(env=env) as foxhound:
+        run = foxhound.start_crawl(
+            crawl, seeds=[seed(start, page)], settings=READ_SETTINGS
+        )
+        observed["lifecycle"] = run.finish().lifecycle
+    observed["calls"] = calls
+    return observed
+
+
+@pytest.mark.covers("story:11-1060", "operation:run.records", "error:dataset_gap")
+@three_ways
+async def test_ctx_run_records_raises_dataset_gap_and_recovers_with_fresh(
+    way: Way, env: Mapping[str, str], proving_ground: ProvingGround
+) -> None:
+    """Intermediate and tail gaps raise `dataset_gap`; `fresh=True` recovers cleanly."""
+    start = await anyio.to_thread.run_sync(proving_ground.start_url, TASK)
+
+    observed = (
+        await anyio.to_thread.run_sync(_gap_and_fresh_sync, env, start)
+        if way is Way.SYNC
+        else await _gap_and_fresh_async(env, start)
+    )
+
+    assert observed == {
+        "calls": 2,
+        "lifecycle": "finished",
+        "intermediate_leading": [1],
+        "intermediate_gap": "dataset_gap",
+        "after_intermediate_gap": "dataset_gap",
+        "fresh_after_intermediate": [1, 3],
+        "fresh_with_after": "invalid_params",
+        "tail_gap": "dataset_gap",
+        "fresh_after_tail": [1],
+    }

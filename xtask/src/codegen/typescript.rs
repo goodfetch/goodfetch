@@ -39,6 +39,7 @@ pub(super) use listeners::listener_declaration;
 mod markers;
 mod mcp_tools;
 mod operation;
+mod saved_file;
 mod settings;
 mod signature;
 mod wire;
@@ -128,6 +129,9 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             Product::Foxhound => mcp_tools::foxhound_file()?,
         },
     ));
+    if layer.product == Product::Collie {
+        files.push(("saved-file.ts", saved_file::collie_file()?));
+    }
     // Collie's client package types each scope's `settings` (ADR 0083);
     // Foxhound's types a crawl's and a Label's (ADR 0093). Pure TypeScript
     // interfaces live in `settings-types.ts` and are re-exported by `settings.ts`.

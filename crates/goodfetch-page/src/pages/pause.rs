@@ -795,19 +795,7 @@ impl Pages {
     /// Runs the deferred Page check on the page left after a Human pause ends
     /// (ADR 0092).
     async fn judge_after_pause(&self, page: &OpenPage, page_id: &PageId) -> Result<(), CallError> {
-        self.judge_unjudged_once(page, page_id, Some(PAGE_PAUSE.name))
-            .await
-            .map_err(|outcome| match outcome {
-                super::UnjudgedOutcome::Error(error)
-                | super::UnjudgedOutcome::Recoverable { error, .. } => error,
-                super::UnjudgedOutcome::Challenge { initial, .. } => {
-                    let received = page
-                        .owner
-                        .response_answered_at(&initial.response.request_id)
-                        .unwrap_or_else(|| page.clock.wall());
-                    super::blocked::blocked(initial.block, &initial.response, received)
-                }
-            })
+        self.judge_unjudged_after_pause(page, page_id).await
     }
 
     /// Delivers a person's answer (`Done`, `HandBack`, or `Decline`) to the

@@ -320,6 +320,60 @@
         }
       ]
     },
+    "AmbiguityReason": {
+      "description": "Evidence explaining ambiguity among or within returned suggestions.",
+      "oneOf": [
+        {
+          "description": "Multiple reproducible candidate selectors yield distinct member groups.",
+          "properties": {
+            "distinct_group_count": {
+              "arrived_in": "0.1",
+              "description": "Number of distinct reproducible member sets found.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "multiple_candidate_groups",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "distinct_group_count"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One candidate group mixes members from structurally different parent containers.",
+          "properties": {
+            "container_signatures": {
+              "arrived_in": "0.1",
+              "description": "Distinct parent container signatures present in the matched group.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "mixed_containers_in_candidate",
+              "type": "string"
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "Verified selector exhibiting mixed containers.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "selector",
+            "container_signatures"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AppliedLimit": {
       "description": "A Limit that applies to a Run (ADRs 0041 and 0101): its scope's kind and\nID, what it caps, its period, what it allows, what is left of it and who\nset it.",
       "properties": {
@@ -12533,6 +12587,74 @@
       ],
       "type": "object"
     },
+    "ExampleLocator": {
+      "description": "Example node locator.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Unique CSS selector.",
+          "properties": {
+            "kind": {
+              "const": "selector",
+              "type": "string"
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "CSS selector string.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "selector"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Snapshot element index.",
+          "properties": {
+            "element_index": {
+              "arrived_in": "0.1",
+              "description": "0-based element index.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "element",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "element_index"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExampleTarget": {
+      "additionalProperties": false,
+      "description": "Pinned example node.",
+      "properties": {
+        "locator": {
+          "$ref": "#/$defs/ExampleLocator",
+          "arrived_in": "0.1",
+          "description": "Example node locator."
+        },
+        "revision": {
+          "arrived_in": "0.1",
+          "description": "Observed snapshot revision.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "locator"
+      ],
+      "type": "object"
+    },
     "ExecutableBlockedBySmartAppControlDetails": {
       "description": "What `executable_blocked_by_smart_app_control` details.",
       "properties": {
@@ -13850,6 +13972,38 @@
         }
       ]
     },
+    "FileChooserId": {
+      "description": "A file chooser opened by a page and reported by `page.file_chooser`:\n`<page_id>.file-chooser-<position>`.",
+      "type": "string"
+    },
+    "FileChooserSetFilesParams": {
+      "additionalProperties": false,
+      "description": "What `file_chooser.set_files` takes: the file chooser from\n`page.file_chooser` and the files to attach (empty to clear).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "file_chooser_id": {
+          "$ref": "#/$defs/FileChooserId",
+          "arrived_in": "0.1",
+          "description": "The file chooser handle ID from `page.file_chooser`."
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "The files to set on the file chooser's `<input type=\"file\">`; an empty\nlist clears the selection. Passing more than one file when\n`is_multiple` is false fails at once with `target_unsupported`.",
+          "items": {
+            "$ref": "#/$defs/InputFile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "file_chooser_id",
+        "files"
+      ],
+      "type": "object"
+    },
     "FileWriteFailedDetails": {
       "description": "What `file_write_failed` details.",
       "properties": {
@@ -14248,14 +14402,14 @@
         "tables": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Asked"
+              "$ref": "#/$defs/TablesFormat"
             },
             {
               "type": "null"
             }
           ],
           "arrived_in": "0.1",
-          "description": "The page's tables, as rows of cells."
+          "description": "Tables (`true` or grid options)."
         },
         "text": {
           "anyOf": [
@@ -14470,6 +14624,45 @@
           "type": "string"
         }
       ]
+    },
+    "GridOverflowPolicy": {
+      "description": "Overflow policy when expanded grid dimensions exceed bounds.",
+      "oneOf": [
+        {
+          "const": "refuse",
+          "description": "Refuse before allocation.",
+          "type": "string"
+        },
+        {
+          "const": "truncate",
+          "description": "Truncate explicitly.",
+          "type": "string"
+        }
+      ]
+    },
+    "GridPosition": {
+      "description": "0-based `(row, col)` coordinate in an expanded table grid.",
+      "properties": {
+        "col": {
+          "arrived_in": "0.1",
+          "description": "0-based expanded grid column index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "row": {
+          "arrived_in": "0.1",
+          "description": "0-based expanded grid row index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "row",
+        "col"
+      ],
+      "type": "object"
     },
     "GroupFormed": {
       "description": "What `group.init` answers.",
@@ -16142,16 +16335,19 @@
     },
     "InputFile": {
       "additionalProperties": false,
-      "description": "One in-memory file passed to `locator.set_input_files` (ADR 0085).",
+      "description": "One file passed to `locator.set_input_files` or `file_chooser.set_files`\n(ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into\nthe Run's directory with `run.upload_file`), `path` (a file on the engine's\nmachine, refused on a Daemon with accounts), or `name` + `content_base64`\n(an in-memory file).",
       "properties": {
         "content_base64": {
           "arrived_in": "0.1",
-          "description": "The file's bytes encoded in standard Base64 (RFC 4648).",
-          "type": "string"
+          "description": "The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory\nfile.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "mime_type": {
           "arrived_in": "0.1",
-          "description": "The MIME type exposed on `File.type` (e.g. `\"text/plain\"`); empty when\nabsent.",
+          "description": "Optional MIME type metadata (e.g. `\"text/plain\"`). Chromium's\n`DOM.setFileInputFiles` infers `File.type` from the staged file name's\nextension rather than this field.",
           "type": [
             "string",
             "null"
@@ -16159,14 +16355,33 @@
         },
         "name": {
           "arrived_in": "0.1",
-          "description": "The file name exposed on `File.name` (e.g. `\"report.txt\"`).",
-          "type": "string"
+          "description": "The file name exposed on `File.name` (e.g. `\"report.txt\"`), required\nfor an in-memory file (`content_base64`) and optional to override the\nname of a `path` upload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Path to a file on the engine's machine (allowed only on an engine\nwithout accounts; refused on a Daemon with accounts or an Exposed\nDaemon, ADR 0056).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UploadId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Handle of a file streamed into the Run's directory by `run.upload_file`\n(works through any engine: Attached, Daemon, Daemon with accounts or\nremote)."
         }
       },
-      "required": [
-        "name",
-        "content_base64"
-      ],
       "type": "object"
     },
     "InputPosition": {
@@ -17759,6 +17974,195 @@
       ],
       "type": "object"
     },
+    "LocateTextLimits": {
+      "description": "Applied bounds echoed by `page.locate_text`.",
+      "properties": {
+        "allow_positional_selectors": {
+          "arrived_in": "0.1",
+          "description": "Whether positional `:nth-of-type(...)` steps were allowed.",
+          "type": "boolean"
+        },
+        "max_depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum traversal depth below each scope root.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_matches": {
+          "arrived_in": "0.1",
+          "description": "Maximum deepest matches returned.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_node_text_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum text bytes accumulated per element.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nodes_visited": {
+          "arrived_in": "0.1",
+          "description": "Maximum elements visited.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_selector_candidates": {
+          "arrived_in": "0.1",
+          "description": "Maximum candidate selectors verified per match.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_selector_depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum ancestor hops during selector synthesis.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_nodes_visited",
+        "max_depth",
+        "max_matches",
+        "max_node_text_bytes",
+        "max_selector_depth",
+        "max_selector_candidates",
+        "allow_positional_selectors"
+      ],
+      "type": "object"
+    },
+    "LocateTextParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `page.locate_text`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "allow_positional_selectors": {
+          "arrived_in": "0.1",
+          "description": "Allow positional selectors.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expected_revision": {
+          "arrived_in": "0.1",
+          "description": "Expected snapshot revision.",
+          "type": "string"
+        },
+        "max_depth": {
+          "arrived_in": "0.1",
+          "description": "Max traversal depth.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_matches": {
+          "arrived_in": "0.1",
+          "description": "Max matches returned.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_node_text_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max node text bytes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nodes_visited": {
+          "arrived_in": "0.1",
+          "description": "Max elements visited.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_selector_candidates": {
+          "arrived_in": "0.1",
+          "description": "Max selector candidates.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_selector_depth": {
+          "arrived_in": "0.1",
+          "description": "Max selector depth.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "query": {
+          "$ref": "#/$defs/TextQuery",
+          "arrived_in": "0.1",
+          "description": "Text query."
+        },
+        "scope": {
+          "arrived_in": "0.1",
+          "description": "Optional CSS scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_id",
+        "query"
+      ],
+      "type": "object"
+    },
+    "LocateTextResult": {
+      "description": "Result of `page.locate_text`.",
+      "properties": {
+        "limits": {
+          "$ref": "#/$defs/LocateTextLimits",
+          "arrived_in": "0.1",
+          "description": "Applied traversal, result, and selector limits."
+        },
+        "matches": {
+          "arrived_in": "0.1",
+          "description": "Deepest matches in document order, once each.",
+          "items": {
+            "$ref": "#/$defs/TextLocationMatch"
+          },
+          "type": "array"
+        },
+        "nodes_visited": {
+          "arrived_in": "0.1",
+          "description": "Number of elements visited during traversal.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "arrived_in": "0.1",
+          "description": "Revision token of the immutable snapshot searched.",
+          "type": "string"
+        },
+        "truncation": {
+          "$ref": "#/$defs/SearchTruncation",
+          "arrived_in": "0.1",
+          "description": "Truncation indicator when a bound stopped search or output early."
+        }
+      },
+      "required": [
+        "revision",
+        "matches",
+        "nodes_visited",
+        "limits"
+      ],
+      "type": "object"
+    },
     "Locator": {
       "additionalProperties": false,
       "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): on\nChromium CSS and `getBy*` also reach closed author shadow roots (never\nuser-agent roots, never through XPath), so a locator unique on Firefox or\nWebKit can raise `target_not_unique` there.",
@@ -19344,6 +19748,64 @@
         "content"
       ],
       "type": "object"
+    },
+    "MatchSelector": {
+      "description": "Outcome of same-snapshot unique CSS selector synthesis for one match.",
+      "oneOf": [
+        {
+          "description": "Verified CSS selector matching exclusively this node on the snapshot.",
+          "properties": {
+            "kind": {
+              "const": "unique",
+              "type": "string"
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "Independently round-trip verified CSS selector.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "selector"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No unique CSS selector could be verified within bounds.",
+          "properties": {
+            "candidates_tried": {
+              "arrived_in": "0.1",
+              "description": "Number of candidate selectors verified against the snapshot.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "not_unique",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/UniqueSelectorFailureReason",
+              "arrived_in": "0.1",
+              "description": "Structured failure reason."
+            },
+            "smallest_match_count": {
+              "arrived_in": "0.1",
+              "description": "Smallest match count (> 1) observed among valid candidates, if any.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "candidates_tried"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "MatchedLink": {
       "description": "One element an `enqueueLinks` locator matched, as its Payload function\nreads it (ADR 0093).",
@@ -21000,6 +21462,42 @@
       ],
       "type": "object"
     },
+    "NoTraceMark": {
+      "description": "Mark indicating a Run kept no trace.",
+      "properties": {
+        "folder": {
+          "arrived_in": "0.1",
+          "description": "Optional trace folder path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mark": {
+          "arrived_in": "0.1",
+          "description": "Constant mark (`\"no_trace\"`).",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why no trace was kept.",
+          "type": "string"
+        },
+        "stopped_at": {
+          "arrived_in": "0.1",
+          "description": "Optional RFC 3339 stop time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mark",
+        "reason"
+      ],
+      "type": "object"
+    },
     "NotADaemonDetails": {
       "description": "What `not_a_daemon` details.",
       "properties": {
@@ -22257,6 +22755,11 @@
           "const": "popup",
           "description": "`page.popup`.",
           "type": "string"
+        },
+        {
+          "const": "file_chooser",
+          "description": "`page.file_chooser`.",
+          "type": "string"
         }
       ]
     },
@@ -22296,6 +22799,32 @@
         }
       ],
       "description": "One named field (ADR 0147): a value field, a list or rows."
+    },
+    "PageFileChooser": {
+      "description": "What `page.file_chooser` reports: the page opened a file chooser dialog\nintercepted while a `page.on` listener watches `file_chooser` (ADR 0085).",
+      "properties": {
+        "file_chooser_id": {
+          "$ref": "#/$defs/FileChooserId",
+          "arrived_in": "0.1",
+          "description": "The file chooser handle ID, passed to `file_chooser.set_files`."
+        },
+        "is_multiple": {
+          "arrived_in": "0.1",
+          "description": "Whether this file chooser accepts multiple files.",
+          "type": "boolean"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page that opened the file chooser."
+        }
+      },
+      "required": [
+        "page_id",
+        "file_chooser_id",
+        "is_multiple"
+      ],
+      "type": "object"
     },
     "PageFired": {
       "description": "What `page.load`, `page.dom_content_loaded`, `page.crash` and\n`page.close` report: the page whose main frame's document fired the\nevent, or that crashed or closed.",
@@ -28843,6 +29372,92 @@
       ],
       "type": "object"
     },
+    "RelatedNode": {
+      "description": "One node belonging to a verified suggested group (or the example itself).",
+      "properties": {
+        "element_index": {
+          "arrived_in": "0.1",
+          "description": "0-based document-order element index within this snapshot.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_example": {
+          "arrived_in": "0.1",
+          "description": "Whether this member is the supplied example element.",
+          "type": "boolean"
+        },
+        "tag": {
+          "arrived_in": "0.1",
+          "description": "Lowercase local tag name.",
+          "type": "string"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Bounded collapsed visible text preview.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "element_index",
+        "tag",
+        "text",
+        "is_example"
+      ],
+      "type": "object"
+    },
+    "RelatedSuggestion": {
+      "description": "One same-snapshot-verified related-node selector suggestion.",
+      "properties": {
+        "container_signatures": {
+          "arrived_in": "0.1",
+          "description": "Sorted deduplicated parent container signatures for the matched group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "heterogeneous_parents": {
+          "arrived_in": "0.1",
+          "description": "`true` when matched members have more than one distinct parent container signature.",
+          "type": "boolean"
+        },
+        "members": {
+          "arrived_in": "0.1",
+          "description": "Matched member nodes in document order (capped by `max_members_per_suggestion`).",
+          "items": {
+            "$ref": "#/$defs/RelatedNode"
+          },
+          "type": "array"
+        },
+        "members_truncated": {
+          "arrived_in": "0.1",
+          "description": "`true` when `total_matched > members.len()`.",
+          "type": "boolean"
+        },
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "Verified CSS selector reproducing the exact group on this snapshot.",
+          "type": "string"
+        },
+        "total_matched": {
+          "arrived_in": "0.1",
+          "description": "Total number of elements matched by `selector` on the snapshot.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "selector",
+        "total_matched",
+        "members",
+        "members_truncated",
+        "heterogeneous_parents",
+        "container_signatures"
+      ],
+      "type": "object"
+    },
     "ReplayNotAllowedDetails": {
       "description": "What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).",
       "properties": {
@@ -29082,6 +29697,11 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "acting_for_model": {
+          "arrived_in": "0.1",
+          "description": "Whether this invocation acts for a model on a shared SDK Connection\n(ADR 0092): a Framework adapter's runtime sets this per call so the\nengine enforces model permissions for this invocation alone without\nchanging the Connection's own role. Strictly monotonic: `false` never\nrelaxes a restricted surface (`mcp`, `worker`, `http_listener`).",
+          "type": "boolean"
+        },
         "form": {
           "anyOf": [
             {
@@ -29092,7 +29712,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form. Strictly cosmetic:\nnaming form confers no authority."
         },
         "raw": {
           "arrived_in": "0.1",
@@ -33142,6 +33762,101 @@
       ],
       "type": "object"
     },
+    "RunTimelineParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `run.timeline`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "Start after this step position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "Optional step kind filter.",
+          "items": {
+            "$ref": "#/$defs/TimelineKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum steps to return.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID to read."
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunTimelineResult": {
+      "description": "Result of `run.timeline`.",
+      "properties": {
+        "ended": {
+          "arrived_in": "0.1",
+          "description": "True when no steps remain.",
+          "type": "boolean"
+        },
+        "next_after": {
+          "arrived_in": "0.1",
+          "description": "Cursor for the next page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "no_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoTraceMark"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Present when no trace kept."
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "Ordered Timeline steps.",
+          "items": {
+            "$ref": "#/$defs/TimelineStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "steps",
+        "ended"
+      ],
+      "type": "object"
+    },
     "RunTrace": {
       "description": "A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).",
       "properties": {
@@ -33218,6 +33933,39 @@
           "type": "string"
         }
       ]
+    },
+    "RunUploadFileParams": {
+      "additionalProperties": false,
+      "description": "What `run.upload_file` takes: the live Run, the file name exposed to the\npage, and optional MIME type.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "mime_type": {
+          "arrived_in": "0.1",
+          "description": "Optional MIME type for the file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The file name exposed on `File.name` (e.g. `\"upload.txt\"`): one safe\nfile name with no path separators or traversal parts (ADR 0067).",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The live Run whose directory holds the uploaded file until the Run is\ndiscarded."
+        }
+      },
+      "required": [
+        "run_id",
+        "name"
+      ],
+      "type": "object"
     },
     "RunUsage": {
       "description": "What a Run used, as the Usage ledger charged it, and the Limits that\napply to it (ADRs 0041 and 0101): what `run.usage` answers and the\nreport carries.",
@@ -34683,6 +35431,74 @@
         "results"
       ],
       "type": "object"
+    },
+    "SearchTruncation": {
+      "description": "Which bound stopped `page.locate_text` early.",
+      "oneOf": [
+        {
+          "description": "Stopped walking after visiting `limit` elements.",
+          "properties": {
+            "kind": {
+              "const": "max_nodes_visited",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_nodes_visited` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stopped collecting matches after `limit` deepest matches.",
+          "properties": {
+            "kind": {
+              "const": "max_matches",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_matches` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Skipped descendants deeper than `limit` below a scope root.",
+          "properties": {
+            "kind": {
+              "const": "max_depth",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_depth` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SecretDomainNotAllowedDetails": {
       "description": "What `secret_domain_not_allowed` details.",
@@ -37878,6 +38694,32 @@
       ],
       "open": true
     },
+    "SnapshotStaleDetails": {
+      "description": "Typed details for [`SNAPSHOT_STALE`].",
+      "properties": {
+        "actual": {
+          "arrived_in": "0.1",
+          "description": "Current observation revision.",
+          "type": "string"
+        },
+        "expected": {
+          "arrived_in": "0.1",
+          "description": "Expected observation revision.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Remediation guidance.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected",
+        "actual",
+        "fix"
+      ],
+      "type": "object"
+    },
     "SocialNetwork": {
       "description": "A social network whose profiles the page links to.",
       "oneOf": [
@@ -39194,6 +40036,391 @@
       },
       "type": "object"
     },
+    "SuggestRelatedLimits": {
+      "description": "Applied bounds echoed by `page.suggest_related`.",
+      "properties": {
+        "include_singleton": {
+          "arrived_in": "0.1",
+          "description": "Whether single-node suggestions were allowed.",
+          "type": "boolean"
+        },
+        "max_ancestor_depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum ancestor levels walked from the example.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_candidates_evaluated": {
+          "arrived_in": "0.1",
+          "description": "Maximum candidate selectors evaluated against the snapshot.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_members_per_suggestion": {
+          "arrived_in": "0.1",
+          "description": "Maximum matched member nodes serialized per suggestion.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_node_text_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum text bytes captured per member preview.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nodes_visited": {
+          "arrived_in": "0.1",
+          "description": "Maximum elements inspected while indexing the declared subtree.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_suggestions": {
+          "arrived_in": "0.1",
+          "description": "Maximum verified suggestions returned.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_nodes_visited",
+        "max_suggestions",
+        "max_members_per_suggestion",
+        "max_candidates_evaluated",
+        "max_ancestor_depth",
+        "max_node_text_bytes",
+        "include_singleton"
+      ],
+      "type": "object"
+    },
+    "SuggestRelatedParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `page.suggest_related`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "example": {
+          "$ref": "#/$defs/ExampleTarget",
+          "arrived_in": "0.1",
+          "description": "Pinned example node."
+        },
+        "include_singleton": {
+          "arrived_in": "0.1",
+          "description": "Allow singleton groups.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_ancestor_depth": {
+          "arrived_in": "0.1",
+          "description": "Max ancestor depth.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_candidates_evaluated": {
+          "arrived_in": "0.1",
+          "description": "Max candidates evaluated.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_members_per_suggestion": {
+          "arrived_in": "0.1",
+          "description": "Max members per suggestion.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_node_text_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max node text bytes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nodes_visited": {
+          "arrived_in": "0.1",
+          "description": "Max elements visited.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_suggestions": {
+          "arrived_in": "0.1",
+          "description": "Max suggestions returned.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "subtree_scope": {
+          "arrived_in": "0.1",
+          "description": "Subtree boundary CSS.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_id",
+        "example"
+      ],
+      "type": "object"
+    },
+    "SuggestRelatedResult": {
+      "description": "Result of `page.suggest_related`.",
+      "properties": {
+        "ambiguity": {
+          "$ref": "#/$defs/SuggestionAmbiguity",
+          "arrived_in": "0.1",
+          "description": "Ambiguity evidence across and within returned suggestions."
+        },
+        "candidates_evaluated": {
+          "arrived_in": "0.1",
+          "description": "Number of candidate selectors evaluated against the snapshot.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "example": {
+          "$ref": "#/$defs/RelatedNode",
+          "arrived_in": "0.1",
+          "description": "Resolved example node."
+        },
+        "limits": {
+          "$ref": "#/$defs/SuggestRelatedLimits",
+          "arrived_in": "0.1",
+          "description": "Applied traversal, candidate, and output bounds."
+        },
+        "omitted_unreproducible": {
+          "arrived_in": "0.1",
+          "description": "Candidates omitted because they failed exact reproduction or crossed the declared subtree boundary.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "arrived_in": "0.1",
+          "description": "Revision token of the immutable snapshot analyzed.",
+          "type": "string"
+        },
+        "suggestions": {
+          "arrived_in": "0.1",
+          "description": "Reproducible verified suggestions ordered most specific/coherent first.",
+          "items": {
+            "$ref": "#/$defs/RelatedSuggestion"
+          },
+          "type": "array"
+        },
+        "truncation": {
+          "$ref": "#/$defs/SuggestTruncation",
+          "arrived_in": "0.1",
+          "description": "Truncation indicator when any bound stopped traversal, evaluation, or output early."
+        }
+      },
+      "required": [
+        "revision",
+        "example",
+        "suggestions",
+        "ambiguity",
+        "candidates_evaluated",
+        "omitted_unreproducible",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "SuggestTruncation": {
+      "description": "Which bound stopped `page.suggest_related` early.",
+      "oneOf": [
+        {
+          "description": "Stopped indexing the declared subtree after `limit` elements.",
+          "properties": {
+            "kind": {
+              "const": "max_nodes_visited",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_nodes_visited` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stopped evaluating candidates after `limit` selectors.",
+          "properties": {
+            "kind": {
+              "const": "max_candidates_evaluated",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_candidates_evaluated` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Capped returned suggestions at `limit`.",
+          "properties": {
+            "kind": {
+              "const": "max_suggestions",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_suggestions` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Capped a suggestion's serialized `members` list at `limit`.",
+          "properties": {
+            "kind": {
+              "const": "max_members_per_suggestion",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_members_per_suggestion` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SuggestionAmbiguity": {
+      "description": "Summary of ambiguity detected for a `page.suggest_related` response.",
+      "properties": {
+        "distinct_group_count": {
+          "arrived_in": "0.1",
+          "description": "Count of distinct reproducible member sets found before `max_suggestions` truncation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_ambiguous": {
+          "arrived_in": "0.1",
+          "description": "`true` when multiple distinct groups or mixed-container groups exist.",
+          "type": "boolean"
+        },
+        "reasons": {
+          "arrived_in": "0.1",
+          "description": "Structured evidence explaining why the result is ambiguous.",
+          "items": {
+            "$ref": "#/$defs/AmbiguityReason"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "is_ambiguous",
+        "distinct_group_count"
+      ],
+      "type": "object"
+    },
+    "SuggestionExampleInvalidDetails": {
+      "description": "Typed details for [`SUGGESTION_EXAMPLE_INVALID`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Remediation guidance.",
+          "type": "string"
+        },
+        "match_count": {
+          "arrived_in": "0.1",
+          "description": "Match count for an ambiguous example selector.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/SuggestionExampleInvalidReason",
+          "arrived_in": "0.1",
+          "description": "Structured rejection reason."
+        },
+        "scope": {
+          "arrived_in": "0.1",
+          "description": "Declared subtree scope when applicable.",
+          "type": "string"
+        },
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "Rejected example selector when applicable.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "SuggestionExampleInvalidReason": {
+      "description": "Why an example or subtree scope was rejected by `page.suggest_related`.",
+      "oneOf": [
+        {
+          "const": "example_not_found",
+          "description": "Example locator matched zero elements.",
+          "type": "string"
+        },
+        {
+          "const": "ambiguous_example",
+          "description": "Example CSS selector matched more than one element.",
+          "type": "string"
+        },
+        {
+          "const": "scope_not_found",
+          "description": "Declared subtree scope matched zero elements.",
+          "type": "string"
+        },
+        {
+          "const": "example_outside_subtree",
+          "description": "Example lies outside the declared subtree boundary.",
+          "type": "string"
+        }
+      ]
+    },
     "Surface": {
       "description": "The surface a `hello` comes from (ADR 0024).",
       "oneOf": [
@@ -39325,7 +40552,7 @@
     },
     "Table": {
       "additionalProperties": false,
-      "description": "A table of the page, in document order, a table inside another listed\non its own: each row its cells' text, white space collapsed, a row's\nheader kept as its first cell.",
+      "description": "A table of the page, in document order, a table inside another listed\non its own: each row its cells' text, white space collapsed, a row's\nheader kept as its first cell. Optional grid fields appear only when\n`tables.expand_grid` is enabled (`#4861`).",
       "properties": {
         "body_rows": {
           "arrived_in": "0.1",
@@ -39346,6 +40573,11 @@
             "null"
           ]
         },
+        "grid": {
+          "$ref": "#/$defs/TableGridOutcome",
+          "arrived_in": "0.1",
+          "description": "Expanded 2D grid or pre-allocation refusal when `expand_grid` is enabled."
+        },
         "header_rows": {
           "arrived_in": "0.1",
           "description": "Its header rows: its `<thead>`'s, else the rows it begins with whose\ncells are all `<th>`.",
@@ -39356,12 +40588,996 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "parent_table_index": {
+          "arrived_in": "0.1",
+          "description": "Enclosing table's index when nested and `expand_grid` is enabled.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "table_index": {
+          "arrived_in": "0.1",
+          "description": "0-based document-order table index when `expand_grid` is enabled.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
         "header_rows",
         "body_rows"
       ],
+      "type": "object"
+    },
+    "TableAnomaly": {
+      "description": "Structural or malformed-input anomaly detected while building a [`TableGrid`].",
+      "oneOf": [
+        {
+          "description": "Two source cells cover the same `(row, col)` position.",
+          "properties": {
+            "col": {
+              "arrived_in": "0.1",
+              "description": "Grid column coordinate.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "existing_cell": {
+              "arrived_in": "0.1",
+              "description": "First source cell occupying the slot.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "overlap",
+              "type": "string"
+            },
+            "overlapping_cell": {
+              "arrived_in": "0.1",
+              "description": "Later source cell overlapping the slot.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "row": {
+              "arrived_in": "0.1",
+              "description": "Grid row coordinate.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "row",
+            "col",
+            "existing_cell",
+            "overlapping_cell"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No source cell occupies `(row, col)` inside the grid rectangle.",
+          "properties": {
+            "col": {
+              "arrived_in": "0.1",
+              "description": "Grid column coordinate.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "hole",
+              "type": "string"
+            },
+            "row": {
+              "arrived_in": "0.1",
+              "description": "Grid row coordinate.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "row",
+            "col"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `colspan` or `rowspan` attribute had a malformed value and fell back to `fallback`.",
+          "properties": {
+            "attribute": {
+              "$ref": "#/$defs/TableSpanAttribute",
+              "arrived_in": "0.1",
+              "description": "Which attribute was malformed."
+            },
+            "cell_id": {
+              "arrived_in": "0.1",
+              "description": "Source cell carrying the malformed attribute.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fallback": {
+              "arrived_in": "0.1",
+              "description": "Fallback span used (`1`).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "malformed_span",
+              "type": "string"
+            },
+            "raw_value": {
+              "arrived_in": "0.1",
+              "description": "Raw attribute string.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cell_id",
+            "attribute",
+            "raw_value",
+            "fallback"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `colspan` or `rowspan` attribute overflowed arithmetic bounds.",
+          "properties": {
+            "attribute": {
+              "$ref": "#/$defs/TableSpanAttribute",
+              "arrived_in": "0.1",
+              "description": "Which attribute overflowed."
+            },
+            "cell_id": {
+              "arrived_in": "0.1",
+              "description": "Source cell carrying the overflowing attribute.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "span_overflow",
+              "type": "string"
+            },
+            "raw_value": {
+              "arrived_in": "0.1",
+              "description": "Raw attribute string.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cell_id",
+            "attribute",
+            "raw_value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The expanded grid was explicitly truncated to fit bounds.",
+          "properties": {
+            "kind": {
+              "const": "truncated",
+              "type": "string"
+            },
+            "truncation": {
+              "$ref": "#/$defs/TableTruncation",
+              "arrived_in": "0.1",
+              "description": "Truncation details."
+            }
+          },
+          "required": [
+            "kind",
+            "truncation"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Header-reference resolution hit `max_header_refs` under `truncate` policy.",
+          "properties": {
+            "kind": {
+              "const": "header_refs_truncated",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_header_refs` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "observed": {
+              "arrived_in": "0.1",
+              "description": "Total header-reference associations observed before capping, omitted on overflow.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Recorded overlaps hit `max_overlaps` under `truncate` policy.",
+          "properties": {
+            "kind": {
+              "const": "overlaps_truncated",
+              "type": "string"
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_overlaps` limit.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "limit"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TableCellKind": {
+      "description": "Whether an original cell is a header (`<th>`) or data (`<td>`) cell.",
+      "oneOf": [
+        {
+          "const": "header",
+          "description": "`<th>`.",
+          "type": "string"
+        },
+        {
+          "const": "data",
+          "description": "`<td>`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TableCellScope": {
+      "description": "Explicit HTML `scope` attribute on a `<th>` cell.",
+      "oneOf": [
+        {
+          "const": "row",
+          "description": "`scope=\"row\"`.",
+          "type": "string"
+        },
+        {
+          "const": "col",
+          "description": "`scope=\"col\"`.",
+          "type": "string"
+        },
+        {
+          "const": "row_group",
+          "description": "`scope=\"rowgroup\"`.",
+          "type": "string"
+        },
+        {
+          "const": "col_group",
+          "description": "`scope=\"colgroup\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TableGrid": {
+      "description": "Expanded 2D grid linking every position to its original cell and ordered headers.",
+      "properties": {
+        "anomalies": {
+          "arrived_in": "0.1",
+          "description": "Explicit anomalies (overlaps, holes, malformed spans, overflow, truncation).",
+          "items": {
+            "$ref": "#/$defs/TableAnomaly"
+          },
+          "type": "array"
+        },
+        "cells": {
+          "arrived_in": "0.1",
+          "description": "All original cells in source order.",
+          "items": {
+            "$ref": "#/$defs/TableSourceCell"
+          },
+          "type": "array"
+        },
+        "col_count": {
+          "arrived_in": "0.1",
+          "description": "Number of columns in each row of `rows`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "row_count": {
+          "arrived_in": "0.1",
+          "description": "Number of rows in `rows`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "arrived_in": "0.1",
+          "description": "Rectangular `row_count x col_count` expanded grid.",
+          "items": {
+            "items": {
+              "$ref": "#/$defs/TableGridSlot"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "sections": {
+          "arrived_in": "0.1",
+          "description": "Ordered sections (`head`, `body`, `foot`) and their grid row ranges.",
+          "items": {
+            "$ref": "#/$defs/TableSection"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "$ref": "#/$defs/TableTruncation",
+          "arrived_in": "0.1",
+          "description": "Truncation details when truncated under `overflow_policy: \"truncate\"`."
+        }
+      },
+      "required": [
+        "row_count",
+        "col_count",
+        "sections",
+        "cells",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TableGridOutcome": {
+      "description": "Result of optional 2D grid expansion for one table.",
+      "oneOf": [
+        {
+          "description": "Grid expanded within configured bounds.",
+          "properties": {
+            "grid": {
+              "$ref": "#/$defs/TableGrid",
+              "arrived_in": "0.1",
+              "description": "Expanded 2D table grid."
+            },
+            "status": {
+              "const": "expanded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "grid"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Grid refused before allocating the matrix.",
+          "properties": {
+            "refusal": {
+              "$ref": "#/$defs/TableGridRefusal",
+              "arrived_in": "0.1",
+              "description": "Pre-allocation refusal details."
+            },
+            "status": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "refusal"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TableGridRefusal": {
+      "description": "Why expanded grid generation was refused before allocation.",
+      "oneOf": [
+        {
+          "description": "Required dimensions or checked area exceeded bounds before allocation.",
+          "properties": {
+            "kind": {
+              "const": "excessive_area",
+              "type": "string"
+            },
+            "max_area": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_area`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_cols": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_cols`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_rows": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_rows`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "required_area": {
+              "arrived_in": "0.1",
+              "description": "Checked product `required_rows * required_cols`, omitted on overflow.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "required_cols": {
+              "arrived_in": "0.1",
+              "description": "Required expanded column count.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "required_rows": {
+              "arrived_in": "0.1",
+              "description": "Required expanded row count.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "required_rows",
+            "required_cols",
+            "max_rows",
+            "max_cols",
+            "max_area"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A cell's span value overflowed integer arithmetic before allocation.",
+          "properties": {
+            "attribute": {
+              "$ref": "#/$defs/TableSpanAttribute",
+              "arrived_in": "0.1",
+              "description": "Which attribute overflowed."
+            },
+            "cell_id": {
+              "arrived_in": "0.1",
+              "description": "Source cell carrying the overflowing attribute.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "span_arithmetic_overflow",
+              "type": "string"
+            },
+            "raw_value": {
+              "arrived_in": "0.1",
+              "description": "Raw attribute string.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cell_id",
+            "attribute",
+            "raw_value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Required header-reference associations exceeded `max_header_refs` before allocation.",
+          "properties": {
+            "kind": {
+              "const": "excessive_header_refs",
+              "type": "string"
+            },
+            "max_header_refs": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_header_refs`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "required_header_refs": {
+              "arrived_in": "0.1",
+              "description": "Total header-reference associations required, omitted on overflow.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "max_header_refs"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Malformed overlapping spans exceeded `max_overlaps`.",
+          "properties": {
+            "kind": {
+              "const": "excessive_overlaps",
+              "type": "string"
+            },
+            "max_overlaps": {
+              "arrived_in": "0.1",
+              "description": "Configured `max_overlaps`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "max_overlaps"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TableGridSlot": {
+      "description": "One position in an expanded 2D table grid: occupied by a source cell or an absent hole.",
+      "oneOf": [
+        {
+          "description": "Covered by one (or overlapping) source cell(s).",
+          "properties": {
+            "cell_id": {
+              "arrived_in": "0.1",
+              "description": "Identity of the original cell occupying this slot.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "col_offset": {
+              "arrived_in": "0.1",
+              "description": "Column offset from the cell's origin (`0` at origin).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "column_headers": {
+              "arrived_in": "0.1",
+              "description": "Ordered parent-to-child column headers for this slot.",
+              "items": {
+                "$ref": "#/$defs/TableHeaderRef"
+              },
+              "type": "array"
+            },
+            "explicit_headers": {
+              "arrived_in": "0.1",
+              "description": "Ordered headers explicitly named via HTML `headers=\"...\"`.",
+              "items": {
+                "$ref": "#/$defs/TableHeaderRef"
+              },
+              "type": "array"
+            },
+            "headers": {
+              "arrived_in": "0.1",
+              "description": "Canonical ordered headers (`explicit_headers` when non-empty, else `column_headers` + deduplicated `row_headers`).",
+              "items": {
+                "$ref": "#/$defs/TableHeaderRef"
+              },
+              "type": "array"
+            },
+            "is_origin": {
+              "arrived_in": "0.1",
+              "description": "`true` only at the cell's top-left origin position.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "occupied",
+              "type": "string"
+            },
+            "overlapping_cells": {
+              "arrived_in": "0.1",
+              "description": "Additional original cell IDs that malformedly overlapped this slot.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "row_headers": {
+              "arrived_in": "0.1",
+              "description": "Ordered left-to-right row headers for this slot.",
+              "items": {
+                "$ref": "#/$defs/TableHeaderRef"
+              },
+              "type": "array"
+            },
+            "row_offset": {
+              "arrived_in": "0.1",
+              "description": "Row offset from the cell's origin (`0` at origin).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "cell_id",
+            "is_origin",
+            "row_offset",
+            "col_offset"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Unoccupied gap in an irregular row or extended span.",
+          "properties": {
+            "kind": {
+              "const": "hole",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TableHeaderRef": {
+      "description": "Reference to an original header cell associated with a grid slot.",
+      "properties": {
+        "cell_id": {
+          "arrived_in": "0.1",
+          "description": "Original header cell identity.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Collapsed text of the header cell.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cell_id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "TableSection": {
+      "description": "One row-group section in an expanded table grid.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TableSectionKind",
+          "arrived_in": "0.1",
+          "description": "Section kind (`head`, `body`, `foot`)."
+        },
+        "row_count": {
+          "arrived_in": "0.1",
+          "description": "Number of expanded grid rows in this section.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_row": {
+          "arrived_in": "0.1",
+          "description": "First expanded grid row index belonging to this section.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "start_row",
+        "row_count"
+      ],
+      "type": "object"
+    },
+    "TableSectionKind": {
+      "description": "Structural section of an HTML `<table>`.",
+      "oneOf": [
+        {
+          "const": "head",
+          "description": "`<thead>` or leading all-`<th>` rows.",
+          "type": "string"
+        },
+        {
+          "const": "body",
+          "description": "`<tbody>` or direct `<tr>` rows.",
+          "type": "string"
+        },
+        {
+          "const": "foot",
+          "description": "`<tfoot>` rows.",
+          "type": "string"
+        }
+      ]
+    },
+    "TableSourceCell": {
+      "description": "One original `<th>`/`<td>` cell in source order, preserving its identity\nacross every spanned grid position.",
+      "properties": {
+        "colspan": {
+          "arrived_in": "0.1",
+          "description": "Effective `colspan` (>= 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headers_attr": {
+          "arrived_in": "0.1",
+          "description": "Whitespace-separated HTML `headers` attribute tokens.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "html_id": {
+          "arrived_in": "0.1",
+          "description": "Element `id` attribute when non-empty.",
+          "type": "string"
+        },
+        "id": {
+          "arrived_in": "0.1",
+          "description": "0-based stable cell identity within this table.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/TableCellKind",
+          "arrived_in": "0.1",
+          "description": "Header (`<th>`) or data (`<td>`)."
+        },
+        "nested_table_indices": {
+          "arrived_in": "0.1",
+          "description": "Document-order indices of nested tables directly contained in this cell.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "origin": {
+          "$ref": "#/$defs/GridPosition",
+          "arrived_in": "0.1",
+          "description": "Top-left anchor coordinate in the expanded grid, omitted if truncated before placement."
+        },
+        "rowspan": {
+          "arrived_in": "0.1",
+          "description": "Effective `rowspan` (>= 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/TableCellScope",
+          "arrived_in": "0.1",
+          "description": "Explicit HTML `scope` attribute when present and valid."
+        },
+        "section": {
+          "$ref": "#/$defs/TableSectionKind",
+          "arrived_in": "0.1",
+          "description": "Section containing this cell."
+        },
+        "section_row_index": {
+          "arrived_in": "0.1",
+          "description": "0-based row index within its section.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_cell_index": {
+          "arrived_in": "0.1",
+          "description": "0-based cell index within its `<tr>`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_row_index": {
+          "arrived_in": "0.1",
+          "description": "0-based row index across the table's ordered rows.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Collapsed cell text excluding nested tables.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "section",
+        "section_row_index",
+        "source_row_index",
+        "source_cell_index",
+        "kind",
+        "text",
+        "colspan",
+        "rowspan"
+      ],
+      "type": "object"
+    },
+    "TableSpanAttribute": {
+      "description": "Span attribute that carried a malformed or overflowing value.",
+      "oneOf": [
+        {
+          "const": "colspan",
+          "description": "`colspan`.",
+          "type": "string"
+        },
+        {
+          "const": "rowspan",
+          "description": "`rowspan`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TableTruncation": {
+      "description": "Details of explicit bounded truncation on an expanded table grid.",
+      "properties": {
+        "kept_cols": {
+          "arrived_in": "0.1",
+          "description": "Actual columns kept in the allocated grid.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kept_rows": {
+          "arrived_in": "0.1",
+          "description": "Actual rows kept in the allocated grid.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_area": {
+          "arrived_in": "0.1",
+          "description": "Configured `max_area`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_cols": {
+          "arrived_in": "0.1",
+          "description": "Configured `max_cols`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_rows": {
+          "arrived_in": "0.1",
+          "description": "Configured `max_rows`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "observed_cols": {
+          "arrived_in": "0.1",
+          "description": "Required columns observed before truncation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "observed_rows": {
+          "arrived_in": "0.1",
+          "description": "Required rows observed before truncation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/TableTruncationReason",
+          "arrived_in": "0.1",
+          "description": "Primary bound that triggered truncation."
+        }
+      },
+      "required": [
+        "reason",
+        "max_rows",
+        "max_cols",
+        "max_area",
+        "observed_rows",
+        "observed_cols",
+        "kept_rows",
+        "kept_cols"
+      ],
+      "type": "object"
+    },
+    "TableTruncationReason": {
+      "description": "Which bound triggered explicit truncation of an expanded table grid.",
+      "oneOf": [
+        {
+          "const": "max_rows",
+          "description": "Row count exceeded `max_rows`.",
+          "type": "string"
+        },
+        {
+          "const": "max_cols",
+          "description": "Column count exceeded `max_cols`.",
+          "type": "string"
+        },
+        {
+          "const": "max_area",
+          "description": "Checked area (`rows * cols`) exceeded `max_area`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TablesFormat": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Asked",
+          "description": "Default options."
+        },
+        {
+          "$ref": "#/$defs/TablesOptions",
+          "description": "Custom options."
+        }
+      ],
+      "description": "The `tables` format: `true`, or its options."
+    },
+    "TablesOptions": {
+      "additionalProperties": false,
+      "description": "Options for the `tables` format (`#4861`).",
+      "properties": {
+        "expand_grid": {
+          "arrived_in": "0.1",
+          "description": "Expand 2D grid.",
+          "type": "boolean"
+        },
+        "max_area": {
+          "arrived_in": "0.1",
+          "description": "Max grid area.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_cols": {
+          "arrived_in": "0.1",
+          "description": "Max grid columns.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_header_refs": {
+          "arrived_in": "0.1",
+          "description": "Max header refs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_overlaps": {
+          "arrived_in": "0.1",
+          "description": "Max overlap records.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_rows": {
+          "arrived_in": "0.1",
+          "description": "Max grid rows.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "overflow_policy": {
+          "$ref": "#/$defs/GridOverflowPolicy",
+          "arrived_in": "0.1",
+          "description": "Overflow policy."
+        }
+      },
       "type": "object"
     },
     "Tag": {
@@ -39465,6 +41681,122 @@
         "found"
       ],
       "type": "object"
+    },
+    "TextLocationMatch": {
+      "description": "One deepest matching element in document order.",
+      "properties": {
+        "element_index": {
+          "arrived_in": "0.1",
+          "description": "0-based document-order element index within this snapshot.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "matched_text": {
+          "arrived_in": "0.1",
+          "description": "Exact matched substring from the element's collapsed text.",
+          "type": "string"
+        },
+        "selector": {
+          "$ref": "#/$defs/MatchSelector",
+          "arrived_in": "0.1",
+          "description": "Verified unique CSS selector or explicit failure evidence."
+        },
+        "tag": {
+          "arrived_in": "0.1",
+          "description": "Lowercase element tag name.",
+          "type": "string"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Bounded collapsed text of the matched element.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "element_index",
+        "tag",
+        "text",
+        "matched_text",
+        "selector"
+      ],
+      "type": "object"
+    },
+    "TextPatternInvalidDetails": {
+      "description": "Typed details for [`TEXT_PATTERN_INVALID`].",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Remediation guidance.",
+          "type": "string"
+        },
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "Rejected pattern string.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the pattern was rejected.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "TextQuery": {
+      "description": "Literal or regex query.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Literal substring match.",
+          "properties": {
+            "case_sensitive": {
+              "arrived_in": "0.1",
+              "description": "Case-sensitive match.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "literal",
+              "type": "string"
+            },
+            "needle": {
+              "arrived_in": "0.1",
+              "description": "Non-empty literal text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "needle"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Regular expression match.",
+          "properties": {
+            "kind": {
+              "const": "regex",
+              "type": "string"
+            },
+            "pattern": {
+              "arrived_in": "0.1",
+              "description": "Non-empty regex pattern.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TierChosen": {
       "description": "How the tier of a Record's document was chosen (ADRs 0023 and 0093).",
@@ -39577,6 +41909,206 @@
           "description": "The point it ends before, excluded."
         }
       },
+      "type": "object"
+    },
+    "TimelineArtifact": {
+      "description": "Content-bound artifact handle on a Timeline step.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "MIME content type.",
+          "type": "string"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "SHA-256 hex digest.",
+          "type": "string"
+        },
+        "handle_id": {
+          "arrived_in": "0.1",
+          "description": "Artifact handle ID.",
+          "type": "string"
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "Artifact kind (`\"frame\"` or `\"dom_snapshot\"`).",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Byte length.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handle_id",
+        "kind",
+        "content_type",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "TimelineKind": {
+      "description": "Kind of step recorded on a Run's Timeline.",
+      "oneOf": [
+        {
+          "const": "action",
+          "description": "Browser action step.",
+          "type": "string"
+        },
+        {
+          "const": "effect",
+          "description": "Declared Effect step.",
+          "type": "string"
+        },
+        {
+          "const": "frame",
+          "description": "Periodic visual frame.",
+          "type": "string"
+        },
+        {
+          "const": "network",
+          "description": "Network request or response.",
+          "type": "string"
+        },
+        {
+          "const": "console",
+          "description": "Browser console message.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
+    "TimelineStep": {
+      "description": "One step on a Run's Timeline.",
+      "properties": {
+        "dom_snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional DOM snapshot artifact handle."
+        },
+        "duration_ms": {
+          "arrived_in": "0.1",
+          "description": "Optional duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "frame": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional frame artifact handle."
+        },
+        "kind": {
+          "$ref": "#/$defs/TimelineKind",
+          "arrived_in": "0.1",
+          "description": "Step kind."
+        },
+        "level": {
+          "arrived_in": "0.1",
+          "description": "Optional console level or tier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Optional concise text message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "Optional HTTP method.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Optional action or event name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "arrived_in": "0.1",
+          "description": "Optional outcome or error code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "Optional page ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "Optional HTTP status code.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "step_id": {
+          "arrived_in": "0.1",
+          "description": "Monotonic step position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestamp": {
+          "arrived_in": "0.1",
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Optional associated URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "step_id",
+        "kind",
+        "timestamp"
+      ],
       "type": "object"
     },
     "TokenCount": {
@@ -39794,6 +42326,65 @@
         "size",
         "digest",
         "written"
+      ],
+      "type": "object"
+    },
+    "TraceStepArtifact": {
+      "description": "Answer for `trace.step_artifact`.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "MIME content type.",
+          "type": "string"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "SHA-256 hex digest.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Byte length streamed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_type",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "TraceStepArtifactParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `trace.step_artifact`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "Expected SHA-256 hex digest.",
+          "type": "string"
+        },
+        "handle_id": {
+          "arrived_in": "0.1",
+          "description": "Step artifact handle ID.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID owning the artifact."
+        }
+      },
+      "required": [
+        "run_id",
+        "handle_id",
+        "digest"
       ],
       "type": "object"
     },
@@ -40101,6 +42692,26 @@
       ],
       "type": "object"
     },
+    "UniqueSelectorFailureReason": {
+      "description": "Why no unique CSS selector could be verified for a matched element.",
+      "oneOf": [
+        {
+          "const": "ambiguous_within_bounds",
+          "description": "Every bounded candidate matched multiple nodes on this snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "candidate_budget_exhausted",
+          "description": "Candidate verification budget was exhausted before finding a unique selector.",
+          "type": "string"
+        },
+        {
+          "const": "unselectable_node",
+          "description": "Matched element could not be targeted by any valid CSS selector.",
+          "type": "string"
+        }
+      ]
+    },
     "UnreadField": {
       "description": "A field its page did not give, so its value is null (ADRs 0079 and\n0123).",
       "properties": {
@@ -40188,6 +42799,44 @@
           "type": "string"
         }
       ]
+    },
+    "UploadId": {
+      "description": "A file staged in a Run's directory by `run.upload_file`:\n`<run_id>.upload-<position>`.",
+      "type": "string"
+    },
+    "UploadedFile": {
+      "description": "What `run.upload_file` answers once every chunk has been written to the\nRun's directory.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The file name kept for `File.name`.",
+          "type": "string"
+        },
+        "sha256": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of the uploaded bytes in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Total bytes written.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_id": {
+          "$ref": "#/$defs/UploadId",
+          "arrived_in": "0.1",
+          "description": "Handle naming the staged file in the Run's directory, passed in\n`InputFile.upload_id` to `locator.set_input_files` or\n`file_chooser.set_files`."
+        }
+      },
+      "required": [
+        "upload_id",
+        "name",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
     },
     "UrlMatcher": {
       "description": "A URL pattern the engine matches (ADR 0081): a glob as Playwright reads\none, or a regular expression in the `regex` crate's syntax. A predicate\nruns in the program, which routes every URL and falls back for the\nrequests it does not match.",
@@ -44901,6 +47550,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The expected snapshot or example revision no longer matches the page's current document observation.",
+        "details": {
+          "$ref": "#/$defs/SnapshotStaleDetails"
+        },
+        "exit_code": null,
+        "group": "page",
+        "json_rpc_class": -32003,
+        "name": "snapshot_stale",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.",
         "details": {
           "$ref": "#/$defs/StagingFullDetails"
@@ -44910,6 +47572,19 @@
         "json_rpc_class": -32001,
         "name": "staging_full",
         "product": "foxhound",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The example or declared subtree scope for `page.suggest_related` could not be resolved uniquely (missing example, ambiguous example, missing scope, or example outside subtree).",
+        "details": {
+          "$ref": "#/$defs/SuggestionExampleInvalidDetails"
+        },
+        "exit_code": null,
+        "group": "page",
+        "json_rpc_class": -32003,
+        "name": "suggestion_example_invalid",
+        "product": "collie",
         "retryable": false
       },
       {
@@ -44935,6 +47610,19 @@
         "group": "page",
         "json_rpc_class": -32003,
         "name": "target_unsupported",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The literal or regular expression pattern passed to `page.locate_text` is empty or failed to compile.",
+        "details": {
+          "$ref": "#/$defs/TextPatternInvalidDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "text_pattern_invalid",
         "product": "collie",
         "retryable": false
       },
@@ -45209,6 +47897,18 @@
         "name": "page.download",
         "payload": {
           "$ref": "#/$defs/PageDownload"
+        },
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "class": "lossless",
+        "deprecated": null,
+        "description": "The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).",
+        "name": "page.file_chooser",
+        "payload": {
+          "$ref": "#/$defs/PageFileChooser"
         },
         "product": "collie",
         "stability": "experimental"
@@ -47454,6 +50154,25 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Sets the files on the `<input type=\"file\">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "file_chooser.set_files",
+        "params": {
+          "$ref": "#/$defs/FileChooserSetFilesParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/Acted"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "effect",
         "deprecated": null,
@@ -48778,6 +51497,25 @@
       {
         "arrived_in": "0.1",
         "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+        "events": [],
+        "kind": "query",
+        "name": "page.locate_text",
+        "params": {
+          "$ref": "#/$defs/LocateTextParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/LocateTextResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
         "class": "effect",
         "deprecated": null,
         "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -48930,7 +51668,8 @@
           "page.download",
           "page.crash",
           "page.close",
-          "page.popup"
+          "page.popup",
+          "page.file_chooser"
         ],
         "kind": "event",
         "name": "page.on",
@@ -49093,6 +51832,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/PageStorageResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+        "events": [],
+        "kind": "query",
+        "name": "page.suggest_related",
+        "params": {
+          "$ref": "#/$defs/SuggestRelatedParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/SuggestRelatedResult"
         },
         "stability": "experimental"
       },
@@ -50138,6 +52896,25 @@
         "cancellable": true,
         "class": "read",
         "deprecated": null,
+        "description": "Reads paged Run trace Timeline steps.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "run.timeline",
+        "params": {
+          "$ref": "#/$defs/RunTimelineParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/RunTimelineResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
         "description": "Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.",
         "events": [],
         "kind": "round_trip",
@@ -50149,6 +52926,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/RunTraceResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.",
+        "events": [],
+        "kind": "sequence",
+        "name": "run.upload_file",
+        "params": {
+          "$ref": "#/$defs/RunUploadFileParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/UploadedFile"
         },
         "stability": "experimental"
       },
@@ -50654,6 +53450,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/TraceSaved"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Streams one Timeline step artifact.",
+        "events": [],
+        "kind": "sequence",
+        "name": "trace.step_artifact",
+        "params": {
+          "$ref": "#/$defs/TraceStepArtifactParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/TraceStepArtifact"
         },
         "stability": "experimental"
       },
@@ -59895,11 +62710,11 @@
       },
       {
         "arrived_in": "0.1",
-        "authority": "not_by_recipe",
+        "authority": "not_by_recipe_or_model",
         "clearable": true,
         "default": null,
         "deprecated": null,
-        "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`).",
+        "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`.",
         "fixed_for_run": false,
         "name": "proxy.country",
         "product": "collie",
@@ -60127,11 +62942,11 @@
       },
       {
         "arrived_in": "0.1",
-        "authority": "every",
+        "authority": "not_by_model",
         "clearable": true,
         "default": null,
         "deprecated": null,
-        "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes.",
+        "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`.",
         "fixed_for_run": false,
         "name": "proxy.sticky_lifetime",
         "product": "collie",
@@ -65548,6 +68363,64 @@
         },
         "weakening": null,
         "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": 1000,
+        "deprecated": null,
+        "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+        "fixed_for_run": false,
+        "name": "trace.frame_interval",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "when_needed",
+        "deprecated": null,
+        "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+        "fixed_for_run": false,
+        "name": "trace.keep",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "enum": [
+            "when_needed",
+            "always",
+            "never"
+          ]
+        },
+        "weakening": {
+          "values": [
+            "never"
+          ]
+        },
+        "weakens": true
       },
       {
         "arrived_in": "0.1",

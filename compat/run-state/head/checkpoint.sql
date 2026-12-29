@@ -566,6 +566,25 @@ CREATE TABLE tier_choices (
             PRIMARY KEY (label, domain_key)
         ) STRICT;
 INSERT INTO "tier_choices" VALUES('home','shop.test','{"kind":"split","segments":[{"name":"products","matched":3,"tier":"http"},{"name":"blog","matched":0,"tier":"browser"},{"name":"mixed","matched":1,"tier":null}],"since":1790000000000}');
+CREATE TABLE trace_meta (
+            id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+            trace_keep TEXT NOT NULL,
+            no_trace_mark TEXT,
+            no_trace_reason TEXT,
+            no_trace_folder TEXT,
+            no_trace_stopped_at TEXT
+        ) STRICT;
+INSERT INTO "trace_meta" VALUES(1,'when_needed',NULL,NULL,NULL,NULL);
+CREATE TABLE trace_segments (
+            segment_id INTEGER NOT NULL PRIMARY KEY,
+            filename TEXT NOT NULL,
+            first_seq INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL,
+            entry_count INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            closed INTEGER NOT NULL
+        ) STRICT;
+INSERT INTO "trace_segments" VALUES(1,'trace/segment-000001.jsonl',1,2,2,246,1);
 CREATE TABLE trap_link_suspected (
             work_item TEXT NOT NULL PRIMARY KEY,
             revealable INTEGER NOT NULL

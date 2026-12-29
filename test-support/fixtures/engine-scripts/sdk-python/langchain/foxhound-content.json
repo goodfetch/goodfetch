@@ -27,9 +27,22 @@
     {
       "expect": {
         "method": "page.content",
-        "params": { "page_id": "page-1", "_meta": { "raw": true, "form": "tool" } }
+        "params": {
+          "page_id": "page-1",
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          }
+        }
       }
     },
-    { "reply": { "result": { "content": "<p>Example</p>" } } }
+    {
+      "reply": {
+        "result": {
+          "content": "<p>Example</p>"
+        }
+      }
+    }
   ]
 }

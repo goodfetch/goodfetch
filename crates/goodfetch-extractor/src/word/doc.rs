@@ -573,11 +573,8 @@ impl<'a> DocTextAssembler<'a> {
         }
         if !self.active_table_rows.is_empty() {
             let rows = std::mem::take(&mut self.active_table_rows);
-            self.builder.push_table(Table {
-                caption: None,
-                header_rows: Vec::new(),
-                body_rows: rows,
-            })?;
+            self.builder
+                .push_table(Table::ordinary(None, Vec::new(), rows))?;
         }
         self.pending_table_bytes = 0;
         Ok(())

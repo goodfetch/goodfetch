@@ -12,6 +12,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 import anyio.to_thread
+from goodfetch_collie_client._internal import (
+    async_model_caller_of,
+    async_model_crawl_run_opener_of,
+    sync_model_caller_of,
+    sync_model_crawl_run_opener_of,
+)
 from goodfetch_collie_client.generated.mcp_tools import McpOperationClass
 from goodfetch_foxhound.crawl import Dataset
 from goodfetch_foxhound.generated.mcp_tools import (
@@ -30,6 +36,7 @@ from .generated._langchain_tools import (
 )
 from .generated._langchain_tools import (
     GoodfetchLangChainTool,
+    assert_unregistered_model_call_safe,
     build_tools,
 )
 from .generated._langchain_tools import (
@@ -82,15 +89,35 @@ def _call_records_sync(
     through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, SyncFoxhoundCaller):
-        call = partial(connection.call, form="tool")
-        through = page_through(committed_page(call, run_id, dataset_name))
+    # `run.records` never takes `_meta`, `project`, `accept_plugin_change`, or
+    # restricted `settings`; fail closed before calling `dataset.page` or
+    # `open_crawl_run`, matching TypeScript `callFoxhoundOperation`.
+    assert_unregistered_model_call_safe("run.records", params)
+
+    model_caller = sync_model_caller_of(connection)
+    model_opener = sync_model_crawl_run_opener_of(connection)
+
+    if through is None:
+        if model_caller is not None:
+            through = page_through(
+                committed_page(
+                    lambda op, p: model_caller(op, p, "tool"), run_id, dataset_name
+                )
+            )
+        elif isinstance(connection, SyncFoxhoundCaller):
+            call = partial(connection.call, form="tool")
+            through = page_through(committed_page(call, run_id, dataset_name))
     if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []
     truncated = False
-    with connection.open_crawl_run(run_id) as view:
+    opened: Any = (
+        model_opener(run_id)
+        if model_opener is not None
+        else connection.open_crawl_run(run_id)
+    )
+    with opened as view:
         for record in view.records(
             Dataset[Any](dataset_name), after=after, through=through, wall=wall
         ):
@@ -117,15 +144,35 @@ async def _call_records_async(
     through = record_number(params.get("through"))
     wall = _optional_bool(params.get("wall"))
 
-    if through is None and isinstance(connection, AsyncFoxhoundCaller):
-        call = partial(connection.call, form="tool")
-        through = page_through(await committed_page(call, run_id, dataset_name))
+    # `run.records` never takes `_meta`, `project`, `accept_plugin_change`, or
+    # restricted `settings`; fail closed before calling `dataset.page` or
+    # `open_crawl_run`, matching TypeScript `callFoxhoundOperation`.
+    assert_unregistered_model_call_safe("run.records", params)
+
+    model_caller = async_model_caller_of(connection)
+    model_opener = async_model_crawl_run_opener_of(connection)
+
+    if through is None:
+        if model_caller is not None:
+            through = page_through(
+                await committed_page(
+                    lambda op, p: model_caller(op, p, "tool"), run_id, dataset_name
+                )
+            )
+        elif isinstance(connection, AsyncFoxhoundCaller):
+            call = partial(connection.call, form="tool")
+            through = page_through(await committed_page(call, run_id, dataset_name))
     if records_exhausted(after, through):
         return {"count": 0, "records": []}
 
     records: list[Any] = []
     truncated = False
-    async with await connection.open_crawl_run(run_id) as view:
+    opened: Any = (
+        await model_opener(run_id)
+        if model_opener is not None
+        else await connection.open_crawl_run(run_id)
+    )
+    async with opened as view:
         async for record in view.records(
             Dataset[Any](dataset_name), after=after, through=through, wall=wall
         ):

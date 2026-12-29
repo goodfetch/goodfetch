@@ -569,10 +569,6 @@ impl<T, P> Query<T, P> {
 
     /// Changes the params before they are sent, as the async query's
     /// option builder methods do.
-    #[expect(
-        dead_code,
-        reason = "no query of the catalog takes an option yet; `xtask codegen` writes its builder methods through this one"
-    )]
     pub(crate) fn edit(self, edit: impl FnOnce(&mut P)) -> Self {
         Self {
             query: self.query.edit(edit),

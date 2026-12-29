@@ -15,6 +15,7 @@ use std::cell::Cell;
 use std::fmt;
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::{META, ProtocolFailure};
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
@@ -33,6 +34,17 @@ mod preamble;
 use preamble::{Found, FoundMeta, MetaMode, MetaSeed, Noted, parse_simple_meta_only};
 pub(crate) use preamble::{Preamble, without_position};
 
+/// Per-call metadata fields applied to [`CallContext`](super::CallContext)
+/// before guards and handlers run, read without any second decode (E1).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CallMeta {
+    /// Whether `_meta.acting_for_model` restricts this call to model
+    /// permissions on a shared SDK Connection (ADR 0092).
+    pub(crate) acting_for_model: bool,
+    /// Optional per-call naming form override from `_meta.form` (ADR 0099).
+    pub(crate) form: Option<Form>,
+}
+
 /// A request's params as they arrived, held by dispatch while the call
 /// starts: their JSON text, where it is in the line that carried them, `{}`
 /// for a request that sent none, the Counted work each decode of them
@@ -45,6 +57,8 @@ pub(crate) struct Arrived<'a> {
     found: Cell<Option<Found<'a>>>,
     /// What dispatch takes of them, once checked.
     preamble: Cell<Option<Preamble<'a>>>,
+    /// Per-call metadata extracted once in `check()` for `CallContext`.
+    call_meta: Cell<CallMeta>,
     /// The page they name, as it is written in them, once checked.
     page: Cell<Option<&'a RawValue>>,
 }
@@ -59,6 +73,7 @@ impl<'a> Arrived<'a> {
             // No params hold nothing for dispatch, whoever reads them.
             found: Cell::new(json.is_none().then(Found::default)),
             preamble: Cell::new(None),
+            call_meta: Cell::new(CallMeta::default()),
             page: Cell::new(None),
         }
     }
@@ -93,7 +108,12 @@ impl<'a> Arrived<'a> {
                 self.page.set(noted.page());
                 noted.found
             });
-            self.preamble.set(Some(found.checked()?));
+            let preamble = found.checked()?;
+            self.call_meta.set(CallMeta {
+                acting_for_model: preamble.acting_for_model,
+                form: preamble.form,
+            });
+            self.preamble.set(Some(preamble));
         } else {
             self.preamble.set(checked);
         }
@@ -188,9 +208,16 @@ impl<'a> Params<'a> {
     }
 
     /// Whether dispatch takes them: `invalid_params` for a `_meta` it
-    /// refuses, before the call's guard is asked and its handler called.
-    pub(super) fn taken(self) -> Result<(), CallError> {
-        self.0.check()
+    /// refuses, before the call's guard is asked and its handler called;
+    /// returns the per-call metadata flags without decoding again (E1).
+    pub(super) fn check_meta(self) -> Result<CallMeta, CallError> {
+        self.0.check()?;
+        Ok(self.0.call_meta.get())
+    }
+
+    /// Per-call metadata captured by a prior [`Self::check_meta`] call.
+    pub(super) fn call_meta(self) -> CallMeta {
+        self.0.call_meta.get()
     }
 
     /// The page they name, as a page call names it (`page_id`) or a

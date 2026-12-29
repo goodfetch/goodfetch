@@ -447,6 +447,14 @@ covers = ["story:5-5", "operation:locator.dblclick", "operation:locator.tap", "o
 id = "frame-locators-reach-same-origin-and-cross-origin-frames-and-round-trip-owner"
 covers = ["story:5-15", "operation:locator.click", "operation:locator.count", "operation:locator.is_visible", "operation:locator.wait_for", "operation:locator.evaluate_all", "error:target_not_unique", "error:selector_invalid"]
 
+[[capability.case]]
+id = "set-input-files-uploads-streamed-in-memory-and-path-files-to-the-proving-ground"
+covers = ["story:5-36", "operation:run.upload_file", "operation:locator.set_input_files"]
+
+[[capability.case]]
+id = "file-chooser-event-intercepts-dialog-and-set-files-sets-chosen-files"
+covers = ["story:5-36", "operation:page.on", "event:page.file_chooser", "operation:file_chooser.set_files", "operation:run.upload_file", "error:target_unsupported"]
+
 [[capability]]
 name = "routes"
 

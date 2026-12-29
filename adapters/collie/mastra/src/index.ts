@@ -2,8 +2,10 @@
 // projects Collie's MCP tool profiles onto Mastra `createTool()` definitions.
 // Loads no AI provider or Playwright on import (ADR 0071).
 import { isGoodfetchError, type Connection, type RawParams } from "@goodfetch/collie";
+import { invokeAsModel } from "@goodfetch/collie-client/runtime";
 import {
   executeToolCall,
+  invokeModelToolConnection,
   mcpAnnotationsOf,
   standardJsonSchema,
   toRawParams,
@@ -42,7 +44,8 @@ function createCollieTool(
     },
     execute: (input, context): Promise<CollieToolOutput> =>
       executeToolCall(
-        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        (operation, params, callOptions) =>
+          invokeModelToolConnection(connection, invokeAsModel, operation, params, callOptions),
         spec.operation,
         toRawParams(input),
         isGoodfetchError,

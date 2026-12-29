@@ -374,6 +374,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
   },
   {
     "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "page_locate_text",
+    "operation": "page.locate_text"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
@@ -468,6 +477,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
     "input_schema_type": "object",
     "name": "page_reload",
     "operation": "page.reload"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "page_suggest_related",
+    "operation": "page.suggest_related"
   },
   {
     "annotations": {

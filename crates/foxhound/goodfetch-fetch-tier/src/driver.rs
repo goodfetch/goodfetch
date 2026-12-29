@@ -47,7 +47,10 @@ use goodfetch_engine::happy_eyeballs::FamilyUnavailable;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::request_signing::SignedHeaders;
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
-use goodfetch_engine::run_trace::{RequestLog, TransportResend, TransportResendReason};
+use goodfetch_engine::run_trace::{
+    NetworkTraceDetail, RequestLog, RunTrace, TimelineRecord, TransportResend,
+    TransportResendReason,
+};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tls::{CertificateChanged, CertificateInvalid, ExceptionUsed};
 use goodfetch_frontier::backoff_classes::Met;
@@ -60,6 +63,7 @@ use goodfetch_protocol::page::proxy::{
 use goodfetch_protocol::page::{
     NAVIGATION_FAILED, NavigationFailedDetails, RESPONSE_TRUNCATED, ResponseTruncatedDetails,
 };
+use goodfetch_protocol::run_trace::TimelineKind;
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::tls::CertificateFailure;
 use goodfetch_protocol::usage::PROXY_BYTES;
@@ -292,6 +296,12 @@ pub trait Transport: Send + Sync {
         None
     }
 
+    /// Run trace for recording non-browser fetch-tier Timeline entries
+    /// (ADRs 0031 and 0093; issue #1026).
+    fn run_trace(&self) -> Option<&RunTrace> {
+        None
+    }
+
     /// Usage charging and optional proxy kind for charging transport-level
     /// resend wire bytes (`PROXY_BYTES`, ADR 0118). Returns `None` for direct
     /// or proxy-bypassed hops so unproxied traffic never charges `PROXY_BYTES`.
@@ -320,6 +330,10 @@ macro_rules! delegate_transport_meta {
 
         fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
             self.$field.resend_trace()
+        }
+
+        fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+            self.$field.run_trace()
         }
 
         fn resend_charging(
@@ -1025,6 +1039,7 @@ async fn fetch_on(
     let accepts = own.map(|own| own.accepts);
     let asked = asked(transport, hop);
     let hop = &asked;
+    let trace_ctx = active_fetch_trace(transport, clock);
     let whole = async {
         let mut sent = bounds
             .first_byte
@@ -1114,9 +1129,102 @@ async fn fetch_on(
             pass,
         })
     };
-    Deadline::within(&bounds.navigation, clock, WaitedFor::NAVIGATION, whole)
+    let result = Deadline::within(&bounds.navigation, clock, WaitedFor::NAVIGATION, whole)
         .await
-        .map_err(FetchFailure::from)?
+        .map_err(FetchFailure::from)?;
+    record_fetch_timeline(trace_ctx, transport.tier(), hop, clock, &result).await;
+    result
+}
+
+fn active_fetch_trace<'a>(
+    transport: &'a dyn Transport,
+    clock: &Clock,
+) -> Option<(&'a RunTrace, tokio::time::Instant)> {
+    transport
+        .run_trace()
+        .filter(|trace| trace.is_timeline_active() && transport.tier() != FetchTier::Browser)
+        .map(|trace| (trace, clock.now()))
+}
+
+/// Appends one non-browser fetch-tier `TimelineKind::Network` entry to
+/// `trace` without touching browser-tier paths (ADRs 0031 and 0093).
+async fn record_fetch_timeline(
+    trace_ctx: Option<(&RunTrace, tokio::time::Instant)>,
+    tier: FetchTier,
+    hop: &Hop,
+    clock: &Clock,
+    result: &Result<Fetched, FetchFailure>,
+) {
+    let Some((trace, started)) = trace_ctx else {
+        return;
+    };
+    let tier = tier.as_str().to_owned();
+    let duration_ms = u64::try_from(clock.now().saturating_duration_since(started).as_millis())
+        .unwrap_or(u64::MAX);
+    let request_headers: Vec<(String, String)> = hop
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let record = match result {
+        Ok(fetched) => TimelineRecord {
+            seq: 0,
+            kind: TimelineKind::Network,
+            timestamp: String::new(),
+            page_id: None,
+            name: Some("fetch".to_owned()),
+            url: Some(fetched.url.to_string()),
+            duration_ms: Some(duration_ms),
+            outcome: Some(if fetched.unaccepted.is_some() {
+                "unaccepted".to_owned()
+            } else {
+                "ok".to_owned()
+            }),
+            status: Some(fetched.status),
+            method: Some(hop.method.as_str().to_owned()),
+            level: Some(tier.clone()),
+            message: None,
+            network: Some(NetworkTraceDetail {
+                resource_type: Some("document".to_owned()),
+                mime_type: fetched.headers.get("content-type").map(str::to_owned),
+                body_size: Some(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX)),
+                tier: Some(tier),
+                request_headers,
+                response_headers: fetched
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            }),
+            frame: None,
+            dom_snapshot: None,
+        },
+        Err(failure) => TimelineRecord {
+            seq: 0,
+            kind: TimelineKind::Network,
+            timestamp: String::new(),
+            page_id: None,
+            name: Some("fetch".to_owned()),
+            url: Some(hop.url.to_string()),
+            duration_ms: Some(duration_ms),
+            outcome: Some(failure.error().code().to_owned()),
+            status: None,
+            method: Some(hop.method.as_str().to_owned()),
+            level: Some(tier.clone()),
+            message: None,
+            network: Some(NetworkTraceDetail {
+                resource_type: Some("document".to_owned()),
+                mime_type: None,
+                body_size: None,
+                tier: Some(tier),
+                request_headers,
+                response_headers: Vec::new(),
+            }),
+            frame: None,
+            dom_snapshot: None,
+        },
+    };
+    trace.timeline_enqueue(record).await;
 }
 
 /// What reading an answer's body gave.

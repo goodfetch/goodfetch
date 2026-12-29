@@ -16,7 +16,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::connection::{CLOSED, Form};
-use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::{FrameLocator, Locator, LocatorBy, LocatorStep, PageId, SessionId};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_test_support::TestEnv;
@@ -437,6 +437,7 @@ fn click_request<'a>(
         },
         human_input: None,
         test_id_attribute: goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        trace: None,
     }
 }
 
@@ -1016,11 +1017,6 @@ fn check_argument_serializes_exact_wire_json() {
         label: None,
         index: None,
     }];
-    let files = [InputFile {
-        name: "a.txt".to_owned(),
-        mime_type: Some("text/plain".to_owned()),
-        content_base64: "YQ==".to_owned(),
-    }];
     let click_offsets = [[0.1, -0.05], [-0.12, 0.08]];
     let full = argument(
         Target::Locator("", Some(&by), &steps),
@@ -1032,7 +1028,7 @@ fn check_argument_serializes_exact_wire_json() {
             force: true,
             events: &HOVER_EVENTS,
             options: Some(&options),
-            files: Some(&files),
+            file_count: Some(1),
             click_offsets: Some(&click_offsets),
             ..CheckExtras::default()
         },
@@ -1047,7 +1043,7 @@ fn check_argument_serializes_exact_wire_json() {
             "click_offsets": click_offsets,
             "force": true,
             "options": options,
-            "files": files,
+            "file_count": 1,
             "test_id_attribute": "data-qa",
             "selector": "",
             "by": by,

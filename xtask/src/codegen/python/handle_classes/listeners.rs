@@ -66,7 +66,7 @@ pub(super) fn declarations(
     }
     if mode.prefix == ASYNC.prefix {
         imports.base_model = true;
-        imports.models = true;
+        imports.generated.insert("models");
         let _ = write!(
             text,
             "\n\n{}: dict[str, tuple[str, str]] = {{\n",
@@ -95,7 +95,7 @@ pub(super) fn declarations(
 /// each entry maps to the full wire event name and its payload model.
 fn opened_events_map(opens: &Opens, imports: &mut Imports) -> String {
     imports.base_model = true;
-    imports.models = true;
+    imports.generated.insert("models");
     let value = pascal(&opens.namespace);
     let constant = events_constant(&opens.namespace);
     let mut text = format!("\n\n{constant}: dict[str, tuple[str, str]] = {{\n");
@@ -167,7 +167,7 @@ fn opened_class(
     );
     for (name, description) in &opens.fields {
         let property = &schema["properties"][name];
-        let Some(returns) = annotation(property, imports) else {
+        let Some(returns) = annotation(property, &layer.definitions, imports) else {
             bail!(
                 "event `{}`: no Python annotation for `{}`'s `{name}`",
                 listened.wire,

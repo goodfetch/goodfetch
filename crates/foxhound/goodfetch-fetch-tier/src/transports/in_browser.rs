@@ -49,11 +49,18 @@ pub(crate) struct BrowserFetch {
     /// `crawl.browser.page_reuse`, `spare_page`, and `spare_page_idle` for the
     /// Session's kept hop page (ADR 0143; #3266).
     pub(crate) reuse: ReleaseOptions,
+    /// Optional Run trace for recording non-browser fetch-tier Timeline entries
+    /// (ADRs 0031 and 0093).
+    pub(crate) run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
 }
 
 impl Transport for BrowserFetch {
     fn tier(&self) -> FetchTier {
         FetchTier::BrowserFetch
+    }
+
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.run_trace.as_ref()
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {

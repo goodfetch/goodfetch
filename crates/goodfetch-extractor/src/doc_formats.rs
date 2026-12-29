@@ -12,7 +12,7 @@ use goodfetch_protocol::convert::{
     DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentTextStatus,
 };
 use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, Passages, ResolvedPassage};
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table, TablesFormat};
 use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use serde_json::Map;
 use url::Url;
@@ -432,6 +432,16 @@ pub(crate) fn validate_family_page_formats(
 ) -> Result<(), ConvertError> {
     if request.ocr.is_some() {
         return Err(ocr_unavailable(content_type, policy.family));
+    }
+    if request.tables.is_some_and(TablesFormat::expand_grid) {
+        return Err(ConvertError::Unsupported {
+            content_type: Some(content_type.to_owned()),
+            reason: ConvertUnsupportedReason::IncompatibleFormats,
+            fix: format!(
+                "Expanded table grids (`tables.expand_grid`) apply only to HTML documents; omit `expand_grid` when reading {} with `page.formats`.",
+                policy.family
+            ),
+        });
     }
     if request.html.is_some()
         || request.links.is_some()

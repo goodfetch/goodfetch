@@ -19,6 +19,10 @@ import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack, overload
 
+from goodfetch_collie_client._internal import (
+    register_async_model_crawl_run_opener,
+    register_sync_model_crawl_run_opener,
+)
 from goodfetch_collie_client._lifecycle import Opening, open_sync
 from goodfetch_collie_client._sdk_handlers import (
     declared_handlers,
@@ -201,6 +205,13 @@ class AsyncFoxhound(AsyncConnection):
         register_foxhound(
             self, FoxhoundInternals(connection=connection, crawls=self._crawls)
         )
+
+        async def _open_model_crawl_run(run_id: str) -> AsyncCrawlRunView:
+            connection.ensure_owner("open_crawl_run")
+            connection.ensure_open("open_crawl_run")
+            return AsyncCrawlRunView(connection, run_id, acting_for_model=True)
+
+        register_async_model_crawl_run_opener(self, _open_model_crawl_run)
 
     @staticmethod
     def connect(
@@ -621,6 +632,19 @@ class Foxhound(Connection):
             self,
             FoxhoundInternals(connection=connection, crawls=self._crawls, loop=loop),
         )
+
+        def _open_model_crawl_run(run_id: str) -> CrawlRunView:
+            async def opening() -> AsyncCrawlRunView:
+                connection.ensure_open("open_crawl_run")
+                return AsyncCrawlRunView(connection, run_id, acting_for_model=True)
+
+            try:
+                view = loop.call(opening)
+            except LoopStopped:
+                raise closed_error("open_crawl_run") from None
+            return CrawlRunView(loop, view)
+
+        register_sync_model_crawl_run_opener(self, _open_model_crawl_run)
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
 

@@ -3098,6 +3098,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The expected snapshot or example revision no longer matches the page's current document observation.",
+      "details": {
+        "$ref": "#/$defs/SnapshotStaleDetails"
+      },
+      "exit_code": null,
+      "group": "page",
+      "json_rpc_class": -32003,
+      "name": "snapshot_stale",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.",
       "details": {
         "$ref": "#/$defs/StagingFullDetails"
@@ -3107,6 +3120,19 @@
       "json_rpc_class": -32001,
       "name": "staging_full",
       "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The example or declared subtree scope for `page.suggest_related` could not be resolved uniquely (missing example, ambiguous example, missing scope, or example outside subtree).",
+      "details": {
+        "$ref": "#/$defs/SuggestionExampleInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "page",
+      "json_rpc_class": -32003,
+      "name": "suggestion_example_invalid",
+      "product": "collie",
       "retryable": false
     },
     {
@@ -3132,6 +3158,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "target_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The literal or regular expression pattern passed to `page.locate_text` is empty or failed to compile.",
+      "details": {
+        "$ref": "#/$defs/TextPatternInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "text_pattern_invalid",
       "product": "collie",
       "retryable": false
     },
@@ -3406,6 +3445,18 @@
       "name": "page.download",
       "payload": {
         "$ref": "#/$defs/PageDownload"
+      },
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "class": "lossless",
+      "deprecated": null,
+      "description": "The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).",
+      "name": "page.file_chooser",
+      "payload": {
+        "$ref": "#/$defs/PageFileChooser"
       },
       "product": "collie",
       "stability": "experimental"
@@ -5651,6 +5702,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Sets the files on the `<input type=\"file\">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "file_chooser.set_files",
+      "params": {
+        "$ref": "#/$defs/FileChooserSetFilesParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
@@ -6975,6 +7045,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "events": [],
+      "kind": "query",
+      "name": "page.locate_text",
+      "params": {
+        "$ref": "#/$defs/LocateTextParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/LocateTextResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -7127,7 +7216,8 @@
         "page.download",
         "page.crash",
         "page.close",
-        "page.popup"
+        "page.popup",
+        "page.file_chooser"
       ],
       "kind": "event",
       "name": "page.on",
@@ -7290,6 +7380,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/PageStorageResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "events": [],
+      "kind": "query",
+      "name": "page.suggest_related",
+      "params": {
+        "$ref": "#/$defs/SuggestRelatedParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/SuggestRelatedResult"
       },
       "stability": "experimental"
     },
@@ -8335,6 +8444,25 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
+      "description": "Reads paged Run trace Timeline steps.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.timeline",
+      "params": {
+        "$ref": "#/$defs/RunTimelineParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/RunTimelineResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
       "description": "Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.",
       "events": [],
       "kind": "round_trip",
@@ -8346,6 +8474,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/RunTraceResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.",
+      "events": [],
+      "kind": "sequence",
+      "name": "run.upload_file",
+      "params": {
+        "$ref": "#/$defs/RunUploadFileParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/UploadedFile"
       },
       "stability": "experimental"
     },
@@ -8851,6 +8998,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/TraceSaved"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Streams one Timeline step artifact.",
+      "events": [],
+      "kind": "sequence",
+      "name": "trace.step_artifact",
+      "params": {
+        "$ref": "#/$defs/TraceStepArtifactParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/TraceStepArtifact"
       },
       "stability": "experimental"
     },
@@ -18092,11 +18258,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "not_by_recipe",
+      "authority": "not_by_recipe_or_model",
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`).",
+      "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`.",
       "fixed_for_run": false,
       "name": "proxy.country",
       "product": "collie",
@@ -18324,11 +18490,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_by_model",
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes.",
+      "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`.",
       "fixed_for_run": false,
       "name": "proxy.sticky_lifetime",
       "product": "collie",
@@ -23745,6 +23911,64 @@
       },
       "weakening": null,
       "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1000,
+      "deprecated": null,
+      "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+      "fixed_for_run": false,
+      "name": "trace.frame_interval",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "when_needed",
+      "deprecated": null,
+      "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+      "fixed_for_run": false,
+      "name": "trace.keep",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "when_needed",
+          "always",
+          "never"
+        ]
+      },
+      "weakening": {
+        "values": [
+          "never"
+        ]
+      },
+      "weakens": true
     },
     {
       "arrived_in": "0.1",

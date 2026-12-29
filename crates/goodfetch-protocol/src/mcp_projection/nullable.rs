@@ -6,15 +6,17 @@
 //! `"const"`, folding into `"enum": [..., null]`), appends `{"type": "null"}`
 //! to `oneOf` branches that exclude `null` (both inline and for `$defs` used
 //! exclusively in nullable `anyOf` positions), flattens pure nested `anyOf`
-//! unions, and hoists a shared `"type": "object"` out of pure-object `oneOf` /
-//! `anyOf` unions.
+//! unions, folds single-element `enum`s and nested nullable `const`s, and
+//! widens mixed-nullable object `$defs` when doing so strictly shrinks bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+use super::hoist::object_branches_have_disjoint_required_discriminator;
 use super::schema::{
-    decode_defs_ref, walk_resource_subschemas, walk_resource_subschemas_mut, walk_subschemas,
+    decode_defs_ref, resource_allows_def_rewrites, walk_resource_subschemas,
+    walk_resource_subschemas_mut, walk_subschemas,
 };
 
 /// Outer keywords that do not interact semantically with a single `oneOf` or
@@ -32,7 +34,7 @@ pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
 
 /// Draft 2020-12 resource, anchor, and dynamic-scope keywords that disqualify
 /// a single-use `$defs` entry from being inlined into its call site.
-const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
+pub(super) const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
     "$id",
     "$schema",
     "$anchor",
@@ -309,6 +311,9 @@ struct NullableRefUsage {
 /// - multi-use `X` (including null-excluding `oneOf` defs) is widened in place
 ///   in `$defs` and each `anyOf` site becomes `{"$ref": "#/$defs/X"}`.
 pub(super) fn collapse_nullable_ref_any_of(schema: &mut Map<String, Value>) {
+    if !resource_allows_def_rewrites(schema) {
+        return;
+    }
     for _ in 0..8 {
         if !collapse_nullable_ref_any_of_once(schema) {
             break;
@@ -419,54 +424,6 @@ pub(super) fn flatten_nested_any_of(map: &mut Map<String, Value>) {
     }
 }
 
-/// Hoists a shared `"type": "object"` out of pure-object `oneOf` / `anyOf`
-/// unions (`>= 2` branches) onto the enclosing schema object when every branch
-/// stays constrained by at least one non-annotation keyword and carries no
-/// resource, anchor, dynamic-scope, `const`, or `enum` keyword.
-pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
-    if map
-        .get("type")
-        .is_some_and(|ty| ty.as_str() != Some("object"))
-    {
-        return;
-    }
-    let mut hoisted = false;
-    for key in ["oneOf", "anyOf"] {
-        let Some(Value::Array(branches)) = map.get_mut(key) else {
-            continue;
-        };
-        if branches.len() < 2 {
-            continue;
-        }
-        let all_hoistable_objects = branches.iter().all(|branch| {
-            let Some(obj) = branch.as_object() else {
-                return false;
-            };
-            obj.get("type").and_then(Value::as_str) == Some("object")
-                && !SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
-                    .iter()
-                    .any(|&forbidden| obj.contains_key(forbidden))
-                && !obj.contains_key("const")
-                && !obj.contains_key("enum")
-                && obj
-                    .keys()
-                    .any(|k| k != "type" && !is_annotation_only_key(k))
-        });
-        if all_hoistable_objects {
-            for branch in branches.iter_mut() {
-                if let Some(obj) = branch.as_object_mut() {
-                    obj.remove("type");
-                }
-            }
-            hoisted = true;
-        }
-    }
-    if hoisted {
-        map.entry("type".to_owned())
-            .or_insert_with(|| Value::String("object".to_owned()));
-    }
-}
-
 /// Object-scoped Draft 2020-12 keywords that vacuously succeed on `null`, so a
 /// branch carrying only these (plus annotations) accepts `null` under `anyOf`.
 const OBJECT_SCOPED_KEYWORDS: &[&str] = &[
@@ -482,71 +439,67 @@ const OBJECT_SCOPED_KEYWORDS: &[&str] = &[
     "dependentSchemas",
 ];
 
-fn extract_string_discriminator_values(
-    branch: &Map<String, Value>,
-    key: &str,
-) -> Option<BTreeSet<String>> {
-    let prop = branch
-        .get("properties")
-        .and_then(Value::as_object)?
-        .get(key)?
-        .as_object()?;
-    if let Some(constant) = prop.get("const").and_then(Value::as_str) {
-        let mut set = BTreeSet::new();
-        set.insert(constant.to_owned());
-        return Some(set);
+/// Collapses a single-element `"enum": [v]` into `"const": v` when `"const"`
+/// is not already present (Draft 2020-12 §6.1.3).
+pub(super) fn collapse_single_element_enum(map: &mut Map<String, Value>) {
+    if map.contains_key("const") {
+        return;
     }
-    let variants = prop.get("enum").and_then(Value::as_array)?;
-    if variants.is_empty() {
-        return None;
+    let is_single = map
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.len() == 1);
+    if is_single
+        && let Some(Value::Array(mut items)) = map.remove("enum")
+        && let Some(only) = items.pop()
+    {
+        map.insert("const".to_owned(), only);
     }
-    let mut set = BTreeSet::new();
-    for item in variants {
-        let value = item.as_str()?;
-        set.insert(value.to_owned());
-    }
-    Some(set)
 }
 
-fn object_branches_have_disjoint_required_discriminator(branches: &[&Map<String, Value>]) -> bool {
-    let mut common_required: Option<BTreeSet<&str>> = None;
-    for branch in branches {
-        let Some(req) = branch.get("required").and_then(Value::as_array) else {
-            return false;
-        };
-        let mut keys = BTreeSet::new();
-        for item in req {
-            let Some(name) = item.as_str() else {
-                return false;
-            };
-            keys.insert(name);
-        }
-        common_required = Some(match common_required {
-            None => keys,
-            Some(prev) => prev.intersection(&keys).copied().collect(),
-        });
-    }
-    let Some(candidates) = common_required else {
-        return false;
+/// Folds a bare `{"const": v}` (non-null, non-string) and a bare
+/// `{"type": "null"}` inside a `>= 3`-branch `"anyOf"` into
+/// `{"enum": [v, null]}`. Intended for non-root-property subschemas so
+/// top-level adapter nullability checks continue to observe explicit null
+/// branches.
+pub(super) fn fold_null_const_in_multi_any_of(map: &mut Map<String, Value>) {
+    let Some(Value::Array(branches)) = map.get_mut("anyOf") else {
+        return;
     };
-    for disc_key in candidates {
-        let mut seen = BTreeSet::new();
-        let mut disjoint = true;
-        for branch in branches {
-            let Some(values) = extract_string_discriminator_values(branch, disc_key) else {
-                disjoint = false;
-                break;
-            };
-            if values.iter().any(|val| !seen.insert(val.clone())) {
-                disjoint = false;
-                break;
-            }
-        }
-        if disjoint {
-            return true;
+    if branches.len() < 3 {
+        return;
+    }
+    let mut null_idx = None;
+    let mut null_count = 0usize;
+    let mut const_idx = None;
+    for (idx, branch) in branches.iter().enumerate() {
+        let Some(obj) = branch.as_object() else {
+            continue;
+        };
+        if obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("null") {
+            null_count += 1;
+            null_idx = Some(idx);
+        } else if const_idx.is_none()
+            && obj.len() == 1
+            && obj
+                .get("const")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            const_idx = Some(idx);
         }
     }
-    false
+    if null_count != 1 {
+        return;
+    }
+    let (Some(ni), Some(ci)) = (null_idx, const_idx) else {
+        return;
+    };
+    if let Some(Value::Object(const_obj)) = branches.get_mut(ci)
+        && let Some(val) = const_obj.remove("const")
+    {
+        const_obj.insert("enum".to_owned(), Value::Array(vec![val, Value::Null]));
+        branches.remove(ni);
+    }
 }
 
 /// Collapses a nullable `oneOf` whose branches are `>= 2` mutually exclusive
@@ -626,113 +579,110 @@ pub(super) fn collapse_nullable_tagged_object_one_of(map: &mut Map<String, Value
     map.insert("anyOf".to_owned(), Value::Array(compact_branches));
 }
 
-fn is_object_or_nullable_object_type(ty: Option<&Value>) -> bool {
-    match ty {
-        Some(Value::String(s)) => s == "object",
-        Some(Value::Array(items)) => {
-            items.len() == 2
-                && items.iter().any(|v| v.as_str() == Some("object"))
-                && items.iter().any(|v| v.as_str() == Some("null"))
-        }
-        _ => false,
-    }
-}
-
-fn string_set_from_array(items: &[Value]) -> Option<BTreeSet<String>> {
-    let mut set = BTreeSet::new();
-    for item in items {
-        set.insert(item.as_str()?.to_owned());
-    }
-    Some(set)
-}
-
-fn common_required_keys(branches: &[Value]) -> Option<BTreeSet<String>> {
-    if branches.len() < 2 {
+fn is_bare_nullable_ref_wrapper(def_obj: &Map<String, Value>) -> Option<(String, String)> {
+    if def_obj.len() != 1 {
         return None;
     }
-    let mut common: Option<BTreeSet<String>> = None;
-    for branch in branches {
-        let obj = branch.as_object()?;
-        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
-            .iter()
-            .any(|&forbidden| obj.contains_key(forbidden))
-        {
-            return None;
-        }
-        let req_set = string_set_from_array(obj.get("required")?.as_array()?)?;
-        if req_set.is_empty() {
-            return None;
-        }
-        common = Some(match common {
-            None => req_set,
-            Some(prev) => prev.intersection(&req_set).cloned().collect(),
-        });
+    let Value::Array(branches) = def_obj.get("anyOf")? else {
+        return None;
+    };
+    if branches.len() != 2 {
+        return None;
     }
-    common.filter(|set| !set.is_empty())
+    let (first, second) = (branches[0].as_object()?, branches[1].as_object()?);
+    if is_pure_null_branch(first) {
+        is_pure_ref_branch(second)
+    } else if is_pure_null_branch(second) {
+        is_pure_ref_branch(first)
+    } else {
+        None
+    }
 }
 
-/// Hoists `required` keys shared by every branch of a `type: "object"` or
-/// `type: ["object", "null"]` `oneOf`/`anyOf` union onto the enclosing schema
-/// whenever doing so strictly shrinks serialized JSON bytes and keeps every
-/// branch constrained by at least one non-annotation keyword.
-pub(super) fn hoist_common_required(map: &mut Map<String, Value>) {
-    if !is_object_or_nullable_object_type(map.get("type"))
-        || SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
-            .iter()
-            .any(|&forbidden| map.contains_key(forbidden))
-    {
+/// Widens a pure `"type": "object"` `$defs` entry to `"type": ["object", "null"]`
+/// and eliminates its factored nullable `anyOf` wrapper `$def` when adding
+/// `"type": "object"` at each direct non-nullable `$ref` site strictly shrinks
+/// serialized JSON bytes (Draft 2020-12 §8.2.3.1 sibling `$ref` evaluation).
+pub(super) fn widen_mixed_nullable_object_defs(schema: &mut Map<String, Value>) {
+    if !resource_allows_def_rewrites(schema) {
         return;
     }
-    for key in ["oneOf", "anyOf"] {
-        let Some(common) = map
-            .get(key)
-            .and_then(Value::as_array)
-            .and_then(|branches| common_required_keys(branches))
-        else {
-            continue;
+    let pairs: Vec<(String, String, String)> = {
+        let Some(Value::Object(defs)) = schema.get("$defs") else {
+            return;
         };
-
-        let before_bytes = serde_json::to_vec(map).map_or(usize::MAX, |v| v.len());
-        let mut candidate = map.clone();
-        let mut parent_req = match candidate.get("required") {
-            Some(Value::Array(items)) => match string_set_from_array(items) {
-                Some(set) => set,
-                None => continue,
-            },
-            None => BTreeSet::new(),
-            Some(_) => continue,
-        };
-        parent_req.extend(common.iter().cloned());
-        candidate.insert(
-            "required".to_owned(),
-            Value::Array(parent_req.into_iter().map(Value::String).collect()),
-        );
-
-        let mut branches_stay_constrained = true;
-        if let Some(Value::Array(cand_branches)) = candidate.get_mut(key) {
-            for branch in cand_branches.iter_mut() {
-                let Some(obj) = branch.as_object_mut() else {
-                    branches_stay_constrained = false;
-                    break;
-                };
-                if let Some(Value::Array(req)) = obj.get_mut("required") {
-                    req.retain(|item| item.as_str().is_none_or(|name| !common.contains(name)));
-                    if req.is_empty() {
-                        obj.remove("required");
-                    }
-                }
-                if !obj.keys().any(|k| !is_annotation_only_key(k)) {
-                    branches_stay_constrained = false;
-                    break;
-                }
+        let mut found = Vec::new();
+        for (wrapper_name, wrapper_val) in defs {
+            let Some(wrapper_obj) = wrapper_val.as_object() else {
+                continue;
+            };
+            let Some((target_name, target_raw_ref)) = is_bare_nullable_ref_wrapper(wrapper_obj)
+            else {
+                continue;
+            };
+            if target_name == *wrapper_name {
+                continue;
+            }
+            let Some(target_obj) = defs.get(&target_name).and_then(Value::as_object) else {
+                continue;
+            };
+            if target_obj.get("type").and_then(Value::as_str) == Some("object")
+                && !target_obj.contains_key("const")
+                && !target_obj.contains_key("enum")
+                && is_nullable_collapsible_branch(target_obj)
+                && !def_has_forbidden_single_use_keyword(target_obj)
+            {
+                found.push((wrapper_name.clone(), target_name, target_raw_ref));
             }
         }
-        if !branches_stay_constrained {
+        found
+    };
+
+    for (wrapper_name, target_name, target_raw_ref) in pairs {
+        let mut all_direct_sites_accept_type = true;
+        walk_resource_subschemas(schema, true, &mut |sub| {
+            if sub
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(decode_defs_ref)
+                .as_deref()
+                == Some(target_name.as_str())
+                && sub.contains_key("type")
+            {
+                all_direct_sites_accept_type = false;
+            }
+        });
+        if !all_direct_sites_accept_type {
             continue;
         }
+
+        let before_bytes = serde_json::to_vec(schema).map_or(usize::MAX, |v| v.len());
+        let mut candidate = schema.clone();
+        if let Some(Value::Object(defs)) = candidate.get_mut("$defs") {
+            if !defs.contains_key(&wrapper_name) || !defs.contains_key(&target_name) {
+                continue;
+            }
+            defs.remove(&wrapper_name);
+            if let Some(target_obj) = defs.get_mut(&target_name).and_then(Value::as_object_mut) {
+                make_nullable_in_place(target_obj);
+            }
+        }
+
+        walk_resource_subschemas_mut(&mut candidate, true, &mut |sub| {
+            let decoded = sub
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(decode_defs_ref);
+            if decoded.as_deref() == Some(target_name.as_str()) {
+                sub.insert("type".to_owned(), Value::String("object".to_owned()));
+            } else if decoded.as_deref() == Some(wrapper_name.as_str()) {
+                sub.insert("$ref".to_owned(), Value::String(target_raw_ref.clone()));
+            }
+        });
+
         let after_bytes = serde_json::to_vec(&candidate).map_or(usize::MAX, |v| v.len());
         if after_bytes < before_bytes {
-            *map = candidate;
+            *schema = candidate;
         }
     }
 }

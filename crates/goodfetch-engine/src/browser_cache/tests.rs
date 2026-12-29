@@ -1713,3 +1713,141 @@ fn a_launch_never_takes_the_lock_of_an_entry_a_deletion_is_still_moving_out() {
         "rounds where a launch took the shared lock while the entry was still at its cache path"
     );
 }
+
+#[test]
+fn place_executable_copy_streams_records_digest_reuses_valid_entry_and_replaces_tampered_copy() {
+    let env = TestEnv::new();
+    let cache_root = env.home().join("browsers");
+    let source = env.folder().join("goodfetch-collie");
+    let payload = b"#!/bin/sh\necho collie\n".repeat(4096);
+    fs::write(&source, &payload).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let version = ProductVersion::parse("1.2.3").unwrap();
+
+    let placed =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap();
+    let folder = super::store::entry_folder(&cache_root, &placed.id);
+    let expected_tree = content_digest(&folder.join("files")).unwrap();
+    let entry: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("entry.json")).unwrap()).unwrap();
+    assert_eq!(entry["digest"], json!(expected_tree.to_string()));
+    assert!(folder.join(super::record::DIGEST_RECORD).is_file());
+    assert_eq!(fs::read(&placed.executable).unwrap(), payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&placed.executable)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    // Second call hits the verified cache entry without reinstalling it.
+    let marker = folder.join("reuse-marker");
+    fs::write(&marker, b"kept").unwrap();
+    let reused =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap();
+    assert_eq!(reused, placed);
+    assert!(
+        marker.is_file(),
+        "cache hit should reuse the existing entry folder"
+    );
+
+    // Tampering with the copied executable triggers re-verification and replaces it.
+    fs::write(&placed.executable, b"tampered").unwrap();
+    let repaired =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap();
+    assert_eq!(repaired, placed);
+    assert_eq!(fs::read(&repaired.executable).unwrap(), payload);
+    assert!(
+        !marker.exists(),
+        "tampered entry folder should have been replaced"
+    );
+
+    // An unreadable entry at the same path is refused without being deleted.
+    fs::write(folder.join("entry.json"), b"{not valid json").unwrap();
+    let err =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(folder.join("entry.json").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn place_executable_copy_follows_symlinked_source_binary() {
+    let env = TestEnv::new();
+    let cache_root = env.home().join("browsers");
+    let target = env.folder().join("real-collie");
+    let link = env.folder().join("goodfetch-collie");
+    let payload = b"collie-binary-bytes";
+    fs::write(&target, payload).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let version = ProductVersion::parse("1.2.3").unwrap();
+
+    let placed =
+        super::place_executable_copy(&cache_root, &link, Product::Collie, &version, now(&env))
+            .unwrap();
+    assert_eq!(fs::read(&placed.executable).unwrap(), payload);
+    let folder = super::store::entry_folder(&cache_root, &placed.id);
+    let entry: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("entry.json")).unwrap()).unwrap();
+    assert_eq!(
+        entry["digest"],
+        json!(content_digest(&folder.join("files")).unwrap().to_string())
+    );
+}
+
+#[test]
+fn place_executable_copy_reuses_entry_staged_by_test_support_without_copying() {
+    let env = TestEnv::new();
+    let cache_root = env.home().join("browsers");
+    let source = env.folder().join("goodfetch-collie");
+    let payload = b"#!/bin/sh\necho staged-collie\n".repeat(1024);
+    fs::write(&source, &payload).unwrap();
+    let version = ProductVersion::parse("1.2.3").unwrap();
+
+    let staged_dir = goodfetch_test_support::stage_executable_copy_in_home(
+        &env,
+        &source,
+        Product::Collie.executable_name(),
+        &version.to_string(),
+    )
+    .unwrap();
+    assert!(!staged_dir.join(super::record::DIGEST_RECORD).exists());
+    let marker = staged_dir.join("staged-marker");
+    fs::write(&marker, b"kept").unwrap();
+    #[cfg(unix)]
+    let staged_inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(staged_dir.join("files").join("goodfetch-collie")).unwrap();
+        (meta.dev(), meta.ino())
+    };
+
+    let placed =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap();
+    assert_eq!(
+        super::store::entry_folder(&cache_root, &placed.id),
+        staged_dir
+    );
+    assert!(
+        marker.is_file(),
+        "place_executable_copy must reuse the staged entry without replacing it"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(&placed.executable).unwrap();
+        assert_eq!((meta.dev(), meta.ino()), staged_inode);
+    }
+}

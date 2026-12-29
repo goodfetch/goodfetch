@@ -18,6 +18,7 @@ use goodfetch_protocol::catalog::Event;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::events::{PageEventName, PageExchange, PageRequest};
+use goodfetch_protocol::page::files::FileChooserId;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::waits::{LoadState, Reached};
 use goodfetch_protocol::page::{BodyHandle, PageId, PageResponse, SessionId};
@@ -36,7 +37,9 @@ use crate::interception::{
     EngineRequests, FilesAllowed, Interception, Lists, ListsOff, OwnFetchSent, Scope,
     WallRefetchGuard,
 };
-use crate::page_events::{HumanPauseEventHold, Listening, Requested, WaitDeadline};
+use crate::page_events::{
+    HumanPauseEventHold, Listening, PendingFileChooser, Requested, WaitDeadline,
+};
 use crate::page_value::{BrowserSampleFacts, Observer, OwnFetch, RemovedFields};
 use crate::placeholders::HeaderPlaceholders;
 
@@ -300,6 +303,24 @@ impl PageOwner {
     /// Returns the current committed main-frame document `(loader, response, received)`.
     pub(crate) fn current_document(&self) -> Option<(String, PageResponse, SystemTime)> {
         self.parts.request.events.document()
+    }
+
+    /// Last known URL of the page's main frame, read purely from in-memory
+    /// state with zero CDP commands.
+    pub(crate) fn current_url(&self) -> Option<String> {
+        self.parts.request.events.current_url()
+    }
+
+    /// Looks up a previously opened file chooser by its [`FileChooserId`]
+    /// without consuming it.
+    pub(crate) fn file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        self.parts.request.events.file_chooser(id)
+    }
+
+    /// Consumes a pending file chooser by its [`FileChooserId`] so each handle
+    /// can be answered at most once.
+    pub(crate) fn take_file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        self.parts.request.events.take_file_chooser(id)
     }
 
     /// Returns the current main-frame document generation counter.

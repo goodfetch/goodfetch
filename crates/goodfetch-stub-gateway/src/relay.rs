@@ -266,64 +266,86 @@ impl Gateway {
                 Message::Close(_) => break,
                 _ => continue,
             };
-            let Ok(request) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let id = request.get("id").cloned();
-            match (request["method"].as_str(), id) {
-                (Some(method), Some(id)) if method == RUN_LIST.name => {
-                    let (gateway, outgoing) = (Arc::clone(&self), outgoing.clone());
-                    owner.spawn(async move {
-                        let answer = gateway.run_list(request["params"].clone()).await;
-                        let _ = outgoing.send(replied(answer, &id)).await;
-                    });
-                }
-                (Some(method), Some(id)) if STARTS.contains(&method) => {
-                    let (gateway, outgoing) = (Arc::clone(&self), outgoing.clone());
-                    let method = method.to_owned();
-                    owner.spawn(async move {
-                        let answer = gateway
-                            .start(&method, request["params"].clone(), client)
-                            .await;
-                        let _ = outgoing.send(replied(answer, &id)).await;
-                    });
-                }
-                (Some(CANCEL), _) => {
-                    let active_links: Vec<Arc<Line>> = links
-                        .lock()
-                        .await
-                        .values()
-                        .filter_map(|cell| cell.get().cloned())
-                        .collect();
-                    for link in active_links {
-                        let _ = link.send(&text).await;
-                    }
-                }
-                (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
-                    let (gateway, outgoing, links) =
-                        (Arc::clone(&self), outgoing.clone(), Arc::clone(&links));
-                    let method = method.to_owned();
-                    let params = request["params"].clone();
-                    owner.spawn(async move {
-                        if let Err(error) = gateway
-                            .guarded_call(&method, &params, &id, client, &links, &outgoing)
-                            .await
-                        {
-                            let _ = outgoing
-                                .send(failure(
-                                    &id,
-                                    ProtocolFailure::InternalError,
-                                    &error.to_string(),
-                                ))
-                                .await;
-                        }
-                    });
-                }
-                (_, id) => {
-                    let forwarded = self
-                        .forward(&request, &text, client, &links, &outgoing)
+            self.dispatch_message(text, &client, &links, &outgoing, &owner)
+                .await;
+        }
+    }
+
+    /// Routes one JSON-RPC text frame from `client` through the gateway.
+    async fn dispatch_message(
+        self: &Arc<Self>,
+        text: String,
+        client: &Client,
+        links: &Links,
+        outgoing: &mpsc::Sender<String>,
+        owner: &TaskOwner,
+    ) {
+        let Ok(request) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let id = request.get("id").cloned();
+        match (request["method"].as_str(), id) {
+            (Some(method), Some(id)) if method == RUN_LIST.name => {
+                let (gateway, outgoing, links, client) = (
+                    Arc::clone(self),
+                    outgoing.clone(),
+                    Arc::clone(links),
+                    client.clone(),
+                );
+                owner.spawn(async move {
+                    let answer = gateway
+                        .run_list(request["params"].clone(), &client, &links, &outgoing)
                         .await;
-                    if let (Err(error), Some(id)) = (forwarded, id) {
+                    let _ = outgoing.send(replied(answer, &id)).await;
+                });
+            }
+            (Some(method), Some(id)) if STARTS.contains(&method) => {
+                let (gateway, outgoing, links, client) = (
+                    Arc::clone(self),
+                    outgoing.clone(),
+                    Arc::clone(links),
+                    client.clone(),
+                );
+                let method = method.to_owned();
+                owner.spawn(async move {
+                    let answer = gateway
+                        .start(
+                            &method,
+                            request["params"].clone(),
+                            &id,
+                            &client,
+                            &links,
+                            &outgoing,
+                        )
+                        .await;
+                    let _ = outgoing.send(replied(answer, &id)).await;
+                });
+            }
+            (Some(CANCEL), _) => {
+                let active_links: Vec<Arc<Line>> = links
+                    .lock()
+                    .await
+                    .values()
+                    .filter_map(|cell| cell.get().cloned())
+                    .collect();
+                for link in active_links {
+                    let _ = link.send(&text).await;
+                }
+            }
+            (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
+                let (gateway, outgoing, links, client) = (
+                    Arc::clone(self),
+                    outgoing.clone(),
+                    Arc::clone(links),
+                    client.clone(),
+                );
+                let method = method.to_owned();
+                let params = request["params"].clone();
+                owner.spawn(async move {
+                    if let Err(error) = gateway
+                        .guarded_call(&method, &params, &id, &client, &links, &outgoing)
+                        .await
+                    {
                         let _ = outgoing
                             .send(failure(
                                 &id,
@@ -332,6 +354,18 @@ impl Gateway {
                             ))
                             .await;
                     }
+                });
+            }
+            (_, id) => {
+                let forwarded = self.forward(&request, &text, client, links, outgoing).await;
+                if let (Err(error), Some(id)) = (forwarded, id) {
+                    let _ = outgoing
+                        .send(failure(
+                            &id,
+                            ProtocolFailure::InternalError,
+                            &error.to_string(),
+                        ))
+                        .await;
                 }
             }
         }
@@ -417,11 +451,13 @@ impl Gateway {
         outgoing.send(reply.to_string()).await.ok()?;
         Some(Client {
             needs,
-            relayed: Relayed {
+            relayed: Arc::new(Relayed {
                 surface: hello.surface,
                 form: hello.form,
                 log_level: hello.log_level,
-            },
+                settings: hello.settings,
+                handlers: hello.handlers,
+            }),
         })
     }
 
@@ -431,7 +467,7 @@ impl Gateway {
         &self,
         request: &Value,
         text: &str,
-        client: Client,
+        client: &Client,
         links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
@@ -441,9 +477,9 @@ impl Gateway {
     }
 
     /// Resolves the owning engine for `params` (by `run_id`, `run`, tracked
-    /// `session_id`, or tracked `page_id`), falling back to the default engine
-    /// for `client.needs`.
-    async fn engine_for_params(&self, params: &Value, client: Client) -> io::Result<Arc<Engine>> {
+    /// `session_id`, or tracked `page_id` / `locator.page_id`), falling back to
+    /// the default engine for `client.needs`.
+    async fn engine_for_params(&self, params: &Value, client: &Client) -> io::Result<Arc<Engine>> {
         let named = if let Some(run_id) = named_run(params) {
             Some(run_id.to_owned())
         } else {
@@ -454,6 +490,7 @@ impl Gateway {
                 .or_else(|| {
                     params["page_id"]
                         .as_str()
+                        .or_else(|| params["locator"]["page_id"].as_str())
                         .and_then(|page_id| policy.run_of_page(page_id))
                 })
                 .map(ToOwned::to_owned)
@@ -478,7 +515,7 @@ impl Gateway {
         method: &str,
         params: &Value,
         id: &Value,
-        client: Client,
+        client: &Client,
         links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
@@ -608,7 +645,7 @@ impl Gateway {
         &self,
         params: &Value,
         id: &Value,
-        client: Client,
+        client: &Client,
         links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
@@ -1047,7 +1084,7 @@ impl Gateway {
             Product::Collie => &self.defaults[0],
             Product::Foxhound => &self.defaults[1],
         };
-        slot.get_or_try_init(|| self.engines.start(product, None))
+        slot.get_or_try_init(|| self.engines.start(product))
             .await
             .map(Arc::clone)
     }
@@ -1055,7 +1092,19 @@ impl Gateway {
     /// A start, `method` with `params` from `client`: on the engine of the
     /// run its Run ID names, or of the start of that ID already under way,
     /// or else on a new engine of the Product the routing rule picks.
-    async fn start(&self, method: &str, params: Value, client: Client) -> io::Result<Value> {
+    /// Routes the start call over `client`'s own link (`link_for`) rather than
+    /// `engine.stdio` so a shared `run_id` preserves each Client's relayed
+    /// surface, Connection settings, per-call `_meta`, and exact request ID
+    /// for `$/cancel` (ADR 0092).
+    async fn start(
+        &self,
+        method: &str,
+        params: Value,
+        id: &Value,
+        client: &Client,
+        links: &Links,
+        outgoing: &mpsc::Sender<String>,
+    ) -> io::Result<Value> {
         let named = params["run_id"].as_str().map(ToOwned::to_owned);
         let state_file_domains = self.read_state_file_domains(method, &params).await;
         let tracked = match self
@@ -1092,16 +1141,19 @@ impl Gateway {
             }
             return Ok(no_foxhound_for_start(&params));
         }
-        let start = || self.engines.start(product, Some(client.relayed));
+        let start = || self.engines.start(product);
         let engine = match &slot {
             Some(slot) => slot.get_or_try_init(start).await.map(Arc::clone),
             None => start().await,
         };
         let answered = match engine {
-            Ok(engine) => engine
-                .call(method, params)
-                .await
-                .map(|answered| (engine, answered)),
+            Ok(engine) => match link_for(&engine, client, links, outgoing).await {
+                Ok(link) => link
+                    .call_with_id(id.clone(), method, params)
+                    .await
+                    .map(|answered| (engine, answered)),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         let mut index = self.index.lock().await;
@@ -1154,12 +1206,19 @@ impl Gateway {
     }
 
     /// `run.list`: the rows of every run the index holds, from the engines
-    /// that own them, filtered as `params` asks.
-    async fn run_list(&self, params: Value) -> io::Result<Value> {
+    /// that own them, filtered as `params` asks, over `client`'s own link.
+    async fn run_list(
+        &self,
+        params: Value,
+        client: &Client,
+        links: &Links,
+        outgoing: &mpsc::Sender<String>,
+    ) -> io::Result<Value> {
         let engines = self.index.lock().await.engines();
         let mut rows = Vec::new();
         for engine in engines {
-            let answered = engine.call(RUN_LIST.name, params.clone()).await?;
+            let link = link_for(&engine, client, links, outgoing).await?;
+            let answered = link.call(RUN_LIST.name, params.clone()).await?;
             if answered.get("error").is_some() {
                 return Ok(answered);
             }
@@ -1221,7 +1280,7 @@ type Links = Arc<Mutex<BTreeMap<u64, Arc<OnceCell<Arc<Line>>>>>>;
 
 async fn link_for(
     engine: &Arc<Engine>,
-    client: Client,
+    client: &Client,
     links: &Links,
     outgoing: &mpsc::Sender<String>,
 ) -> io::Result<Arc<Line>> {
@@ -1236,7 +1295,7 @@ async fn link_for(
     let line = cell
         .get_or_try_init(|| async {
             engine
-                .link(client.relayed, outgoing.clone())
+                .link(&client.relayed, outgoing.clone())
                 .await
                 .map(Arc::new)
         })
@@ -1245,10 +1304,10 @@ async fn link_for(
 }
 
 /// What the gateway keeps of a Client's `hello`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Client {
     needs: Product,
-    relayed: Relayed,
+    relayed: Arc<Relayed>,
 }
 /// The Product a start's Recipe manifest names, when `params` carries one.
 fn recipe_product(params: &Value) -> Option<Product> {

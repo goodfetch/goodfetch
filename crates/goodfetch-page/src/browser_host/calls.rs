@@ -864,7 +864,10 @@ impl BrowserHostLink {
         self.transport_ready.notify_waiters();
         let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
         drop(dropped_permits);
-        let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+        let cleared_pauses = {
+            let _calls = self.calls.lock();
+            std::mem::take(&mut *self.mirrored_pauses.lock())
+        };
         drop(cleared_pauses);
         if let Ok(enqueued) = self.enqueue_call_with_mode(
             RUN_FINISH.name,

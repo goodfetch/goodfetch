@@ -4970,7 +4970,7 @@ fn late_page_lend_mid_finish_and_close_reconciles_unconfirmed_and_shutdown_retir
 /// step (`setup_outgoing_for_generation`, `EnqueueMode::Setup`,
 /// `start_event_bridge`, `mark_generation_ready`) refuses the `Closed` Session.
 ///
-/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+/// Covers: `story:5-111`
 #[test]
 fn personal_reconnect_and_setup_rejected_while_finish_and_close_in_flight() {
     use crate::sync::{AtomicBool, Ordering};
@@ -5119,9 +5119,15 @@ fn personal_reconnect_and_setup_rejected_while_finish_and_close_in_flight() {
         // `setup_outgoing_for_generation` refuses Closed -> nothing written for blocking-off seed.
         link_b.seed_blocking_off_to_host(gen2, &remote_b).await;
         // `EnqueueMode::Setup` refuses Closed -> `start_remote_run` fails without writing.
-        assert!(
-            link_b.start_remote_run(gen2).await.is_err(),
-            "EnqueueMode::Setup must reject start_remote_run when tracker is Closed"
+        assert_eq!(
+            link_b
+                .start_remote_run(gen2)
+                .await
+                .expect_err(
+                    "EnqueueMode::Setup must reject start_remote_run when tracker is Closed"
+                )
+                .code(),
+            "browser_host_unreachable"
         );
         // `start_event_bridge` refuses Closed -> returns false without writing `events.subscribe`.
         assert!(
@@ -5155,7 +5161,7 @@ fn personal_reconnect_and_setup_rejected_while_finish_and_close_in_flight() {
 /// and while `RUN_FINISH` is still in flight on ready `gen1`) must never
 /// re-install a pause or re-pause `run.progress`.
 ///
-/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+/// Covers: `story:5-111`
 #[test]
 fn late_mirrored_pause_started_mid_finish_and_close_does_not_repause_progress() {
     use goodfetch_engine::runs::HUMAN_PAUSE_STARTED_NOTIFICATION;

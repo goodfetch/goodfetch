@@ -45,6 +45,8 @@ pub(crate) struct Relinking {
     hello: HelloParams,
     /// The level the engine was last told to send its logs at.
     log_level: Arc<Mutex<LogLevel>>,
+    /// Shared latest primary `EngineInstance` observed across relinks (ADR 0055).
+    engine_instance: Arc<Mutex<Option<EngineInstance>>>,
     within: Option<Duration>,
     runtime: Handle,
     tracker: TaskTracker,
@@ -55,11 +57,16 @@ impl Relinking {
     /// with `hello` at the level `log_level` holds, within `within`, the
     /// `timeout.connect` in force or `None` for no bound, each link's tasks
     /// on `runtime`, tracked by `tracker`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs Relinking from the Connection's post-hello state"
+    )]
     pub(crate) fn new(
         network: Network,
         endpoint: Endpoint,
         hello: HelloParams,
         log_level: Arc<Mutex<LogLevel>>,
+        engine_instance: Arc<Mutex<Option<EngineInstance>>>,
         within: Option<Duration>,
         runtime: Handle,
         tracker: TaskTracker,
@@ -69,10 +76,16 @@ impl Relinking {
             endpoint,
             hello,
             log_level,
+            engine_instance,
             within,
             runtime,
             tracker,
         }
+    }
+
+    /// Updates the shared primary `EngineInstance` after a successful relink.
+    pub(crate) fn note_instance(&self, instance: EngineInstance) {
+        *self.engine_instance.lock() = Some(instance);
     }
 
     /// How long reaching the engine again may take, from the drop.
@@ -243,6 +256,29 @@ mod tests {
                 "dataset": "pages",
                 "after": 7,
                 "wall": false,
+            })
+        );
+    }
+
+    #[test]
+    fn events_resume_preserves_run_id_and_system_info_alongside_after() {
+        let mut params = serde_json::json!({
+            "run_id": "run-42",
+            "system_info": true,
+        });
+        let instance = EngineInstance::new("eng-primary");
+
+        Stream::Events.resume(&mut params, 19, Some(&instance));
+
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "run_id": "run-42",
+                "system_info": true,
+                "after": {
+                    "engine_instance": "eng-primary",
+                    "position": 19,
+                },
             })
         );
     }

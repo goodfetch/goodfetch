@@ -768,7 +768,14 @@ impl HeldRun {
         interest: Interest,
         build: Box<dyn Fn(Value) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::published(self.connection.published(), method, params, interest, build)
+        EventStream::published(
+            self.connection.published(),
+            Some(self.run_id.clone()),
+            method,
+            params,
+            interest,
+            build,
+        )
     }
 
     fn open_close<P: Serialize + Send + 'static>(

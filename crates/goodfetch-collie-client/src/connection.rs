@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
+use goodfetch_protocol::connection::{EngineInstance, HELLO, HelloParams, HelloResult};
 use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::META;
@@ -105,6 +105,9 @@ struct Inner {
     /// `hello`'s, then each one a start told it, which a remote Daemon
     /// reached again is greeted with.
     log_level: Arc<Mutex<LogLevel>>,
+    /// The primary link's latest observed `EngineInstance` (updated after
+    /// `hello` and every relink, shared with `Published` and `Redirector`).
+    engine_instance: Arc<Mutex<Option<EngineInstance>>>,
     /// The project file its program read (ADR 0083), which each Run's
     /// start and its own `config.explain` carry, if it read one.
     project: Option<ProjectSettings>,
@@ -230,8 +233,12 @@ impl ClientConnection {
             bounds,
             trace_context_source,
         );
+        let redirect = RedirectSlot::new();
+        let engine_instance = Arc::new(Mutex::new(None));
         let published = Published::new(
             sender.clone(),
+            redirect.clone(),
+            Arc::clone(&engine_instance),
             handle.clone(),
             tasks.clone(),
             listener_queue,
@@ -241,7 +248,7 @@ impl ClientConnection {
         let log_level = Arc::new(Mutex::new(hello.log_level.unwrap_or_default()));
         let connection = Self(Core(Arc::new(Inner {
             sender,
-            redirect: RedirectSlot::new(),
+            redirect,
             streams,
             published,
             handle,
@@ -249,6 +256,7 @@ impl ClientConnection {
             handed: TaskTracker::new(),
             runs: Mutex::new(Vec::new()),
             log_level: Arc::clone(&log_level),
+            engine_instance,
             project,
             is_daemon,
             is_exposed,
@@ -306,6 +314,7 @@ impl ClientConnection {
         connect_timeout: Option<Duration>,
         said: &HelloResult,
     ) {
+        *self.0.0.engine_instance.lock() = Some(said.engine_instance.clone());
         let sender = &self.0.0.sender;
         sender.greeted(said.max_calls_in_flight, said.timeouts.clone());
         // Follow `run_moved` redirects to a Group member's
@@ -326,6 +335,7 @@ impl ClientConnection {
                 endpoint,
                 hello,
                 log_level,
+                Arc::clone(&self.0.0.engine_instance),
                 connect_timeout,
                 self.0.0.handle.clone(),
                 self.0.0.tasks.clone(),
@@ -352,6 +362,7 @@ impl ClientConnection {
             network,
             hello,
             log_level: Arc::new(move || *log_level.lock()),
+            engine_instance: Arc::clone(&self.0.0.engine_instance),
             streams: self.0.0.streams.clone(),
             bounds,
             ca_file,
@@ -672,6 +683,7 @@ impl ClientConnection {
         let closed = match bounded.await {
             Ok(closed) => closed,
             Err(_elapsed) => {
+                self.0.0.published.close();
                 self.0.0.sender.close();
                 self.0.0.tasks.close();
                 Err(Error::timed_out())
@@ -696,6 +708,7 @@ impl ClientConnection {
             let result = run.await;
             closed = closed.and(result);
         }
+        self.0.0.published.close();
         self.0.0.sender.close();
         self.0.0.tasks.close();
         self.0.0.tasks.wait().await;
@@ -957,6 +970,7 @@ impl Drop for Inner {
                 target: logging::CLIENT,
                 "a Connection was dropped without close(): it closes without waiting"
             );
+            self.published.close();
             self.sender.close();
             self.tasks.close();
         }

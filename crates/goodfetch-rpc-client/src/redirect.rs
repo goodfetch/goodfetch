@@ -131,6 +131,32 @@ pub fn run_moved_advertise_url(error: &ErrorObject) -> Option<&str> {
         .filter(|url| !url.is_empty())
 }
 
+/// Builds a canonical `run_moved` [`ErrorObject`] representing a
+/// `StreamRedirect` that could not be followed (invalid/disallowed `url`,
+/// redirector unavailable, or a second consecutive `StreamRedirect`, ADR 0055).
+#[must_use]
+pub fn stream_redirect_error_object(
+    run_id: Option<&str>,
+    owner: &str,
+    url: &str,
+    message: String,
+) -> ErrorObject {
+    let mut details = serde_json::Map::new();
+    if let Some(run_id) = run_id {
+        details.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    }
+    if !owner.is_empty() {
+        details.insert("owner".to_owned(), Value::String(owner.to_owned()));
+    }
+    if !url.is_empty() {
+        details.insert(
+            ADVERTISE_URL_DETAIL.to_owned(),
+            Value::String(url.to_owned()),
+        );
+    }
+    ErrorObject::from_definition(&RUN_MOVED, message, details)
+}
+
 /// Returns the tighter of `connect_timeout` and `call_timeout` for bounding a
 /// redirect dial + `hello` handshake.
 #[must_use]

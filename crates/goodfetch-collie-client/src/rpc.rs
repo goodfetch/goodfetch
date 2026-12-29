@@ -107,6 +107,32 @@ fn encode_notification(notification: &Notification) -> Option<Vec<u8>> {
     }
 }
 
+/// Failure outcome from the Connection's RPC actor carrying any timing state
+/// needed to follow a single-hop `run_moved` redirect (ADR 0038, 2026-12-28).
+#[derive(Debug)]
+pub(crate) struct CallFailure {
+    /// The call's error (answered by the engine or raised by the Client).
+    pub(crate) error: Error,
+    /// Reduced explicit wire `timeout` (ms) actually written on first dispatch
+    /// when queued wait lowered it; `None` when untouched or not an explicit
+    /// engine-kept timeout.
+    pub(crate) first_dispatched_timeout_ms: Option<u64>,
+    /// Expiry instant of a Client-kept deadline (`KeptBy::Client`) when armed
+    /// on the primary call, used to carry remaining wall budget across a
+    /// `run_moved` redirect.
+    pub(crate) client_expires_at: Option<Instant>,
+}
+
+impl CallFailure {
+    pub(crate) const fn plain(error: Error) -> Self {
+        Self {
+            error,
+            first_dispatched_timeout_ms: None,
+            client_expires_at: None,
+        }
+    }
+}
+
 /// What a call's caller hands the Connection's tasks.
 pub(crate) struct Outgoing {
     /// The operation.
@@ -117,7 +143,7 @@ pub(crate) struct Outgoing {
     /// as the Connection lasts.
     pub(crate) timeout: Option<Deadline>,
     /// Where the reply goes.
-    pub(crate) reply: oneshot::Sender<Result<Value, Error>>,
+    pub(crate) reply: oneshot::Sender<Result<Value, CallFailure>>,
     /// Where a streaming call hears its id and its notifications, as many
     /// at once as the credits it grants allow; none for a call that streams
     /// nothing.
@@ -141,7 +167,9 @@ pub(crate) struct Outgoing {
 
 impl Outgoing {
     fn refuse(self, error: Error) -> CallId {
-        let _gone = self.reply.send(Err(error.in_call(&self.method)));
+        let _gone = self
+            .reply
+            .send(Err(CallFailure::plain(error.in_call(&self.method))));
         CallId::default()
     }
 }
@@ -326,6 +354,11 @@ impl Sender {
         self.hand(Command::Close);
     }
 
+    /// Whether the Connection's admission state has already been closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     /// Hands `command` to the Connection's tasks, unless they ended or the
     /// calling process is not the opener, where they never run.
     fn hand(&self, command: Command) {
@@ -408,7 +441,7 @@ struct Ending {
 struct Waiting {
     permit: Permit,
     method: Arc<str>,
-    reply: oneshot::Sender<Result<Value, Error>>,
+    reply: oneshot::Sender<Result<Value, CallFailure>>,
     /// Its resolved local deadline, if any.
     deadline: Option<ActiveDeadline>,
     /// Armed timer handle in `Calls.deadlines`, if currently armed.
@@ -421,14 +454,14 @@ impl Waiting {
         self.timer_key
     }
 
-    fn resolve(self, outcome: Result<Value, Error>) {
+    fn resolve(self, outcome: Result<Value, CallFailure>) {
         drop(self.permit);
         let _gone = self.reply.send(outcome);
     }
 
     fn fail(self, error: Error) {
         let error = error.in_call(&self.method);
-        self.resolve(Err(error));
+        self.resolve(Err(CallFailure::plain(error)));
     }
 }
 
@@ -438,6 +471,8 @@ struct Pending {
     /// The deadline its engine keeps, re-armed if the link drops and the call
     /// is held for a new link.
     engine_keeps: Option<ActiveDeadline>,
+    /// Reduced explicit wire `timeout` (ms) written on first dispatch, if any.
+    first_dispatched_timeout_ms: Option<u64>,
     again: Option<Again>,
 }
 
@@ -447,6 +482,8 @@ struct Held {
     on_sent: Option<oneshot::Sender<()>>,
     /// The credits it is granted once sent, if any.
     credits: Option<u32>,
+    /// Reduced explicit wire `timeout` (ms) preserved across relink hold.
+    first_dispatched_timeout_ms: Option<u64>,
     streams_itself: bool,
     resend: bool,
 }
@@ -560,8 +597,10 @@ impl Calls {
             return;
         };
         let id_heard = again.is_some();
+        let mut first_dispatched_timeout_ms = held.first_dispatched_timeout_ms;
         if !id_heard && let Some(dispatched_at) = dispatched_at {
-            apply_queued_wire_timeout(&mut line, held.waiting.deadline.as_ref(), dispatched_at);
+            first_dispatched_timeout_ms =
+                apply_queued_wire_timeout(&mut line, held.waiting.deadline.as_ref(), dispatched_at);
         }
         if !id_heard && self.relinking.is_some() {
             again = Again::of(
@@ -620,6 +659,7 @@ impl Calls {
             Pending {
                 waiting,
                 engine_keeps,
+                first_dispatched_timeout_ms,
                 again,
             },
         );
@@ -796,7 +836,19 @@ impl Calls {
             return;
         };
         if let Some(call) = self.pending.remove(&id) {
+            let client_expires_at = call
+                .waiting
+                .deadline
+                .as_ref()
+                .filter(|deadline| deadline.kept_by == KeptBy::Client)
+                .map(|deadline| deadline.expires_at);
+            let first_dispatched_timeout_ms = call.first_dispatched_timeout_ms;
             self.deadlines.stop(call.waiting.timer_key());
+            let outcome = outcome.map_err(|error| CallFailure {
+                error,
+                first_dispatched_timeout_ms,
+                client_expires_at,
+            });
             call.waiting.resolve(outcome);
         } else {
             tracing::debug!(target: logging::CLIENT, id, "a reply to a call no longer waiting for it");

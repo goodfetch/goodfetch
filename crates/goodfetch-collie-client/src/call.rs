@@ -587,10 +587,12 @@ impl<P: Serialize> Request<P> {
         waiting.replied = true;
         let result = match replied.map_err(|_| Error::closed())? {
             Ok(value) => value,
-            Err(error)
-                if error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) =
-                        error.detail_text("advertise_url").map(str::to_owned)
+            Err(failure)
+                if failure.error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) = failure
+                        .error
+                        .detail_text("advertise_url")
+                        .map(str::to_owned)
                     && let Some((method, shared)) = redirect_saved =>
             {
                 self.redirect
@@ -599,13 +601,15 @@ impl<P: Serialize> Request<P> {
                         method,
                         OutgoingParams::Shared(shared),
                         timeout,
+                        failure.first_dispatched_timeout_ms,
+                        failure.client_expires_at,
                         engine_cancels,
                         self.resend,
-                        error,
+                        failure.error,
                     )
                     .await?
             }
-            Err(error) => return Err(error),
+            Err(failure) => return Err(failure.error),
         };
         if let Some(note) = self.note {
             note(&result);

@@ -19,7 +19,7 @@ use super::{Core, to_value, typed_params};
 use crate::call::{self, Reply};
 use crate::error::Error;
 use crate::file_saving::{self, FileSaving, FolderSaving};
-use crate::rpc::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{CallFailure, CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender};
 use crate::trace_context;
 
 /// How many `$/chunk` notifications a save takes ahead of those it has
@@ -75,7 +75,7 @@ impl Core {
         params: OutgoingParams,
         deadline: Option<Deadline>,
         saving: &mut Saving,
-    ) -> Result<Result<Value, Error>, Error> {
+    ) -> Result<Result<Value, CallFailure>, Error> {
         let (notified, mut heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
         let (reply, mut replied) = oneshot::channel();
         saving.id = sender.stream(Outgoing {
@@ -134,17 +134,25 @@ impl Core {
             .await?
         {
             Ok(value) => value,
-            Err(error)
+            Err(failure)
                 if saving.sink.is_none()
-                    && error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) =
-                        error.detail_text("advertise_url").map(str::to_owned)
+                    && failure.error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) = failure
+                        .error
+                        .detail_text("advertise_url")
+                        .map(str::to_owned)
                     && let Some((redir_method, shared)) = redirect_saved =>
             {
-                let guard = self
+                let (guard, redirect_deadline) = self
                     .0
                     .redirect
-                    .open_channel(&advertise_url, deadline, error)
+                    .open_channel_for_save(
+                        &advertise_url,
+                        failure.client_expires_at,
+                        timeout,
+                        &redir_method,
+                        failure.error,
+                    )
                     .await?;
                 saving.sender = guard.sender().clone();
                 let value = self
@@ -152,14 +160,15 @@ impl Core {
                         guard.sender(),
                         redir_method,
                         OutgoingParams::Shared(shared),
-                        deadline,
+                        redirect_deadline,
                         &mut saving,
                     )
-                    .await??;
+                    .await?
+                    .map_err(|redirect_failure| redirect_failure.error)?;
                 _redirect_guard = Some(guard);
                 value
             }
-            Err(error) => return Err(error),
+            Err(failure) => return Err(failure.error),
         };
         if result.get("written").and_then(Value::as_bool) != Some(true) {
             self.finish(saving).await?;

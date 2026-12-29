@@ -459,6 +459,7 @@ fn nextest_packages_and_surface_filters(
                 SliceSurface::Mcp => {
                     packages.insert("goodfetch-mcp".to_owned());
                     packages.insert("goodfetch-rpc-client".to_owned());
+                    packages.insert("goodfetch-endpoint-guard".to_owned());
                     if wants_collie {
                         packages.insert("goodfetch-collie".to_owned());
                     }
@@ -466,7 +467,7 @@ fn nextest_packages_and_surface_filters(
                         packages.insert("goodfetch-foxhound".to_owned());
                     }
                     name_filters.push(
-                        "(package(goodfetch-mcp) | package(goodfetch-rpc-client) | test(/mcp/))"
+                        "(package(goodfetch-mcp) | package(goodfetch-rpc-client) | package(goodfetch-endpoint-guard) | test(/mcp/))"
                             .to_owned(),
                     );
                 }
@@ -889,6 +890,7 @@ mod tests {
                 "goodfetch-collie-client".to_owned(),
                 "goodfetch-conformance".to_owned(),
                 "goodfetch-engine".to_owned(),
+                "goodfetch-endpoint-guard".to_owned(),
                 "goodfetch-mcp".to_owned(),
                 "goodfetch-rpc-client".to_owned(),
             ]),
@@ -1310,6 +1312,20 @@ mod tests {
                 .render()
                 .contains("package(goodfetch-rpc-client)"),
             "mcp slice filter must keep goodfetch-rpc-client tests selected: {}",
+            mcp_nextest.render()
+        );
+        assert!(
+            mcp_nextest
+                .args
+                .contains(&"goodfetch-endpoint-guard".to_owned()),
+            "mcp slice must include goodfetch-endpoint-guard: {}",
+            mcp_nextest.render()
+        );
+        assert!(
+            mcp_nextest
+                .render()
+                .contains("package(goodfetch-endpoint-guard)"),
+            "mcp slice filter must keep goodfetch-endpoint-guard tests selected: {}",
             mcp_nextest.render()
         );
     }

@@ -924,3 +924,131 @@ fn goodfetch_rpc_client_allows_protocol_and_dev_test_support_and_rejects_engine(
     );
     assert_eq!(fail.code, 1);
 }
+
+fn write_endpoint_guard(workspace: &Workspace, manifest: &str) {
+    workspace.write("crates/goodfetch-endpoint-guard/src/lib.rs", b"");
+    workspace.write(
+        "crates/goodfetch-endpoint-guard/Cargo.toml",
+        manifest.as_bytes(),
+    );
+}
+
+#[test]
+fn goodfetch_endpoint_guard_allows_protocol_and_rejects_engine() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    write_endpoint_guard(
+        &workspace,
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-endpoint-guard\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "publish = false\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "goodfetch-protocol = { path = \"../goodfetch-protocol\" }\n",
+        ),
+    );
+
+    let ok = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(ok.findings(), vec![], "{}", ok.stderr);
+    assert_eq!(ok.code, 0);
+
+    write_endpoint_guard(
+        &workspace,
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-endpoint-guard\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "publish = false\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "goodfetch-protocol = { path = \"../goodfetch-protocol\" }\n",
+            "goodfetch-engine = { path = \"../goodfetch-engine\" }\n",
+        ),
+    );
+
+    let fail = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(
+        fail.findings(),
+        vec![finding(
+            "endpoint-guard-depends-on-more-than-protocol",
+            "goodfetch-endpoint-guard"
+        )],
+        "{}",
+        fail.stderr
+    );
+    assert_eq!(fail.code, 1);
+}
+
+#[rstest]
+#[case::publish_unset("")]
+#[case::publish_to_a_registry("publish = [\"crates-io\"]\n")]
+fn goodfetch_endpoint_guard_without_publish_false_fails(#[case] publish: &str) {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    let manifest = format!(
+        "[package]\n\
+         name = \"goodfetch-endpoint-guard\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         {publish}\n\
+         [dependencies]\n\
+         goodfetch-workspace-hack = {{ path = \"../goodfetch-workspace-hack\" }}\n\
+         goodfetch-protocol = {{ path = \"../goodfetch-protocol\" }}\n"
+    );
+    write_endpoint_guard(&workspace, &manifest);
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "endpoint-guard-published",
+            "goodfetch-endpoint-guard"
+        )],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::tokio("tokio = \"1\"")]
+#[case::tokio_util("tokio-util = \"0.7\"")]
+#[case::tokio_rustls("tokio-rustls = \"0.26\"")]
+#[case::hyper("hyper = \"1\"")]
+#[case::hyper_util("hyper-util = \"0.1\"")]
+#[case::rustls("rustls = \"0.23\"")]
+#[case::goodfetch_runtime("goodfetch-runtime = { path = \"../goodfetch-runtime\" }")]
+fn goodfetch_endpoint_guard_rejects_async_http_tls_and_runtime_dependencies(
+    #[case] forbidden_dep: &str,
+) {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    let manifest = format!(
+        "[package]\n\
+         name = \"goodfetch-endpoint-guard\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         publish = false\n\
+         \n\
+         [dependencies]\n\
+         goodfetch-workspace-hack = {{ path = \"../goodfetch-workspace-hack\" }}\n\
+         goodfetch-protocol = {{ path = \"../goodfetch-protocol\" }}\n\
+         {forbidden_dep}\n"
+    );
+    write_endpoint_guard(&workspace, &manifest);
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "endpoint-guard-forbidden-dependency",
+            "goodfetch-endpoint-guard"
+        )],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}

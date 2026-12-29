@@ -358,7 +358,7 @@ impl Serving {
                 let health = self.health.check().await;
                 empty(probe_status(health.ready))
             }
-            "/metrics" => match endpoint::bearer(headers) {
+            "/metrics" => match endpoint::bearer_token(headers) {
                 None => {
                     self.refused(StatusCode::UNAUTHORIZED, RefusalReason::TokenMissing)
                         .await

@@ -409,12 +409,14 @@ pub(crate) fn dedup_run_ids(run_ids: &[RunId]) -> Vec<RunId> {
     unique
 }
 
+struct InspectedRun {
+    row: RunIndexRow,
+    report: Option<Answer<RunReport>>,
+    report_error: Option<Error>,
+}
+
 enum ResolvedInspect {
-    Inspected {
-        row: RunIndexRow,
-        report: Option<Answer<RunReport>>,
-        report_error: Option<Error>,
-    },
+    Inspected(Box<InspectedRun>),
     NotFound,
     Denied(Error),
     Cancelled,
@@ -422,17 +424,28 @@ enum ResolvedInspect {
 }
 
 impl ResolvedInspect {
+    fn inspected(
+        row: RunIndexRow,
+        report: Option<Answer<RunReport>>,
+        report_error: Option<Error>,
+    ) -> Self {
+        Self::Inspected(Box::new(InspectedRun {
+            row,
+            report,
+            report_error,
+        }))
+    }
+
     fn clone_for(&self, run_id: RunId) -> InspectRunOutcome {
         match self {
-            Self::Inspected {
-                row,
-                report,
-                report_error,
-            } => InspectRunOutcome::Inspected {
+            Self::Inspected(inspected) => InspectRunOutcome::Inspected {
                 run_id,
-                row: row.clone(),
-                report: report.clone(),
-                report_error: report_error.as_ref().map(Error::clone_without_source),
+                row: inspected.row.clone(),
+                report: inspected.report.clone(),
+                report_error: inspected
+                    .report_error
+                    .as_ref()
+                    .map(Error::clone_without_source),
             },
             Self::NotFound => InspectRunOutcome::NotFound { run_id },
             Self::Denied(error) => InspectRunOutcome::Denied {
@@ -449,16 +462,19 @@ impl ResolvedInspect {
 
     fn into_outcome(self, run_id: RunId) -> InspectRunOutcome {
         match self {
-            Self::Inspected {
-                row,
-                report,
-                report_error,
-            } => InspectRunOutcome::Inspected {
-                run_id,
-                row,
-                report,
-                report_error,
-            },
+            Self::Inspected(inspected) => {
+                let InspectedRun {
+                    row,
+                    report,
+                    report_error,
+                } = *inspected;
+                InspectRunOutcome::Inspected {
+                    run_id,
+                    row,
+                    report,
+                    report_error,
+                }
+            }
             Self::NotFound => InspectRunOutcome::NotFound { run_id },
             Self::Denied(error) => InspectRunOutcome::Denied { run_id, error },
             Self::Cancelled => InspectRunOutcome::Cancelled { run_id },
@@ -527,14 +543,8 @@ impl InspectBatchState {
                 continue;
             };
             if !include_report || row.lifecycle == Lifecycle::Running {
-                self.resolved.insert(
-                    run_id.clone(),
-                    ResolvedInspect::Inspected {
-                        row,
-                        report: None,
-                        report_error: None,
-                    },
-                );
+                self.resolved
+                    .insert(run_id.clone(), ResolvedInspect::inspected(row, None, None));
                 continue;
             }
             let outcome = match listed.reports.remove(run_id) {
@@ -546,29 +556,21 @@ impl InspectBatchState {
                             entry.as_object_mut().and_then(|obj| obj.remove("report"))
                         })
                         .unwrap_or_else(|| serde_json::to_value(&*report).unwrap_or(Value::Null));
-                    ResolvedInspect::Inspected {
+                    ResolvedInspect::inspected(
                         row,
-                        report: Some(Answer::from_parts(*report, raw_report)),
-                        report_error: None,
-                    }
+                        Some(Answer::from_parts(*report, raw_report)),
+                        None,
+                    )
                 }
                 Some(RunListReport::Unavailable { error }) => {
                     let decoded = Error::answered(error);
                     if is_authorization_refusal(&decoded) {
                         ResolvedInspect::Denied(decoded)
                     } else {
-                        ResolvedInspect::Inspected {
-                            row,
-                            report: None,
-                            report_error: Some(decoded),
-                        }
+                        ResolvedInspect::inspected(row, None, Some(decoded))
                     }
                 }
-                None => ResolvedInspect::Inspected {
-                    row,
-                    report: None,
-                    report_error: None,
-                },
+                None => ResolvedInspect::inspected(row, None, None),
             };
             self.resolved.insert(run_id.clone(), outcome);
         }
@@ -1001,14 +1003,6 @@ mod tests {
         };
         use serde_json::json;
 
-        let mut input = Vec::with_capacity(RUN_LIST_REPORT_LIMIT + 4);
-        for i in 0..(RUN_LIST_REPORT_LIMIT + 4) {
-            input.push(RunId::parse(&format!("run-{i:03}")).unwrap());
-        }
-        let cancel = SelectionCancel::new();
-        let cancel_after_first = cancel.clone();
-        let mut batches_sent = 0usize;
-
         struct CancelOnDrop(Option<SelectionCancel>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -1017,6 +1011,14 @@ mod tests {
                 }
             }
         }
+
+        let mut input = Vec::with_capacity(RUN_LIST_REPORT_LIMIT + 4);
+        for i in 0..(RUN_LIST_REPORT_LIMIT + 4) {
+            input.push(RunId::parse(&format!("run-{i:03}")).unwrap());
+        }
+        let cancel = SelectionCancel::new();
+        let cancel_after_first = cancel.clone();
+        let mut batches_sent = 0usize;
 
         let outcomes = goodfetch_test_support::runtime().block_on(super::inspect_runs_with(
             &input,

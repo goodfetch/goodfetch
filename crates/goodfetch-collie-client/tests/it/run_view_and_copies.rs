@@ -1544,12 +1544,13 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
 #[test]
 fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_cancels_between_batches()
  {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
     use goodfetch_collie_client::transport::ExposedDaemon;
     use goodfetch_collie_client::{InspectRunOutcome, InspectRunsOptions, SelectionCancel};
     use goodfetch_protocol::run::{Lifecycle, Presence, RUN_LIST_REPORT_LIMIT, RunUsage};
+    use goodfetch_sync::Mutex;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
     use tokio::sync::mpsc;
     use tokio_util::task::TaskTracker;
@@ -1605,10 +1606,7 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
                     "batch exceeded limit: {}",
                     ids.len()
                 );
-                peer_batches
-                    .lock()
-                    .unwrap()
-                    .push((ids.len(), include_report));
+                peer_batches.lock().push((ids.len(), include_report));
 
                 let mut runs = Vec::new();
                 let mut reports = serde_json::Map::new();
@@ -1679,7 +1677,7 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
                     result["reports"] = Value::Object(reports);
                 }
                 let cancel_now = {
-                    let mut guard = peer_cancel.lock().unwrap();
+                    let mut guard = peer_cancel.lock();
                     match guard.as_mut() {
                         Some((remaining, _)) if *remaining > 1 => {
                             *remaining -= 1;
@@ -1738,10 +1736,7 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
     let async_outcomes = runtime
         .block_on(async_conn.inspect_runs(&input, InspectRunsOptions::new().include_report(true)));
     assert_eq!(async_outcomes.len(), 263);
-    assert_eq!(
-        *recorded_batches.lock().unwrap(),
-        vec![(256, true), (4, true)]
-    );
+    assert_eq!(*recorded_batches.lock(), vec![(256, true), (4, true)]);
     assert!(matches!(
         &async_outcomes[0],
         InspectRunOutcome::Inspected {
@@ -1802,9 +1797,9 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
     ));
 
     // 2. Blocking inspect_runs batches identically (256 + 4) and cancels mid-batch-2 while keeping batch-1 outcomes.
-    recorded_batches.lock().unwrap().clear();
+    recorded_batches.lock().clear();
     let cancel = SelectionCancel::new();
-    *cancel_on_second_batch.lock().unwrap() = Some((2, cancel.clone()));
+    *cancel_on_second_batch.lock() = Some((2, cancel.clone()));
     let cancelled_outcomes = blocking::inspect_runs(
         &blocking_conn,
         &input,
@@ -1814,7 +1809,7 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
     );
     assert_eq!(cancelled_outcomes.len(), 263);
     assert_eq!(
-        *recorded_batches.lock().unwrap(),
+        *recorded_batches.lock(),
         vec![(256, true), (4, true)],
         "batch 1 completes before batch 2 is cancelled mid-flight"
     );

@@ -490,4 +490,4 @@ how = "holds no value: Partitioned crawl ID, Partition map (member names, peer a
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder/outbox/store.rs"
-how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardedLink` entries (URLs, Labels, domain keys, scheduling flags, and the program's own Payloads and request bodies — never `headers`, `secret_headers`, resolved Secret values, or handler failure text), matching `work_items.rs` and `payload.rs`"
+how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardEnvelope` entries carrying `TransferredCrawlRequest` (URLs, Labels, domain keys, scheduling flags, plain `headers`, `secret_headers` as unresolved Secret placeholder references, and the program's own Payloads and request bodies — never resolved Secret values or handler failure text), matching `work_items.rs` and `payload.rs`"

@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 
 use goodfetch_engine::CallError;
-use goodfetch_protocol::foxhound::frontier::Seed;
 use goodfetch_protocol::run::{RUN_BUSY, RunDetails};
 use tokio::sync::oneshot;
 
 use super::{Driver, wall_ms};
-use crate::partition::DomainHandoffSnapshot;
+use crate::partition::{DomainHandoffSnapshot, TransferredCrawlRequest};
 use crate::run_state::{Ask, Message, PartitionCommand, PermitAsk, Question, RunState, StateError};
 
 /// Pending fenced domain drain waiting until in-flight requests for every
@@ -30,7 +29,7 @@ pub(super) struct PartitionHandoffs {
 impl PartitionHandoffs {
     pub(super) fn open(state: &mut RunState, initial_held: Vec<String>) -> Self {
         let mut handoffs = Self::default();
-        state.fence_domains(&initial_held);
+        state.hold_initial_incoming(&initial_held);
         handoffs.held_incoming.extend(initial_held);
         handoffs
     }
@@ -134,22 +133,11 @@ impl Driver {
                 true
             }
             PartitionCommand::HoldIncoming { domains, answer } => {
-                // Keep admission fenced on write failure. The publisher must
-                // retry until the receiver can also recover these holds after
-                // a restart.
-                self.state.fence_domains(&domains);
+                // Keep admission and invariants fenced on write failure. The
+                // publisher must retry until the receiver can also recover
+                // these holds after a restart.
                 self.handoffs.held_incoming.extend(domains.iter().cloned());
-                let result = self
-                    .run
-                    .state()
-                    .write(move |connection| {
-                        crate::partition::mark_held_incoming_domains(
-                            connection,
-                            domains.iter().map(String::as_str),
-                        )
-                    })
-                    .await
-                    .map_err(StateError::from);
+                let result = self.state.hold_incoming_domains(domains).await;
                 let _ = answer.send(result);
                 false
             }
@@ -157,32 +145,33 @@ impl Driver {
                 self.install_handoff_command(*snapshot, answer).await
             }
             PartitionCommand::Unfence { domains, answer } => {
-                // Installation can purge the whole visible prefix as already
-                // seen. Restore its successors while the gate is still fenced.
-                if let Err(error) = self
-                    .state
-                    .unfence_domains(
-                        &domains,
-                        wall_ms(self.run.identity()),
-                        !self.run.is_let_finish(),
-                    )
-                    .await
-                {
-                    let _ = answer.send(Err(error));
-                    return false;
-                }
-                for d in &domains {
-                    self.handoffs.held_incoming.remove(d);
-                }
-                let _ = answer.send(Ok(()));
-                true
+                self.unfence_command(&domains, answer).await
             }
-            PartitionCommand::FinishDrained {
+            PartitionCommand::ActivateDomain { domain_key, answer } => {
+                self.activate_domain_command(&domain_key, answer).await
+            }
+            PartitionCommand::ClearDrainingOut {
                 domain_key,
                 preserve_held_incoming,
                 answer,
             } => {
-                self.finish_drained_command(&domain_key, preserve_held_incoming, answer)
+                self.clear_draining_out_command(&domain_key, preserve_held_incoming, answer)
+                    .await
+            }
+            PartitionCommand::MarkDrainingOutDurable { domain_key, answer } => {
+                let result = self.state.mark_draining_out_durable(&domain_key).await;
+                let _ = answer.send(result);
+                false
+            }
+            PartitionCommand::RollbackDrained { domains, answer } => {
+                self.rollback_drained_command(&domains, answer).await
+            }
+            PartitionCommand::CommitDrained {
+                domain_key,
+                preserve_held_incoming,
+                answer,
+            } => {
+                self.commit_drained_command(&domain_key, preserve_held_incoming, answer)
                     .await
             }
             PartitionCommand::SealAndListDomains { answer } => {
@@ -190,25 +179,132 @@ impl Driver {
                 let _ = answer.send(result);
                 false
             }
-            PartitionCommand::AdmitForwarded { seeds, answer } => {
-                self.admit_forwarded_command(seeds, answer).await
+            PartitionCommand::AdmitForwarded { requests, answer } => {
+                self.admit_forwarded_command(requests, answer).await
             }
         }
     }
 
-    async fn finish_drained_command(
+    async fn unfence_command(
+        &mut self,
+        domains: &[String],
+        answer: oneshot::Sender<Result<(), StateError>>,
+    ) -> bool {
+        // Installation can purge the whole visible prefix as already seen.
+        // Restore its successors while the gate is still fenced.
+        if let Err(error) = self
+            .state
+            .unfence_domains(
+                domains,
+                wall_ms(self.run.identity()),
+                !self.run.is_let_finish(),
+            )
+            .await
+        {
+            let _ = answer.send(Err(error));
+            return false;
+        }
+        for d in domains {
+            self.handoffs.held_incoming.remove(d);
+        }
+        let _ = answer.send(Ok(()));
+        true
+    }
+
+    async fn activate_domain_command(
+        &mut self,
+        domain_key: &str,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    ) -> bool {
+        if let Err(error) = self
+            .state
+            .activate_domain(
+                domain_key,
+                wall_ms(self.run.identity()),
+                !self.run.is_let_finish(),
+            )
+            .await
+        {
+            let _ = answer.send(Err(error));
+            return false;
+        }
+        self.handoffs.held_incoming.remove(domain_key);
+        let _ = answer.send(Ok(()));
+        true
+    }
+
+    async fn clear_draining_out_command(
         &mut self,
         domain_key: &str,
         preserve_held_incoming: bool,
         answer: oneshot::Sender<Result<(), StateError>>,
     ) -> bool {
-        let keep_fenced = if preserve_held_incoming {
-            self.handoffs.held_incoming.contains(domain_key)
-        } else {
+        if let Err(error) = self
+            .state
+            .clear_draining_out_domain(
+                domain_key,
+                preserve_held_incoming,
+                wall_ms(self.run.identity()),
+                !self.run.is_let_finish(),
+            )
+            .await
+        {
+            let _ = answer.send(Err(error));
+            return false;
+        }
+        if !preserve_held_incoming {
             self.handoffs.held_incoming.remove(domain_key);
-            false
-        };
-        self.state.finish_drained_domain(domain_key, keep_fenced);
+        }
+        let _ = answer.send(Ok(()));
+        !preserve_held_incoming
+    }
+
+    async fn rollback_drained_command(
+        &mut self,
+        domains: &[String],
+        answer: oneshot::Sender<Result<(), StateError>>,
+    ) -> bool {
+        if domains.is_empty() {
+            let _ = answer.send(Ok(()));
+            return false;
+        }
+        let unfence_admission: Vec<String> = domains
+            .iter()
+            .filter(|d| !self.handoffs.held_incoming.contains(*d))
+            .cloned()
+            .collect();
+        let (result, woke) = self
+            .state
+            .rollback_drained_domains(
+                domains,
+                &unfence_admission,
+                wall_ms(self.run.identity()),
+                !self.run.is_let_finish(),
+            )
+            .await;
+        let _ = answer.send(result);
+        woke
+    }
+
+    async fn commit_drained_command(
+        &mut self,
+        domain_key: &str,
+        preserve_held_incoming: bool,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    ) -> bool {
+        let keep_fenced =
+            preserve_held_incoming && self.handoffs.held_incoming.contains(domain_key);
+        if let Err(error) = self
+            .state
+            .commit_drained_domain(domain_key, preserve_held_incoming, keep_fenced)
+            .await
+        {
+            let _ = answer.send(Err(error));
+            return false;
+        }
+        if !preserve_held_incoming {
+            self.handoffs.held_incoming.remove(domain_key);
+        }
         self.show_counted([]).await;
         let _ = answer.send(Ok(()));
         true
@@ -236,14 +332,14 @@ impl Driver {
 
     async fn admit_forwarded_command(
         &mut self,
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
         answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
     ) -> bool {
-        if seeds.is_empty() {
+        if requests.is_empty() {
             let _ = answer.send(Ok(Ok(0)));
             return false;
         }
-        if let Some(domain) = self.fenced_forwarded_domain(&seeds) {
+        if let Some(domain) = self.fenced_forwarded_domain(&requests) {
             let run_id = self.run.identity().id().clone();
             let _ = answer.send(Ok(Err(CallError::new(
                 &RUN_BUSY,
@@ -257,16 +353,16 @@ impl Driver {
         if let Some(forget_ms) = self.state.forget_after_ms() {
             self.forget_stale_identities(forget_ms).await;
         }
-        let count = seeds.len();
-        let (seeds_tx, seeds_rx) = oneshot::channel();
+        let count = requests.len();
+        let (forwarded_tx, forwarded_rx) = oneshot::channel();
         let answered = self
             .state
-            .answer(Question::Stored(Box::new(Ask::Seeds {
-                seeds,
-                answer: seeds_tx,
+            .answer(Question::Stored(Box::new(Ask::Forwarded {
+                requests,
+                answer: forwarded_tx,
             })))
             .await;
-        let result = match seeds_rx.await {
+        let result = match forwarded_rx.await {
             Ok(Ok(Some(Ok(_)))) => Ok(Ok(count)),
             Ok(Ok(Some(Err(refused)))) => Ok(Err(refused)),
             Ok(Ok(None)) => Ok(Ok(0)),
@@ -278,22 +374,17 @@ impl Driver {
             return false;
         }
         if self.state.forget_after_ms().is_some() {
-            self.stamp_unseen_visits("forwarded_seeds").await;
+            self.stamp_unseen_visits("forwarded_requests").await;
         }
         self.show_counted([]).await;
         true
     }
 
-    fn fenced_forwarded_domain(&self, seeds: &[Seed]) -> Option<String> {
+    fn fenced_forwarded_domain(&self, requests: &[TransferredCrawlRequest]) -> Option<String> {
         let invariants = self.state.invariants();
         let keys = self.state.keys();
-        seeds.iter().find_map(|seed| {
-            let url = match seed {
-                Seed::Request(request) => request.url.as_str(),
-                Seed::Sitemap(sitemap) => sitemap.sitemap.as_str(),
-                Seed::Syndication(syndication) => syndication.syndication.as_str(),
-            };
-            let domain = keys.key(url);
+        requests.iter().find_map(|request| {
+            let domain = keys.key(request.url.as_str());
             let is_held = self.handoffs.held_incoming.contains(&domain)
                 || invariants.is_held_incoming(&domain);
             let is_draining = invariants.is_draining_out(&domain)

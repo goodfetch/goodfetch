@@ -2435,6 +2435,44 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
+    resume_run_with(
+        context,
+        checkpoint,
+        source,
+        accept_plugin_change,
+        crate::engine_context::ResumePurpose::Standalone,
+        |driver, run, context, settings| {
+            let identity = run.identity.clone();
+            identity.spawn(driver(run, context, settings));
+        },
+    )
+    .await
+}
+
+/// Like [`resume_run`], threading [`crate::engine_context::ResumePurpose`] into
+/// [`prepare_resumed_driver`] and invoking `spawn_driver` synchronously when
+/// exclusive `Resumed::New` activation acquires a Run whose kind has a driver
+/// (#5205).
+///
+/// # Errors
+///
+/// As [`run_error`] maps the resume's failure.
+///
+/// # Cancel safety
+///
+/// Called only from non-cancellable openers. Once sent, the resume may take
+/// the writer role even if the caller stops waiting.
+pub async fn resume_run_with<F>(
+    context: &CallContext,
+    checkpoint: Option<FromCheckpoint>,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
+    purpose: crate::engine_context::ResumePurpose,
+    spawn_driver: F,
+) -> Result<RunStarted, CallError>
+where
+    F: FnOnce(crate::Driver, crate::runs::RunParts, CallContext, RunSettings),
+{
     let (Reopened { resumed, settings }, start_payload) =
         reopen_resume_source(context, checkpoint, source, accept_plugin_change).await?;
     match resumed {
@@ -2455,7 +2493,8 @@ pub async fn resume_run(
                 None
             };
             let driver =
-                prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?;
+                prepare_resumed_driver(context, identity.id(), kind, settings.resolved(), purpose)
+                    .await?;
             if let Some(recording) = recording {
                 recording.attach(
                     context,
@@ -2465,7 +2504,7 @@ pub async fn resume_run(
                 );
             }
             if let Some(driver) = driver {
-                identity.spawn(driver(*run.clone(), context.clone(), settings));
+                spawn_driver(driver, *run.clone(), context.clone(), settings);
             }
             Ok(started)
         }
@@ -2507,13 +2546,14 @@ pub async fn prepare_resumed_driver(
     run_id: &RunId,
     kind: RunKind,
     settings: &Resolved,
+    purpose: crate::engine_context::ResumePurpose,
 ) -> Result<Option<crate::Driver>, CallError> {
     let driver = context.driver(kind);
     if driver.is_none() {
         return Ok(driver);
     }
     for hook in context.engine().group_membership_hooks().iter() {
-        if let Err(refusal) = hook.prepare_resume(run_id, settings).await {
+        if let Err(refusal) = hook.prepare_resume(run_id, settings, purpose).await {
             if let Err(error) = context
                 .runs()
                 .stop(run_id.clone(), StopReason::Pause, None)

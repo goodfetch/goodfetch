@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_crawl::partition::DomainHandoffSnapshot;
+use goodfetch_crawl::partition::{
+    DomainHandoffSnapshot, RoutedCrawlRequest, TransferredCrawlRequest,
+};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -29,7 +31,7 @@ use goodfetch_engine::{
     GroupMembershipContext, GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler,
     RunIndex,
 };
-use goodfetch_frontier::Url;
+use goodfetch_frontier::{ScopeSeed, Url};
 use goodfetch_memory_site::{MemorySite, Page};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
@@ -259,6 +261,7 @@ struct PartitionSession {
     peer: Arc<dyn GroupPeer>,
     run_file: PathBuf,
     moving_fetches: Arc<Mutex<usize>>,
+    moving_fetch_notify: Arc<tokio::sync::Notify>,
     moving_fetched_urls: Arc<Mutex<Vec<String>>>,
     writer: transport::ConnectionWriter,
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
@@ -298,9 +301,23 @@ impl PartitionSession {
             .unwrap();
         let _ = self
             .runtime
-            .admit_forwarded(run_id, vec![seed(url)])
+            .admit_forwarded(run_id, vec![forwarded_seed(url)])
             .await
             .unwrap();
+    }
+
+    async fn wait_for_moving_fetch(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.moving_fetch_notify.notified();
+                if *self.moving_fetches.lock() > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -336,6 +353,7 @@ fn empty_handoff_request(
             pending: Vec::new(),
             domain_state: BTreeMap::new(),
             useful_identities: Vec::new(),
+            scope_seeds: Vec::new(),
         },
         refetch_stops: Vec::new(),
         adopted: false,
@@ -344,6 +362,33 @@ fn empty_handoff_request(
 
 fn seed(url: &str) -> Seed {
     serde_json::from_value(json!({ "url": url, "label": "page" })).unwrap()
+}
+
+fn forwarded_seed(url: &str) -> TransferredCrawlRequest {
+    TransferredCrawlRequest {
+        url: url.to_owned(),
+        label: "page".to_owned(),
+        payload: None,
+        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+        headers: BTreeMap::new(),
+        secret_headers: BTreeMap::new(),
+        body: None,
+        key: None,
+        priority: 0,
+        forefront: false,
+        depth: 0,
+        is_seed: true,
+        attempts: 0,
+        retried_from: 0,
+    }
+}
+
+fn forwarded_link(url: &str, depth: u32) -> TransferredCrawlRequest {
+    TransferredCrawlRequest {
+        depth,
+        is_seed: false,
+        ..forwarded_seed(url)
+    }
 }
 
 async fn write_rpc(
@@ -1876,6 +1921,42 @@ fn standalone_resume_params(id: &RunId) -> Value {
     })
 }
 
+fn attach_ticketed_opening_forwarder(
+    state: &Arc<State>,
+    id: &RunId,
+    map: &PartitionMap,
+    peer: &Arc<dyn GroupPeer>,
+    ctx: &goodfetch_engine::CallContext,
+    ticket: &super::StartTicket,
+    opening: &mut super::registry::OpeningPartition,
+) -> (
+    Arc<dyn goodfetch_crawl::partition::PartitionRouter>,
+    Arc<super::forwarder::ForwarderHandle>,
+) {
+    let (router, attached) = state
+        .attach_forwarder(
+            super::forwarder::ForwarderTarget {
+                crawl_id: RunId::parse("binding").unwrap(),
+                local_partition: 0,
+                local_run_id: id.clone(),
+                map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                run_folder: None,
+                durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+            },
+            Arc::clone(peer),
+            ctx,
+            &super::ForwarderFor::Start {
+                ticket: Some(ticket.clone()),
+                max_replaceable_seq: state.forwarder_seq(),
+            },
+        )
+        .expect("ticketed opening attaches forwarder");
+    opening.record_attached(&attached);
+    (router, attached)
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
     with_state_admission_client(|mut client, state, map, ctx| async move {
@@ -1883,27 +1964,27 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let id = &slot.run_id;
         pause_after_first_request(&mut client, &map, "init").await;
 
-        // Part A: start_prepared_partition attaches StartAdmission on active_forwarders
+        // Part A: start_prepared_partition attaches StartWaiter on active_forwarders
         // and is dropped/cancelled before transitioning to Waiting.
         client.prepare(slot, &map, "abandoned").await;
-        let (_, ticket, opening) = state.take_prepared(id, Some("abandoned")).unwrap();
+        let (_, ticket, mut opening) = state.take_prepared(id, Some("abandoned")).unwrap();
         let ticket = ticket.expect("ticketed start");
-        let previous = {
-            let clock = ctx.engine().clock();
-            let registry = state.registry.read();
-            let handle = Arc::clone(
-                registry
-                    .active_forwarders
-                    .get(id)
-                    .expect("paused forwarder present"),
-            );
-            handle.hold_start(ticket.clone(), clock);
-            handle
-        };
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+        let (_router, attached) =
+            attach_ticketed_opening_forwarder(&state, id, &map, &peer, &ctx, &ticket, &mut opening);
+        let decision_rx = attached
+            .start_waiter()
+            .expect("ticketed start attaches StartWaiter")
+            .subscribe_decision();
         drop(opening);
+        assert_eq!(
+            *decision_rx.borrow(),
+            super::start_gate::GateDecision::Cancelled,
+            "OpeningPartition::drop must cancel its PartitionStartGate"
+        );
         assert!(
-            !previous.release_start(&ticket, state.monotonic_now()),
-            "OpeningPartition::drop must cancel its ticket's StartAdmission"
+            !state.release_start(id, &ticket),
+            "OpeningPartition::drop must prevent release_start"
         );
         assert!(
             !state.registry.read().active_forwarders.contains_key(id),
@@ -1916,41 +1997,53 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             "OpeningPartition::drop must release active_protected_crawls protection"
         );
 
-        // Part B: Even if an orphaned Waiting StartAdmission remains on active_forwarders
+        // Part B: Even if an orphaned Waiting StartWaiter remains on active_forwarders
         // while prepared is NOT in Opening (e.g. a resumed driver exited early before
         // wait_for_start), standalone run.resume must clear it and NOT inherit it.
         {
             let clock = ctx.engine().clock();
-            previous.hold_start(
-                super::StartTicket {
-                    sender: "lead".to_owned(),
-                    epoch: LeadEpoch::new(1),
-                    token: "orphan".to_owned(),
+            let orphan_ticket = super::StartTicket {
+                sender: "lead".to_owned(),
+                epoch: LeadEpoch::new(1),
+                token: "orphan".to_owned(),
+            };
+            let orphan_gate = super::start_gate::PartitionStartGate::new(
+                PreparedPartition {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    partition: 0,
+                    run_id: id.clone(),
+                    map: map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
                 },
-                clock,
+                Some(orphan_ticket),
+                clock.now() + super::PREPARED_TTL,
             );
+            assert!(orphan_gate.take_prepared().is_some());
+            let super::start_gate::AttachOutcome::Hold(waiter) =
+                orphan_gate.attach_forwarder(clock.now()).unwrap()
+            else {
+                panic!("ticketed orphan gate must yield a waiter");
+            };
+            attached.set_start_waiter(waiter);
             state
                 .registry
                 .write()
                 .active_forwarders
-                .insert(id.clone(), Arc::clone(&previous));
+                .insert(id.clone(), Arc::clone(&attached));
         }
         let resumed = client
             .call("run.resume", standalone_resume_params(id))
             .await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
         assert!(
-            !previous.has_start_ticket(&super::StartTicket {
-                sender: "lead".to_owned(),
-                epoch: LeadEpoch::new(1),
-                token: "orphan".to_owned(),
-            }),
-            "standalone run.resume must clear stale previous.admission"
+            attached.start_waiter().is_none(),
+            "standalone run.resume must clear stale previous StartWaiter"
         );
         let report = client.call("run.report", json!({"run_id": id})).await;
         assert_eq!(
             report["result"]["usage"]["requests"], 2,
-            "standalone run.resume stole orphaned StartAdmission instead of finishing request #2: {report}"
+            "standalone run.resume stole orphaned StartWaiter instead of finishing request #2: {report}"
         );
     })
     .await;
@@ -1977,7 +2070,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
             .await;
         assert_eq!(
             raced["error"]["data"]["code"], "run_busy",
-            "run.resume must be rejected with run_busy while StartPhase::Opening holds run_id: {raced}"
+            "run.resume must be rejected with run_busy while PartitionStartGate opening holds run_id: {raced}"
         );
         let record = state.get_known(&RunId::parse("binding").unwrap()).unwrap();
         assert_ne!(
@@ -2056,7 +2149,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
             .unwrap();
         assert_eq!(
             cancelled["removed"], true,
-            "unprepare_member during StartPhase::Opening must cancel and return removed=true: {cancelled}"
+            "unprepare_member during OpeningCancellable must cancel and return removed=true: {cancelled}"
         );
         // Second identical unprepare is idempotent (removed=false).
         let second = client.extensions[super::PEER_UNPREPARE_MEMBER]
@@ -2093,24 +2186,26 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let paused = client.call("run.pause", json!({"run_id": id})).await;
         assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
 
-        // Part B: Unprepare during Opening AFTER a forwarder holds StartAdmission
-        // cancels the attached handle immediately, and a resumed handle inherits
-        // that Cancelled decision instead of running unheld.
+        // Part B: Unprepare during Opening AFTER a forwarder holds StartWaiter
+        // cancels the gate immediately, and a StartResume forwarder clones the
+        // same gate's waiter and observes Cancelled instead of running unheld.
         client.prepare(slot, &map, "t3").await;
-        let (_, ticket3, opening3) = state.take_prepared(id, Some("t3")).unwrap();
+        let (_, ticket3, mut opening3) = state.take_prepared(id, Some("t3")).unwrap();
         let ticket3 = ticket3.expect("ticketed start");
-        let attached = {
-            let clock = ctx.engine().clock();
-            let registry = state.registry.read();
-            let handle = Arc::clone(
-                registry
-                    .active_forwarders
-                    .get(id)
-                    .expect("forwarder present"),
-            );
-            handle.hold_start(ticket3.clone(), clock);
-            handle
-        };
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+        let (_router3, attached) = attach_ticketed_opening_forwarder(
+            &state,
+            id,
+            &map,
+            &peer,
+            &ctx,
+            &ticket3,
+            &mut opening3,
+        );
+        let decision_rx3 = attached
+            .start_waiter()
+            .expect("attached start waiter present")
+            .subscribe_decision();
         let cancelled3 = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
                 super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
@@ -2119,24 +2214,41 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
             .await
             .unwrap();
         assert_eq!(cancelled3["removed"], true, "{cancelled3}");
+        assert_eq!(
+            *decision_rx3.borrow(),
+            super::start_gate::GateDecision::Cancelled,
+            "unprepare_member during Opening must cancel PartitionStartGate immediately"
+        );
         assert!(
-            !attached.release_start(&ticket3, state.monotonic_now()),
-            "unprepare_member during Opening must cancel the attached handle's StartAdmission"
+            !state.release_start(id, &ticket3),
+            "unprepare_member during Opening must block release_start"
         );
-        let task_starter = ctx.engine().task_starter().clone();
-        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-        let (resumed_handle, _stop_rx) = ForwarderHandle::for_target(
-            RunId::parse("binding").unwrap(),
-            0,
-            id.clone(),
-            1024,
-            &state,
-            &peer,
-            task_starter,
+        let (_resumed_router, resumed_handle) = state
+            .attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 0,
+                    local_run_id: id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                peer,
+                &ctx,
+                &super::ForwarderFor::StartResume(Some(ticket3.clone())),
+            )
+            .expect("StartResume attaches resumed handle");
+        let resumed_waiter = resumed_handle
+            .start_waiter()
+            .expect("StartResume shares the opening gate's StartWaiter");
+        assert!(resumed_waiter.has_ticket(&ticket3));
+        assert_eq!(
+            *resumed_waiter.subscribe_decision().borrow(),
+            super::start_gate::GateDecision::Cancelled
         );
-        resumed_handle.inherit_opening_start(&attached, &ticket3, true, state.monotonic_now());
-        assert!(resumed_handle.has_start_ticket(&ticket3));
-        assert!(!resumed_handle.release_start(&ticket3, state.monotonic_now()));
+        assert!(!state.release_start(id, &ticket3));
         assert!(!opening3.admitted(state.monotonic_now()));
         assert!(!state.registry.read().prepared.contains_key(id));
 
@@ -2388,6 +2500,8 @@ where
     let env = TestEnv::new();
     let moving_fetches = Arc::new(Mutex::new(0_usize));
     let moving_fetches_site = Arc::clone(&moving_fetches);
+    let moving_fetch_notify = Arc::new(tokio::sync::Notify::new());
+    let moving_fetch_notify_site = Arc::clone(&moving_fetch_notify);
     let moving_fetched_urls = Arc::new(Mutex::new(Vec::<String>::new()));
     let moving_fetched_urls_site = Arc::clone(&moving_fetched_urls);
     let site = MemorySite::new(move |url: &Url| {
@@ -2396,6 +2510,7 @@ where
             moving_fetched_urls_site
                 .lock()
                 .push(url.as_str().to_owned());
+            moving_fetch_notify_site.notify_waiters();
         }
         Page::html("<html><body>ok</body></html>")
     });
@@ -2473,6 +2588,7 @@ where
             peer,
             run_file,
             moving_fetches,
+            moving_fetch_notify,
             moving_fetched_urls,
             writer,
             lines,
@@ -3364,7 +3480,7 @@ async fn cancelling_publication_cannot_open_an_unfenced_domain() {
             // A stale request observes the committed epoch without adding a hold.
             let observed = publish(1, Vec::new()).await.unwrap();
             let admitted = session.runtime
-                .admit_forwarded(&run_id, vec![seed("https://moving.test/late")])
+                .admit_forwarded(&run_id, vec![forwarded_seed("https://moving.test/late")])
                 .await;
             assert!(matches!(
                 (observed["map_epoch"].as_u64(), admitted.as_ref().map_err(CallError::code)),
@@ -3406,6 +3522,7 @@ async fn replaying_a_removal_map_does_not_hold_an_activated_domain_again() {
                     pending: Vec::new(),
                     domain_state: BTreeMap::new(),
                     useful_identities: Vec::new(),
+                    scope_seeds: Vec::new(),
                 },
             )
             .await;
@@ -3416,7 +3533,10 @@ async fn replaying_a_removal_map_does_not_hold_an_activated_domain_again() {
 
             let admitted = session
                 .runtime
-                .admit_forwarded(&run_id, vec![seed("https://moving.test/after-retry")])
+                .admit_forwarded(
+                    &run_id,
+                    vec![forwarded_seed("https://moving.test/after-retry")],
+                )
                 .await
                 .expect("the activated owner must still accept forwarded links");
             assert_eq!(admitted, 1);
@@ -5973,6 +6093,118 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
     .await;
 }
 
+async fn poll_once_and_drop<F: Future>(future: F) {
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        _ = &mut future => {}
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// Regression for #5204: dropping `activate_domain`, `rollback_drained_domains`,
+/// or `commit_drained_domain` futures after dispatch leaves the live Partition's
+/// delivery actor and SQLite sentinels mutually consistent so unfenced domains
+/// resume fetching and emptied Partitions finish cleanly.
+#[tokio::test]
+async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consistent() {
+    let crawl_id = RunId::parse("b09-cancel-crawl").unwrap();
+    let run_id = RunId::parse("b09-cancel-p0").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 5204,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::clone(&peer),
+        move |mut session| async move {
+            // 1. Fence, drain, mark durable (dropped after first poll), then
+            //    rollback (dropped after first poll): surviving Partition must
+            //    lift both SQLite and actor fences and fetch moving.test.
+            session
+                .fence_and_admit(&run_id, "moving.test", "https://moving.test/page-1")
+                .await;
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&run_id, vec!["moving.test".to_owned()])
+                .await
+                .unwrap();
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .mark_draining_out_durable(&run_id, "moving.test".to_owned()),
+            )
+            .await;
+            let _ = session.runtime.seal_and_list_domains(&run_id).await.unwrap();
+            let err = session
+                .runtime
+                .admit_forwarded(&run_id, vec![forwarded_seed("https://moving.test/fwd-1")])
+                .await
+                .expect_err("dropped mark_draining_out_durable must fence actor atomically");
+            assert_eq!(err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .rollback_drained_domains(&run_id, vec!["moving.test".to_owned()]),
+            )
+            .await;
+            let fetched = session.wait_for_moving_fetch().await;
+            assert!(
+                fetched,
+                "dropped rollback_drained_domains must still wake delivery to fetch moving.test"
+            );
+
+            // 2. Drop `commit_drained_domain` on the only remaining held domain
+            //    (`stay.test`) after draining it: emptied Partition must finish.
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&run_id, vec!["stay.test".to_owned()])
+                .await
+                .unwrap();
+            session
+                .runtime
+                .mark_draining_out_durable(&run_id, "stay.test".to_owned())
+                .await
+                .unwrap();
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .commit_drained_domain(&run_id, "stay.test".to_owned()),
+            )
+            .await;
+
+            let finished = tokio::time::timeout(
+                Duration::from_secs(5),
+                send_rpc(
+                    &mut session.writer,
+                    &mut session.lines,
+                    "report",
+                    "run.report",
+                    json!({ "run_id": run_id.as_str() }),
+                ),
+            )
+            .await
+            .is_ok();
+            if !finished {
+                session.abort_run(&run_id).await;
+            }
+            assert!(
+                finished && !session.runtime.is_live(&run_id).await,
+                "dropped commit_drained_domain must still wake delivery so emptied Partition finishes"
+            );
+        },
+    )
+    .await;
+}
+
 async fn list_domains_failure(state: Arc<State>) -> CallError {
     ListDomainsHandler(state)
         .handle(
@@ -6203,6 +6435,7 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
                         seen_fingerprints: vec!["fp-eager".to_owned()],
                         domain_state: BTreeMap::new(),
                         useful_identities: Vec::new(),
+                        scope_seeds: Vec::new(),
                     },
                     refetch_stops: vec![TransferredRefetchStop {
                         domain: "eager.test".to_owned(),
@@ -6328,7 +6561,26 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             token: "orphan-opening".to_owned(),
         };
         if let Some(prev) = state.registry.read().active_forwarders.get(id).cloned() {
-            prev.hold_start(orphan_ticket.clone(), state.clock().unwrap());
+            let clock = state.clock().unwrap();
+            let orphan_gate = super::start_gate::PartitionStartGate::new(
+                PreparedPartition {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    partition: 0,
+                    run_id: id.clone(),
+                    map: map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                Some(orphan_ticket.clone()),
+                clock.now() + super::PREPARED_TTL,
+            );
+            assert!(orphan_gate.take_prepared().is_some());
+            let super::start_gate::AttachOutcome::Hold(waiter) =
+                orphan_gate.attach_forwarder(clock.now()).unwrap()
+            else {
+                panic!("ticketed orphan gate must yield a waiter");
+            };
+            prev.set_start_waiter(waiter);
         }
         let standalone = client.call("run.resume", standalone_resume_params(id)).await;
         assert_eq!(standalone["result"]["started_as"], "resumed", "{standalone}");
@@ -6340,7 +6592,7 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             .cloned()
             .expect("standalone resume must attach a forwarder");
         assert!(
-            !active.release_start(&orphan_ticket, state.monotonic_now()),
+            active.start_waiter().is_none(),
             "standalone run.resume must never inherit an opening StartTicket"
         );
         let stale_release = client.release(id, "orphan-opening").await;
@@ -6658,7 +6910,7 @@ async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
                 .unwrap();
             let admitted = session
                 .runtime
-                .admit_forwarded(&run_id, vec![seed("https://moving.test/late")])
+                .admit_forwarded(&run_id, vec![forwarded_seed("https://moving.test/late")])
                 .await;
             session.abort_run(&run_id).await;
             assert_eq!(admitted.unwrap(), 1);
@@ -7940,7 +8192,10 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
             // 1. Initially held domain (`stay.test`) refuses forwarded links with RUN_BUSY.
             let initial_err = session
                 .runtime
-                .admit_forwarded(&run_id_for_body, vec![seed("https://stay.test/fwd-1")])
+                .admit_forwarded(
+                    &run_id_for_body,
+                    vec![forwarded_seed("https://stay.test/fwd-1")],
+                )
                 .await
                 .expect_err("initial held_incoming domain must refuse admit_forwarded");
             assert_eq!(initial_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -7954,7 +8209,10 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
                 .unwrap();
             let held_err = session
                 .runtime
-                .admit_forwarded(&run_id_for_body, vec![seed("https://held.test/fwd-1")])
+                .admit_forwarded(
+                    &run_id_for_body,
+                    vec![forwarded_seed("https://held.test/fwd-1")],
+                )
                 .await
                 .expect_err("held_incoming domain must refuse admit_forwarded");
             assert_eq!(held_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -7967,7 +8225,10 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
                 .unwrap();
             let admitted = session
                 .runtime
-                .admit_forwarded(&run_id_for_body, vec![seed("https://held.test/fwd-1")])
+                .admit_forwarded(
+                    &run_id_for_body,
+                    vec![forwarded_seed("https://held.test/fwd-1")],
+                )
                 .await
                 .expect("unfenced domain must accept admit_forwarded");
             assert_eq!(admitted, 1);
@@ -7987,7 +8248,10 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
                 .unwrap();
             let draining_err = session
                 .runtime
-                .admit_forwarded(&run_id_for_body, vec![seed("https://moving.test/fwd-2")])
+                .admit_forwarded(
+                    &run_id_for_body,
+                    vec![forwarded_seed("https://moving.test/fwd-2")],
+                )
                 .await
                 .expect_err("draining_out domain must refuse admit_forwarded");
             assert_eq!(draining_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -8000,7 +8264,10 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
                 .unwrap();
             let admitted_after_rollback = session
                 .runtime
-                .admit_forwarded(&run_id_for_body, vec![seed("https://moving.test/fwd-2")])
+                .admit_forwarded(
+                    &run_id_for_body,
+                    vec![forwarded_seed("https://moving.test/fwd-2")],
+                )
                 .await
                 .expect("rolled-back domain must accept admit_forwarded");
             assert_eq!(admitted_after_rollback, 1);
@@ -8277,7 +8544,7 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
 fn local_busy_map_and_item(
     local_run_id: &RunId,
     remote_run_id: RunId,
-) -> (PartitionMap, goodfetch_crawl::partition::ForwardedItem) {
+) -> (PartitionMap, RoutedCrawlRequest) {
     let mut map_e2 = PartitionMap::new(
         2,
         vec![
@@ -8296,16 +8563,9 @@ fn local_busy_map_and_item(
         ],
     );
     map_e2.domain_overrides.insert("local.test".to_owned(), 0);
-    let item = goodfetch_crawl::partition::ForwardedItem {
-        url: "https://local.test/reclassified-1".to_owned(),
+    let item = RoutedCrawlRequest {
+        request: forwarded_seed("https://local.test/reclassified-1"),
         domain_key: "local.test".to_owned(),
-        label: "page".to_owned(),
-        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
-        body: None,
-        payload: None,
-        priority: 0,
-        forefront: false,
-        key: None,
         target_partition: 1,
         map_epoch: 1,
     };
@@ -8341,7 +8601,7 @@ pub(super) fn observing_owner(
             let offered = request.links.len();
             let mut held = held.lock();
             let before = held.len();
-            held.extend(request.links.into_iter().map(|link| link.url));
+            held.extend(request.links.into_iter().map(|link| link.request.url));
             let accepted = held.len() - before;
             exchanges.lock().push((offered, accepted));
             observed.send_modify(|count| *count += 1);
@@ -8374,7 +8634,7 @@ pub(super) async fn durable_links_with_refused_delete(
     folder: &Path,
     owner: &goodfetch_engine::tasks::TaskStarter,
     predecessor: super::forwarder::PreparedForwarder,
-    links: Vec<goodfetch_crawl::partition::ForwardedItem>,
+    links: Vec<RoutedCrawlRequest>,
 ) -> tokio::sync::watch::Receiver<bool> {
     use goodfetch_crawl::partition::PartitionRouter as _;
 
@@ -8410,7 +8670,6 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
     use crate::handoff::ReportIncompleteForwardRequest;
     use crate::store::ForwardingIncompleteReason;
     use crate::sync::RwLock;
-    use goodfetch_crawl::partition::ForwardedItem;
     use goodfetch_frontier::DomainKeys;
     use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
 
@@ -8439,12 +8698,12 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
             let (mut map, local) =
                 local_busy_map_and_item(&run_id, RunId::parse("local-delete-p1").unwrap());
             map.domain_overrides.insert("away.test".to_owned(), 1);
-            let also_local = ForwardedItem {
-                url: "https://local.test/reclassified-2".to_owned(),
+            let also_local = RoutedCrawlRequest {
+                request: forwarded_seed("https://local.test/reclassified-2"),
                 ..local.clone()
             };
-            let away = ForwardedItem {
-                url: "https://away.test/page-1".to_owned(),
+            let away = RoutedCrawlRequest {
+                request: forwarded_seed("https://away.test/page-1"),
                 domain_key: "away.test".to_owned(),
                 ..local.clone()
             };
@@ -8929,7 +9188,10 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             );
             let still_fenced = session
                 .runtime
-                .admit_forwarded(&target_run_id, vec![seed("https://moving.test/fwd-1")])
+                .admit_forwarded(
+                    &target_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-1")],
+                )
                 .await
                 .expect_err("moving.test must remain fenced when withdrawn source was never acked");
             assert_eq!(still_fenced.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -8972,7 +9234,10 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             );
             let admitted = session
                 .runtime
-                .admit_forwarded(&target_run_id, vec![seed("https://moving.test/fwd-2")])
+                .admit_forwarded(
+                    &target_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-2")],
+                )
                 .await
                 .expect("acked withdrawn-source activation must unfence moving.test");
             assert_eq!(admitted, 1);
@@ -9022,7 +9287,10 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
                 .unwrap();
             let newer_fenced = session
                 .runtime
-                .admit_forwarded(&target_run_id, vec![seed("https://newer.test/fwd-1")])
+                .admit_forwarded(
+                    &target_run_id,
+                    vec![forwarded_seed("https://newer.test/fwd-1")],
+                )
                 .await
                 .expect_err("delayed epoch-2 activation must NOT lift epoch-3 held_incoming fence");
             assert_eq!(newer_fenced.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -9047,7 +9315,10 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
                 .unwrap();
             let newer_admitted = session
                 .runtime
-                .admit_forwarded(&target_run_id, vec![seed("https://newer.test/fwd-1")])
+                .admit_forwarded(
+                    &target_run_id,
+                    vec![forwarded_seed("https://newer.test/fwd-1")],
+                )
                 .await
                 .expect("epoch-3 activation must unfence newer.test");
             assert_eq!(newer_admitted, 1);
@@ -9251,7 +9522,7 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
             );
             let fenced_err = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .admit_forwarded(&source_run_id, vec![forwarded_seed("https://moving.test/fwd-e3")])
                 .await
                 .expect_err(
                     "epoch-3 held_incoming fence must survive epoch-2 PendingActivate cleanup",
@@ -9263,7 +9534,7 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
             activate_moving_from(&session, &crawl_id, &source_run_id, "worker-b", 1, 3).await;
             let admitted = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .admit_forwarded(&source_run_id, vec![forwarded_seed("https://moving.test/fwd-e3")])
                 .await
                 .expect("epoch-3 activation must unfence moving.test");
             assert_eq!(admitted, 1);
@@ -9288,8 +9559,6 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
     reason = "verifies PendingActivate vs runs adopt race across SQLite work_items, domain_state, refetch_stops, and live fetching"
 )]
 async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_live_domain() {
-    use goodfetch_crawl::partition::DomainHandoffItem;
-    use goodfetch_protocol::foxhound::frontier::HttpMethod;
     use goodfetch_protocol::home::RUN_INDEX;
 
     let crawl_id = RunId::parse("reconcile-adopt-race-crawl").unwrap();
@@ -9361,18 +9630,7 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
             // and activates epoch 3 BEFORE epoch-2 `reconcile_withdrawn_target_moves` runs.
             let mut domain_state = BTreeMap::new();
             domain_state.insert("custom".to_owned(), json!({ "v": 2 }));
-            let make_item = |url: &str| DomainHandoffItem {
-                url: url.to_owned(),
-                label: "page".to_owned(),
-                payload: None,
-                method: HttpMethod::get(),
-                body: None,
-                key: None,
-                priority: 0,
-                forefront: false,
-                depth: 0,
-                domain_key: "moving.test".to_owned(),
-            };
+            let make_item = |url: &str| forwarded_link(url, 0);
             let adopt_raw = session
                 .extension(PEER_HANDOFF_DOMAIN)
                 .handle(
@@ -9395,6 +9653,12 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
                             ],
                             domain_state,
                             useful_identities: Vec::new(),
+                            scope_seeds: vec![ScopeSeed {
+                                host: "moving.test".to_owned(),
+                                port: 0,
+                                scheme: "https".to_owned(),
+                                domain: "moving.test".to_owned(),
+                            }],
                         },
                         refetch_stops: vec![crate::handoff::TransferredRefetchStop {
                             domain: "moving.test".to_owned(),
@@ -9429,7 +9693,7 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
             );
             let fwd_admitted = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/page-3")])
+                .admit_forwarded(&source_run_id, vec![forwarded_link("https://moving.test/page-3", 1)])
                 .await
                 .expect("epoch-3 activation must unblock admit_forwarded even before epoch-2 reconciler runs");
             assert_eq!(fwd_admitted, 1);
@@ -9484,19 +9748,8 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
     .await;
 }
 
-fn moving_handoff_item(url: &str) -> goodfetch_crawl::partition::DomainHandoffItem {
-    goodfetch_crawl::partition::DomainHandoffItem {
-        url: url.to_owned(),
-        label: "page".to_owned(),
-        payload: None,
-        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
-        body: None,
-        key: None,
-        priority: 0,
-        forefront: false,
-        depth: 0,
-        domain_key: "moving.test".to_owned(),
-    }
+fn moving_handoff_item(url: &str) -> TransferredCrawlRequest {
+    forwarded_link(url, 0)
 }
 
 async fn setup_pending_activate_moving(
@@ -9556,6 +9809,7 @@ async fn adopt_activate_and_assert_fetched_moving(
                 .collect(),
             domain_state: BTreeMap::new(),
             useful_identities: Vec::new(),
+            scope_seeds: Vec::new(),
         },
     )
     .await;
@@ -9632,7 +9886,7 @@ async fn reconcile_withdrawn_target_pending_activate_keeps_hold_when_removal_pub
             );
             let fenced_err = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .admit_forwarded(&source_run_id, vec![forwarded_seed("https://moving.test/fwd-e3")])
                 .await
                 .expect_err("source MUST stay fenced awaiting runs adopt even when removal PublishMap dropped");
             assert_eq!(fenced_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
@@ -9861,7 +10115,10 @@ async fn reconcile_withdrawn_target_unacked_preserves_newer_epoch_held_incoming(
 
             let fenced_err = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e5")])
+                .admit_forwarded(
+                    &source_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-e5")],
+                )
                 .await
                 .expect_err(
                     "stale epoch-2 unacked reconcile MUST NOT lift epoch-5 held_incoming fence",
@@ -9871,7 +10128,10 @@ async fn reconcile_withdrawn_target_unacked_preserves_newer_epoch_held_incoming(
             activate_moving_from(&session, &crawl_id, &source_run_id, "worker-c", 2, 5).await;
             let admitted = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e5")])
+                .admit_forwarded(
+                    &source_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-e5")],
+                )
                 .await
                 .expect("epoch-5 activation must unfence moving.test");
             assert_eq!(admitted, 1);
@@ -9882,19 +10142,8 @@ async fn reconcile_withdrawn_target_unacked_preserves_newer_epoch_held_incoming(
     .await;
 }
 
-fn make_moving_handoff_item(url: &str) -> goodfetch_crawl::partition::DomainHandoffItem {
-    goodfetch_crawl::partition::DomainHandoffItem {
-        url: url.to_owned(),
-        label: "page".to_owned(),
-        payload: None,
-        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
-        body: None,
-        key: None,
-        priority: 0,
-        forefront: false,
-        depth: 0,
-        domain_key: "moving.test".to_owned(),
-    }
+fn make_moving_handoff_item(url: &str) -> TransferredCrawlRequest {
+    forwarded_link(url, 0)
 }
 
 async fn install_moving_handoff_from(
@@ -10019,6 +10268,7 @@ async fn place_unactivated_worker_b_epoch2_fence(
                 pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
                 domain_state: BTreeMap::new(),
                 useful_identities: Vec::new(),
+                scope_seeds: Vec::new(),
             },
         )
         .await;
@@ -10089,7 +10339,7 @@ async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
             // Epoch-2 fence from `worker-b` MUST remain intact.
             let fenced_err = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e4")])
+                .admit_forwarded(&source_run_id, vec![forwarded_seed("https://moving.test/fwd-e4")])
                 .await
                 .expect_err(
                     "epoch-3 withdrawn-target reconcile MUST NOT lift older epoch-2 held_incoming fence",
@@ -10108,7 +10358,10 @@ async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
             activate_moving_from(&session, &crawl_id, &source_run_id, "worker-b", 1, 2).await;
             let admitted = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-after-b")])
+                .admit_forwarded(
+                    &source_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-after-b")],
+                )
                 .await
                 .expect("epoch-2 activation from worker-b must unfence moving.test");
             assert_eq!(admitted, 1);
@@ -10182,7 +10435,7 @@ async fn reconcile_withdrawn_target_unacked_preserves_prior_unactivated_source_p
 
             let fenced_err = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e4")])
+                .admit_forwarded(&source_run_id, vec![forwarded_seed("https://moving.test/fwd-e4")])
                 .await
                 .expect_err(
                     "epoch-4 PublishMap from worker-c MUST NOT erase prior unactivated epoch-2 worker-b provenance",
@@ -10242,7 +10495,10 @@ async fn reconcile_withdrawn_target_unacked_lifts_sole_withdrawn_source_hold() {
 
             let admitted = session
                 .runtime
-                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-sole")])
+                .admit_forwarded(
+                    &source_run_id,
+                    vec![forwarded_seed("https://moving.test/fwd-sole")],
+                )
                 .await
                 .expect("sole withdrawn-target PublishMap hold must be lifted");
             assert_eq!(admitted, 1);
@@ -10837,9 +11093,9 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
 }
 
 /// Regression for R4 Case 3 (B2 Dir A + Dir B): standalone `run.resume` racing
-/// `StartPhase::Opening` never inherits `StartTicket` (task-local provenance),
-/// survives failed-start cleanup, and finishes cleanly; `ForwarderFor::Start`
-/// refuses to displace a newer `StandaloneResume` forwarder.
+/// an opening `PartitionStartGate` never inherits `StartTicket`, survives
+/// failed-start cleanup, and finishes cleanly; `ForwarderFor::Start` refuses
+/// to displace a newer `StandaloneResume` forwarder.
 #[tokio::test]
 async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_by_start() {
     with_state_admission_client_policy(
@@ -10925,27 +11181,15 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 .expect("t1 still prepared when run.resume cleared guard");
             let ticket = ticket.expect("ticketed start");
             let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-            let (_router, h_start) = state
-                .attach_forwarder(
-                    super::forwarder::ForwarderTarget {
-                        crawl_id: RunId::parse("binding").unwrap(),
-                        local_partition: 0,
-                        local_run_id: id.clone(),
-                        map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
-                        domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
-                        run_folder: None,
-                        durability: super::forwarder::ForwardDurabilityPolicy::default(),
-                        delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                    },
-                    Arc::clone(&peer),
-                    &ctx,
-                    &super::ForwarderFor::Start {
-                        ticket: Some(ticket.clone()),
-                        max_replaceable_seq: state.forwarder_seq(),
-                    },
-                )
-                .expect("ticketed Opening attaches H_start");
-            opening.record_attached(&h_start);
+            let (_router, h_start) = attach_ticketed_opening_forwarder(
+                &state,
+                id,
+                &map,
+                &peer,
+                &ctx,
+                &ticket,
+                &mut opening,
+            );
 
             let resume_reply = read_rpc_id(&mut client.lines, "raced_resume").await;
             assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");
@@ -10962,7 +11206,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 "StandaloneResume must replace H_start with its own handle"
             );
             assert!(
-                !h_resume.has_start_ticket(&ticket),
+                h_resume.start_waiter().is_none(),
                 "standalone run.resume must NEVER steal crawl.start's StartTicket"
             );
             assert!(
@@ -11451,8 +11695,8 @@ async fn superseded_named_start_never_aborts_winning_replacement_on_older_peer()
     );
 }
 
-/// Regression for R4 Case 6 (B4 + A3): unticketed `StartPhase::Opening`
-/// transitions to `UnheldLaunched` on `attach_forwarder` so post-attach
+/// Regression for R4 Case 6 (B4 + A3): unticketed `GateState::OpeningCancellable`
+/// transitions to `OpeningUnheldLaunched` on `attach_forwarder` so post-attach
 /// `unprepare_member(None)` returns `removed: false` and `crawl.start` returns
 /// `Ok(new)` instead of misclassifying a live Run as `RUN_BUSY`; unsettled
 /// `OpeningPartition::drop` reclaims its cancellable forwarder from
@@ -11633,6 +11877,10 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
                 )
                 .expect("ticketed Opening attaches forwarder");
             opening.record_attached(&handle);
+            let decision_rx = handle
+                .start_waiter()
+                .expect("ticketed start attaches StartWaiter")
+                .subscribe_decision();
             drop(opening);
 
             assert!(
@@ -11646,7 +11894,11 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
                 "unsettled OpeningPartition::drop must release active_protected_crawls protection"
             );
             assert!(!state.registry.read().prepared.contains_key(pre_id));
-            assert!(!handle.release_start(&ticket, state.monotonic_now()));
+            assert_eq!(
+                *decision_rx.borrow(),
+                super::start_gate::GateDecision::Cancelled
+            );
+            assert!(!state.release_start(pre_id, &ticket));
             for _ in 0..1_000 {
                 if handle.is_finished() {
                     break;
@@ -13403,4 +13655,603 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
         },
     )
     .await;
+}
+
+/// Regression for #5203: `ForwardLinksHandler` must preserve `headers`,
+/// `secret_headers` (placeholder only), declared `key`, `depth`, and `is_seed`
+/// end-to-end across local admission and stale-epoch rerouting, enforcing
+/// `same_hostname` Scope and `crawl.max_depth` without widening `scope_seeds`
+/// for non-seed off-site links.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end #5203 test exercises forwarding, Scope, max_depth, declared key dedup, runtime seed widening, and epoch rerouting on one live Partition"
+)]
+async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_reroutes_whole() {
+    use crate::forwarding::{
+        ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
+    };
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    let env = TestEnv::new();
+    let crawl_id = RunId::parse("fwd-whole-5203").unwrap();
+    let run_id = RunId::parse("fwd-whole-5203-p0").unwrap();
+    let remote_run_id = RunId::parse("fwd-whole-5203-p1").unwrap();
+    let rerouted_requests = Arc::new(Mutex::new(Vec::<ForwardLinksRequest>::new()));
+    let rerouted_peer = Arc::clone(&rerouted_requests);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_FORWARD_LINKS {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                let count = req.links.len();
+                let epoch = req.partition_map_epoch;
+                rerouted_peer.lock().push(req);
+                return Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: count,
+                    rerouted: 0,
+                    credits_granted: u32::try_from(count).unwrap(),
+                    current_map_epoch: epoch,
+                })
+                .unwrap());
+            }
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+    let site = MemorySite::new(|_url: &Url| Page::html("<html><body>ok</body></html>"));
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let (engine, mut dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::clone(&peer), 5203);
+    dependencies
+        .environment
+        .insert("TEST_API_TOKEN".into(), "super-secret-5203".into());
+    let (network, dialer) = transport::in_memory();
+    let run_file = env
+        .home()
+        .join("0.1")
+        .join("runs")
+        .join(run_id.as_str())
+        .join(RUN_FILE);
+
+    let driver = async move {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let mut map = PartitionMap::new(
+            2,
+            vec![
+                PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: run_id.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                },
+                PartitionSlot {
+                    partition: 1,
+                    member: "worker-b".to_owned(),
+                    run_id: remote_run_id,
+                    peer_address: "worker-b:9671".to_owned(),
+                },
+            ],
+        );
+        map.domain_overrides.insert("stay.test".to_owned(), 0);
+        map.domain_overrides.insert("added.test".to_owned(), 0);
+        map.domain_overrides.insert("evil.test".to_owned(), 0);
+        map.domain_overrides.insert("moved.test".to_owned(), 1);
+        let prepared = PreparedPartition {
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            run_id: run_id.clone(),
+            map: map.clone(),
+            initial_seeds: vec![seed("https://stay.test/seed")],
+            initial_held_domains: vec!["keepalive.test".to_owned()],
+        };
+        extensions[super::PEER_PREPARE_MEMBER]
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(prepared).unwrap(),
+            )
+            .await
+            .unwrap();
+        let start = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "crawl.start",
+            json!({
+                "run_id": run_id.as_str(),
+                "detached": true,
+                "seeds": [{ "url": "https://stay.test/seed", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": {
+                    "crawl": { "max_depth": 1 },
+                    "secrets": {
+                        "placeholders": {
+                            "api_token": {
+                                "reference": "env:TEST_API_TOKEN",
+                                "domains": ["stay.test", "added.test"]
+                            }
+                        }
+                    },
+                    "network": {
+                        "resolve": goodfetch_memory_site::resolve([
+                            "stay.test",
+                            "added.test",
+                            "evil.test",
+                            "moved.test"
+                        ])
+                    },
+                    "politeness": {
+                        "sharing": "run",
+                        "domain": { "concurrency": 1, "delay": 0 }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+        extensions[super::PEER_REGISTER]
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(PartitionedCrawlRecord::from_map(
+                    crawl_id.clone(),
+                    map.clone(),
+                    1_700_000_000_000,
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        extensions[PEER_PUBLISH_MAP]
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(PublishMapRequest {
+                    crawl_id: crawl_id.clone(),
+                    map,
+                    hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
+                    target_run_id: Some(run_id.clone()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let headers = BTreeMap::from([("x-trace".to_owned(), "trace-5203".to_owned())]);
+        let secret_headers = BTreeMap::from([(
+            "Authorization".to_owned(),
+            SecretHeader::Value {
+                placeholder: "api_token".to_owned(),
+                prefix: Some("Bearer ".to_owned()),
+            },
+        )]);
+        let mut rich_item = forwarded_link("https://stay.test/item-1", 1);
+        rich_item.headers.clone_from(&headers);
+        rich_item.secret_headers.clone_from(&secret_headers);
+        rich_item.key = Some("decl-k-5203".to_owned());
+
+        let mut dup_by_key = forwarded_link("https://stay.test/item-2-dup", 1);
+        dup_by_key.key = Some("decl-k-5203".to_owned());
+
+        let local_batch = ForwardLinksRequest {
+            partitioned_crawl_id: crawl_id.clone(),
+            target_partition: 0,
+            target_run_id: run_id.clone(),
+            sender_partition: 1,
+            sender_run_epoch: 1,
+            partition_map_epoch: 2,
+            credits_requested: 8,
+            links: vec![
+                ForwardEnvelope {
+                    request: forwarded_link("https://evil.test/off-site", 1),
+                    domain_key: "evil.test".to_owned(),
+                },
+                ForwardEnvelope {
+                    request: forwarded_link("https://stay.test/too-deep", 2),
+                    domain_key: "stay.test".to_owned(),
+                },
+                ForwardEnvelope {
+                    request: rich_item,
+                    domain_key: "stay.test".to_owned(),
+                },
+                ForwardEnvelope {
+                    request: dup_by_key,
+                    domain_key: "stay.test".to_owned(),
+                },
+                ForwardEnvelope {
+                    request: forwarded_seed("https://added.test/seed"),
+                    domain_key: "added.test".to_owned(),
+                },
+                ForwardEnvelope {
+                    request: forwarded_link("https://added.test/child", 1),
+                    domain_key: "added.test".to_owned(),
+                },
+            ],
+        };
+        let raw_resp = extensions[PEER_FORWARD_LINKS]
+            .handle(
+                super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(&local_batch).unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp: ForwardLinksResponse = serde_json::from_value(raw_resp).unwrap();
+        assert_eq!(
+            resp.accepted, 6,
+            "all 6 requests enter Run-state admission (3 admitted, 3 refused by Frontier): {resp:?}"
+        );
+        assert_eq!(resp.rerouted, 0);
+
+        // Stale epoch-1 request for `moved.test` must reroute whole to worker-b under epoch 2.
+        let mut moved_req = forwarded_link("https://moved.test/reroute-1", 1);
+        moved_req.headers.clone_from(&headers);
+        moved_req.secret_headers.clone_from(&secret_headers);
+        moved_req.key = Some("moved-key-5203".to_owned());
+        let stale_batch = ForwardLinksRequest {
+            partitioned_crawl_id: crawl_id.clone(),
+            target_partition: 0,
+            target_run_id: run_id.clone(),
+            sender_partition: 1,
+            sender_run_epoch: 1,
+            partition_map_epoch: 1,
+            credits_requested: 4,
+            links: vec![ForwardEnvelope {
+                request: moved_req.clone(),
+                domain_key: "moved.test".to_owned(),
+            }],
+        };
+        let reroute_raw = extensions[PEER_FORWARD_LINKS]
+            .handle(
+                super::test_support::test_ext_ctx_with_peer(
+                    "worker-b",
+                    LeadEpoch::new(1),
+                    Arc::clone(&peer),
+                ),
+                serde_json::to_value(&stale_batch).unwrap(),
+            )
+            .await
+            .unwrap();
+        let reroute_resp: ForwardLinksResponse = serde_json::from_value(reroute_raw).unwrap();
+        assert_eq!(reroute_resp.accepted, 0);
+        assert_eq!(reroute_resp.rerouted, 1);
+
+        let captured = rerouted_requests.lock().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].target_partition, 1);
+        assert_eq!(captured[0].partition_map_epoch, 2);
+        assert_eq!(captured[0].links.len(), 1);
+        assert_eq!(captured[0].links[0].request, moved_req);
+
+        // Wait for local admitted URLs to finish, then inspect SQLite state.
+        let _ = send_rpc(
+            &mut writer,
+            &mut lines,
+            "3",
+            "run.abort",
+            json!({ "run_id": run_id.as_str() }),
+        )
+        .await;
+        let conn = Connection::open(&run_file).unwrap();
+        let rows: BTreeMap<String, (u32, Option<String>, Option<String>)> = conn
+            .prepare("SELECT url, depth, headers, secret_headers FROM work_items")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!rows.contains_key("https://evil.test/off-site"));
+        assert!(!rows.contains_key("https://stay.test/too-deep"));
+        assert!(!rows.contains_key("https://stay.test/item-2-dup"));
+        let (depth, hdr_json, sec_json) = rows.get("https://stay.test/item-1").unwrap();
+        assert_eq!(*depth, 1);
+        assert_eq!(
+            serde_json::from_str::<BTreeMap<String, String>>(hdr_json.as_deref().unwrap()).unwrap(),
+            headers
+        );
+        let sec_raw = sec_json.as_deref().unwrap();
+        assert!(!sec_raw.contains("super-secret-5203"));
+        assert_eq!(
+            serde_json::from_str::<BTreeMap<String, SecretHeader>>(sec_raw).unwrap(),
+            secret_headers
+        );
+        assert_eq!(rows.get("https://added.test/seed").unwrap().0, 0);
+        assert_eq!(rows.get("https://added.test/child").unwrap().0, 1);
+
+        let scope_hosts: BTreeSet<String> = conn
+            .prepare("SELECT host FROM scope_seeds")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(scope_hosts.contains("stay.test"));
+        assert!(scope_hosts.contains("added.test"));
+        assert!(!scope_hosts.contains("evil.test"));
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+}
+
+/// Regression for #5203: live domain handoff preserves pending `headers`,
+/// `secret_headers`, `attempts` / `retried_from` retry budget (`crawl.retry.max`),
+/// and `scope_seeds` so Scope and retry limits hold identically after handoff.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end #5203 handoff test checks retry budget exhaustion, header/secret_header persistence, and post-handoff non-seed Scope admission"
+)]
+async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_seeds() {
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    let env = TestEnv::new();
+    let crawl_id = RunId::parse("handoff-whole-5203").unwrap();
+    let target_run_id = RunId::parse("handoff-whole-5203-p0").unwrap();
+    let retry_fetches = Arc::new(Mutex::new(0_usize));
+    let retry_fetches_site = Arc::clone(&retry_fetches);
+    let retry_fetch_notify = Arc::new(tokio::sync::Notify::new());
+    let retry_fetch_notify_site = Arc::clone(&retry_fetch_notify);
+    let site = MemorySite::new(move |url: &Url| {
+        if url.as_str() == "https://moving.test/retry-me" {
+            *retry_fetches_site.lock() += 1;
+            retry_fetch_notify_site.notify_waiters();
+            return Page::new(500, "text/plain", "boom");
+        }
+        Page::html("<html><body>ok</body></html>")
+    });
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+    let (engine, mut dependencies, extensions) =
+        build_test_engine(&env, &runtime, Arc::clone(&peer), 5204);
+    dependencies
+        .environment
+        .insert("TEST_API_TOKEN".into(), "handoff-secret-5203".into());
+    let (network, dialer) = transport::in_memory();
+    let run_file = env
+        .home()
+        .join("0.1")
+        .join("runs")
+        .join(target_run_id.as_str())
+        .join(RUN_FILE);
+
+    let driver = async move {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let map = PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: target_run_id.clone(),
+                peer_address: "lead:9671".to_owned(),
+            }],
+        );
+        let prepared = PreparedPartition {
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            run_id: target_run_id.clone(),
+            map,
+            initial_seeds: vec![seed("https://stay.test/seed")],
+            initial_held_domains: vec!["moving.test".to_owned(), "keepalive.test".to_owned()],
+        };
+        extensions[super::PEER_PREPARE_MEMBER]
+            .handle(
+                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(prepared).unwrap(),
+            )
+            .await
+            .unwrap();
+        let start = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "crawl.start",
+            json!({
+                "run_id": target_run_id.as_str(),
+                "detached": true,
+                "seeds": [{ "url": "https://stay.test/seed", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": {
+                    "crawl": { "retry": { "max": 2 } },
+                    "secrets": {
+                        "placeholders": {
+                            "api_token": {
+                                "reference": "env:TEST_API_TOKEN",
+                                "domains": ["moving.test"]
+                            }
+                        }
+                    },
+                    "network": {
+                        "resolve": goodfetch_memory_site::resolve([
+                            "stay.test",
+                            "moving.test",
+                            "stranger.test"
+                        ])
+                    },
+                    "politeness": {
+                        "sharing": "run",
+                        "domain": { "concurrency": 1, "delay": 0 }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+        let headers = BTreeMap::from([("x-handoff".to_owned(), "kept-5203".to_owned())]);
+        let secret_headers = BTreeMap::from([(
+            "Authorization".to_owned(),
+            SecretHeader::Value {
+                placeholder: "api_token".to_owned(),
+                prefix: Some("Bearer ".to_owned()),
+            },
+        )]);
+        let mut pending_req = forwarded_link("https://moving.test/retry-me", 1);
+        pending_req.headers.clone_from(&headers);
+        pending_req.secret_headers.clone_from(&secret_headers);
+        pending_req.attempts = 2;
+        pending_req.retried_from = 0;
+
+        let ack_raw = extensions[PEER_HANDOFF_DOMAIN]
+            .handle(
+                super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(HandoffDomainRequest {
+                    crawl_id: crawl_id.clone(),
+                    from_partition: 1,
+                    from_member: "worker-b".to_owned(),
+                    to_partition: 0,
+                    to_run_id: target_run_id.clone(),
+                    to_member: "lead".to_owned(),
+                    map_epoch: 2,
+                    sender_run_epoch: 1,
+                    snapshot: DomainHandoffSnapshot {
+                        domain_key: "moving.test".to_owned(),
+                        pending: vec![pending_req],
+                        seen_fingerprints: Vec::new(),
+                        domain_state: BTreeMap::new(),
+                        useful_identities: Vec::new(),
+                        scope_seeds: vec![ScopeSeed {
+                            host: "moving.test".to_owned(),
+                            port: 0,
+                            scheme: "https".to_owned(),
+                            domain: "moving.test".to_owned(),
+                        }],
+                    },
+                    refetch_stops: Vec::new(),
+                    adopted: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ack: HandoffDomainResponse = serde_json::from_value(ack_raw).unwrap();
+        assert!(ack.acked);
+
+        let _ = extensions[PEER_ACTIVATE_DOMAIN]
+            .handle(
+                super::test_support::test_ext_ctx("worker-b".to_owned(), LeadEpoch::new(1)),
+                serde_json::to_value(ActivateDomainRequest {
+                    crawl_id,
+                    from_member: "worker-b".to_owned(),
+                    from_partition: 1,
+                    target_run_id: target_run_id.clone(),
+                    member: "lead".to_owned(),
+                    domain_key: "moving.test".to_owned(),
+                    map_epoch: 2,
+                    reconcile_withdrawn_source: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Wait for the handed-off item to be fetched and settle as `failed`
+        // without wall-clock sleeps (notify on fetch, then flush & check).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = retry_fetch_notify.notified();
+                if *retry_fetches.lock() > 0 {
+                    break;
+                }
+                notified.await;
+            }
+            loop {
+                let _ = runtime.flush_run_state(&target_run_id).await;
+                let status: Option<String> = Connection::open(&run_file).ok().and_then(|c| {
+                    c.query_row(
+                        "SELECT status FROM work_items WHERE url = 'https://moving.test/retry-me'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+                if status.as_deref() == Some("failed") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("handed-off item must settle as failed within 5s");
+        assert_eq!(
+            *retry_fetches.lock(),
+            1,
+            "handed-off attempts=2 with crawl.retry.max=2 must execute only 1 final attempt, not 3 fresh retries"
+        );
+
+        // Post-handoff non-seed links on moving.test are in scope; stranger.test is out of scope.
+        let moving_admitted = runtime
+            .admit_forwarded(
+                &target_run_id,
+                vec![forwarded_link("https://moving.test/child", 1)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(moving_admitted, 1);
+        let _ = runtime
+            .admit_forwarded(
+                &target_run_id,
+                vec![forwarded_link("https://stranger.test/off", 1)],
+            )
+            .await
+            .unwrap();
+
+        let _ = send_rpc(
+            &mut writer,
+            &mut lines,
+            "3",
+            "run.abort",
+            json!({ "run_id": target_run_id.as_str() }),
+        )
+        .await;
+        let conn = Connection::open(&run_file).unwrap();
+        let child_present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM work_items WHERE url = 'https://moving.test/child'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            child_present, 1,
+            "handed-off scope_seeds must admit non-seed child on moving.test"
+        );
+        let stranger_present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM work_items WHERE url = 'https://stranger.test/off'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stranger_present, 0,
+            "off-site non-seed link stranger.test/off must be refused as out_of_scope"
+        );
+        let (status, attempts, hdr_json, sec_json): (String, u32, Option<String>, Option<String>) =
+            conn.query_row(
+                "SELECT status, attempts, headers, secret_headers FROM work_items WHERE url = 'https://moving.test/retry-me'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            serde_json::from_str::<BTreeMap<String, String>>(hdr_json.as_deref().unwrap()).unwrap(),
+            headers
+        );
+        let sec_raw = sec_json.as_deref().unwrap();
+        assert!(!sec_raw.contains("handoff-secret-5203"));
+        assert_eq!(
+            serde_json::from_str::<BTreeMap<String, SecretHeader>>(sec_raw).unwrap(),
+            secret_headers
+        );
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
 }

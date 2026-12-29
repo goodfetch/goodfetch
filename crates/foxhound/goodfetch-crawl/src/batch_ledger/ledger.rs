@@ -214,6 +214,8 @@ fn admit_one_input(
         priority: input.priority,
         forefront: input.forefront,
         depth: 0,
+        attempts: 0,
+        retried_from: 0,
         initial_interval_ms: None,
     };
     let admitted = work_items::admit_with_proof(

@@ -957,3 +957,95 @@ fn a_keyed_links_verdicts_keep_the_order_of_the_whole_admission() {
         ]
     );
 }
+
+#[test]
+fn forwarded_candidate_enforces_scope_depth_and_declared_key() {
+    let mut frontier = Frontier::of(Strategy::SameHostname);
+    Bounds {
+        max_depth: Some(1),
+        ..Bounds::default()
+    }
+    .record(&frontier.connection)
+    .unwrap();
+    frontier.seed("https://shop.test/");
+
+    // Off-site forwarded request is refused as OutOfScope and never widens scope_seeds.
+    let off_site = frontier.admit(Candidate::Forwarded {
+        url: "https://evil.test/page",
+        declared: get(),
+        depth: 1,
+    });
+    assert_eq!(
+        off_site,
+        not_added(NotAddedReason::OutOfScope, "https://evil.test/page")
+    );
+    let second_off_site = frontier.admit(Candidate::Forwarded {
+        url: "https://evil.test/other",
+        declared: get(),
+        depth: 1,
+    });
+    assert_eq!(
+        second_off_site,
+        not_added(NotAddedReason::OutOfScope, "https://evil.test/other")
+    );
+
+    // In-scope forwarded request past max_depth is refused with MaxDepth.
+    let too_deep = frontier.admit(Candidate::Forwarded {
+        url: "https://shop.test/deep",
+        declared: get(),
+        depth: 2,
+    });
+    assert_eq!(
+        too_deep,
+        not_added(NotAddedReason::MaxDepth, "https://shop.test/deep")
+    );
+
+    // In-scope forwarded request at depth 1 with declared key admits and deduplicates by key.
+    let method = HttpMethod::get();
+    let declared = Declared {
+        method: &method,
+        body: None,
+        key: Some("custom-k1"),
+        keeps_fragment: false,
+    };
+    let first = frontier.admit(Candidate::Forwarded {
+        url: "https://shop.test/item/1",
+        declared,
+        depth: 1,
+    });
+    assert_eq!(first, added("2", "https://shop.test/item/1"));
+    let dup = frontier.admit(Candidate::Forwarded {
+        url: "https://shop.test/item/2",
+        declared,
+        depth: 1,
+    });
+    assert_eq!(
+        dup,
+        not_added(NotAddedReason::Duplicate, "https://shop.test/item/2")
+    );
+
+    // Keyed exposes is_seed and declared_key accurately.
+    let invariants = frontier.invariants();
+    let (_, seed_keyed, _) = super::key_candidate(
+        &invariants,
+        &frontier.policy,
+        Candidate::Seed {
+            url: "https://shop.test/seed",
+            declared,
+        },
+    );
+    assert!(seed_keyed.is_seed());
+    assert_eq!(seed_keyed.declared_key(), Some("custom-k1"));
+
+    let (_, fwd_keyed, _) = super::key_candidate(
+        &invariants,
+        &frontier.policy,
+        Candidate::Forwarded {
+            url: "https://shop.test/fwd",
+            declared,
+            depth: 1,
+        },
+    );
+    assert!(!fwd_keyed.is_seed());
+    assert_eq!(fwd_keyed.declared_key(), Some("custom-k1"));
+}

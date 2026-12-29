@@ -29,6 +29,7 @@ use goodfetch_protocol::foxhound::frontier::{
 use rusqlite::Connection;
 
 use crate::invariants::Invariants;
+use crate::partition::TransferredCrawlRequest;
 use crate::staging::{Answered, Staging};
 use crate::work_items::{
     self, Adding, AttemptKey, CheckedSeed, KeyedLink, Positions, TrapJudgement,
@@ -130,6 +131,8 @@ pub(crate) fn enqueue(
         priority: params.priority,
         forefront: params.forefront,
         depth: depth + 1,
+        attempts: 0,
+        retried_from: 0,
         initial_interval_ms: None,
     };
     let result = work_items::admit(connection, positions, invariants, egress, candidate, adding)
@@ -170,6 +173,27 @@ pub(crate) fn seed(
     Ok(Some(Ok(answers
         .pop()
         .expect("invariant: the Frontier answers each seed"))))
+}
+
+/// Admits transferred Crawl requests received on their owning Partition
+/// through the Frontier (ADRs 0054 and 0093): validates headers, Secret
+/// headers, Label, and Payload, admits `is_seed == true` as a seed at depth 0
+/// and `is_seed == false` as a non-seed candidate at its carried depth, and
+/// flushes any re-routed items.
+pub(crate) fn transferred(
+    connection: &Connection,
+    positions: &mut Positions,
+    ctx: AdmissionContext<'_>,
+    requests: Vec<TransferredCrawlRequest>,
+) -> rusqlite::Result<Result<Vec<Enqueued>, CallError>> {
+    let checked = match work_items::check_transferred(ctx.invariants, requests, ctx.work) {
+        Ok(checked) => checked,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let answers =
+        work_items::admit_transferred(connection, positions, ctx.invariants, ctx.egress, &checked)?;
+    positions.flush_forwarded(ctx.invariants.partition_router());
+    Ok(Ok(answers))
 }
 
 /// Admits each of `seeds` within the Run's `invariants` and under its
@@ -437,6 +461,8 @@ pub(crate) fn links(
                     priority: params.priority,
                     forefront: false,
                     depth: depth + 1,
+                    attempts: 0,
+                    retried_from: 0,
                     initial_interval_ms: None,
                 };
                 let trap_judgement = if avoids_trap_links {

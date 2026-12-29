@@ -164,7 +164,7 @@ pub use composition::{
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{
-    BrowserRoots, CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer,
+    BrowserRoots, CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer, ResumePurpose,
 };
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};

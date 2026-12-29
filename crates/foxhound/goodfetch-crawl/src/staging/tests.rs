@@ -134,6 +134,8 @@ fn enqueue(
             priority: 0,
             forefront: false,
             depth: 1,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         };
         work_items::admit(

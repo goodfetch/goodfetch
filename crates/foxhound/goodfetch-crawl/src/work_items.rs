@@ -62,14 +62,14 @@ mod validation;
 
 pub(crate) use admission::{
     Adding, Decided, KeyedLink, Positions, SitemapHintPolicy, SourceReadContext, TrapJudgement,
-    admit, admit_discovered_feeds, admit_keyed, admit_seeds, admit_with_proof, read_sitemap,
-    read_syndication,
+    admit, admit_discovered_feeds, admit_keyed, admit_seeds, admit_transferred, admit_with_proof,
+    read_sitemap, read_syndication,
 };
 pub(crate) use handoff::{
-    InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
+    DrainedDomain, InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
     remove_drained_domain, remove_drained_domain_preserving_held,
 };
-pub(crate) use validation::{CheckedSeed, check_headers, check_seeds};
+pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, check_transferred};
 
 /// The tables of a crawl's work items, Records, outcomes and domain handoffs.
 pub(crate) const TABLES: RunStateTables = RunStateTables {

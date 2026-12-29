@@ -67,7 +67,7 @@ use super::admission::{Enqueue, LinksBatch};
 use super::{DrawnSession, StateError};
 use crate::batch_ledger::{BatchAdmitResult, CallerAuthority};
 use crate::labels;
-use crate::partition::DomainHandoffSnapshot;
+use crate::partition::{DomainHandoffSnapshot, TransferredCrawlRequest};
 use crate::work_items::AttemptKey;
 
 /// How many questions wait in the loop's mailbox before the next task
@@ -150,16 +150,53 @@ pub(crate) enum PartitionCommand {
         snapshot: Box<DomainHandoffSnapshot>,
         answer: oneshot::Sender<Result<usize, StateError>>,
     },
-    /// Lifts the handoff fence on `domains` after acknowledgement so this
-    /// Partition begins admitting them.
+    /// Lifts the handoff fence on `domains` after acknowledgement: clears
+    /// durable `__goodfetch_held_incoming` sentinels, lifts in-memory holds,
+    /// restores queued prefixes, and unfences `Admission` in one actor turn
+    /// (ADR 0054, #5204).
     Unfence {
         domains: Vec<String>,
         answer: oneshot::Sender<Result<(), StateError>>,
     },
-    /// Drops a post-ack drained domain from `Admission` and in-memory pending
-    /// caches, applies its drained tally delta, and wakes the delivery loop so
-    /// an emptied Partition finishes cleanly (#4475).
-    FinishDrained {
+    /// Activates `domain_key` after handoff or `runs adopt`: atomically clears
+    /// both durable `__goodfetch_held_incoming` and stale `__goodfetch_draining_out`
+    /// sentinels, lifts both in-memory fences, restores queued prefixes, and
+    /// unfences `Admission` in one actor turn (#4512, #5204).
+    ActivateDomain {
+        domain_key: String,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
+    /// Clears a stale `draining_out` fence for `domain_key` without deleting
+    /// live domain rows, optionally preserving a newer-epoch `held_incoming`
+    /// fence across SQLite, `Invariants`, `PartitionHandoffs`, and `Admission`
+    /// (#4512, #5204).
+    ClearDrainingOut {
+        domain_key: String,
+        preserve_held_incoming: bool,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
+    /// Persists the durable `__goodfetch_draining_out` sentinel and marks
+    /// `domain_key` draining out in `Invariants` and `Admission` in one actor
+    /// turn (#4475, #4502, #5204).
+    MarkDrainingOutDurable {
+        domain_key: String,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
+    /// Rolls back `draining_out` on a surviving source Partition: attempts to
+    /// clear durable `__goodfetch_draining_out` sentinels and lifts in-memory
+    /// and `Admission` fences even if the SQLite clear fails, returning any
+    /// SQLite error to the caller (#4475, #5204).
+    RollbackDrained {
+        domains: Vec<String>,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
+    /// Commits a post-ack drained domain's source-side deletion in one actor
+    /// turn: deletes pending rows and sentinels in SQLite (preserving
+    /// `__goodfetch_held_incoming` when `preserve_held_incoming` is true),
+    /// evicts deleted pending visits from `UnwrittenVisits`, updates
+    /// `Invariants`, drops gate and pending caches, applies tally deltas, and
+    /// wakes the delivery loop (#4475, #4512, #5204).
+    CommitDrained {
         domain_key: String,
         preserve_held_incoming: bool,
         answer: oneshot::Sender<Result<(), StateError>>,
@@ -171,12 +208,12 @@ pub(crate) enum PartitionCommand {
     SealAndListDomains {
         answer: oneshot::Sender<Result<Vec<String>, StateError>>,
     },
-    /// Admits forwarded seeds on the delivery loop only when none of their
-    /// domains are fenced (`held_incoming`, `draining_out`, or in
+    /// Admits forwarded Crawl requests on the delivery loop only when none of
+    /// their domains are fenced (`held_incoming`, `draining_out`, or in
     /// `pending_drains`), refusing fenced domains with retryable `RUN_BUSY`
-    /// (ADR 0054, #4478).
+    /// (ADRs 0054 and 0093, #4478).
     AdmitForwarded {
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
         answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
     },
 }
@@ -254,6 +291,13 @@ pub(crate) enum Ask {
     /// `None` once the crawl closed its intake.
     Seeds {
         seeds: Vec<Seed>,
+        answer: Written<Option<Result<Vec<Enqueued>, CallError>>>,
+    },
+    /// A batch of transferred Crawl requests forwarded from another Partition,
+    /// admitted through Frontier scope/bounds/dedup on their owning Partition.
+    /// `None` once the crawl closed its intake.
+    Forwarded {
+        requests: Vec<TransferredCrawlRequest>,
         answer: Written<Option<Result<Vec<Enqueued>, CallError>>>,
     },
     /// A batch of seeds a handler's attempt adds, staged with it. `None`
@@ -656,7 +700,7 @@ impl Asking {
     }
 
     /// Unfences `domains` on this Partition once handoff is acknowledged
-    /// (ADR 0054).
+    /// (ADR 0054, #5204).
     pub(crate) async fn unfence_domains(&self, domains: Vec<String>) -> Result<(), StateError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
@@ -669,17 +713,83 @@ impl Asking {
         answered.await.map_err(|_| StateError::Closed)?
     }
 
-    /// Removes post-ack drained `domain_key` from `Admission` and in-memory
-    /// pending caches, applies its tally delta, and wakes the delivery loop
-    /// (#4475).
-    pub(crate) async fn finish_drained_domain(
+    /// Activates `domain_key` atomically across SQLite sentinels, `Invariants`,
+    /// `PartitionHandoffs`, and `Admission` (#4512, #5204).
+    pub(crate) async fn activate_domain(&self, domain_key: String) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::ActivateDomain {
+                domain_key,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Clears a stale `draining_out` fence for `domain_key` atomically in the
+    /// delivery actor, optionally preserving `held_incoming` (#4512, #5204).
+    pub(crate) async fn clear_draining_out_domain(
         &self,
         domain_key: String,
         preserve_held_incoming: bool,
     ) -> Result<(), StateError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
-            .send(Message::Partition(PartitionCommand::FinishDrained {
+            .send(Message::Partition(PartitionCommand::ClearDrainingOut {
+                domain_key,
+                preserve_held_incoming,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Persists durable `__goodfetch_draining_out` and updates `Invariants`
+    /// and `Admission` atomically in the delivery actor (#4475, #5204).
+    pub(crate) async fn mark_draining_out_durable(
+        &self,
+        domain_key: String,
+    ) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(
+                PartitionCommand::MarkDrainingOutDurable { domain_key, answer },
+            ))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Rolls back `draining_out` on a surviving source Partition atomically in
+    /// the delivery actor while preserving liveness on SQLite failure (#4475,
+    /// #5204).
+    pub(crate) async fn rollback_drained_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::RollbackDrained {
+                domains,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Commits a post-ack drained domain's source-side deletion atomically in
+    /// the delivery actor (#4475, #4512, #5204).
+    pub(crate) async fn commit_drained_domain(
+        &self,
+        domain_key: String,
+        preserve_held_incoming: bool,
+    ) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::CommitDrained {
                 domain_key,
                 preserve_held_incoming,
                 answer,
@@ -702,17 +812,17 @@ impl Asking {
         answered.await.map_err(|_| StateError::Closed)?
     }
 
-    /// Admits forwarded `seeds` through the delivery loop while refusing any
-    /// domain fenced as `held_incoming`, `draining_out`, or in `pending_drains`
-    /// with retryable `RUN_BUSY` (ADR 0054, #4478).
+    /// Admits forwarded `requests` through the delivery loop while refusing
+    /// any domain fenced as `held_incoming`, `draining_out`, or in
+    /// `pending_drains` with retryable `RUN_BUSY` (ADRs 0054 and 0093, #4478).
     pub(crate) async fn admit_forwarded(
         &self,
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
     ) -> Result<Result<usize, CallError>, StateError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
             .send(Message::Partition(PartitionCommand::AdmitForwarded {
-                seeds,
+                requests,
                 answer,
             }))
             .await

@@ -892,8 +892,9 @@ impl GroupMembershipHook for PartitionMembershipHook {
         &self,
         run_id: &RunId,
         settings: &goodfetch_engine::settings::Resolved,
+        purpose: goodfetch_engine::ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
-        Arc::clone(&self.0).prepare_resume_partition(run_id.clone(), settings)
+        Arc::clone(&self.0).prepare_resume_partition(run_id.clone(), settings, purpose)
     }
 
     fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>> {

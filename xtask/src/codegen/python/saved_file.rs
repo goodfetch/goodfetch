@@ -255,7 +255,7 @@ fn write_path_fix_dict(
 /// Formats `value` as a double-quoted Python string literal, escaping
 /// non-ASCII characters as `\uXXXX` / `\UXXXXXXXX` so generated files stay pure ASCII.
 fn py_str(value: &str) -> String {
-    crate::codegen::ascii_quoted_string(value, |out, code| {
+    crate::codegen::literals::ascii_quoted_string(value, |out, code| {
         let _ = write!(out, "\\U{code:08x}");
     })
 }

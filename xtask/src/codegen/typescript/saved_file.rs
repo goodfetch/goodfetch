@@ -246,7 +246,7 @@ fn write_path_fix_record(
 /// Formats `value` as a double-quoted TypeScript string literal, escaping
 /// non-ASCII characters as `\uXXXX` / `\u{X}` so generated files stay pure ASCII.
 fn ts_str(value: &str) -> String {
-    crate::codegen::ascii_quoted_string(value, |out, code| {
+    crate::codegen::literals::ascii_quoted_string(value, |out, code| {
         let _ = write!(out, "\\u{{{code:x}}}");
     })
 }

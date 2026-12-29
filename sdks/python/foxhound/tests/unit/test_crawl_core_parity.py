@@ -1119,6 +1119,12 @@ class _PlayedLink(ByteStream):
         line, self._pending = self._pending.split(b"\n", 1)
         return cast("dict[str, object]", json.loads(line.decode("utf-8")))
 
+    async def next_or_eof(self) -> dict[str, object] | None:
+        try:
+            return await self.next()
+        except anyio.EndOfStream:
+            return None
+
     async def play(self, payload: dict[str, object]) -> None:
         await self._to_client_send.send(
             (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode("utf-8")
@@ -1176,13 +1182,12 @@ async def test_attempt_run_records_reconnect_preserves_clamped_through() -> None
     products = crawl.dataset("products", schema=_ProductRecord, key=["id"])
     collected: list[tuple[int, str, int]] = []
     record1_seen = anyio.Event()
-    attempt_run_ready = anyio.Event()
+    handler_replied = anyio.Event()
     attempt_run_box: list[object] = []
 
     @crawl.handle(item)
     async def handle_reconnect(ctx: AsyncCrawlContext[_PagePayload]) -> None:
         attempt_run_box.append(ctx.run)
-        attempt_run_ready.set()
 
     fh = AsyncFoxhound(connection)
     second_params: dict[str, object] = {}
@@ -1240,28 +1245,27 @@ async def test_attempt_run_records_reconnect_preserves_clamped_through() -> None
                 },
             }
         )
-        while True:
-            msg = await first.next()
-            method = msg.get("method")
-            if method is None and msg.get("id") == "srv-1":
-                handler_reply = msg
-                continue
-            if method == "dataset.page":
-                await first.play(
-                    {"id": msg["id"], "result": {"records": [], "through": 4}}
-                )
-                continue
-            if method == "run.records":
-                assert msg.get("params") == {
-                    "run_id": "parity-run",
-                    "dataset": "products",
-                    "fresh": True,
-                    "through": 4,
-                }
-                credit = await first.next()
-                assert credit.get("method") == "$/credit"
-                await first.aclose()
-                break
+        handler_reply = await first.next()
+        assert handler_reply.get("method") is None
+        assert handler_reply.get("id") == "srv-1"
+        handler_replied.set()
+
+        page_msg = await first.next()
+        assert page_msg.get("method") == "dataset.page"
+        await first.play(
+            {"id": page_msg["id"], "result": {"records": [], "through": 4}}
+        )
+        rec1_msg = await first.next()
+        assert rec1_msg.get("method") == "run.records"
+        assert rec1_msg.get("params") == {
+            "run_id": "parity-run",
+            "dataset": "products",
+            "fresh": True,
+            "through": 4,
+        }
+        credit = await first.next()
+        assert credit.get("method") == "$/credit"
+        await first.aclose()
 
         # Link 2: reconnect resends `through: 4, fresh: True`; emit Record 1, drop.
         await answer_hello(second)
@@ -1304,32 +1308,26 @@ async def test_attempt_run_records_reconnect_preserves_clamped_through() -> None
         assert credit3.get("method") == "$/credit"
         await third.play({"id": rec3_id, "result": {"count": 1}})
 
-        # Drain finish and optional bye until client closes the transport.
-        try:
-            while True:
-                msg = await third.next()
-                method = msg.get("method")
-                if method == "run.finish":
-                    await third.play(
-                        {
-                            "id": msg["id"],
-                            "result": {
-                                "run_id": "parity-run",
-                                "lifecycle": "finished",
-                                "started_at": "2026-12-28T00:00:00Z",
-                                "ended_at": "2026-12-28T00:00:01Z",
-                                "needs": "foxhound",
-                                "completeness": "complete",
-                            },
-                        }
-                    )
-                    continue
-                if method == "bye":
-                    await third.play({"id": msg["id"], "result": {}})
-                    await third.aclose()
-                    break
-        except anyio.EndOfStream:
-            pass
+        finish_msg = await third.next()
+        assert finish_msg.get("method") == "run.finish"
+        await third.play(
+            {
+                "id": finish_msg["id"],
+                "result": {
+                    "run_id": "parity-run",
+                    "lifecycle": "finished",
+                    "started_at": "2026-12-28T00:00:00Z",
+                    "ended_at": "2026-12-28T00:00:01Z",
+                    "needs": "foxhound",
+                    "completeness": "complete",
+                },
+            }
+        )
+        while (tail_msg := await third.next_or_eof()) is not None:
+            if tail_msg.get("method") == "bye":
+                await third.play({"id": tail_msg["id"], "result": {}})
+                await third.aclose()
+                break
 
     async with anyio.create_task_group() as group:
         group.start_soon(drive_engine)
@@ -1338,7 +1336,7 @@ async def test_attempt_run_records_reconnect_preserves_clamped_through() -> None
                 crawl,
                 seeds=[seed("https://shop.test/start", item, _PagePayload(rank=1))],
             )
-            await attempt_run_ready.wait()
+            await handler_replied.wait()
             attempt_run = cast("AsyncAttemptRun", attempt_run_box[0])
             async with attempt_run.records(products, fresh=True) as stream:
                 async for rec in stream:

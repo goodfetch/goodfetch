@@ -331,10 +331,11 @@ pub(super) fn test_link_with_channel(
 ) {
     let (remote, link) = test_link(HostKind::Hosted, run, context);
     let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(capacity);
-    let _ = link
+    let (generation, _) = link
         .calls
         .lock()
         .attach_transport(outgoing.clone(), link.shutdown.child_token());
+    let _ = link.mark_generation_ready(generation);
     (remote, link, outgoing, outgoing_rx)
 }
 
@@ -345,7 +346,9 @@ pub(super) async fn test_link_with_in_memory_peer(
 ) -> (Arc<RemoteSessions>, Arc<BrowserHostLink>, Connection) {
     let (remote, link) = test_link(kind, run, context);
     let (peer_conn, link_conn) = in_memory_pair().await;
-    let _ = link.attach_connection(link_conn, Arc::clone(&remote));
+    if let (Some(generation), _) = link.attach_connection(link_conn, Arc::clone(&remote)) {
+        let _ = link.mark_generation_ready(generation);
+    }
     (remote, link, peer_conn)
 }
 
@@ -589,7 +592,9 @@ pub(super) fn assert_guard_refuses_file_goto_without_wire_send(
                 None,
             );
             let (peer_conn, link_conn) = in_memory_pair().await;
-            let _ = link.attach_connection(link_conn, Arc::clone(&remote));
+            if let (Some(generation), _) = link.attach_connection(link_conn, Arc::clone(&remote)) {
+                let _ = link.mark_generation_ready(generation);
+            }
             remote.lock_state().pages.insert(
                 PageId("bh-page-1".to_owned()),
                 (Arc::clone(&link), PageId("remote-page-1".to_owned())),

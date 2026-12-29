@@ -270,9 +270,11 @@ impl RemoteSessions {
                 {
                     let calls = link.calls.lock();
                     let mut lends = link.lends.lock();
-                    if calls.is_generation_active(generation)
+                    if calls.is_generation_ready(generation)
                         && !lends.is_generation_lost(generation)
                         && !link.shutdown.is_cancelled()
+                        && !link.tracker.is_closed()
+                        && !link.tracker.is_offline()
                     {
                         lends.mark_closed(lent.remote_eid.clone());
                     }
@@ -322,7 +324,9 @@ impl RemoteSessions {
                     let calls = link.calls.lock();
                     let lends = link.lends.lock();
                     !link.shutdown.is_cancelled()
-                        && calls.is_generation_active(generation)
+                        && !link.tracker.is_closed()
+                        && !link.tracker.is_offline()
+                        && calls.is_generation_ready(generation)
                         && !lends.is_generation_lost(generation)
                         && !lends.open.is_empty()
                 })
@@ -339,7 +343,7 @@ impl RemoteSessions {
         let removed = if let RouteKey::Lend(eid) = key {
             let calls = link.calls.lock();
             let mut lends = link.lends.lock();
-            if calls.is_generation_active(generation) && !lends.is_generation_lost(generation) {
+            if calls.is_generation_ready(generation) && !lends.is_generation_lost(generation) {
                 let open = lends.open.remove(&eid.0);
                 if let Some(ref open) = open {
                     lends.mark_closed(open.remote_cdp_endpoint_id.clone());
@@ -356,7 +360,7 @@ impl RemoteSessions {
                 let calls = link.calls.lock();
                 let lends = link.lends.lock();
                 !link.shutdown.is_cancelled()
-                    && calls.is_generation_active(generation)
+                    && calls.is_generation_ready(generation)
                     && !lends.is_generation_lost(generation)
                     && lends.open.is_empty()
             })

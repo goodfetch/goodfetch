@@ -56,6 +56,7 @@ pub(crate) struct OfflineSessionTracker {
     kind: HostKind,
     attributes: Attributes,
     offline: AtomicBool,
+    closed: AtomicBool,
     state: Mutex<TrackerState>,
     changed: Notify,
 }
@@ -77,6 +78,7 @@ impl OfflineSessionTracker {
                 owner: Owner::Program,
             },
             offline: AtomicBool::new(matches!(initial, SessionState::Offline(_))),
+            closed: AtomicBool::new(matches!(initial, SessionState::Closed)),
             state: Mutex::new(TrackerState {
                 lifecycle: initial,
                 pause_reason: None,
@@ -96,12 +98,24 @@ impl OfflineSessionTracker {
         self.offline.load(Ordering::Acquire)
     }
 
+    /// Lock-free check for whether the tracked Session is terminally `Closed`.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to the next lifecycle state change on this tracker.
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
     fn set_state(&self, guard: &mut TrackerState, lifecycle: SessionState) {
         guard.lifecycle = lifecycle;
         self.offline.store(
             matches!(lifecycle, SessionState::Offline(_)),
             Ordering::Release,
         );
+        self.closed
+            .store(matches!(lifecycle, SessionState::Closed), Ordering::Release);
     }
 
     /// Current lifecycle state.
@@ -183,6 +197,43 @@ impl OfflineSessionTracker {
             && predicate()
         {
             guard.pause_held = Some(make_pause());
+        }
+    }
+
+    /// Ensures a Personal Browser host tracker is `Offline` with an active
+    /// `PauseHeld` when a reconnect setup fails, transitioning
+    /// `Opening`/`Open`/`Lent` via `SessionEvent::HostOffline` and preserving
+    /// an already-`Offline` or terminal state when `predicate` holds.
+    pub(crate) async fn ensure_offline_with_pause_if(
+        &self,
+        predicate: impl FnOnce() -> bool,
+        make_pause: impl FnOnce() -> Option<PauseHeld>,
+    ) {
+        let mut guard = self.state.lock().await;
+        if !predicate() {
+            return;
+        }
+        if matches!(guard.lifecycle, SessionState::Offline(_)) {
+            guard.pause_reason = Some(OFFLINE_PAUSE_REASON);
+            if guard.pause_held.is_none() {
+                guard.pause_held = make_pause();
+            }
+            return;
+        }
+        if let Ok((next, effect)) =
+            step_session(guard.lifecycle, SessionEvent::HostOffline, self.attributes)
+            && matches!(
+                effect,
+                SessionEffect::Suspend | SessionEffect::EndAttachAndSuspend
+            )
+        {
+            self.set_state(&mut guard, next);
+            guard.last_effect = Some(effect);
+            guard.pause_reason = Some(OFFLINE_PAUSE_REASON);
+            if guard.pause_held.is_none() {
+                guard.pause_held = make_pause();
+            }
+            self.changed.notify_waiters();
         }
     }
 
@@ -292,15 +343,22 @@ impl OfflineSessionTracker {
         let wait = async {
             loop {
                 let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let guard = self.state.lock().await;
                     match (guard.lifecycle, guard.last_effect) {
-                        (SessionState::Open, _) => return Ok(HostBackOutcome::Resumed),
+                        (SessionState::Open | SessionState::Lent, _) => {
+                            return Ok(HostBackOutcome::Resumed);
+                        }
                         (SessionState::Opening, Some(SessionEffect::Reopen)) => {
                             return Ok(HostBackOutcome::Reopen);
                         }
-                        (SessionState::Closed, _) => return Err(browser_quit()),
-                        _ => {}
+                        (
+                            SessionState::Closing | SessionState::Closed | SessionState::Crashed,
+                            _,
+                        ) => return Err(browser_quit()),
+                        (SessionState::Opening | SessionState::Offline(_), _) => {}
                     }
                 }
                 notified.await;
@@ -471,6 +529,53 @@ mod tests {
             );
             assert_eq!(opening.state().await, SessionState::Opening);
             assert!(!opening.is_offline());
+        });
+    }
+
+    /// Regression for R7 B4: `wait_for_return` wakes and returns `Resumed`
+    /// even when another caller transitions `Offline -> Open -> Lent` before
+    /// the waking waiter re-acquires `tracker.state`.
+    ///
+    /// Covers: `story:3-44`, `story:5-111`
+    #[test]
+    fn wait_for_return_resumes_when_open_transitions_to_lent_before_waiter_rechecks() {
+        goodfetch_test_support::runtime().block_on(async {
+            let personal = Arc::new(OfflineSessionTracker::new(
+                HostKind::Personal,
+                SessionState::Open,
+            ));
+            let effect = personal
+                .on_link_lost_with_pause_if(|| true, || None)
+                .await
+                .expect("personal suspends")
+                .expect("predicate held");
+            assert_eq!(effect, SessionEffect::Suspend);
+            assert!(personal.is_offline());
+
+            let (wait_res, ()) = tokio::join!(
+                personal.wait_for_return(Duration::from_millis(250)),
+                async {
+                    // Ensure waiter is parked on `changed.notified()`.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    // Transition `Offline -> Open -> Lent` back-to-back without yielding
+                    // to the waiter so when it re-acquires `tracker.state` it sees `Lent`.
+                    assert_eq!(
+                        personal
+                            .on_host_back_if(true, || true)
+                            .await
+                            .expect("host back"),
+                        Some(HostBackOutcome::Resumed)
+                    );
+                    personal.begin_lent_if(|| true).await;
+                    assert_eq!(personal.state().await, SessionState::Lent);
+                }
+            );
+
+            let resumed =
+                wait_res.expect("wait_for_return must return Resumed on Offline -> Open -> Lent");
+            assert_eq!(resumed, HostBackOutcome::Resumed);
         });
     }
 }

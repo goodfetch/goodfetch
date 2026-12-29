@@ -42,6 +42,9 @@ pub(super) struct ActiveTransport {
     pub(super) generation: TransportGeneration,
     pub(super) outgoing: mpsc::Sender<Outbound>,
     pub(super) transport_shutdown: CancellationToken,
+    /// `false` until handshake/setup (`hello`, `run.start`, `events.subscribe`)
+    /// completes on this generation so program calls never touch an unready peer.
+    pub(super) ready: bool,
 }
 
 /// One in-flight remote JSON-RPC call tracked under [`LinkCalls`].
@@ -79,6 +82,7 @@ impl LinkCalls {
             generation,
             outgoing,
             transport_shutdown,
+            ready: false,
         });
         if let Some(ref prev) = previous {
             self.clear_generation(prev.generation);
@@ -171,6 +175,37 @@ impl LinkCalls {
             .as_ref()
             .is_some_and(|active| active.generation == generation)
     }
+
+    pub(super) fn mark_generation_ready(&mut self, generation: TransportGeneration) -> bool {
+        if let Some(active) = self.transport.as_mut()
+            && active.generation == generation
+        {
+            active.ready = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_generation_ready(&self, generation: TransportGeneration) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|active| active.generation == generation && active.ready)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnqueueMode {
+    /// Ordinary program call: requires a ready transport on an online, open Session.
+    Program {
+        expected_generation: Option<TransportGeneration>,
+    },
+    /// Connection setup RPC (`hello`, `run.start`): pinned to `generation` even
+    /// while `!ready` or `tracker.is_offline()`.
+    Setup { generation: TransportGeneration },
+    /// Teardown RPC (`run.finish`) sent by `finish_and_close` after
+    /// `tracker.close()` on an already-ready transport before `shutdown.cancel()`.
+    Teardown,
 }
 
 /// One message queued synchronously in strict arrival order onto a Browser host
@@ -268,11 +303,32 @@ impl BrowserHostLink {
     pub(super) fn enqueue_call_for_generation(
         self: &Arc<Self>,
         method: &'static str,
-        mut params: Value,
+        params: Value,
         with_trace: bool,
         handler: Option<(RequestId, Client)>,
         streaming: bool,
         expected_generation: Option<TransportGeneration>,
+    ) -> Result<EnqueuedCall, CallError> {
+        self.enqueue_call_with_mode(
+            method,
+            params,
+            with_trace,
+            handler,
+            streaming,
+            EnqueueMode::Program {
+                expected_generation,
+            },
+        )
+    }
+
+    fn enqueue_call_with_mode(
+        self: &Arc<Self>,
+        method: &'static str,
+        mut params: Value,
+        with_trace: bool,
+        handler: Option<(RequestId, Client)>,
+        streaming: bool,
+        mode: EnqueueMode,
     ) -> Result<EnqueuedCall, CallError> {
         if let Some(negotiated) = self.negotiated.get() {
             negotiated.check_call(method, &params)?;
@@ -304,9 +360,27 @@ impl BrowserHostLink {
                     "the Browser host connection closed before the request was sent",
                 ));
             }
-            let Some(active) = calls.transport.as_ref().filter(|active| {
-                expected_generation.is_none_or(|expected| active.generation == expected)
-            }) else {
+            let active = match mode {
+                EnqueueMode::Program {
+                    expected_generation,
+                } => {
+                    if self.tracker.is_offline() || self.tracker.is_closed() {
+                        None
+                    } else {
+                        calls.transport.as_ref().filter(|active| {
+                            active.ready
+                                && expected_generation
+                                    .is_none_or(|expected| active.generation == expected)
+                        })
+                    }
+                }
+                EnqueueMode::Setup { generation } => calls
+                    .transport
+                    .as_ref()
+                    .filter(|active| active.generation == generation),
+                EnqueueMode::Teardown => calls.transport.as_ref().filter(|active| active.ready),
+            };
+            let Some(active) = active else {
                 return Err(unreachable_error(
                     "the Browser host connection closed before the request was sent",
                 ));
@@ -755,57 +829,50 @@ impl BrowserHostLink {
         self.await_call(enqueued, cancel, true).await
     }
 
+    /// Sends one connection-setup JSON-RPC request (`hello` or `run.start`)
+    /// pinned atomically to `generation` while the transport is still `!ready`
+    /// or `Offline`.
+    pub(super) async fn call_setup_for_generation(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        method: &'static str,
+        params: Value,
+        with_trace: bool,
+    ) -> Result<Value, CallError> {
+        let enqueued = self.enqueue_call_with_mode(
+            method,
+            params,
+            with_trace,
+            None,
+            false,
+            EnqueueMode::Setup { generation },
+        )?;
+        self.await_call(enqueued, CancellationToken::new(), with_trace)
+            .await
+    }
+
     /// Finishes the remote Run and closes the connection so a listening
     /// Browser host wipes its profile and exits.
     pub(crate) async fn finish_and_close(self: &Arc<Self>) {
         self.tracker.close().await;
+        self.transport_ready.notify_waiters();
         let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
         drop(dropped_permits);
         let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
         drop(cleared_pauses);
-        let _ = self
-            .call_raw(
-                RUN_FINISH.name,
-                json!({ "run_id": self.run_id }),
-                CancellationToken::new(),
-                false,
-            )
-            .await;
+        if let Ok(enqueued) = self.enqueue_call_with_mode(
+            RUN_FINISH.name,
+            json!({ "run_id": self.run_id }),
+            false,
+            None,
+            false,
+            EnqueueMode::Teardown,
+        ) {
+            let _ = self
+                .await_call(enqueued, CancellationToken::new(), false)
+                .await;
+        }
         self.shutdown().await;
-    }
-
-    pub(super) async fn shutdown(&self) {
-        self.shutdown.cancel();
-        self.tracker.close().await;
-        for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
-            cancel.cancel();
-        }
-        let (previous, dropped_lends, cleared_pauses) = {
-            let mut calls = self.calls.lock();
-            let previous = calls.transport.take();
-            if let Some(ref prev) = previous {
-                calls.clear_generation(prev.generation);
-            }
-            let dropped_lends = self
-                .lends
-                .lock()
-                .clear_all_for_lost_generation(TransportGeneration(calls.next_generation));
-            let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
-            (previous, dropped_lends, cleared_pauses)
-        };
-        drop(cleared_pauses);
-        for open in &dropped_lends {
-            open.stop_forwarder.cancel();
-        }
-        drop(dropped_lends);
-        let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
-        drop(dropped_permits);
-        if let Some(t) = previous {
-            t.transport_shutdown.cancel();
-        }
-        self.owner.stop().await;
-        let trailing_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
-        drop(trailing_pauses);
     }
 
     /// Translates and routes over this link the pages `batch` announces, then

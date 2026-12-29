@@ -239,7 +239,8 @@ fn old_transport_eof_does_not_clear_reconnected_generation_calls() {
         let (peer2, link2) = in_memory_pair().await;
         let (peer2_reader, _peer2_writer) = peer2.split();
         let mut peer2_lines = BufReader::new(peer2_reader).lines();
-        let _ = link.attach_connection(link2, Arc::clone(&remote));
+        let (gen2, _) = link.attach_connection(link2, Arc::clone(&remote));
+        assert!(link.mark_generation_ready(gen2.expect("gen2")));
         drop(peer1);
 
         let mut enqueued2 = link
@@ -1028,7 +1029,8 @@ fn guard_forwards_non_streaming_session_on_without_requiring_call_stream() {
                 None,
             );
             let (peer_conn, link_conn) = in_memory_pair().await;
-            let _ = link.attach_connection(link_conn, Arc::clone(&remote));
+            let (gen1, _) = link.attach_connection(link_conn, Arc::clone(&remote));
+            assert!(link.mark_generation_ready(gen1.expect("gen1")));
             remote.lock_state().sessions.insert(
                 SessionId("bh-session-1".to_owned()),
                 (Arc::clone(&link), SessionId("remote-session-1".to_owned())),
@@ -2399,6 +2401,7 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
         let gen2 = TransportGeneration(2);
         let (_peer2, link2) = in_memory_pair().await;
         let _ = link.attach_connection(link2, Arc::clone(&remote));
+        assert!(link.mark_generation_ready(gen2));
 
         // --- B4.1: stale gen-1 register_remote_lend never steals gen-2 early_cuts
         // or pollutes gen-2 recently_closed ---
@@ -2564,6 +2567,7 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
         let (_peer3, link3) = in_memory_pair().await;
         let _ = link.attach_connection(link3, Arc::clone(&remote));
         let gen3 = TransportGeneration(3);
+        assert!(link.mark_generation_ready(gen3));
         {
             let mut state = remote.lock_state();
             assert!(
@@ -2670,6 +2674,7 @@ fn stale_gen1_page_lend_reply_never_collides_with_or_deletes_live_gen2_lend() {
         let gen2 = TransportGeneration(2);
         let (_peer2, link2) = in_memory_pair().await;
         let _ = link.attach_connection(link2, Arc::clone(&remote));
+        assert!(link.mark_generation_ready(gen2));
         link.tracker.mark_opened().await;
 
         // --- B1 Ordering A: gen 2 opens "p1.lend-1" BEFORE delayed gen-1 reply runs ---
@@ -2932,6 +2937,7 @@ fn stale_gen1_page_lend_reply_never_collides_with_or_deletes_live_gen2_lend() {
         let (peer3, link3) = in_memory_pair().await;
         let _ = link.attach_connection(link3, Arc::clone(&remote));
         let gen3 = TransportGeneration(3);
+        assert!(link.mark_generation_ready(gen3));
         let mut reconnected_reply = json!({ "cdp_endpoint_id": "p1.lend-c" });
         let (_, reconnected_lent) = remote.record_forwarded_result(
             &PAGE_LEND,
@@ -3048,12 +3054,15 @@ fn stale_gen1_apply_offline_effect_never_calls_host_back_and_never_wipes_gen2_le
         link.handle_personal_reconnect(
             AcceptedPersonalHost {
                 connection: link2,
-                negotiated,
+                negotiated: negotiated.clone(),
             },
             Arc::clone(&remote),
         )
         .await;
-        assert!(link.calls.lock().is_generation_active(gen2));
+        assert!(
+            !link.calls.lock().is_generation_active(gen2),
+            "failed start_remote_run must detach rejected gen2"
+        );
         assert!(
             matches!(link.tracker.state().await, SessionState::Offline(_)),
             "failed start_remote_run must leave tracker Offline"
@@ -3075,29 +3084,57 @@ fn stale_gen1_apply_offline_effect_never_calls_host_back_and_never_wipes_gen2_le
             "while tracker remains Offline after failed gen-2 run.start, apply_offline_effect must lazily hold the offline PauseHeld"
         );
 
-        // Open a live gen-2 lend and verify gen-1 `drop_lends_for_link_through(gen1)`
-        // and `on_transport_lost(gen1)` NEVER wipe gen-2's live lends.
-        let mut gen2_reply = json!({ "cdp_endpoint_id": "p1.lend-live-gen2" });
-        let (_, gen2_lent) = remote.record_forwarded_result(
+        // Reconnect gen 3 with a succeeding `run.start`, then open a live gen-3
+        // lend and verify gen-1 `drop_lends_for_link_through(gen1)` and
+        // `on_transport_lost(gen1)` NEVER wipe live newer-gen lends.
+        let (peer3, link3) = in_memory_pair().await;
+        let peer3_tasks = tokio_util::task::TaskTracker::new();
+        peer3_tasks.spawn(async move {
+            let (reader, mut writer) = peer3.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parsed: Value = serde_json::from_str(&line).expect("jsonrpc line");
+                if parsed.get("method").and_then(Value::as_str) == Some(RUN_START.name) {
+                    let id = parsed.get("id").cloned().expect("run.start id");
+                    let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        peer3_tasks.close();
+        link.handle_personal_reconnect(
+            AcceptedPersonalHost {
+                connection: link3,
+                negotiated,
+            },
+            Arc::clone(&remote),
+        )
+        .await;
+        let gen3 = TransportGeneration(3);
+        assert_eq!(link.active_generation(), Some(gen3));
+        assert_eq!(link.tracker.state().await, SessionState::Open);
+
+        let mut gen3_reply = json!({ "cdp_endpoint_id": "p1.lend-live-gen2" });
+        let (_, gen3_lent) = remote.record_forwarded_result(
             &PAGE_LEND,
             &RouteKey::Page(PageId("bh-p1".to_owned())),
             &link,
-            gen2,
+            gen3,
             false,
             None,
-            &mut gen2_reply,
+            &mut gen3_reply,
         );
-        let gen2_local = gen2_reply["cdp_endpoint_id"]
+        let gen3_local = gen3_reply["cdp_endpoint_id"]
             .as_str()
-            .expect("gen2 local")
+            .expect("gen3 local")
             .to_owned();
         remote
-            .finish_page_lend(&link, gen2, gen2_lent, Some("bh-p1".to_owned()), None, None)
+            .finish_page_lend(&link, gen3, gen3_lent, Some("bh-p1".to_owned()), None, None)
             .await
-            .expect("gen2 finish_page_lend");
+            .expect("gen3 finish_page_lend");
 
         // Also seed a lingering gen-1 entry to prove `drop_lends_for_link_through(gen1)`
-        // prunes <= gen1 while preserving gen2.
+        // prunes <= gen1 while preserving gen3.
         {
             let mut state = remote.lock_state();
             state.lends.insert(
@@ -3117,17 +3154,18 @@ fn stale_gen1_apply_offline_effect_never_calls_host_back_and_never_wipes_gen2_le
             "drop_lends_for_link_through(gen1) must remove gen-1 lends"
         );
         assert!(
-            remote.lock_state().lends.contains_key(&gen2_local),
-            "gen-1 drop/loss must never wipe live gen-2 state.lends"
+            remote.lock_state().lends.contains_key(&gen3_local),
+            "gen-1 drop/loss must never wipe live newer-gen state.lends"
         );
         assert_eq!(
-            remote.try_translate_remote_lend(link.link_id, gen2, "p1.lend-live-gen2"),
-            Some(gen2_local),
-            "gen-1 drop/loss must never wipe live gen-2 remote_lends"
+            remote.try_translate_remote_lend(link.link_id, gen3, "p1.lend-live-gen2"),
+            Some(gen3_local),
+            "gen-1 drop/loss must never wipe live newer-gen remote_lends"
         );
 
         link.shutdown().await;
         peer2_tasks.wait().await;
+        peer3_tasks.wait().await;
     });
 }
 
@@ -3423,7 +3461,7 @@ fn personal_reconnect_generation_pinning_rejects_stale_host_back_and_blocks_call
             .expect("gen 2 run.start succeeds before EOF");
         peer2_tasks.wait().await;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while link.active_generation() == Some(gen2) {
+            while link.is_generation_active(gen2) {
                 tokio::task::yield_now().await;
             }
         })
@@ -3536,17 +3574,19 @@ fn personal_reconnect_generation_pinning_rejects_stale_host_back_and_blocks_call
                 None,
             );
             let (_peer1, link1) = in_memory_pair().await;
-            let _ = link.attach_connection(link1, Arc::clone(&remote));
+            let (gen1, _) = link.attach_connection(link1, Arc::clone(&remote));
+            assert!(link.mark_generation_ready(gen1.expect("gen 1 attached")));
             link.tracker.mark_opened().await;
             link.on_transport_lost(TransportGeneration(1), &remote)
                 .await;
             assert!(link.tracker.is_offline());
 
-            // Attach gen 2 without calling `on_host_back_if` (simulating mid-setup / failed run.start).
+            // Attach gen 2 without marking ready or calling `on_host_back_if` (simulating mid-setup).
             let (peer2, link2) = in_memory_pair().await;
             let (gen2, _) = link.attach_connection(link2, Arc::clone(&remote));
             assert_eq!(gen2, Some(TransportGeneration(2)));
-            assert!(link.current_outgoing().is_some());
+            assert!(link.is_generation_active(TransportGeneration(2)));
+            assert!(link.current_outgoing().is_none());
             assert!(link.tracker.is_offline());
 
             remote.lock_state().sessions.insert(
@@ -3630,10 +3670,18 @@ fn personal_reconnect_generation_pinning_rejects_stale_host_back_and_blocks_call
                 "guard must defer calls while tracker.is_offline() even when gen-2 transport is attached"
             );
 
-            // Once gen 2 finishes reconnect and transitions `Offline -> Open`, the deferred call forwards.
+            // Once gen 2 finishes setup (`mark_generation_ready`) and transitions
+            // `Offline -> Open`, the deferred call forwards.
+            assert!(link.mark_generation_ready(TransportGeneration(2)));
+            assert!(
+                link.current_outgoing().is_none(),
+                "ready gen2 must stay hidden from current_outgoing() while tracker.is_offline()"
+            );
             let _ = link
                 .tracker
-                .on_host_back_if(true, || link.calls.lock().is_generation_active(TransportGeneration(2)))
+                .on_host_back_if(true, || {
+                    link.calls.lock().is_generation_ready(TransportGeneration(2))
+                })
                 .await
                 .expect("host back");
             let forwarded_line =
@@ -4046,6 +4094,7 @@ fn offline_always_holds_pause_until_newer_gen_starts_run_and_clears_on_open_or_s
         let (_peer_p2, mirror_conn2) = in_memory_pair().await;
         let (gen2, _) = mirror_link.attach_connection(mirror_conn2, Arc::clone(&remote_p));
         let gen2 = gen2.expect("gen 2 attached");
+        assert!(mirror_link.mark_generation_ready(gen2));
 
         let (out1, _out1_rx) = mpsc::channel::<Outbound>(8);
         let (out2, _out2_rx) = mpsc::channel::<Outbound>(8);
@@ -4098,5 +4147,818 @@ fn offline_always_holds_pause_until_newer_gen_starts_run_and_clears_on_open_or_s
         assert!(!run.progress.is_paused());
 
         mirror_link.shutdown().await;
+    });
+}
+
+/// Regression for R7 B1: on non-EOF `start_remote_run` error during either a
+/// fast reconnect (`Open`) or an `Offline` reconnect, `handle_personal_reconnect`
+/// detaches `gen2`, cancels `gen2.transport_shutdown` so `peer2` sees EOF,
+/// rejects any `$/human_pause_started` from rejected `gen2`, and leaves
+/// `tracker` `Offline` with an active `PauseHeld`.
+///
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+#[test]
+fn failed_personal_reconnect_detaches_closes_peer_rejects_pauses_and_suspends_offline() {
+    use goodfetch_engine::runs::HUMAN_PAUSE_STARTED_NOTIFICATION;
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+    use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin};
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    run_with_context(|run, context| async move {
+        let negotiated =
+            NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+
+        let make_pause_frame = |link: &BrowserHostLink, pause_id: u64, reason: &str| {
+            let pause = HumanPause {
+                session: "s1".to_owned(),
+                page: "p1".to_owned(),
+                reason: Some(reason.to_owned()),
+                until: None,
+                raised_by: PauseOrigin::Engine {
+                    step: EngineStep::BrowserOffline,
+                },
+                since: std::time::SystemTime::from(link.clock.timestamp()),
+                deadline: None,
+            };
+            wire::notification_line(
+                HUMAN_PAUSE_STARTED_NOTIFICATION,
+                &json!({ "pause_id": pause_id, "pause": pause }),
+            )
+        };
+
+        let run_case = async |start_offline: bool| {
+            let label = if start_offline { "Offline" } else { "Open" };
+            let (remote, link, _peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let gen1 = TransportGeneration(1);
+            let gen2 = TransportGeneration(2);
+            link.tracker.mark_opened().await;
+            if start_offline {
+                link.on_transport_lost(gen1, &remote).await;
+                assert!(link.tracker.is_offline(), "{label}: starts Offline");
+                assert!(run.progress.is_paused(), "{label}: starts paused");
+            } else {
+                assert_eq!(link.tracker.state().await, SessionState::Open);
+                assert!(!run.progress.is_paused());
+            }
+
+            let (peer2, link2) = in_memory_pair().await;
+            let pause_frame = make_pause_frame(&link, 77, "rejected gen-2 pause");
+            let ((), saw_eof) = tokio::join!(
+                link.handle_personal_reconnect(
+                    AcceptedPersonalHost {
+                        connection: link2,
+                        negotiated: negotiated.clone(),
+                    },
+                    Arc::clone(&remote),
+                ),
+                async move {
+                    let (reader, mut writer) = peer2.split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let frame = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                        .await
+                        .expect("peer2 receives run.start")
+                        .expect("peer2 read")
+                        .expect("peer2 line");
+                    let parsed: Value = serde_json::from_str(&frame).expect("json");
+                    assert_eq!(parsed["method"], json!(RUN_START.name));
+                    let id = parsed["id"].clone();
+                    // Send a mirrored pause AND a non-EOF JSON-RPC error while keeping peer2 open.
+                    writer.write_all(&pause_frame).await.unwrap();
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"run.start refused\",\"data\":{{\"code\":\"internal_error\",\"retryable\":false,\"details\":{{}}}}}}}}\n"
+                    );
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                    // Rejected gen2 must cancel transport_shutdown so peer2 observes EOF.
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            match lines.next_line().await {
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => break true,
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or(false)
+                }
+            );
+
+            assert!(
+                !link.is_generation_active(gen2),
+                "{label}: failed gen2 must be detached"
+            );
+            assert!(
+                link.calls.lock().transport.is_none(),
+                "{label}: calls.transport must be None after failed gen2 setup"
+            );
+            assert!(
+                saw_eof,
+                "{label}: peer2 must observe EOF after failed gen2 setup"
+            );
+            assert!(
+                link.mirrored_pauses.lock().is_empty(),
+                "{label}: mirrored_pauses must not retain pauses from rejected gen2"
+            );
+            // Late dispatch from rejected gen2 must also be ignored.
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(4);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+            reader2
+                .dispatch(make_pause_frame(&link, 78, "late rejected gen-2 pause"))
+                .await;
+            assert!(
+                link.mirrored_pauses.lock().is_empty(),
+                "{label}: rejected gen2 must never install mirrored_pauses"
+            );
+            assert!(
+                matches!(link.tracker.state().await, SessionState::Offline(_)),
+                "{label}: tracker must be Offline after failed gen2 setup"
+            );
+            assert!(link.tracker.is_offline());
+            assert_eq!(
+                link.tracker.pause_reason().await,
+                Some(OFFLINE_PAUSE_REASON)
+            );
+            assert!(
+                run.progress.is_paused(),
+                "{label}: failed gen2 setup must hold offline PauseHeld"
+            );
+
+            link.shutdown().await;
+            assert!(!run.progress.is_paused());
+        };
+        run_case(false).await;
+        run_case(true).await;
+    });
+}
+
+/// Regression for R7 B2(a): `deferred_forward(PAGE_LEND)` yielding while `gen1`
+/// goes `Offline` and unready `gen2` attaches mid-setup does NOT write
+/// `$/attach_lease Grant` or `page.lend` to unready `gen2` or desync `tracker`
+/// vs `link.lends.open` / `remote.state.lends`.
+///
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+#[test]
+fn deferred_forward_page_lend_never_writes_grant_or_lend_to_unready_offline_gen2() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::CallError;
+    use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation, LeaseCheck, LeaseEnded};
+    use tokio::io::AsyncReadExt as _;
+
+    #[derive(Debug)]
+    struct YieldingAttachLease {
+        signal: tokio::sync::watch::Receiver<AttachLeaseSignal>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl LeaseCheck for YieldingAttachLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+
+        fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+            CallError::new(
+                &goodfetch_protocol::page::lend::ATTACH_ENDED,
+                format!("{method} withheld: {ended:?}"),
+                &json!({}),
+            )
+        }
+
+        fn attach_ended(&self, _ended: LeaseEnded) -> Option<CallError> {
+            None
+        }
+
+        fn reserve_session_for_attach(
+            &self,
+            _session_id: &str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<AttachReservation>, CallError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Some(AttachReservation::with_commit(
+                    "wi-b2a".to_owned(),
+                    self.signal.clone(),
+                    None,
+                    DropFlag(Arc::clone(&self.dropped)),
+                )))
+            })
+        }
+    }
+
+    run_with_context(|run, context| async move {
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        link.tracker.mark_opened().await;
+
+        let local_pid = PageId("bh-p-b2a".to_owned());
+        let remote_pid = PageId("remote-p-b2a".to_owned());
+        let (_sig_tx, sig_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = remote.lock_state();
+            state
+                .pages
+                .insert(local_pid.clone(), (Arc::clone(&link), remote_pid.clone()));
+            state.page_leases.insert(
+                local_pid.clone(),
+                Arc::new(YieldingAttachLease {
+                    signal: sig_rx,
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    dropped: Arc::clone(&dropped),
+                }),
+            );
+        }
+
+        let (forward_res, peer2) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                Arc::clone(&remote).deferred_forward(
+                    &PAGE_LEND,
+                    RouteKey::Page(local_pid),
+                    Arc::clone(&link),
+                    json!({ "page_id": remote_pid.0 }),
+                    None,
+                    false,
+                    false,
+                    None,
+                    context.clone(),
+                ),
+            ),
+            async {
+                entered.notified().await;
+                // Gen 1 goes Offline and gen 2 attaches mid-setup (not ready, tracker Offline).
+                link.on_transport_lost(gen1, &remote).await;
+                assert!(link.tracker.is_offline());
+                let (peer2, link2) = in_memory_pair().await;
+                let (gen2, _) = link.attach_connection(link2, Arc::clone(&remote));
+                assert_eq!(gen2, Some(TransportGeneration(2)));
+                assert!(
+                    link.active_generation().is_none(),
+                    "unready/offline gen2 must not be exposed by active_generation()"
+                );
+                assert!(
+                    link.current_outgoing().is_none(),
+                    "unready/offline gen2 must not be exposed by current_outgoing()"
+                );
+                release.notify_one();
+                peer2
+            }
+        );
+
+        let err = forward_res
+            .expect("deferred_forward must not hang waiting on unready gen2")
+            .expect_err("deferred_forward must reject unready/offline gen2");
+        assert_eq!(err.code(), "browser_host_unreachable");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "rejected PAGE_LEND must drop AttachReservation"
+        );
+        assert!(link.lends.lock().open.is_empty());
+        assert!(remote.lock_state().lends.is_empty());
+        assert!(matches!(
+            link.tracker.state().await,
+            SessionState::Offline(_)
+        ));
+
+        // Direct program enqueue for an unleased PAGE_LEND on unready/offline gen2 also fails.
+        let unleased_err = link
+            .enqueue_call_for_generation(
+                PAGE_LEND.name,
+                json!({ "page_id": "remote-p-unleased" }),
+                true,
+                None,
+                false,
+                None,
+            )
+            .err()
+            .expect("unleased PAGE_LEND must reject unready/offline gen2");
+        assert_eq!(unleased_err.code(), "browser_host_unreachable");
+
+        link.shutdown().await;
+        let (mut peer2_reader, _peer2_writer) = peer2.split();
+        let mut written = Vec::new();
+        peer2_reader
+            .read_to_end(&mut written)
+            .await
+            .expect("read peer2");
+        assert!(
+            written.is_empty(),
+            "zero bytes of Grant or page.lend may touch unready/offline gen2, got: {}",
+            String::from_utf8_lossy(&written)
+        );
+    });
+}
+
+/// Regression for R7 B2(b): `guard()` during a fast Personal reconnect while
+/// `tracker` is still `Open` defers `session.on` until `gen2` finishes
+/// `run.start` and `events.subscribe`, never writing `session.on` onto `gen2`
+/// before `run.start` replies.
+///
+/// Covers: `story:3-44`, `story:5-111`
+#[test]
+fn guard_defers_calls_during_fast_reconnect_until_run_start_completes() {
+    use goodfetch_engine::{Handler, transport};
+    use goodfetch_protocol::catalog::{Operation, PROTOCOL_VERSION};
+    use goodfetch_protocol::events::EVENTS_SUBSCRIBE;
+    use goodfetch_protocol::page::session_pages::SESSION_ON;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Map;
+
+    use crate::sync::Mutex as StdMutex;
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    static SETUP_OP: Operation = Operation {
+        name: "test.bh_b2b_fast_reconnect_guard_setup",
+        description: "Sets up an Open Personal Browser host link for fast-reconnect guard testing.",
+        cancellable: false,
+        ..RUN_START
+    };
+
+    let env = TestEnv::new();
+    let remote = Arc::new(RemoteSessions::default());
+    let remote_for_setup = Arc::clone(&remote);
+    let link_holder: Arc<StdMutex<Option<Arc<BrowserHostLink>>>> = Arc::new(StdMutex::new(None));
+    let link_for_setup = Arc::clone(&link_holder);
+    let peer1_holder: Arc<StdMutex<Option<transport::Connection>>> = Arc::new(StdMutex::new(None));
+    let peer1_for_setup = Arc::clone(&peer1_holder);
+    let run_end_holder: RunEndSlot = Arc::new(StdMutex::new(None));
+    let run_end_for_setup = Arc::clone(&run_end_holder);
+
+    let setup_handler = Handler::new(&SETUP_OP, move |_params: Value, context| {
+        let remote = Arc::clone(&remote_for_setup);
+        let link_holder = Arc::clone(&link_for_setup);
+        let peer1_holder = Arc::clone(&peer1_for_setup);
+        let run_end_holder = Arc::clone(&run_end_for_setup);
+        async move {
+            let run = start_unit_test_run(&context).await?;
+            let link = BrowserHostLink::construct(
+                1,
+                HostKind::Personal,
+                &run,
+                Map::new(),
+                context.events().clone(),
+                context.engine().clone(),
+                Arc::downgrade(&remote),
+                None,
+            );
+            let (peer1, link1) = in_memory_pair().await;
+            let (gen1, _) = link.attach_connection(link1, Arc::clone(&remote));
+            assert!(link.mark_generation_ready(gen1.expect("gen1")));
+            link.tracker.mark_opened().await;
+            remote.lock_state().sessions.insert(
+                SessionId("bh-session-b2b".to_owned()),
+                (
+                    Arc::clone(&link),
+                    SessionId("remote-session-b2b".to_owned()),
+                ),
+            );
+            *link_holder.lock() = Some(link);
+            *peer1_holder.lock() = Some(peer1);
+            *run_end_holder.lock() = Some(run.end);
+            Ok(json!({}))
+        }
+    });
+    let dummy_session_on =
+        Handler::new::<Value, Value, _, _>(&SESSION_ON, |_params, _context| async {
+            panic!("guard must intercept remote session.on")
+        });
+    let guard = remote.guard();
+    let engine = unit_test_engine(
+        goodfetch_engine::Contribution::new("test")
+            .with_handler(setup_handler)
+            .with_handler(dummy_session_on)
+            .guarded_settling_cancellation(&guard),
+    );
+
+    goodfetch_test_support::runtime().block_on(async {
+        let deps = unit_test_deps(&env);
+        let (network, dialer) = transport::in_memory();
+        let remote_for_client = Arc::clone(&remote);
+        let client_fut = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            };
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": PROTOCOL_VERSION.to_string(),
+                        "surface": "rust",
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                    }
+                }),
+            )
+            .await;
+            let _ = lines.next_line().await.unwrap().unwrap();
+            send(
+                &mut writer,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": SETUP_OP.name, "params": {} }),
+            )
+            .await;
+            let _ = lines.next_line().await.unwrap().unwrap();
+
+            let link = link_holder.lock().take().expect("link");
+            let _peer1 = peer1_holder.lock().take().expect("peer1");
+            assert_eq!(link.tracker.state().await, SessionState::Open);
+            assert!(!link.tracker.is_offline());
+
+            let (peer2, link2) = in_memory_pair().await;
+            let (peer2_reader, mut peer2_writer) = peer2.split();
+            let mut peer2_lines = BufReader::new(peer2_reader).lines();
+            let negotiated =
+                NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+
+            // Start fast reconnect while tracker is STILL Open.
+            let reconnect_tasks = tokio_util::task::TaskTracker::new();
+            reconnect_tasks.spawn({
+                let link = Arc::clone(&link);
+                let remote = Arc::clone(&remote_for_client);
+                async move {
+                    link.handle_personal_reconnect(
+                        AcceptedPersonalHost {
+                            connection: link2,
+                            negotiated,
+                        },
+                        remote,
+                    )
+                    .await;
+                }
+            });
+            reconnect_tasks.close();
+
+            // Peer 2 receives `run.start` first; hold its reply open.
+            let start_line = tokio::time::timeout(Duration::from_secs(2), peer2_lines.next_line())
+                .await
+                .expect("peer2 receives run.start")
+                .expect("peer2 read")
+                .expect("peer2 line");
+            let start_msg: Value = serde_json::from_str(&start_line).unwrap();
+            assert_eq!(start_msg["method"], json!(RUN_START.name));
+            assert_eq!(link.tracker.state().await, SessionState::Open);
+
+            // Program sends `session.on` via `guard()` while `run.start` is still in flight.
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": SESSION_ON.name,
+                    "params": { "session_id": "bh-session-b2b", "event": "session.page" }
+                }),
+            )
+            .await;
+
+            let premature =
+                tokio::time::timeout(Duration::from_millis(60), peer2_lines.next_line()).await;
+            assert!(
+                premature.is_err(),
+                "guard() during fast reconnect must not write session.on onto gen2 before run.start replies, got: {premature:?}"
+            );
+
+            // Now reply Ok to `run.start`: peer 2 must see `events.subscribe` before `session.on`.
+            let start_reply = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                start_msg["id"]
+            );
+            peer2_writer.write_all(start_reply.as_bytes()).await.unwrap();
+            peer2_writer.flush().await.unwrap();
+
+            let mut saw_subscribe = false;
+            let session_on_id = loop {
+                let frame = tokio::time::timeout(Duration::from_secs(2), peer2_lines.next_line())
+                    .await
+                    .expect("peer2 receives subscribe and session.on")
+                    .expect("peer2 read")
+                    .expect("peer2 line");
+                let msg: Value = serde_json::from_str(&frame).unwrap();
+                if msg["method"] == json!(EVENTS_SUBSCRIBE.name) {
+                    saw_subscribe = true;
+                } else if msg["method"] == json!(SESSION_ON.name) {
+                    assert!(
+                        saw_subscribe,
+                        "events.subscribe must precede forwarded session.on on gen2"
+                    );
+                    break msg["id"].clone();
+                }
+            };
+            let on_reply =
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{session_on_id},\"result\":{{}}}}\n");
+            peer2_writer.write_all(on_reply.as_bytes()).await.unwrap();
+            peer2_writer.flush().await.unwrap();
+
+            let client_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("client receives session.on reply")
+                .expect("client read")
+                .expect("client line");
+            let client_reply: Value = serde_json::from_str(&client_line).unwrap();
+            assert_eq!(client_reply["id"], json!(2));
+            assert_eq!(client_reply["result"], json!({}));
+
+            reconnect_tasks.wait().await;
+            assert_eq!(link.active_generation(), Some(TransportGeneration(2)));
+            assert_eq!(link.tracker.state().await, SessionState::Open);
+
+            link.shutdown().await;
+            if let Some(run_end) = run_end_holder.lock().take() {
+                run_end.end(Ending::Finished(Vec::new())).await;
+            }
+            writer.shutdown().await.unwrap();
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(transport::Network::InMemory(network), deps),
+            client_fut
+        );
+        served.unwrap();
+    });
+}
+
+/// Regression for R7 B3: a lend arriving between `tracker.close().await` and
+/// `shutdown.cancel()` (while `RUN_FINISH` is in flight) reconciles immediately
+/// as `Unconfirmed` with zero unclosed `raw_cdp_attaches` rows and audited
+/// `LENT_PAGE_ENDED`, and direct `shutdown()` retires any already-open lends
+/// via `record_remote_attach_cut`.
+///
+/// Covers: `story:3-44`, `story:3-45`
+#[test]
+fn late_page_lend_mid_finish_and_close_reconciles_unconfirmed_and_shutdown_retires_open_lends() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation};
+    use goodfetch_protocol::audit::LENT_PAGE_ENDED;
+    use goodfetch_protocol::run::RUN_FINISH;
+
+    run_with_context(|run, context| async move {
+        // --- Subcase A: lends arriving between `tracker.close()` and `shutdown.cancel()` ---
+        let (remote, link, peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        link.tracker.mark_opened().await;
+
+        // Ordering 2 setup: intern BEFORE `finish_and_close`, register AFTER `tracker.close()`.
+        let mut pre_reply = json!({ "cdp_endpoint_id": "p1.lend-pre-close" });
+        let (_, pre_interned) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p-b3".to_owned())),
+            &link,
+            gen1,
+            false,
+            None,
+            &mut pre_reply,
+        );
+        let pre_local = pre_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("pre local")
+            .to_owned();
+        assert!(pre_interned.as_ref().expect("pre interned").mapped);
+        assert!(remote.lock_state().lends.contains_key(&pre_local));
+
+        let saw_finish = Arc::new(tokio::sync::Notify::new());
+        let allow_finish_reply = Arc::new(tokio::sync::Notify::new());
+        let saw_bg = Arc::clone(&saw_finish);
+        let allow_bg = Arc::clone(&allow_finish_reply);
+        let peer_tasks = tokio_util::task::TaskTracker::new();
+        peer_tasks.spawn(async move {
+            let (reader, mut writer) = peer1.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                if msg["method"] == json!(RUN_FINISH.name) {
+                    saw_bg.notify_one();
+                    allow_bg.notified().await;
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                        msg["id"]
+                    );
+                    let _ = writer.write_all(reply.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    break;
+                }
+            }
+        });
+        peer_tasks.close();
+
+        let close_link = Arc::clone(&link);
+        tokio::join!(close_link.finish_and_close(), async {
+            saw_finish.notified().await;
+            assert_eq!(link.tracker.state().await, SessionState::Closed);
+            assert!(
+                !link.shutdown.is_cancelled(),
+                "window under test is between tracker.close() and shutdown.cancel()"
+            );
+
+            // Ordering 1: both `record_forwarded_result` and `finish_page_lend` run after `tracker.close()`.
+            let mut late_reply = json!({ "cdp_endpoint_id": "p1.lend-mid-close" });
+            let (_, late_interned) = remote.record_forwarded_result(
+                &PAGE_LEND,
+                &RouteKey::Page(PageId("bh-p-b3".to_owned())),
+                &link,
+                gen1,
+                false,
+                None,
+                &mut late_reply,
+            );
+            let late_local = late_reply["cdp_endpoint_id"]
+                .as_str()
+                .expect("late local")
+                .to_owned();
+            assert!(
+                !late_interned.as_ref().expect("late interned").mapped,
+                "intern_lent_result must not map a lend once tracker is Closed"
+            );
+            assert!(!remote.lock_state().lends.contains_key(&late_local));
+
+            let (_tx1, rx1) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+                remaining: Duration::from_secs(30),
+            });
+            let late_dropped = Arc::new(AtomicBool::new(false));
+            let late_res = AttachReservation::with_commit(
+                "wi-b3-late".to_owned(),
+                rx1.clone(),
+                None,
+                DropFlag(Arc::clone(&late_dropped)),
+            );
+            remote
+                .finish_page_lend(
+                    &link,
+                    gen1,
+                    late_interned,
+                    Some("bh-p-b3".to_owned()),
+                    Some(late_res),
+                    Some(rx1),
+                )
+                .await
+                .expect("late finish_page_lend reconciles cleanly");
+
+            // Ordering 2: pre-interned lend finishes after `tracker.close()` -> drops `pending_lend`.
+            let (_tx2, rx2) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+                remaining: Duration::from_secs(30),
+            });
+            let pre_dropped = Arc::new(AtomicBool::new(false));
+            let pre_res = AttachReservation::with_commit(
+                "wi-b3-pre".to_owned(),
+                rx2.clone(),
+                None,
+                DropFlag(Arc::clone(&pre_dropped)),
+            );
+            remote
+                .finish_page_lend(
+                    &link,
+                    gen1,
+                    pre_interned,
+                    Some("bh-p-b3".to_owned()),
+                    Some(pre_res),
+                    Some(rx2),
+                )
+                .await
+                .expect("pre-interned finish_page_lend reconciles cleanly");
+
+            assert!(late_dropped.load(Ordering::SeqCst));
+            assert!(pre_dropped.load(Ordering::SeqCst));
+            assert!(
+                link.lends.lock().open.is_empty(),
+                "mid-finish_and_close lends must not register in link.lends.open"
+            );
+            assert!(
+                remote.lock_state().lends.is_empty(),
+                "mid-finish_and_close lends must not linger in remote.state.lends"
+            );
+
+            let unclosed_count: i64 = link
+                .run_state
+                .read(|conn| {
+                    conn.prepare_cached(
+                        "SELECT COUNT(*) FROM raw_cdp_attaches WHERE cut_at IS NULL OR cut_reason IS NULL",
+                    )?
+                    .query_row([], |row| row.get(0))
+                })
+                .await
+                .expect("count unclosed attaches");
+            assert_eq!(
+                unclosed_count, 0,
+                "zero unclosed raw_cdp_attaches rows may remain after mid-finish_and_close lends"
+            );
+
+            let entries = link.audit.entries_after(0).expect("audit entries");
+            let assert_reconciled = async |eid: &String, wid: &str| {
+                let cut_reason: Option<String> = link
+                    .run_state
+                    .read({
+                        let eid = eid.clone();
+                        move |conn| {
+                            conn.prepare_cached(
+                                "SELECT cut_reason FROM raw_cdp_attaches WHERE attach_id = ?1",
+                            )?
+                            .query_row([eid], |row| row.get(0))
+                        }
+                    })
+                    .await
+                    .expect("read cut_reason");
+                assert_eq!(cut_reason.as_deref(), Some("unconfirmed"));
+                assert!(
+                    entries.iter().any(|e| {
+                        e.kind == LENT_PAGE_ENDED.name
+                            && e.details["cdp_endpoint_id"] == json!(eid)
+                            && e.details["reason"] == json!("unconfirmed")
+                            && e.details["work_item_id"] == json!(wid)
+                    }),
+                    "LENT_PAGE_ENDED must be audited for {eid}"
+                );
+            };
+            assert_reconciled(&late_local, "wi-b3-late").await;
+            assert_reconciled(&pre_local, "wi-b3-pre").await;
+
+            allow_finish_reply.notify_one();
+        });
+        peer_tasks.wait().await;
+
+        // --- Subcase B: direct `shutdown()` retires already-open lends via `record_remote_attach_cut` ---
+        let (_remote_b, link_b, _peer_b) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        link_b.tracker.mark_opened().await;
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let res_b_dropped = Arc::new(AtomicBool::new(false));
+        let res_b = AttachReservation::with_commit(
+            "wi-b3-shutdown".to_owned(),
+            rx_b.clone(),
+            None,
+            DropFlag(Arc::clone(&res_b_dropped)),
+        );
+        assert!(
+            link_b
+                .register_remote_lend(
+                    "bh-lend-b3-shutdown".to_owned(),
+                    "p1.lend-b3-shutdown".to_owned(),
+                    "bh-p-b3".to_owned(),
+                    Some(res_b),
+                    Some(rx_b),
+                    gen1,
+                )
+                .await
+        );
+        link_b.shutdown().await;
+        assert!(res_b_dropped.load(Ordering::SeqCst));
+        assert!(link_b.lends.lock().open.is_empty());
+
+        let shutdown_cut: (Option<String>, Option<String>) = link_b
+            .run_state
+            .read(|conn| {
+                conn.prepare_cached(
+                    "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
+                )?
+                .query_row(["bh-lend-b3-shutdown"], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
+            .await
+            .expect("read shutdown attach row");
+        assert_eq!(shutdown_cut.0.as_deref(), Some("unconfirmed"));
+        assert!(shutdown_cut.1.is_some());
+
+        let audited_shutdown = link_b
+            .audit
+            .entries_after(0)
+            .expect("audit entries")
+            .into_iter()
+            .any(|e| {
+                e.kind == LENT_PAGE_ENDED.name
+                    && e.details["cdp_endpoint_id"] == json!("bh-lend-b3-shutdown")
+                    && e.details["reason"] == json!("unconfirmed")
+                    && e.details["work_item_id"] == json!("wi-b3-shutdown")
+            });
+        assert!(
+            audited_shutdown,
+            "shutdown() must audit LENT_PAGE_ENDED for retired open lends"
+        );
     });
 }

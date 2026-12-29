@@ -147,13 +147,14 @@ impl BrowserHostLink {
             let Some(calls) = self.calls.lock_on_drop() else {
                 return;
             };
-            if self.shutdown.is_cancelled() {
+            if self.shutdown.is_cancelled() || self.tracker.is_offline() || self.tracker.is_closed()
+            {
                 return;
             }
             calls
                 .transport
                 .as_ref()
-                .filter(|active| active.generation == generation)
+                .filter(|active| active.generation == generation && active.ready)
                 .map(|active| active.outgoing.clone())
         };
         if let Some(outgoing) = outgoing {
@@ -229,7 +230,7 @@ impl BrowserHostLink {
         let removed = {
             let calls = self.calls.lock();
             let mut lends = self.lends.lock();
-            if !calls.is_generation_active(generation)
+            if !calls.is_generation_ready(generation)
                 || lends.is_generation_lost(generation)
                 || self.shutdown.is_cancelled()
             {
@@ -250,7 +251,10 @@ impl BrowserHostLink {
                 lends.mark_closed(open.remote_cdp_endpoint_id.clone());
                 Some(open)
             } else {
-                if !lends.is_recently_closed(&remote_cdp_endpoint_id) {
+                if !self.tracker.is_closed()
+                    && !self.tracker.is_offline()
+                    && !lends.is_recently_closed(&remote_cdp_endpoint_id)
+                {
                     lends.buffer_early_cut(remote_cdp_endpoint_id, notice.clone());
                 }
                 None
@@ -274,7 +278,7 @@ impl BrowserHostLink {
                 let calls = self.calls.lock();
                 let lends = self.lends.lock();
                 !self.shutdown.is_cancelled()
-                    && calls.is_generation_active(generation)
+                    && calls.is_generation_ready(generation)
                     && !lends.is_generation_lost(generation)
                     && lends.open.is_empty()
             })
@@ -325,13 +329,16 @@ impl BrowserHostLink {
         )
         .await;
 
+        let mut reservation = reservation;
         // Strict lock order: `calls -> lends` (matches `on_transport_lost`).
         let early_cut = {
             let calls = self.calls.lock();
             let mut lends = self.lends.lock();
-            if !calls.is_generation_active(generation)
+            if !calls.is_generation_ready(generation)
                 || lends.is_generation_lost(generation)
                 || self.shutdown.is_cancelled()
+                || self.tracker.is_closed()
+                || self.tracker.is_offline()
             {
                 Some((AttachCutReason::Unconfirmed, None))
             } else if let Some(cut) = lends.early_cuts.remove(&remote_cdp_endpoint_id) {
@@ -358,7 +365,7 @@ impl BrowserHostLink {
                         session_id: session_id.clone(),
                         work_item_id: work_item_id.clone(),
                         stop_forwarder,
-                        _reservation: reservation,
+                        _reservation: reservation.take(),
                     },
                 );
                 None
@@ -366,7 +373,7 @@ impl BrowserHostLink {
         };
 
         if let Some((reason, cut_work_item_id)) = early_cut {
-            // Reservation was already dropped above, releasing the Session lock.
+            drop(reservation);
             let wid = work_item_id.as_deref().or(cut_work_item_id.as_deref());
             self.record_remote_attach_cut(
                 &local_cdp_endpoint_id,

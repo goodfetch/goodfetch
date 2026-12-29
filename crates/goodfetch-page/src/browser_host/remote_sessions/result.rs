@@ -184,7 +184,9 @@ fn intern_lent_result(
         let calls = link.calls.lock();
         let lends = link.lends.lock();
         !link.shutdown.is_cancelled()
-            && calls.is_generation_active(generation)
+            && !link.tracker.is_closed()
+            && !link.tracker.is_offline()
+            && calls.is_generation_ready(generation)
             && !lends.is_generation_lost(generation)
     };
     let (local_eid, mapped) = if active {

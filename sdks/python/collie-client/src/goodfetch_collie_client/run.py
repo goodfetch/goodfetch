@@ -61,8 +61,13 @@ from goodfetch_collie_client.listeners import (
     subscribe_published,
 )
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
-from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads, Sequence
+from goodfetch_collie_client.portal import (
+    LoopStopped,
+    call_sync,
+    close_sync,
+    open_sequence,
+)
+from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -94,6 +99,7 @@ if TYPE_CHECKING:
         Opens,
     )
     from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.sequence import Sequence
 
 __all__ = ["AsyncRun", "Run"]
 
@@ -703,26 +709,26 @@ class _SyncHost(Generic[_Id]):
         self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
     ) -> object:
         """Sends one call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._host.call,
-                    operation,
-                    params,
-                    timeout_setting=timeout_setting,
-                )
-            )
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(
+                self._host.call,
+                operation,
+                params,
+                timeout_setting=timeout_setting,
+            ),
+            closed=self._host.run.closed_error,
+        )
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(functools.partial(self._host.raw, operation, params))
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(self._host.raw, operation, params),
+            closed=self._host.run.closed_error,
+        )
 
     def read(
         self,
@@ -734,17 +740,11 @@ class _SyncHost(Generic[_Id]):
 
         Any thread may read the iterator.
         """
-
-        async def reading() -> AsyncSequence[_Item]:
-            return self._host.read(operation, params, item_of)
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
-        return Sequence(
-            self._loop, sequence, lambda: self._host.run.closed_error(operation)
+        return open_sequence(
+            self._loop,
+            operation,
+            functools.partial(self._host.read, operation, params, item_of),
+            closed=self._host.run.closed_error,
         )
 
     def child(self, id: _ChildId) -> HandleHost[_ChildId]:
@@ -753,11 +753,10 @@ class _SyncHost(Generic[_Id]):
 
     def close(self, operation: str, params: BaseModel) -> None:
         """Closes the value through `operation`; idempotent."""
-        try:
-            self._loop.call(functools.partial(self._host.close, operation, params))
-        except LoopStopped:
-            # Its Connection closed the Run, and the value with it.
-            return
+        close_sync(
+            self._loop,
+            functools.partial(self._host.close, operation, params),
+        )
 
     def listen(
         self,
@@ -842,15 +841,8 @@ def _listen_on_loop(
     except LoopStopped:
         return on_stopped()
 
-    async def closing() -> None:
-        subscription.close()
-
     def close() -> None:
-        try:
-            loop.call(closing)
-        except LoopStopped:
-            # Its Connection closed the Run, and the listener with it.
-            return
+        close_sync(loop, subscription.close)
 
     return Subscription(close)
 
@@ -1311,10 +1303,12 @@ class Run(RunMembers):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         scope = _held[self._run][0].run
-        try:
-            return self._loop.call(functools.partial(self._run.save_recording, path))
-        except LoopStopped:
-            raise scope.closed_error("recording.save_as") from None
+        return call_sync(
+            self._loop,
+            "recording.save_as",
+            functools.partial(self._run.save_recording, path),
+            closed=scope.closed_error,
+        )
 
     def explain_settings(
         self, keys: Iterable[str] | None = None
@@ -1395,17 +1389,11 @@ class Run(RunMembers):
         """
         run = self._run
         scope = _held[run][0].run
-
-        async def reading() -> AsyncSequence[RunProgress]:
-            return run.progress()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise scope.closed_error("run.progress") from None
-        return Sequence(
-            self._loop, sequence, lambda: scope.closed_error("run.progress")
+        return open_sequence(
+            self._loop,
+            "run.progress",
+            run.progress,
+            closed=scope.closed_error,
         )
 
     def close(self) -> None:
@@ -1425,12 +1413,11 @@ class Run(RunMembers):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        warn_entry("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        try:
-            self._loop.call(self._run.close)
-        except LoopStopped:
-            # Its Connection closed it before stopping the loop.
-            return
+        close_sync(
+            self._loop,
+            self._run.close,
+            warn=("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
 
     def __enter__(self) -> Self:
         """Holds the Run for a `with` block, which closes it."""

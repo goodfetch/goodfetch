@@ -2826,3 +2826,103 @@ fn empty_wheel_resets_past_delay_queue_horizon_and_across_relink_hold() {
     assert_eq!(relink_err.1.limit.key, "timeout.navigation");
     assert_eq!(relink_err.1.limit.value, json!(5_000));
 }
+
+/// Submitting a timed call from outside any Tokio runtime stamps cleanly using
+/// the Connection's runtime handle without panicking (ADR 0081, #5198) and
+/// honors the admission-time deadline against the paused clock.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test spawns an in-memory peer and non-Tokio OS thread to verify admission-time deadlines"
+)]
+fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
+    let (network, incoming) = scripted();
+    let rt = goodfetch_test_support::runtime();
+    let blocker_arrived = Arc::new(tokio::sync::Notify::new());
+    let peer_blocker_arrived = Arc::clone(&blocker_arrived);
+    let (connection, peer_task) = rt.block_on(async {
+        let peer_task = tokio::spawn(async move {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let greeting = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&greeting, &capped(1)))
+                .await
+                .unwrap();
+
+            // Hold the single max_calls_in_flight=1 slot until caller closes.
+            let first = lines.next_line().await.unwrap().unwrap();
+            let first_json: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(first_json["params"]["step"], "blocker");
+            peer_blocker_arrived.notify_one();
+
+            // Wait for the client to close without replying to blocker.
+            let rest = lines.next_line().await.unwrap();
+            assert!(
+                rest.is_none(),
+                "expired non-Tokio call must never be written to the wire, got {rest:?}"
+            );
+            let _ = writer.shutdown().await;
+        });
+
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &network,
+            &Endpoint::InMemory,
+            hello(),
+        )
+        .await
+        .unwrap();
+        (connection, peer_task)
+    });
+
+    // Occupy the single in-flight slot and keep `blocker` alive in a local binding
+    // until after `connection.close()` so it neither cancels early nor leaks.
+    let mut blocker = Box::pin(
+        connection
+            .call::<Value>(ENGINE_INFO.name, &json!({ "step": "blocker" }))
+            .into_future(),
+    );
+    rt.block_on(async {
+        std::future::poll_fn(|cx| {
+            assert!(blocker.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        blocker_arrived.notified().await;
+    });
+
+    // Submit a timed call from a plain OS thread (NOT inside any Tokio runtime!).
+    let conn_bg = connection.clone();
+    let mut non_tokio_fut = thread::spawn(move || {
+        let mut fut = conn_bg
+            .call::<Value>(PAGE_GOTO.name, &json!({ "step": "from_os_thread" }))
+            .wire_timeout("timeout.navigation")
+            .timeout(Duration::from_millis(120))
+            .into_future();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first poll submits timed call on non-Tokio thread without panicking"
+        );
+        fut
+    })
+    .join()
+    .expect("non-Tokio thread timed call submission must not panic");
+
+    // Advance the Connection's paused clock past the 120 ms deadline stamped on the OS thread.
+    let err = rt.block_on(async {
+        tokio::time::advance(Duration::from_millis(130)).await;
+        let err = (&mut non_tokio_fut).await.unwrap_err();
+        connection.close().await.unwrap();
+        peer_task.await.unwrap();
+        err
+    });
+    drop(blocker);
+
+    let details: DeadlineExceededDetails = err.details().unwrap();
+    assert_eq!(err.code(), ErrorCode::DEADLINE_EXCEEDED);
+    assert_eq!(details.waited_for, WaitedFor::CALLS_IN_FLIGHT);
+    assert_eq!(details.limit.key, "timeout.navigation");
+    assert_eq!(details.limit.value, json!(120));
+    assert!(details.elapsed >= 120, "elapsed={}", details.elapsed);
+}

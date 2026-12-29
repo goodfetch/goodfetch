@@ -10,7 +10,7 @@ use goodfetch_protocol::run::{Recording, RunId, Tags};
 use super::Run;
 use crate::connection::Core;
 use crate::error::Error;
-use crate::run::DispatchFlag;
+use crate::run::DispatchEvidence;
 
 macro_rules! impl_blocking_start_tail {
     ($group_doc:literal, $send_err_doc:literal) => {
@@ -31,10 +31,11 @@ macro_rules! impl_blocking_start_tail {
             Self(self.0.dispatch_timeout(timeout), self.1)
         }
 
-        /// Sets `flag` once the start request has been written to the connection.
+        /// Attaches authoritative Connection dispatch evidence updated
+        /// synchronously when RPC admission transitions this start to sent.
         #[doc(hidden)]
-        pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
-            Self(self.0.on_dispatch(flag), self.1)
+        pub fn dispatch_evidence(self, evidence: DispatchEvidence) -> Self {
+            Self(self.0.dispatch_evidence(evidence), self.1)
         }
 
         /// Starts the Run and blocks the calling thread until it is started.

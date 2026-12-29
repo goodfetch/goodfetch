@@ -30,6 +30,10 @@ use tokio_util::task::TaskTracker;
 
 use super::stopping::{Stop, StoppedDaemon};
 use super::{DaemonTarget, Failure, Machine};
+use crate::discovery::{
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, TRANSIENT_READ_RETRIES,
+    is_transient_windows_read_error, read_with_retry_policy,
+};
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -860,21 +864,17 @@ pub(in crate::executable) fn assert_unconfirmed_stop(failure: Failure, fix: &str
 fn transient_windows_read_retry_recovers_after_access_denied_and_sharing_violation() {
     let mut attempts = 0;
     let mut sleeps = 0;
-    let outcome = super::read_with_retry_policy(
+    let outcome = read_with_retry_policy(
         || {
             attempts += 1;
             match attempts {
-                1 => Err(std::io::Error::from_raw_os_error(
-                    super::ERROR_ACCESS_DENIED,
-                )),
-                2 => Err(std::io::Error::from_raw_os_error(
-                    super::ERROR_SHARING_VIOLATION,
-                )),
+                1 => Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)),
+                2 => Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)),
                 _ => Ok("runtime-file"),
             }
         },
-        super::is_transient_windows_read_error,
-        super::TRANSIENT_READ_RETRIES,
+        is_transient_windows_read_error,
+        TRANSIENT_READ_RETRIES,
         |_| sleeps += 1,
     );
 
@@ -886,7 +886,7 @@ fn transient_windows_read_retry_recovers_after_access_denied_and_sharing_violati
 fn transient_windows_read_retry_fails_fast_on_invalid_data() {
     let mut attempts = 0;
     let mut sleeps = 0;
-    let error = super::read_with_retry_policy(
+    let error = read_with_retry_policy(
         || -> std::io::Result<()> {
             attempts += 1;
             Err(std::io::Error::new(
@@ -894,8 +894,8 @@ fn transient_windows_read_retry_fails_fast_on_invalid_data() {
                 "corrupt runtime file",
             ))
         },
-        super::is_transient_windows_read_error,
-        super::TRANSIENT_READ_RETRIES,
+        is_transient_windows_read_error,
+        TRANSIENT_READ_RETRIES,
         |_| sleeps += 1,
     )
     .unwrap_err();
@@ -908,26 +908,21 @@ fn transient_windows_read_retry_fails_fast_on_invalid_data() {
 fn transient_windows_read_retry_stops_after_bounded_retries() {
     let mut attempts = 0;
     let mut sleeps = 0;
-    let error = super::read_with_retry_policy(
+    let error = read_with_retry_policy(
         || -> std::io::Result<()> {
             attempts += 1;
-            Err(std::io::Error::from_raw_os_error(
-                super::ERROR_ACCESS_DENIED,
-            ))
+            Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
         },
-        super::is_transient_windows_read_error,
-        super::TRANSIENT_READ_RETRIES,
+        is_transient_windows_read_error,
+        TRANSIENT_READ_RETRIES,
         |_| sleeps += 1,
     )
     .unwrap_err();
 
-    assert_eq!(error.raw_os_error(), Some(super::ERROR_ACCESS_DENIED));
+    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED));
     assert_eq!(
         (attempts, sleeps),
-        (
-            super::TRANSIENT_READ_RETRIES + 1,
-            super::TRANSIENT_READ_RETRIES
-        )
+        (TRANSIENT_READ_RETRIES + 1, TRANSIENT_READ_RETRIES)
     );
 }
 

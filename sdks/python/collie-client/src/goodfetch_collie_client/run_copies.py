@@ -23,15 +23,14 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.listeners import Order, spawner
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
-from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
+from goodfetch_collie_client.portal import call_sync, open_sequence
+from goodfetch_collie_client.sequence import AsyncSequence, Reading
 
 if TYPE_CHECKING:
     import os
     from datetime import datetime
 
     from goodfetch_collie_client.connection import ClientConnection
-    from goodfetch_collie_client.generated.errors import ClosedError
     from goodfetch_collie_client.generated.models import (
         Checkpoint as WireCheckpoint,
     )
@@ -44,16 +43,9 @@ if TYPE_CHECKING:
         RunTrace as WireRunTrace,
     )
     from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.sequence import Sequence
 
 __all__ = ["AsyncCheckpoint", "AsyncRunTrace", "Checkpoint", "RunTrace"]
-
-
-def closed_error(operation: str) -> ClosedError:
-    """Deferred import of `connection.closed_error` to avoid a module cycle."""
-    from goodfetch_collie_client.connection import closed_error as _closed_error
-
-    return _closed_error(operation)
-
 
 CHUNK = "$/chunk"
 """The notification each byte chunk `checkpoint.stream` or `trace.stream` sends."""
@@ -251,10 +243,7 @@ class Checkpoint:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         saving = functools.partial(self._checkpoint.save_as, path)
-        try:
-            return self._loop.call(saving)
-        except LoopStopped:
-            raise closed_error("checkpoint.save_as") from None
+        return call_sync(self._loop, "checkpoint.save_as", saving)
 
     def stream(self) -> Sequence[bytes]:
         """Streams this Checkpoint's bytes in order, read with `for` (ADR 0116).
@@ -267,16 +256,7 @@ class Checkpoint:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        checkpoint = self._checkpoint
-
-        async def opening() -> AsyncSequence[bytes]:
-            return checkpoint.stream()
-
-        try:
-            sequence = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("checkpoint.stream") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("checkpoint.stream"))
+        return open_sequence(self._loop, "checkpoint.stream", self._checkpoint.stream)
 
 
 @final
@@ -419,10 +399,7 @@ class RunTrace:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         saving = functools.partial(self._trace.save_as, path)
-        try:
-            return self._loop.call(saving)
-        except LoopStopped:
-            raise closed_error("trace.save_as") from None
+        return call_sync(self._loop, "trace.save_as", saving)
 
     def stream(self) -> Sequence[bytes]:
         """Streams this Run trace's bytes in order, read with `for` (ADR 0116).
@@ -435,13 +412,4 @@ class RunTrace:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        trace = self._trace
-
-        async def opening() -> AsyncSequence[bytes]:
-            return trace.stream()
-
-        try:
-            sequence = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("trace.stream") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("trace.stream"))
+        return open_sequence(self._loop, "trace.stream", self._trace.stream)

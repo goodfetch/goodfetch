@@ -281,6 +281,7 @@ impl Published {
                 reply,
                 notified: Some(notified),
                 on_sent: None,
+                dispatched: None,
                 streams_itself: true,
                 resend: true,
             },

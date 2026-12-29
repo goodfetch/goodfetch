@@ -35,7 +35,6 @@ import anyio
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._relink import ReadItems, ResumedStream
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.errors import (
     ClosedError,
     RunNotFoundError,
@@ -52,7 +51,7 @@ from goodfetch_collie_client.generated.models import (
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync, open_sequence
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.settings import settings_on_wire
 from pydantic import BaseModel, ConfigDict
@@ -62,7 +61,6 @@ from goodfetch_foxhound._attempt import (
     ThreadedAttemptHost,
     handle_crawl_hook,
     handle_crawl_request,
-    on_thread,
     register_threaded_attempt_host,
 )
 from goodfetch_foxhound._attempt import (
@@ -1120,12 +1118,11 @@ class CrawlRun(Run):
             forefront,
             key,
         )
-        try:
-            return self._loop.call(
-                lambda: internals.add_seed(run, candidate, attempt=None)
-            )
-        except LoopStopped:
-            raise closed_error("run.add_seed") from None
+        return call_sync(
+            self._loop,
+            "run.add_seed",
+            functools.partial(internals.add_seed, run, candidate, attempt=None),
+        )
 
     def add_seeds(
         self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
@@ -1149,11 +1146,11 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         run = self._crawl_run
-
-        async def opening() -> AsyncSequence[Enqueued]:
-            return crawl_run_internals(run).add_seeds(run, seeds, attempt=None)
-
-        return on_thread(self._loop, "run.add_seeds", opening)
+        return open_sequence(
+            self._loop,
+            "run.add_seeds",
+            lambda: crawl_run_internals(run).add_seeds(run, seeds, attempt=None),
+        )
 
     def records(
         self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
@@ -1179,13 +1176,13 @@ class CrawlRun(Run):
         Raises:
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        warn_entry("run.records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         run = self._crawl_run
-
-        async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return run.records(dataset, after=after, fresh=fresh)
-
-        return on_thread(self._loop, "run.records", reading)
+        return open_sequence(
+            self._loop,
+            "run.records",
+            lambda: run.records(dataset, after=after, fresh=fresh),
+            warn=("run.records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -1211,15 +1208,17 @@ class CrawlRun(Run):
         Raises:
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        warn_entry(
-            "run.rejected_records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
-        )
         run = self._crawl_run
-
-        async def reading() -> AsyncSequence[RejectedRecord]:
-            return run.rejected_records(dataset, after=after)
-
-        return on_thread(self._loop, "run.rejected_records", reading)
+        return open_sequence(
+            self._loop,
+            "run.rejected_records",
+            functools.partial(run.rejected_records, dataset, after=after),
+            warn=(
+                "run.rejected_records",
+                EXPERIMENTAL_OPERATIONS,
+                DEPRECATED_OPERATIONS,
+            ),
+        )
 
     def export(
         self,
@@ -1253,18 +1252,18 @@ class CrawlRun(Run):
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
         run = self._crawl_run
-        try:
-            async_export = self._loop.call(
-                lambda: run.export(
-                    dataset,
-                    format=format,
-                    compression=compression,
-                    wall=wall,
-                    settings=settings,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("run.export") from None
+        async_export = call_sync(
+            self._loop,
+            "run.export",
+            functools.partial(
+                run.export,
+                dataset,
+                format=format,
+                compression=compression,
+                wall=wall,
+                settings=settings,
+            ),
+        )
         return Export(self._loop, async_export)
 
     def export_static(
@@ -1283,17 +1282,17 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         run = self._crawl_run
-        try:
-            async_export = self._loop.call(
-                lambda: run.export_static(
-                    path=path,
-                    include_assets=include_assets,
-                    max_pages=max_pages,
-                    max_bytes=max_bytes,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("run.export_static") from None
+        async_export = call_sync(
+            self._loop,
+            "run.export_static",
+            functools.partial(
+                run.export_static,
+                path=path,
+                include_assets=include_assets,
+                max_pages=max_pages,
+                max_bytes=max_bytes,
+            ),
+        )
         return StaticExport(self._loop, async_export)
 
     def outcomes(
@@ -1320,18 +1319,22 @@ class CrawlRun(Run):
         Raises:
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        warn_entry("run.outcomes", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         run = self._crawl_run
         kind_list = None if kinds is None else list(kinds)
         label_list = None if labels is None else list(labels)
         code_list = None if codes is None else list(codes)
-
-        async def reading() -> AsyncSequence[CrawlRequestOutcome]:
-            return run.outcomes(
-                kinds=kind_list, labels=label_list, codes=code_list, after=after
-            )
-
-        return on_thread(self._loop, "run.outcomes", reading)
+        return open_sequence(
+            self._loop,
+            "run.outcomes",
+            functools.partial(
+                run.outcomes,
+                kinds=kind_list,
+                labels=label_list,
+                codes=code_list,
+                after=after,
+            ),
+            warn=("run.outcomes", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
 
     def failed_requests(self, *, blocked: bool = False) -> list[CrawlRequestOutcome]:
         """Lists the requests `retry_failed` would re-admit, each with its outcome.
@@ -1346,11 +1349,11 @@ class CrawlRun(Run):
         Raises:
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        run = self._crawl_run
-        try:
-            return self._loop.call(lambda: run.failed_requests(blocked=blocked))
-        except LoopStopped:
-            raise closed_error("run.failed_requests") from None
+        return call_sync(
+            self._loop,
+            "run.failed_requests",
+            functools.partial(self._crawl_run.failed_requests, blocked=blocked),
+        )
 
     def retry_failed(
         self,
@@ -1373,13 +1376,13 @@ class CrawlRun(Run):
             LabelUnknownError: A request to retry names a Label no longer declared.
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        run = self._crawl_run
-        try:
-            return self._loop.call(
-                lambda: run.retry_failed(blocked=blocked, settings=settings)
-            )
-        except LoopStopped:
-            raise closed_error("run.retry_failed") from None
+        return call_sync(
+            self._loop,
+            "run.retry_failed",
+            functools.partial(
+                self._crawl_run.retry_failed, blocked=blocked, settings=settings
+            ),
+        )
 
     def finish(
         self, *, timeout: timedelta | NotGiven | None = not_given

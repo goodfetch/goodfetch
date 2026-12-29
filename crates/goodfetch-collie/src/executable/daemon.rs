@@ -51,7 +51,6 @@ use goodfetch_engine::browser_cache::{self, CacheLocation, HOME_FOLDER, MaxUnuse
 use goodfetch_engine::call_error::store_refusal;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
-use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, fingerprint, pick, stores_floor};
 use goodfetch_engine::settings::{Resolved, SettingsError};
@@ -60,9 +59,7 @@ use goodfetch_engine::{CallError, Identity};
 use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::cli::CommandFailed;
-use goodfetch_protocol::connection::{
-    CONNECTION_LOST, NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, ProductVersion,
-};
+use goodfetch_protocol::connection::{CONNECTION_LOST, ProductVersion};
 use goodfetch_protocol::daemon::{
     DAEMON_STOP_UNCONFIRMED, DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile,
     DaemonState, DaemonStatus, DaemonStopUnconfirmedDetails, DaemonStopping, DaemonToken,
@@ -76,9 +73,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::exit_codes;
-pub(super) use super::link::{DaemonTarget, connect_target};
+pub(crate) use super::link::DaemonTarget;
+pub(super) use super::link::connect_target;
 use super::link::{Interrupt, Interrupts, Link, Opening, connection_lost_at, hello, unreachable};
 use super::output::{self, Human};
+#[cfg(any(windows, test))]
+pub(super) use crate::discovery::read_with_transient_retry;
+use crate::discovery::{self, DiscoveredDaemon, RefusalSurface};
 
 mod for_attached;
 mod foreground;
@@ -224,10 +225,7 @@ impl Failure {
                 accepted,
                 pid,
             } => &stop_timeout(major, *accepted, *pid),
-            Self::Unavailable(problem) => {
-                tracing::error!("{problem}");
-                return ExitCode::FAILURE;
-            }
+            Self::Unavailable(problem) => &unreachable(problem.clone(), UNAVAILABLE_FIX),
         };
         let fix = error.data.details.get("fix").and_then(Value::as_str);
         let text = format!("{} {}", error.message, fix.unwrap_or_default());
@@ -468,8 +466,7 @@ impl Machine<'_> {
 
     /// The running Daemon's runtime file.
     fn running_file(&self) -> Result<Option<DaemonRuntimeFile>, Failure> {
-        let files = self.files();
-        read_with_transient_retry(|| files.running())
+        discovery::running_local_daemon(self.home, &self.identity.product_version)
             .map_err(unavailable("the Daemon's runtime file cannot be read"))
     }
 
@@ -744,18 +741,13 @@ impl Machine<'_> {
 
     /// Finds the Daemon for an MCP server: a running or configured remote
     /// Daemon, starting the major's pick only when `start` is true (`--daemon`).
-    pub(super) fn daemon_for_mcp(
-        &self,
-        start: bool,
-    ) -> Result<Option<(DaemonTarget, DaemonToken)>, Failure> {
+    pub(super) fn daemon_for_mcp(&self, start: bool) -> Result<Option<FoundDaemon>, Failure> {
         let wanted = Wanted {
             start,
             remote: true,
             needs: self.identity.product,
         };
-        Ok(self
-            .find(&wanted)?
-            .map(|found| (found.reach.target, found.reach.token)))
+        self.find(&wanted)
     }
 
     /// The Daemon `wanted` asks for: the remote one `GOODFETCH_URL` names,
@@ -764,18 +756,38 @@ impl Machine<'_> {
     /// start one, the pick this starts; `None` when none runs and none is
     /// to be started.
     fn find(&self, wanted: &Wanted) -> Result<Option<FoundDaemon>, Failure> {
-        if wanted.remote
-            && let Some(remote) = self.remote().map_err(Failure::of)?
-        {
-            return Ok(Some(FoundDaemon {
-                reach: remote,
-                pid: None,
-            }));
-        }
-        if wanted.start {
-            Ok(Some(self.running_or_started(false)?.0))
+        let found = if wanted.start {
+            Some(discovery::discover_or_start(
+                wanted.remote,
+                self.environment,
+                |err| Failure::of(err.into_cli_error(self.identity)),
+                || Ok(self.running_file()?.map(FoundDaemon::from)),
+                || self.running_or_started(false).map(|(found, _)| found),
+            )?)
         } else {
-            Ok(self.running_file()?.map(FoundDaemon::from))
+            discovery::discover_existing(
+                wanted.remote,
+                self.environment,
+                |err| Failure::of(err.into_cli_error(self.identity)),
+                || Ok(self.running_file()?.map(FoundDaemon::from)),
+            )?
+        };
+        match found {
+            Some(DiscoveredDaemon::Remote(remote)) => {
+                let target =
+                    remote::daemon_target_of(&remote, self.identity).map_err(Failure::of)?;
+                Ok(Some(FoundDaemon {
+                    reach: Reach {
+                        target,
+                        token: remote.token,
+                        service: false,
+                        remote: true,
+                    },
+                    pid: None,
+                }))
+            }
+            Some(DiscoveredDaemon::Local(local)) => Ok(Some(local)),
+            None => Ok(None),
         }
     }
 
@@ -790,22 +802,20 @@ impl Machine<'_> {
     /// or the major's: by Product or protocol version from the major's, its
     /// `fix` adding this executable's `daemon restart` (ADR 0098).
     fn refusal(&self, mut error: ErrorObject, remote: bool) -> NotOpened {
-        let by_product_or_version = [NOT_IN_PRODUCT.name, PROTOCOL_VERSION_UNSUPPORTED.name]
-            .contains(&error.data.code.as_str());
-        if remote || !by_product_or_version {
+        if remote || discovery::classify_refusal_object(&error).is_none() {
             return NotOpened::Refused(error);
         }
-        let given = error
-            .data
-            .details
-            .get("fix")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let fix = self.fix_of(given);
-        error
-            .data
-            .details
-            .insert("fix".to_owned(), Value::from(fix));
+        let executable = self.executable.clone().unwrap_or_default();
+        discovery::enrich_refusal_object(
+            &mut error,
+            RefusalSurface::Executable {
+                product: self.identity.product,
+                version: &self.identity.product_version,
+                executable: &executable,
+                channel: self.identity.channel,
+                would_be_pick: self.is_the_pick(),
+            },
+        );
         NotOpened::RefusedByProductOrVersion(error)
     }
 
@@ -843,20 +853,6 @@ impl Machine<'_> {
                 _ => return Ok(()),
             }
         }
-    }
-
-    /// The `fix` of a refusal whose own is `given`, adding this
-    /// executable's `daemon restart` by its path (ADR 0098).
-    fn fix_of(&self, given: &str) -> String {
-        let executable = self.executable.clone().unwrap_or_default();
-        let ours = refusal_fix(&RefusedClient {
-            product: self.identity.product,
-            version: &self.identity.product_version,
-            executable: RefusedExecutable::Path(&executable),
-            channel: self.identity.channel,
-            would_be_pick: self.is_the_pick(),
-        });
-        format!("{given} {ours}").trim().to_owned()
     }
 
     /// Records this executable in the list of installed executables.
@@ -1004,13 +1000,13 @@ impl Machine<'_> {
 /// which nothing prints.
 pub(super) struct Reach {
     pub(super) target: DaemonTarget,
-    token: DaemonToken,
+    pub(super) token: DaemonToken,
     /// Whether it is the installed service's socket, which starts the
     /// Daemon at its first connection.
-    service: bool,
+    pub(super) service: bool,
     /// Whether it is a remote Daemon `GOODFETCH_URL` names, which no
     /// command starts, waits for or falls back from.
-    remote: bool,
+    pub(super) remote: bool,
 }
 
 impl From<DaemonRuntimeFile> for Reach {
@@ -1026,9 +1022,9 @@ impl From<DaemonRuntimeFile> for Reach {
 
 /// A Daemon found on the machine (or remotely) and its process ID when
 /// discovered through a local runtime file.
-struct FoundDaemon {
-    reach: Reach,
-    pid: Option<u32>,
+pub(super) struct FoundDaemon {
+    pub(super) reach: Reach,
+    pub(super) pid: Option<u32>,
 }
 
 impl From<DaemonRuntimeFile> for FoundDaemon {
@@ -1347,81 +1343,6 @@ pub(super) fn describe_service(service: &InstalledService) -> String {
 /// Wall time now on `clock`.
 pub(super) fn now_of(clock: Clock) -> jiff::Timestamp {
     clock.timestamp()
-}
-
-/// How many times a read of a Daemon state file retries across Windows' brief
-/// atomic-replace/unlink sharing window (`ERROR_ACCESS_DENIED` = 5,
-/// `ERROR_SHARING_VIOLATION` = 32), and how long each retry waits.
-const TRANSIENT_READ_RETRIES: usize = 20;
-const TRANSIENT_READ_DELAY: Duration = Duration::from_millis(10);
-
-/// Windows `ERROR_ACCESS_DENIED` (returned when opening a file in pending-delete
-/// or undergoing atomic replacement).
-#[cfg(any(windows, test))]
-pub(super) const ERROR_ACCESS_DENIED: i32 = 5;
-
-/// Windows `ERROR_SHARING_VIOLATION` (returned when another handle briefly holds
-/// an incompatible share mode on the file being replaced).
-#[cfg(any(windows, test))]
-pub(super) const ERROR_SHARING_VIOLATION: i32 = 32;
-
-/// Whether `error` is one of Windows' transient file-sharing or pending-delete
-/// read errors (`ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`).
-#[cfg(any(windows, test))]
-fn is_transient_windows_read_error(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-    )
-}
-
-fn is_transient_read_error(error: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        is_transient_windows_read_error(error)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-/// Retries `read` up to [`TRANSIENT_READ_RETRIES`] times (sleeping
-/// [`TRANSIENT_READ_DELAY`] between tries) when Windows reports a transient
-/// atomic-replace/unlink sharing error (`os error 5` or `32`).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "retries synchronous CLI file reads with a short sleep outside any async worker (ADR 0060)"
-)]
-pub(super) fn read_with_transient_retry<T>(
-    mut read: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    read_with_retry_policy(
-        &mut read,
-        is_transient_read_error,
-        TRANSIENT_READ_RETRIES,
-        |_| std::thread::sleep(TRANSIENT_READ_DELAY),
-    )
-}
-
-fn read_with_retry_policy<T>(
-    mut read: impl FnMut() -> std::io::Result<T>,
-    is_transient: impl Fn(&std::io::Error) -> bool,
-    max_retries: usize,
-    mut on_retry: impl FnMut(usize),
-) -> std::io::Result<T> {
-    let mut retries = 0;
-    loop {
-        match read() {
-            Ok(value) => return Ok(value),
-            Err(error) if is_transient(&error) && retries < max_retries => {
-                retries += 1;
-                on_retry(retries);
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// A runtime of its own for a command's blocking step: what its system Clock

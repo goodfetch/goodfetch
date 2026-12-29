@@ -1,20 +1,39 @@
-// Streams seeds to a running crawl (`run.add_seeds`, ADRs 0024 and 0102;
-// issue 1494) under the engine's `$/credit` grants, yielding each seed's
-// `Enqueued` answer in order without holding unbounded seeds in memory.
+// Streams and submits seeds to a running crawl (`run.add_seed` and
+// `run.add_seeds`, ADRs 0024 and 0102; issue 1494) under the engine's
+// `$/credit` grants, yielding each seed's `Enqueued` answer in order without
+// holding unbounded seeds in memory.
+import type { CallOptions } from "@goodfetch/collie-client";
+import type { Caller } from "@goodfetch/collie-client/generated";
 import {
   FOLLOWED_VALUE,
   Sequence,
   fromWire,
   toWire,
+  warnEntry,
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
 import {
   checkCrawlStartable,
+  checkPayload,
   checkSeedPayloads,
   crawlHasPayloadSchemas,
+  declaredLabel,
+  payloadAndOptions,
+  payloadOf,
+  requestOptions,
   type Crawl,
+  type Label,
+  type PayloadThen,
+  type RequestOptions,
 } from "./crawl.ts";
-import type { Enqueued, RunAddSeedsParams, Seed, SeedAttempt } from "./generated/index.ts";
+import {
+  foxhoundOperations,
+  type Enqueued,
+  type FoxhoundOperationTypes,
+  type RunAddSeedsParams,
+  type Seed,
+  type SeedAttempt,
+} from "./generated/index.ts";
 import { foxhoundWire } from "./generated/wire.ts";
 
 /** Maximum seeds sent in a single `$/seeds` batch, staying under `SEED_CREDITS` (256). */
@@ -22,8 +41,103 @@ const SEED_BATCH_MAX = 64;
 /** Maximum unread `Enqueued` answers buffered before pausing further `$/seeds` batches. */
 const MAX_QUEUED_ANSWERS = 256;
 
+/** Combines two optional abort signals without allocating when at most one is set. */
+export function mergeSignals(
+  first: AbortSignal | undefined,
+  second: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (first === undefined) return second;
+  if (second === undefined) return first;
+  return AbortSignal.any([first, second]);
+}
+
+/** Inputs to `addCrawlSeed`, shared by `CrawlRun.addSeed` and `AttemptRun.addSeed`. */
+interface AddCrawlSeedInput {
+  readonly calls: Caller<FoxhoundOperationTypes>;
+  readonly runId: string;
+  readonly crawl: Crawl | undefined;
+  readonly ensureOpen: (operation: string) => void;
+  readonly seedOrUrl: Seed | string;
+  readonly labelOrOptions: Label<object | undefined> | CallOptions | undefined;
+  readonly rest: readonly unknown[];
+  readonly attempt: SeedAttempt | undefined;
+  readonly attemptSignal?: AbortSignal | undefined;
+}
+
+/** Inputs to `addCrawlSeeds`, shared by `CrawlRun.addSeeds` and `AttemptRun.addSeeds`. */
+interface AddCrawlSeedsInput {
+  readonly connection: ClientConnection;
+  readonly runId: string;
+  readonly crawl: Crawl | undefined;
+  readonly ensureOpen: (operation: string) => void;
+  readonly source: Iterable<Seed> | AsyncIterable<Seed>;
+  readonly options: CallOptions;
+  readonly attempt: SeedAttempt | undefined;
+}
+
+/** Validates and submits one `run.add_seed` call, optionally staged under `attempt`. */
+export async function addCrawlSeed(input: AddCrawlSeedInput): Promise<Enqueued> {
+  warnEntry(foxhoundOperations, "run.add_seed");
+  input.attemptSignal?.throwIfAborted();
+  input.ensureOpen("run.add_seed");
+  let wireSeed: Seed;
+  let callOptions: CallOptions | undefined;
+  if (typeof input.seedOrUrl === "string") {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- overload `(url, label, ...rest)` binds the second argument to a `Label`.
+    const label = input.labelOrOptions as Label<object | undefined>;
+    const name = input.crawl === undefined ? label.name : declaredLabel(input.crawl, label);
+    const given = payloadAndOptions<object | undefined, RequestOptions & CallOptions>(
+      label,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `PayloadThen` types what follows `label` as its Payload and options.
+      input.rest as PayloadThen<object | undefined, RequestOptions & CallOptions>,
+    );
+    const payload = payloadOf(label, given.payload);
+    await checkPayload(label, payload.payload);
+    wireSeed = {
+      url: input.seedOrUrl,
+      label: name,
+      ...payload,
+      ...requestOptions(given.options ?? {}),
+    };
+    callOptions = given.options;
+  } else {
+    wireSeed = input.seedOrUrl;
+    if (input.crawl !== undefined) {
+      checkCrawlStartable(input.crawl, [wireSeed]);
+      await checkSeedPayloads(input.crawl, [wireSeed]);
+    }
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- overload `(seed, options?)` binds the second argument to `CallOptions`.
+    callOptions = input.labelOrOptions as CallOptions | undefined;
+  }
+  const signal = mergeSignals(input.attemptSignal, callOptions?.signal);
+  const mergedOptions: CallOptions = signal === undefined ? {} : { signal };
+  return input.calls.call(
+    "run.add_seed",
+    {
+      runId: input.runId,
+      seed: wireSeed,
+      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+    },
+    mergedOptions,
+  );
+}
+
+/** Opens a `run.add_seeds` stream, optionally staged under `attempt`. */
+export function addCrawlSeeds(input: AddCrawlSeedsInput): Sequence<Enqueued> {
+  warnEntry(foxhoundOperations, "run.add_seeds");
+  input.ensureOpen("run.add_seeds");
+  return openSeedStream({
+    connection: input.connection,
+    runId: input.runId,
+    crawl: input.crawl,
+    attempt: input.attempt,
+    source: input.source,
+    signal: input.options.signal,
+  });
+}
+
 /** What opens a seed stream on a crawl's Run (optionally staged with an attempt). */
-export interface SeedStreamInput {
+interface SeedStreamInput {
   readonly connection: ClientConnection;
   readonly runId: string;
   readonly crawl: Crawl | undefined;
@@ -77,7 +191,7 @@ type AsyncPumpHandoff =
     };
 
 /** Opens `run.add_seeds` as a `Sequence<Enqueued>` driven by engine `$/credit` grants. */
-export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
+function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
   return new Sequence<Enqueued>({
     open: (opened) => {
       const params: RunAddSeedsParams = {

@@ -5,20 +5,64 @@
 //! held.
 
 use std::future::Future;
+use std::io;
 use std::pin::pin;
 
-use goodfetch_protocol::connection::{EngineInstance, HELLO, HelloResult};
-use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, Version};
+use goodfetch_protocol::connection::{EngineExitedDetails, EngineInstance, HELLO, HelloResult};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId, Version};
 use goodfetch_protocol::log::LOG;
 use goodfetch_rpc_client::in_flight::InFlightCap;
 use goodfetch_rpc_client::wire::{credit_notification, encode_line};
 use goodfetch_rpc_client::write_queue::{self, WriteQueue, run_writer};
 use serde_json::Value;
 
-use super::{Admission, Calls, Ended, Held, Inbox, Input, Pending, encode_notification};
+use super::{Admission, Calls, Held, Inbox, Input, Pending, encode_notification};
 use crate::error::Error;
 use crate::logging;
 use crate::relink::{self, Relinking};
+
+/// How a Connection ended, which fails each call left waiting and every
+/// later one alike.
+#[derive(Debug)]
+pub(super) enum Ended {
+    /// The Client closed it.
+    Closed,
+    /// The engine's side ended it, with nothing to tell how its engine
+    /// ended.
+    Dropped,
+    /// Its engine ended, as `details` tell.
+    Exited(EngineExitedDetails),
+    /// The engine, reached again, refused its greeting with this error.
+    Refused(ErrorObject),
+    /// The engine, reached again, answered its greeting unreadably so.
+    Unreadable(String),
+    /// Reaching the engine again failed within `timeout.connect`, the last
+    /// attempt for this cause.
+    GaveUp(String),
+}
+
+impl Ended {
+    pub(super) fn error(&self) -> Error {
+        match self {
+            Self::Closed => Error::closed(),
+            Self::Dropped => Error::dropped(),
+            Self::Exited(details) => Error::engine_exited(details),
+            Self::Refused(error) => Error::answered(error.clone()),
+            Self::Unreadable(cause) => Error::shape(serde::de::Error::custom(cause)),
+            Self::GaveUp(cause) => Error::gave_up(io::Error::other(cause.clone())),
+        }
+    }
+
+    /// The error a call still in flight or queued when the Connection
+    /// ended fails with: the Client's close cancelled it (ADR 0078), and
+    /// any other end fails it as it fails a later call.
+    pub(super) fn in_flight_error(&self) -> Error {
+        match self {
+            Self::Closed => Error::cancelled_by_close(),
+            ended => ended.error(),
+        }
+    }
+}
 
 /// What a call is sent again with on a new link, once its link dropped.
 pub(super) struct Again {
@@ -168,8 +212,10 @@ impl Calls {
             };
             if waiting.deadline.is_none()
                 && let Some(kept) = engine_keeps
+                && let Some((key, rearmed)) = self.deadlines.rearm_for_hold(ticket, kept, held_at)
             {
-                waiting.deadline = self.deadlines.rearm_for_hold(ticket, kept, held_at);
+                waiting.deadline = Some(rearmed);
+                waiting.timer_key = Some(key);
             }
             retries.push(retry);
             self.queued.insert(

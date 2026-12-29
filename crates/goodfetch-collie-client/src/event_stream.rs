@@ -367,6 +367,7 @@ impl Flow {
                     reply,
                     notified: Some(notified),
                     on_sent: None,
+                    dispatched: None,
                     // A published stream's events come on the Connection's
                     // event stream, its call only arming them.
                     streams_itself,

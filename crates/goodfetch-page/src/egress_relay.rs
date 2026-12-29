@@ -337,6 +337,46 @@ fn unpack_chain(chain: Option<Chain>) -> UnpackedChain {
     }
 }
 
+fn build_terminating(
+    tls: RelayTls,
+    clock: Clock,
+) -> (Option<Arc<Terminating>>, Trust, Arc<ApplicationSettings>) {
+    let RelayTls {
+        authority,
+        exceptions,
+        trust,
+        client_certificates,
+        application_settings,
+    } = tls;
+    let terminating = authority.map(|authority| {
+        Arc::new(Terminating {
+            authority,
+            exceptions,
+            examiner: Arc::new(trust.examiner(clock)),
+            trust: trust.clone(),
+            client_certificates,
+            application_settings: Arc::clone(&application_settings),
+            sessions: Arc::default(),
+        })
+    });
+    (terminating, trust, application_settings)
+}
+
+fn build_record(address: SocketAddr, run: RunPowers, met: Option<MetTold>) -> Arc<Record> {
+    let state_owner = run.identity.owner().state_owner();
+    Arc::new(Record {
+        address,
+        terminated: Mutex::owned(BTreeMap::new(), state_owner.clone()),
+        log: Arc::new(RequestLog::new(&run.trace)),
+        run,
+        met,
+        refusals: Mutex::owned(VecDeque::new(), state_owner.clone()),
+        unreached: Mutex::owned(BTreeMap::new(), state_owner.clone()),
+        client_hellos: Mutex::owned(VecDeque::new(), state_owner),
+        sequence: AtomicU64::new(0),
+    })
+}
+
 impl EgressRelay {
     /// Opens the relay of a Session of `run`'s Run, chained through `chain`
     /// when the Session has an upstream proxy, its connections leaving from
@@ -379,24 +419,7 @@ impl EgressRelay {
         } else {
             settings.map(HostMapping::of).unwrap_or_default()
         };
-        let RelayTls {
-            authority,
-            exceptions,
-            trust,
-            client_certificates,
-            application_settings,
-        } = tls;
-        let terminating = authority.map(|authority| {
-            Arc::new(Terminating {
-                authority,
-                exceptions,
-                examiner: Arc::new(trust.examiner(clock)),
-                trust: trust.clone(),
-                client_certificates,
-                application_settings: Arc::clone(&application_settings),
-                sessions: Arc::default(),
-            })
-        });
+        let (terminating, trust, application_settings) = build_terminating(tls, clock);
         let delays = settings.map(Delays::of).unwrap_or_default();
         let relaying = Relaying {
             policy,
@@ -424,18 +447,7 @@ impl EgressRelay {
         };
         let listener = tcp::bind_loopback().await?;
         let address = listener.local_addr()?;
-        let state_owner = run.identity.owner().state_owner();
-        let record = Arc::new(Record {
-            address,
-            terminated: Mutex::owned(BTreeMap::new(), state_owner.clone()),
-            log: Arc::new(RequestLog::new(&run.trace)),
-            run,
-            met,
-            refusals: Mutex::owned(VecDeque::new(), state_owner.clone()),
-            unreached: Mutex::owned(BTreeMap::new(), state_owner.clone()),
-            client_hellos: Mutex::owned(VecDeque::new(), state_owner),
-            sequence: AtomicU64::new(0),
-        });
+        let record = build_record(address, run, met);
         let stop = CancellationToken::new();
         record.spawn(accept(
             listener,

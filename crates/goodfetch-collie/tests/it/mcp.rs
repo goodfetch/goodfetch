@@ -1522,7 +1522,9 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
             {
                 "expect": {
                     "method": "events.subscribe",
-                    "params": {}
+                    "params": {
+                        "run_id": "run-cancel-progress"
+                    }
                 }
             },
             {
@@ -1607,6 +1609,14 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                             "retryable": false,
                             "fix": "Retry the operation if you still need its result."
                         }
+                    }
+                }
+            },
+            {
+                "expect": {
+                    "method": "$/cancel",
+                    "params": {
+                        "id": 2
                     }
                 }
             },

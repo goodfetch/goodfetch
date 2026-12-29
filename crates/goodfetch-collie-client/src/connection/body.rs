@@ -25,7 +25,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-use super::save::CHUNKS_AHEAD;
+use super::save::{CHUNKS_AHEAD, StreamingRedirect};
 use super::{Core, to_value};
 use crate::call;
 use crate::error::Error;
@@ -116,15 +116,7 @@ impl Core {
         let timeout = self.wait_timeout();
         let deadline = timeout.map(call::kept_by_client);
         let method_arc: Arc<str> = Arc::from(PAGE_BODY.name);
-        let (call_params, redirect_saved) = if self.0.redirect.is_enabled() {
-            let shared = Arc::new(params);
-            (
-                OutgoingParams::Shared(Arc::clone(&shared)),
-                Some((Arc::clone(&method_arc), shared)),
-            )
-        } else {
-            (OutgoingParams::Owned(params), None)
-        };
+        let (call_params, redirect_saved) = self.prepare_redirectable_call(&method_arc, params);
 
         // Declared BEFORE `reading` so dropping this future mid-redirect cancels
         // the redirected call (`$/cancel`) before closing the temporary channel.
@@ -140,40 +132,31 @@ impl Core {
         .await?
         {
             Ok(value) => value,
-            Err(failure)
-                if !reading.received_any
-                    && failure.error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) = failure
-                        .error
-                        .detail_text("advertise_url")
-                        .map(str::to_owned)
-                    && let Some((redir_method, shared)) = redirect_saved =>
-            {
-                let (guard, redirect_deadline) = self
-                    .0
-                    .redirect
-                    .open_channel_for_save(
-                        &advertise_url,
-                        failure.client_expires_at,
-                        timeout,
-                        &redir_method,
-                        failure.error,
-                    )
-                    .await?;
-                let redirect_sender = guard.sender().clone();
-                _redirect_guard = Some(guard);
-                reading.reset_for_redirect(redirect_sender);
-                run_body_call(
-                    &reading.sender.clone(),
-                    redir_method,
-                    OutgoingParams::Shared(shared),
-                    redirect_deadline,
-                    &mut reading,
+            Err(failure) => match self
+                .try_open_streaming_redirect(
+                    !reading.received_any,
+                    failure,
+                    redirect_saved,
+                    timeout,
                 )
                 .await?
-                .map_err(|redirect_failure| normalize_body_call_error(redirect_failure.error))?
-            }
-            Err(failure) => return Err(normalize_body_call_error(failure.error)),
+            {
+                StreamingRedirect::Open(redir) => {
+                    let redirect_sender = redir.guard.sender().clone();
+                    _redirect_guard = Some(redir.guard);
+                    reading.reset_for_redirect(redirect_sender);
+                    run_body_call(
+                        &reading.sender.clone(),
+                        redir.method,
+                        redir.params,
+                        redir.deadline,
+                        &mut reading,
+                    )
+                    .await?
+                    .map_err(|redirect_failure| normalize_body_call_error(redirect_failure.error))?
+                }
+                StreamingRedirect::Original(error) => return Err(normalize_body_call_error(error)),
+            },
         };
 
         let reply: PageBodyRead = serde_json::from_value(result).map_err(|source| {

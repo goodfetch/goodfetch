@@ -68,10 +68,10 @@ pub(super) fn is_non_terminal_ending_code(code: ErrorCode) -> bool {
 /// Whether an ending call's error confirms that the Run reached a terminal
 /// lifecycle (`run_ended`, or an engine-answered failure outside the closed
 /// non-terminal set). Local client/validation errors (`!is_answer()`) never
-/// confirm termination except `run_ended`.
+/// confirm termination.
 pub(super) fn confirms_run_ended_error(error: &Error) -> bool {
-    error.code() == ErrorCode::RUN_ENDED
-        || (error.is_answer() && !is_non_terminal_ending_code(error.code()))
+    error.is_answer()
+        && (error.code() == ErrorCode::RUN_ENDED || !is_non_terminal_ending_code(error.code()))
 }
 
 /// Whether an ending call's outcome confirms Run termination.

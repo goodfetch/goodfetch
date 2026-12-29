@@ -5066,8 +5066,13 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
     use tokio_util::sync::CancellationToken;
 
     enum HttpConnMode {
-        DropAfterOne { drop_signal: CancellationToken },
-        Serve { generation: &'static str },
+        DropAfterOne {
+            drop_signal: CancellationToken,
+            dropped: Arc<tokio::sync::Notify>,
+        },
+        Serve {
+            generation: &'static str,
+        },
     }
 
     struct ReconnectHttpConnector {
@@ -5075,6 +5080,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
         modes: crate::sync::Mutex<VecDeque<HttpConnMode>>,
         connects: Arc<crate::sync::AtomicUsize>,
         methods_seen: Arc<crate::sync::Mutex<Vec<Vec<String>>>>,
+        opened_links: Arc<crate::sync::Mutex<Vec<crate::engine::EngineLink>>>,
     }
 
     impl crate::engine::EngineConnector for ReconnectHttpConnector {
@@ -5092,6 +5098,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
             let mode = self.modes.lock().pop_front().expect("http mode");
             let connects = Arc::clone(&self.connects);
             let methods_seen = Arc::clone(&self.methods_seen);
+            let opened_links = Arc::clone(&self.opened_links);
             Box::pin(async move {
                 let idx = connects.fetch_add(1, crate::sync::Ordering::SeqCst);
                 let slot = {
@@ -5122,7 +5129,10 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                     )
                     .await;
                     match mode {
-                        HttpConnMode::DropAfterOne { drop_signal } => {
+                        HttpConnMode::DropAfterOne {
+                            drop_signal,
+                            dropped,
+                        } => {
                             let req1 = read_tool_request(&mut lines).await;
                             methods_seen.lock()[slot].push(req1.method.clone());
                             write_line(
@@ -5145,6 +5155,9 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                                     }
                                 }
                             }
+                            drop(w);
+                            drop(lines);
+                            dropped.notify_waiters();
                         }
                         HttpConnMode::Serve { generation } => {
                             while let Some(line) = lines.next_line().await.ok().flatten() {
@@ -5177,6 +5190,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                     connect_timeout: None,
                 };
                 let (link, _) = crate::engine::EngineLink::connect(mcp_io, config).await?;
+                opened_links.lock().push(link.clone());
                 Ok(link)
             })
         }
@@ -5188,20 +5202,25 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
         let token = transports::new_launch_token().expect("token");
         let cancellation = CancellationToken::new();
         let stateful_drop = CancellationToken::new();
+        let stateful_dropped = Arc::new(tokio::sync::Notify::new());
         let stateless_drop = CancellationToken::new();
+        let stateless_dropped = Arc::new(tokio::sync::Notify::new());
         let connects = Arc::new(crate::sync::AtomicUsize::new(0));
         let methods_seen = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let opened_links = Arc::new(crate::sync::Mutex::new(Vec::new()));
         let connector = crate::engine::SharedEngineConnector::new(ReconnectHttpConnector {
             tasks: tasks.clone(),
             modes: crate::sync::Mutex::new(VecDeque::from([
                 HttpConnMode::DropAfterOne {
                     drop_signal: stateful_drop.clone(),
+                    dropped: Arc::clone(&stateful_dropped),
                 },
                 HttpConnMode::Serve {
                     generation: "stateful-reconnected",
                 },
                 HttpConnMode::DropAfterOne {
                     drop_signal: stateless_drop.clone(),
+                    dropped: Arc::clone(&stateless_dropped),
                 },
                 HttpConnMode::Serve {
                     generation: "stateless-reconnected",
@@ -5209,6 +5228,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
             ])),
             connects: Arc::clone(&connects),
             methods_seen: Arc::clone(&methods_seen),
+            opened_links: Arc::clone(&opened_links),
         });
         let bound = transports::BoundHttpServer::bind(
             transports::HttpServerConfig {
@@ -5318,9 +5338,13 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
 
         let s1 = post_stateless("run_start").await;
         assert_eq!(s1["result"]["structuredContent"]["run_id"], "gen1-2");
+        let stateless_link = opened_links.lock()[2].clone();
+        let dropped_wait = stateless_dropped.notified();
         stateless_drop.cancel();
-        // Wait briefly for the dropped stateless link to close cleanly.
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        dropped_wait.await;
+        while !stateless_link.is_closed() {
+            tokio::task::yield_now().await;
+        }
 
         let s2 = post_stateless("run_report").await;
         assert_ne!(s2["result"]["isError"], json!(true), "{s2}");

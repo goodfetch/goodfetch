@@ -448,3 +448,114 @@ fn run_list_include_report_authority_check_refuses_revoked_named_token_in_memory
         Err(TokenRefusalReason::Revoked)
     );
 }
+
+/// Over JSON-RPC on an open Named-token Daemon Connection, `run.list` with
+/// `include_report: true` succeeds while the token is active and returns
+/// `token_not_authorized` (`reason: "revoked"`) immediately once revoked
+/// (ADR 0102).
+///
+/// Covers: `operation:run.list`, `error:token_not_authorized`
+#[test]
+fn run_list_include_report_rpc_refuses_revoked_named_token() {
+    use jiff::Timestamp;
+    use secrecy::SecretString;
+
+    use crate::accounts::{AccountsStore, TokenScope};
+    use crate::daemon::DaemonOptions;
+
+    let env = TestEnv::new();
+    attached_on(&engine(Product::Collie), &env, |mut client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await.unwrap();
+
+        let started = call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "run-ended" }),
+        )
+        .await;
+        assert!(started.get("result").is_some(), "{started}");
+        let finished = call(
+            &mut client,
+            2,
+            "run.finish",
+            json!({ "run_id": "run-ended" }),
+        )
+        .await;
+        assert!(finished.get("result").is_some(), "{finished}");
+    });
+
+    let accounts_path = env.home().join("1").join("accounts-store.sqlite");
+    let accounts = AccountsStore::open(&accounts_path, None).unwrap();
+    let token_secret = "revoked-reader-named-token-secret";
+    let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    accounts
+        .add_scoped_named_token(
+            "revoked-reader",
+            &SecretString::from(token_secret),
+            TokenScope::ReadOnly,
+            now,
+        )
+        .unwrap();
+    let revocations = accounts.revocations();
+    let options = DaemonOptions {
+        accounts: Some(accounts),
+        ..super::daemon::the_pick()
+    };
+
+    let (_end, (before, after)) = super::daemon::daemon(
+        &engine(Product::Collie),
+        &env,
+        options,
+        |dialer| async move {
+            let mut client = super::daemon::opened(
+                &dialer,
+                super::daemon::hello_with("collie", "0.1", "sdk_typescript", Some(token_secret)),
+            )
+            .await;
+
+            let before = call(
+                &mut client,
+                1,
+                "run.list",
+                json!({
+                    "run_ids": ["run-ended"],
+                    "include_report": true,
+                }),
+            )
+            .await;
+
+            revocations.mark_revoked("revoked-reader");
+
+            let after = call(
+                &mut client,
+                2,
+                "run.list",
+                json!({
+                    "run_ids": ["run-ended"],
+                    "include_report": true,
+                }),
+            )
+            .await;
+
+            (before, after)
+        },
+    );
+
+    assert_eq!(
+        before["result"]["reports"]["run-ended"]["status"],
+        json!("available"),
+        "active Named token must read reports via run.list: {before}"
+    );
+    assert_eq!(
+        after["error"]["data"]["code"],
+        json!("token_not_authorized"),
+        "revoked Named token must be refused on run.list include_report: {after}"
+    );
+    assert_eq!(
+        after["error"]["data"]["reason"],
+        json!("revoked"),
+        "revocation reason must be reported: {after}"
+    );
+}

@@ -18,7 +18,6 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
 use goodfetch_collie_client::blocking;
@@ -794,6 +793,10 @@ fn exposed_daemon_bounds_page_body_by_timeout_wait_and_honors_null_unbounded() {
     let (tx2, rx2) = oneshot::channel();
     let (net2, _) = MultiDial::network(vec![DialStep::Accept(tx2)]);
     let bytes = runtime.block_on(async {
+        let body_requested = Arc::new(tokio::sync::Notify::new());
+        let release_body = Arc::new(tokio::sync::Notify::new());
+        let body_requested_peer = Arc::clone(&body_requested);
+        let release_body_peer = Arc::clone(&release_body);
         let peer = async move {
             let (mut lines, mut writer) = rx2.await.unwrap();
             while let Some(msg) = read_peer(&mut lines).await {
@@ -843,7 +846,8 @@ fn exposed_daemon_bounds_page_body_by_timeout_wait_and_honors_null_unbounded() {
                         .await;
                     }
                     "page.body" => {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        body_requested_peer.notify_one();
+                        release_body_peer.notified().await;
                         stream_all_chunks(&mut lines, &mut writer, &id, payload, payload.len())
                             .await;
                     }
@@ -852,6 +856,14 @@ fn exposed_daemon_bounds_page_body_by_timeout_wait_and_honors_null_unbounded() {
                     _ => {}
                 }
             }
+        };
+
+        let release = async move {
+            body_requested.notified().await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            release_body.notify_one();
         };
 
         let client = async {
@@ -873,7 +885,7 @@ fn exposed_daemon_bounds_page_body_by_timeout_wait_and_honors_null_unbounded() {
             bytes
         };
 
-        let (bytes, ()) = tokio::join!(client, peer);
+        let (bytes, (), ()) = tokio::join!(client, peer, release);
         bytes
     });
     assert_eq!(bytes, payload);

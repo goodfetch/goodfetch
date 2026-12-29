@@ -120,16 +120,16 @@ enum AcquireStep {
     Ready(AcquiredLink),
     Wait {
         rx: watch::Receiver<FlightOutcome>,
-        evicted_gate: Option<Arc<LinkLossGate>>,
+        evicted: Option<ActiveLink>,
     },
     Lead {
         flight_id: u64,
         is_reconnect: bool,
         tx: watch::Sender<FlightOutcome>,
-        evicted_gate: Option<Arc<LinkLossGate>>,
+        evicted: Option<ActiveLink>,
     },
     Closed {
-        evicted_gate: Option<Arc<LinkLossGate>>,
+        evicted: Option<ActiveLink>,
     },
 }
 
@@ -234,21 +234,47 @@ impl EngineLinkHandle {
 
     /// Acquires a live [`EngineLink`], coalescing concurrent callers onto a
     /// single connect/reconnect attempt when no open link is active.
+    #[cfg(test)]
     pub(crate) async fn acquire(&self) -> Result<AcquiredLink, EngineLinkError> {
+        self.acquire_with_eviction(None).await
+    }
+
+    /// Acquires a live [`EngineLink`], cancelling promptly when `cancel` fires.
+    pub(crate) async fn acquire_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<AcquiredLink, HandleCallError> {
+        self.acquire_with_eviction_cancellable(None, cancel).await
+    }
+
+    /// Atomically evicts `stale_generation` (if it is still active) and opens a
+    /// fresh link via single-flight reconnect, cancelling promptly when
+    /// `cancel` fires (used after a strictly pre-send `ClosedPreSend`
+    /// rejection).
+    pub(crate) async fn reconnect_after_pre_send_cancellable(
+        &self,
+        stale_generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<AcquiredLink, HandleCallError> {
+        self.acquire_with_eviction_cancellable(Some(stale_generation), cancel)
+            .await
+    }
+
+    async fn acquire_with_eviction(
+        &self,
+        evict_generation: Option<u64>,
+    ) -> Result<AcquiredLink, EngineLinkError> {
         loop {
-            match self.plan_acquire() {
+            match self.plan_acquire(evict_generation) {
                 AcquireStep::Ready(acquired) => return Ok(acquired),
-                AcquireStep::Closed { evicted_gate } => {
-                    fire_gate(evicted_gate);
+                AcquireStep::Closed { evicted } => {
+                    close_evicted(evicted);
                     return Err(EngineLinkError::Transport(
                         "The engine connection is closed.".to_owned(),
                     ));
                 }
-                AcquireStep::Wait {
-                    mut rx,
-                    evicted_gate,
-                } => {
-                    fire_gate(evicted_gate);
+                AcquireStep::Wait { mut rx, evicted } => {
+                    close_evicted(evicted);
                     if let Some(result) = wait_for_flight(&mut rx).await {
                         return result;
                     }
@@ -257,24 +283,22 @@ impl EngineLinkHandle {
                     flight_id,
                     is_reconnect,
                     tx,
-                    evicted_gate,
+                    evicted,
                 } => {
-                    fire_gate(evicted_gate);
-                    return self.drive_flight(flight_id, is_reconnect, tx).await;
+                    // Hold `FlightGuard` before running `close_evicted` so
+                    // `state.in_flight` stays reserved while the evicted link
+                    // closes and its `LinkLossGate` fires synchronously, and
+                    // still releases cleanly on unwind.
+                    let guard = FlightGuard {
+                        handle: self,
+                        flight_id,
+                        tx: Some(tx),
+                    };
+                    close_evicted(evicted);
+                    return self.drive_flight(guard, is_reconnect).await;
                 }
             }
         }
-    }
-
-    /// Evicts `stale_generation` if it is still the active link and opens a
-    /// fresh link via single-flight reconnect (used after a strictly pre-send
-    /// `ClosedPreSend` rejection).
-    pub(crate) async fn reconnect_after_pre_send(
-        &self,
-        stale_generation: u64,
-    ) -> Result<AcquiredLink, EngineLinkError> {
-        self.evict_if_generation(stale_generation);
-        self.acquire().await
     }
 
     /// Invokes a catalog operation, allowing at most one transparent
@@ -378,8 +402,9 @@ impl EngineLinkHandle {
         }
     }
 
-    async fn acquire_cancellable(
+    async fn acquire_with_eviction_cancellable(
         &self,
+        evict_generation: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<AcquiredLink, HandleCallError> {
         tokio::select! {
@@ -388,7 +413,9 @@ impl EngineLinkHandle {
                 CancelledBy::Client,
                 "The tool call was cancelled.",
             ))),
-            outcome = self.acquire() => outcome.map_err(HandleCallError::Connect),
+            outcome = self.acquire_with_eviction(evict_generation) => {
+                outcome.map_err(HandleCallError::Connect)
+            }
         }
     }
 
@@ -417,37 +444,40 @@ impl EngineLinkHandle {
                     }
                     allow_presend_reconnect = false;
                     progress = returned_progress;
-                    self.evict_if_generation(acquired.generation);
-                    acquired = self.acquire_cancellable(cancel).await?;
+                    acquired = self
+                        .reconnect_after_pre_send_cancellable(acquired.generation, cancel)
+                        .await?;
                 }
             }
         }
     }
 
-    fn plan_acquire(&self) -> AcquireStep {
+    fn plan_acquire(&self, evict_generation: Option<u64>) -> AcquireStep {
         let mut state = self.state.lock();
         if state.shutdown {
-            return AcquireStep::Closed { evicted_gate: None };
+            return AcquireStep::Closed { evicted: None };
         }
-        let mut evicted_gate = None;
+        let mut evicted = None;
         if let Some(active) = &state.active {
-            if !active.link.is_closed() {
+            let should_evict = active.link.is_closed()
+                || evict_generation.is_some_and(|stale| active.generation == stale);
+            if !should_evict {
                 return AcquireStep::Ready(AcquiredLink {
                     link: active.link.clone(),
                     generation: active.generation,
                     reconnected: false,
                 });
             }
-            evicted_gate = state.active.take().and_then(|evicted| evicted.loss_gate);
+            evicted = state.active.take();
         }
         if let Some(flight) = &state.in_flight {
             return AcquireStep::Wait {
                 rx: flight.rx.clone(),
-                evicted_gate,
+                evicted,
             };
         }
         if self.connector.is_none() {
-            return AcquireStep::Closed { evicted_gate };
+            return AcquireStep::Closed { evicted };
         }
         let flight_id = state.next_flight_id;
         state.next_flight_id += 1;
@@ -458,21 +488,16 @@ impl EngineLinkHandle {
             flight_id,
             is_reconnect,
             tx,
-            evicted_gate,
+            evicted,
         }
     }
 
     async fn drive_flight(
         &self,
-        flight_id: u64,
+        guard: FlightGuard<'_>,
         is_reconnect: bool,
-        tx: watch::Sender<FlightOutcome>,
     ) -> Result<AcquiredLink, EngineLinkError> {
-        let guard = FlightGuard {
-            handle: self,
-            flight_id,
-            tx: Some(tx),
-        };
+        let flight_id = guard.flight_id;
         let Some(connector) = self.connector.as_ref() else {
             let err = EngineLinkError::Transport("The engine connection is closed.".to_owned());
             guard.complete(Err(err.clone()));
@@ -545,24 +570,12 @@ impl EngineLinkHandle {
             }
         }
     }
+}
 
-    fn evict_if_generation(&self, stale_generation: u64) {
-        let evicted = {
-            let mut state = self.state.lock();
-            if state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == stale_generation)
-            {
-                state.active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(evicted) = evicted {
-            evicted.link.close_now();
-            fire_gate(evicted.loss_gate);
-        }
+fn close_evicted(evicted: Option<ActiveLink>) {
+    if let Some(evicted) = evicted {
+        evicted.link.close_now();
+        fire_gate(evicted.loss_gate);
     }
 }
 
@@ -1376,6 +1389,124 @@ mod tests {
 
             shared.close().await;
             let _e2 = connector.take_engine();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn atomic_evict_fires_loss_gate_before_concurrent_acquire_opens_next_generation() {
+        struct RecordingConnector {
+            inner: Arc<QueueConnector>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl EngineConnector for RecordingConnector {
+            fn connect(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>>
+            {
+                let inner = Arc::clone(&self.inner);
+                let events = Arc::clone(&self.events);
+                Box::pin(async move {
+                    let attempt = inner.attempts.load(Ordering::SeqCst) + 1;
+                    if attempt >= 2 {
+                        events.lock().push("connect_gen2");
+                    }
+                    ArcQueueConnector(inner).connect().await
+                })
+            }
+        }
+
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime builds");
+        rt.block_on(async {
+            let tasks = TaskTracker::new();
+            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let loss_entered = Arc::new(Notify::new());
+            let (release_loss_tx, release_loss_rx) = std::sync::mpsc::channel::<()>();
+            let release_loss_rx = Arc::new(Mutex::new(Some(release_loss_rx)));
+
+            let events_for_loss = Arc::clone(&events);
+            let loss_entered_cb = Arc::clone(&loss_entered);
+            let release_loss_cb = Arc::clone(&release_loss_rx);
+
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                ],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(RecordingConnector {
+                    inner: Arc::clone(&connector),
+                    events: Arc::clone(&events),
+                }),
+                false,
+                Some(Arc::new(move || {
+                    events_for_loss.lock().push("loss_start");
+                    loss_entered_cb.notify_waiters();
+                    if let Some(rx) = release_loss_cb.lock().take() {
+                        let _ = rx.recv();
+                    }
+                    events_for_loss.lock().push("loss_done");
+                })),
+            ));
+
+            let gen1 = handle.acquire().await.expect("gen 1 opens");
+            assert_eq!(gen1.generation, 1);
+            assert_eq!(connector.attempts(), 1);
+            let _eng1 = connector.take_engine();
+
+            // Caller A atomically evicts gen 1 and begins single-flight reconnect.
+            // While `on_link_lost` is paused inside `close_evicted`, Caller B invokes
+            // `acquire()` concurrently; it MUST wait on Caller A's `in_flight` slot
+            // instead of opening gen 2 before `LinkLossGate` completes.
+            let h_a = Arc::clone(&handle);
+            let caller_a = tasks.spawn(async move {
+                h_a.reconnect_after_pre_send_cancellable(1, &CancellationToken::new())
+                    .await
+            });
+            loss_entered.notified().await;
+
+            let h_b = Arc::clone(&handle);
+            let caller_b = tasks.spawn(async move { h_b.acquire().await });
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                connector.attempts(),
+                1,
+                "concurrent acquire must not start gen 2 while evicted LinkLossGate is still running"
+            );
+            assert_eq!(*events.lock(), vec!["loss_start"]);
+
+            release_loss_tx.send(()).expect("release loss callback");
+
+            let acq_a = caller_a.await.unwrap().expect("caller A reconnects to gen 2");
+            let acq_b = caller_b
+                .await
+                .unwrap()
+                .expect("caller B coalesces onto gen 2");
+            assert_eq!(acq_a.generation, 2);
+            assert_eq!(acq_b.generation, 2);
+            assert_eq!(connector.attempts(), 2);
+            assert_eq!(*events.lock(), vec!["loss_start", "loss_done", "connect_gen2"]);
+
+            handle.close().await;
+            let _eng2 = connector.take_engine();
             tasks.close();
             tasks.wait().await;
         });

@@ -941,6 +941,18 @@ mod tests {
 
         use crate::Crawl;
 
+        struct FailingPayload;
+        impl serde::Serialize for FailingPayload {
+            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for FailingPayload {
+            fn deserialize<D: serde::Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
+                Ok(Self)
+            }
+        }
+
         // 1. Unhandled Label (`label_unhandled`) produced before crawl.start is sent.
         let mut crawl = Crawl::new();
         let handled = crawl.label::<()>("handled").expect("declare handled label");
@@ -970,17 +982,6 @@ mod tests {
         ));
 
         // 3. Local Payload refusal (`payload_invalid`) on pre-send serialization.
-        struct FailingPayload;
-        impl serde::Serialize for FailingPayload {
-            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("cannot serialize"))
-            }
-        }
-        impl<'de> serde::Deserialize<'de> for FailingPayload {
-            fn deserialize<D: serde::Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
-                Ok(Self)
-            }
-        }
         let mut payload_crawl = Crawl::new();
         let payload_label = payload_crawl
             .label::<FailingPayload>("with-payload")

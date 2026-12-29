@@ -799,11 +799,18 @@ impl Error {
     }
 
     /// Normalizes a `page.body` failure (such as `body_not_found`) into
-    /// `body_unavailable`, preserving its message and attaching the original
+    /// `body_unavailable`, preserving its message, standard correlation fields
+    /// (`operation`, `call_id`, `run_id`, `fix`), and attaching the original
     /// error as `source()` (ADR 0024).
     pub(crate) fn body_unavailable_from(source: Self) -> Self {
         let message = source.message().to_owned();
-        Self::body_unavailable(message, Some(Box::new(source)))
+        let mut error = Self::body_unavailable(message, None);
+        for key in ["operation", "call_id", "run_id", "fix"] {
+            if let Some(value) = source.0.data.get(key) {
+                error.0.data.insert(key.to_owned(), value.clone());
+            }
+        }
+        error.caused_by(source)
     }
 
     /// A response's body is not JSON, or not the JSON the program reads it

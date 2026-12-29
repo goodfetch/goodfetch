@@ -519,11 +519,27 @@ impl DaemonDiscoveryMode {
     }
 }
 
+pub(super) struct DaemonConnectorCleanup {
+    initial_link: Arc<Mutex<Option<EngineLink>>>,
+    tasks: TaskTracker,
+}
+
+impl DaemonConnectorCleanup {
+    pub(super) async fn shutdown(self) {
+        if let Some(unused) = self.initial_link.lock().take() {
+            unused.close().await;
+        }
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
+
 pub(super) struct DaemonConnector {
     mode: DaemonDiscoveryMode,
     initial_link: Arc<Mutex<Option<EngineLink>>>,
     context: Arc<McpDaemonContext>,
     handle: Handle,
+    tasks: TaskTracker,
 }
 
 impl DaemonConnector {
@@ -533,15 +549,29 @@ impl DaemonConnector {
         context: McpDaemonContext,
         handle: Handle,
         initial_link: Option<EngineLink>,
-    ) -> (Self, Arc<Mutex<Option<EngineLink>>>) {
+    ) -> (Self, DaemonConnectorCleanup) {
         let initial_link = Arc::new(Mutex::new(initial_link));
+        let tasks = TaskTracker::new();
         let connector = Self {
             mode: DaemonDiscoveryMode::from_discovered(daemon, choice),
             initial_link: Arc::clone(&initial_link),
             context: Arc::new(context),
             handle,
+            tasks: tasks.clone(),
         };
-        (connector, initial_link)
+        (
+            connector,
+            DaemonConnectorCleanup {
+                initial_link,
+                tasks,
+            },
+        )
+    }
+}
+
+impl Drop for DaemonConnector {
+    fn drop(&mut self) {
+        self.tasks.close();
     }
 }
 
@@ -560,8 +590,8 @@ impl EngineConnector for DaemonConnector {
                 DaemonDiscoveryMode::Local { start_if_stopped } => {
                     let ctx = Arc::clone(&self.context);
                     let start = *start_if_stopped;
-                    let tasks = TaskTracker::new();
-                    let discovered = tasks
+                    let discovered = self
+                        .tasks
                         .spawn_blocking_on(
                             move || ctx.machine().daemon_for_mcp(start),
                             &self.handle,
@@ -1042,7 +1072,7 @@ mod tests {
             });
 
             let ctx = test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
-            let (connector, _unused) = DaemonConnector::new(
+            let (connector, cleanup) = DaemonConnector::new(
                 DiscoveredMcpDaemon::from_runtime_file(old_file),
                 Choice::Auto,
                 ctx,
@@ -1054,6 +1084,7 @@ mod tests {
                 .await
                 .expect("DaemonConnector must follow handover to replacement pick");
             link.close().await;
+            cleanup.shutdown().await;
             tasks.close();
             tasks.wait().await;
         });
@@ -1220,7 +1251,7 @@ mod tests {
                 panic!("initial open failed: {:?}", err.into_engine_link_error())
             });
 
-            let (connector, _) = DaemonConnector::new(
+            let (connector, cleanup) = DaemonConnector::new(
                 resolved1,
                 Choice::Auto,
                 ctx,
@@ -1277,6 +1308,7 @@ mod tests {
             assert_eq!(r2["instance"], "local-gen-2");
 
             link2.close().await;
+            cleanup.shutdown().await;
             tasks.close();
             tasks.wait().await;
         });
@@ -1307,7 +1339,7 @@ mod tests {
             //    (NEVER silently switches to an in-process Attached engine).
             let ctx_auto =
                 test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
-            let (auto_connector, _) = DaemonConnector::new(
+            let (auto_connector, auto_cleanup) = DaemonConnector::new(
                 stale_discovered.clone(),
                 Choice::Auto,
                 ctx_auto,
@@ -1333,7 +1365,7 @@ mod tests {
                 layer: None,
                 reason: "forced invalid machine setting for start-path check".to_owned(),
             });
-            let (daemon_connector, _) = DaemonConnector::new(
+            let (daemon_connector, daemon_cleanup) = DaemonConnector::new(
                 stale_discovered,
                 Choice::Daemon,
                 ctx_daemon,
@@ -1380,6 +1412,8 @@ mod tests {
             assert_eq!(reply["instance"], "local-restarted");
 
             link.close().await;
+            auto_cleanup.shutdown().await;
+            daemon_cleanup.shutdown().await;
             tasks.close();
             tasks.wait().await;
         });
@@ -1419,7 +1453,7 @@ mod tests {
                 pid: None,
             };
             let ctx = test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
-            let (connector, _) =
+            let (connector, cleanup) =
                 DaemonConnector::new(remote, Choice::Auto, ctx, Handle::current(), None);
 
             let link = connector
@@ -1440,6 +1474,7 @@ mod tests {
             assert_eq!(reply["instance"], "remote-daemon");
 
             link.close().await;
+            cleanup.shutdown().await;
             tasks.close();
             tasks.wait().await;
         });

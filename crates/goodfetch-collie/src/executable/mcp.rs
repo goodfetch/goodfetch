@@ -470,7 +470,7 @@ fn run_stdio(
         if let Some(discovered) = daemon {
             match open_verified_daemon_link(discovered, &daemon_context, &Handle::current()).await {
                 Ok((link, resolved)) => {
-                    let (daemon_connector, initial_link) = DaemonConnector::new(
+                    let (daemon_connector, cleanup) = DaemonConnector::new(
                         resolved,
                         choice,
                         daemon_context,
@@ -482,9 +482,7 @@ fn run_stdio(
                         SharedEngineConnector::new(daemon_connector),
                     );
                     let outcome = transports::serve_stdio(server).await;
-                    if let Some(unused) = initial_link.lock().take() {
-                        unused.close().await;
-                    }
+                    cleanup.shutdown().await;
                     return match outcome {
                         Ok(()) => McpServeOutcome::Ok,
                         Err(err) => McpServeOutcome::Error(err.to_string()),
@@ -790,7 +788,7 @@ async fn serve_http_on_daemon(
     refusal_recorder: SharedRefusalRecorder,
     shutdown: CancellationToken,
 ) -> Result<(), String> {
-    let (daemon_connector, initial_link) = DaemonConnector::new(
+    let (daemon_connector, cleanup) = DaemonConnector::new(
         resolved_daemon,
         choice,
         daemon_context,
@@ -813,9 +811,7 @@ async fn serve_http_on_daemon(
     {
         Ok(bound) => bound,
         Err(err) => {
-            if let Some(unused) = initial_link.lock().take() {
-                unused.close().await;
-            }
+            cleanup.shutdown().await;
             return Err(err.to_string());
         }
     };
@@ -824,9 +820,7 @@ async fn serve_http_on_daemon(
         token: startup_token,
     });
     let result = bound.serve().await.map_err(|err| err.to_string());
-    if let Some(unused) = initial_link.lock().take() {
-        unused.close().await;
-    }
+    cleanup.shutdown().await;
     result
 }
 

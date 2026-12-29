@@ -1092,3 +1092,139 @@ fn close_writes_nothing_on_non_terminal_abort_failure_and_transport_loss() {
     let status = process.child().wait().unwrap();
     assert!(status.success(), "scripted daemon exited with {status}");
 }
+
+#[test]
+fn close_after_terminal_progress_succeeds_without_writing_when_connection_closed() {
+    let runtime = real_time_runtime();
+    let env = TestEnv::new();
+    let work = tempfile::tempdir().unwrap();
+    let hello = daemon_hello();
+
+    // Case 1: peer closes transport after terminal `run.progress` (so `connection.is_closed()`
+    // or `is_ended_by_close()` holds before `run.close()` runs) -> `run.close()` returns `Ok(())`
+    // without writing anything.
+    let closed_before_path = work.path().join("ended-closed-before.warc");
+    let mut steps1 = Vec::new();
+    steps1.extend(run_start_steps(
+        "run-ended-closed-before",
+        &closed_before_path,
+    ));
+    steps1.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-ended-closed-before" }
+        }
+    }));
+    steps1.push(progress_reply(
+        "run-ended-closed-before",
+        1,
+        "finished",
+        true,
+    ));
+    steps1.push(json!({ "close": {} }));
+
+    let (process1, endpoint1) = scripted_daemon_from_steps(&env, &hello, steps1);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint1),
+            hello.clone(),
+        )
+        .await
+        .unwrap();
+
+        let run = connection
+            .start()
+            .recording(Recording::record(closed_before_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let mut progress = run.progress();
+        let last = progress.next().await.unwrap().unwrap();
+        assert_eq!(last.lifecycle, Lifecycle::Finished);
+        assert!(last.last);
+        drop(progress);
+
+        // Wait until the peer close settles on the client connection so `run.close()` observes
+        // a closed/lost connection on `State::Ended`.
+        let probe = run.call("run.progress").await.unwrap_err();
+        assert!(
+            matches!(
+                probe.code(),
+                ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST | ErrorCode::ENGINE_EXITED
+            ),
+            "expected connection loss after peer close, got {probe:?}"
+        );
+
+        run.close()
+            .await
+            .expect("close on State::Ended must succeed when connection is already closed");
+        assert!(
+            !closed_before_path.exists(),
+            "close on closed connection must write nothing"
+        );
+        connection.close().await.unwrap();
+    });
+    let status1 = process1.child().wait().unwrap();
+    assert!(status1.success(), "scripted daemon 1 exited with {status1}");
+
+    // Case 2: peer accepts `recording.save_as` during `run.close()` on `State::Ended` and drops
+    // the connection mid-stream (`error.is_ended_by_close()`) -> `run.close()` returns `Ok(())`
+    // without writing anything.
+    let closed_mid_path = work.path().join("ended-closed-mid.warc");
+    let mut steps2 = Vec::new();
+    steps2.extend(run_start_steps("run-ended-closed-mid", &closed_mid_path));
+    steps2.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-ended-closed-mid" }
+        }
+    }));
+    steps2.push(progress_reply("run-ended-closed-mid", 1, "finished", true));
+    steps2.push(json!({
+        "expect": {
+            "method": "recording.save_as",
+            "params": {
+                "run_id": "run-ended-closed-mid",
+                "filename": "ended-closed-mid.warc"
+            }
+        }
+    }));
+    steps2
+        .push(json!({ "expect": { "method": "$/credit", "params": { "id": 4, "credits": 16 } } }));
+    steps2.push(json!({ "close": {} }));
+
+    let (process2, endpoint2) = scripted_daemon_from_steps(&env, &hello, steps2);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint2),
+            hello,
+        )
+        .await
+        .unwrap();
+
+        let run = connection
+            .start()
+            .recording(Recording::record(closed_mid_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let mut progress = run.progress();
+        let last = progress.next().await.unwrap().unwrap();
+        assert_eq!(last.lifecycle, Lifecycle::Finished);
+        assert!(last.last);
+        drop(progress);
+
+        run.close()
+            .await
+            .expect("close on State::Ended must suppress is_ended_by_close()");
+        assert!(
+            !closed_mid_path.exists(),
+            "connection drop during recording.save_as must write nothing"
+        );
+        connection.close().await.unwrap();
+    });
+    let status2 = process2.child().wait().unwrap();
+    assert!(status2.success(), "scripted daemon 2 exited with {status2}");
+}

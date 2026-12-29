@@ -381,7 +381,7 @@ pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind
             waited_for: waited_for.to_owned(),
         });
     }
-    if !error.is_answer() && error.is_local_validation() {
+    if !dispatched && !error.is_answer() && error.is_local_validation() {
         return StartFailureKind::Unsent(UnsentReason::InvalidInput);
     }
     if !dispatched && error.code() == ErrorCode::CALL_CANCELLED && !error.is_answer() {
@@ -1276,6 +1276,10 @@ mod tests {
         assert!(matches!(
             classify_start_error(&marked_sdk, false),
             StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+        assert!(matches!(
+            classify_start_error(&marked_sdk, true),
+            StartFailureKind::Uncertain
         ));
 
         let unmarked_sdk = Error::of_sdk(

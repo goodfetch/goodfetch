@@ -877,7 +877,16 @@ impl HeldRun {
             }
             match was {
                 State::Closed => Ok(()),
-                State::Ended => run.save_recording_on_end(Ok(())).await,
+                State::Ended => {
+                    if run.connection.is_closed() {
+                        Ok(())
+                    } else {
+                        match run.save_recording_on_end(Ok(())).await {
+                            Err(error) if error.is_ended_by_close() => Ok(()),
+                            other => other,
+                        }
+                    }
+                }
                 State::Running => {
                     let params = RunAbortParams {
                         run_id: run.run_id.clone(),

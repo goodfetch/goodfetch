@@ -11,6 +11,8 @@
     reason = "the tests read and set up the files outside any async worker"
 )]
 
+mod body;
+
 use std::path::{Path, PathBuf};
 
 use goodfetch_collie_client::Error;

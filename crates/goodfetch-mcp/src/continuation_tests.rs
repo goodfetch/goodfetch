@@ -1554,6 +1554,29 @@ impl OAuthMetadataFetcher for StaticJwksFetcher {
     }
 }
 
+fn static_ed25519_oauth_server(
+    issuer: &str,
+    audience: &str,
+    key: &SigningKey,
+    kid: &str,
+) -> OAuthResourceServer {
+    OAuthResourceServer::new(
+        OAuthConfig::new(issuer, audience).unwrap(),
+        SharedOAuthMetadataFetcher::new(StaticJwksFetcher {
+            issuer: issuer.to_owned(),
+            jwks: json!({
+                "keys": [{
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "kid": kid,
+                    "x": BASE64URL_NOPAD.encode(key.verifying_key().as_bytes()),
+                }]
+            }),
+        }),
+        EpochSecondsClock::new(|| 1_700_000_000),
+    )
+}
+
 #[derive(Default)]
 struct InMemoryRevocationSet {
     revoked_jtis: Mutex<BTreeSet<String>>,
@@ -1900,22 +1923,8 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
         let kid = "ed25519-k1";
         let revocations = Arc::new(InMemoryRevocationSet::default());
         let oauth = Arc::new(
-            OAuthResourceServer::new(
-                OAuthConfig::new(issuer, audience).unwrap(),
-                SharedOAuthMetadataFetcher::new(StaticJwksFetcher {
-                    issuer: issuer.to_owned(),
-                    jwks: json!({
-                        "keys": [{
-                            "kty": "OKP",
-                            "crv": "Ed25519",
-                            "kid": kid,
-                            "x": BASE64URL_NOPAD.encode(key.verifying_key().as_bytes()),
-                        }]
-                    }),
-                }),
-                EpochSecondsClock::new(|| 1_700_000_000),
-            )
-            .with_revocation_checker(SharedRevocationChecker::new(Arc::clone(&revocations))),
+            static_ed25519_oauth_server(issuer, audience, &key, kid)
+                .with_revocation_checker(SharedRevocationChecker::new(Arc::clone(&revocations))),
         );
 
         let release_oauth = CancellationToken::new();
@@ -2901,21 +2910,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
         let audience = "https://cont-reconnect.local/mcp";
         let key = SigningKey::from_bytes(&[0x44; 32]);
         let kid = "ed25519-k2";
-        let oauth = Arc::new(OAuthResourceServer::new(
-            OAuthConfig::new(issuer, audience).unwrap(),
-            SharedOAuthMetadataFetcher::new(StaticJwksFetcher {
-                issuer: issuer.to_owned(),
-                jwks: json!({
-                    "keys": [{
-                        "kty": "OKP",
-                        "crv": "Ed25519",
-                        "kid": kid,
-                        "x": BASE64URL_NOPAD.encode(key.verifying_key().as_bytes()),
-                    }]
-                }),
-            }),
-            EpochSecondsClock::new(|| 1_700_000_000),
-        ));
+        let oauth = Arc::new(static_ed25519_oauth_server(issuer, audience, &key, kid));
         let token_alice = sign_ed25519_jwt(
             &key,
             kid,

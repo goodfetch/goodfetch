@@ -646,6 +646,81 @@ impl InspectBatchState {
     }
 }
 
+pub(crate) struct InspectBatchPlan {
+    unique: Vec<RunId>,
+    offset: usize,
+    options: InspectRunsOptions,
+    state: InspectBatchState,
+}
+
+impl InspectBatchPlan {
+    pub(crate) fn start(
+        run_ids: &[RunId],
+        options: InspectRunsOptions,
+    ) -> Result<Self, Vec<InspectRunOutcome>> {
+        if run_ids.is_empty() {
+            return Err(Vec::new());
+        }
+        if is_cancelled(options.cancel.as_ref()) {
+            return Err(run_ids
+                .iter()
+                .cloned()
+                .map(|run_id| InspectRunOutcome::Cancelled { run_id })
+                .collect());
+        }
+        let unique = dedup_run_ids(run_ids);
+        let state = InspectBatchState::new(unique.len());
+        Ok(Self {
+            unique,
+            offset: 0,
+            options,
+            state,
+        })
+    }
+
+    pub(crate) fn cancel(&self) -> Option<&SelectionCancel> {
+        self.options.cancel.as_ref()
+    }
+
+    pub(crate) fn next_batch(&mut self) -> Option<RunListParams> {
+        if self.offset >= self.unique.len() {
+            return None;
+        }
+        let remaining = &self.unique[self.offset..];
+        if is_cancelled(self.options.cancel.as_ref()) {
+            self.state.cancel_remaining(remaining);
+            self.offset = self.unique.len();
+            return None;
+        }
+        let end = (self.offset + RUN_LIST_REPORT_LIMIT).min(self.unique.len());
+        let chunk = &self.unique[self.offset..end];
+        Some(RunListParams {
+            run_ids: chunk.to_vec(),
+            include_report: self.options.include_report,
+            ..RunListParams::default()
+        })
+    }
+
+    pub(crate) fn record(&mut self, result: Result<Answer<RunList>, Error>) -> bool {
+        let end = (self.offset + RUN_LIST_REPORT_LIMIT).min(self.unique.len());
+        let remaining = &self.unique[self.offset..];
+        let chunk = &self.unique[self.offset..end];
+        let keep_going = self.state.record_batch_result(
+            chunk,
+            remaining,
+            self.options.include_report,
+            self.options.cancel.as_ref(),
+            result,
+        );
+        self.offset = if keep_going { end } else { self.unique.len() };
+        keep_going
+    }
+
+    pub(crate) fn finish(self, run_ids: &[RunId]) -> Vec<InspectRunOutcome> {
+        self.state.finish(run_ids)
+    }
+}
+
 pub(crate) fn classify_stop_outcome(
     run_id: RunId,
     result: Result<Answer<RunReport>, Error>,
@@ -678,41 +753,17 @@ where
     F: FnMut(RunListParams) -> Fut,
     Fut: IntoFuture<Output = Result<Answer<RunList>, Error>>,
 {
-    if run_ids.is_empty() {
-        return Vec::new();
-    }
-    let cancel = options.cancel.as_ref();
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
-    }
-
-    let unique = dedup_run_ids(run_ids);
-    let mut state = InspectBatchState::new(unique.len());
-    let mut offset = 0;
-    while offset < unique.len() {
-        let remaining = &unique[offset..];
-        if is_cancelled(cancel) {
-            state.cancel_remaining(remaining);
+    let mut plan = match InspectBatchPlan::start(run_ids, options) {
+        Ok(plan) => plan,
+        Err(early) => return early,
+    };
+    while let Some(params) = plan.next_batch() {
+        let result = race_cancel(plan.cancel(), list_runs(params)).await;
+        if !plan.record(result) {
             break;
         }
-        let end = (offset + RUN_LIST_REPORT_LIMIT).min(unique.len());
-        let chunk = &unique[offset..end];
-        let params = RunListParams {
-            run_ids: chunk.to_vec(),
-            include_report: options.include_report,
-            ..RunListParams::default()
-        };
-        let result = race_cancel(cancel, list_runs(params)).await;
-        if !state.record_batch_result(chunk, remaining, options.include_report, cancel, result) {
-            break;
-        }
-        offset = end;
     }
-    state.finish(run_ids)
+    plan.finish(run_ids)
 }
 
 async fn stop_runs_with<O>(

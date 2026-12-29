@@ -8,6 +8,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{McpServer, PROGRESS_BUFFER};
 use crate::continuation::{
@@ -17,7 +18,7 @@ use crate::continuation::{
     policy_for_operation,
 };
 use crate::engine::{
-    AcquiredLink, CallMeta, EngineLink, EngineLinkError, EngineLinkHandle, ExpiryBudget,
+    AcquiredLink, CallMeta, EngineLink, EngineLinkHandle, ExpiryBudget, HandleCallError,
     LinkCallError, ProgressUpdate,
 };
 use crate::profiles::{CONTINUATION_CANCEL_OPERATION, CONTINUATION_READ_OPERATION};
@@ -86,6 +87,10 @@ impl McpServer {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper validates continuation admission before cancellable engine-link acquire"
+    )]
     async fn precheck_and_acquire_for_continuation(
         &self,
         store: &ContinuationStore,
@@ -94,6 +99,7 @@ impl McpServer {
         request: ContinuationCallRequest,
         caller: &CallerIdentity,
         engine_handle: &EngineLinkHandle,
+        cancel: &CancellationToken,
     ) -> Result<AcquiredLink, goodfetch_protocol::jsonrpc::ErrorObject> {
         let policy = policy_for_operation(projected.operation, projected.timeout_setting);
 
@@ -120,9 +126,9 @@ impl McpServer {
         }
 
         engine_handle
-            .acquire()
+            .acquire_cancellable(cancel)
             .await
-            .map_err(EngineLinkError::into_error_object)
+            .map_err(HandleCallError::into_error_object)
     }
 
     fn admit_on_acquired_link(
@@ -176,6 +182,7 @@ impl McpServer {
         caller: &CallerIdentity,
         engine_handle: &EngineLinkHandle,
         mut eng_progress_tx: mpsc::Sender<ProgressUpdate>,
+        cancel: &CancellationToken,
     ) -> Result<
         (
             crate::continuation::AdmittedContinuation,
@@ -191,6 +198,7 @@ impl McpServer {
                 request,
                 caller,
                 engine_handle,
+                cancel,
             )
             .await?;
         let mut allow_presend_reconnect = engine_handle.is_reconnectable() && !acquired.reconnected;
@@ -230,9 +238,9 @@ impl McpServer {
                     allow_presend_reconnect = false;
                     eng_progress_tx = returned_tx;
                     acquired = engine_handle
-                        .reconnect_after_pre_send(acquired.generation)
+                        .reconnect_after_pre_send_cancellable(acquired.generation, cancel)
                         .await
-                        .map_err(EngineLinkError::into_error_object)?;
+                        .map_err(HandleCallError::into_error_object)?;
                 }
                 Err(err) => {
                     store.release_undispatched(&admitted.continuation_id);
@@ -274,6 +282,7 @@ impl McpServer {
                 &caller,
                 engine_handle,
                 eng_progress_tx,
+                &context.ct,
             )
             .await
         {

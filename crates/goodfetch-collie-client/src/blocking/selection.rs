@@ -1,15 +1,15 @@
 //! Blocking twins of [`crate::RunSelection::start`], [`crate::inspect_runs`],
 //! and [`crate::stop_runs`] (ADR 0081, #4832, #4833).
 
-use goodfetch_protocol::run::{RUN_LIST, RUN_LIST_REPORT_LIMIT, RunId, RunList, RunListParams};
+use goodfetch_protocol::run::{RUN_LIST, RunId, RunList};
 
 use super::{ClientConnection, Connection, Run, RunView};
 use crate::answer::Answer;
 use crate::error::Error;
 use crate::selection::{
-    InspectBatchState, InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind,
+    InspectBatchPlan, InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind,
     SelectionReview, StartOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget,
-    StopRunsOptions, UnsentReason, classify_stop_outcome, dedup_run_ids, is_cancelled, race_cancel,
+    StopRunsOptions, UnsentReason, classify_stop_outcome, is_cancelled, race_cancel,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
@@ -73,61 +73,33 @@ pub fn start_selection(
 
 /// Inspects each Run ID in `run_ids`, blocking the calling thread (blocking
 /// twin of [`crate::inspect_runs`]).
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches the async inspect_runs owned-options signature"
-)]
 pub fn inspect_runs(
     connection: &impl Connection,
     run_ids: &[RunId],
     options: InspectRunsOptions,
 ) -> Vec<InspectRunOutcome> {
-    if run_ids.is_empty() {
-        return Vec::new();
-    }
-    let cancel = options.cancel.as_ref();
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
-    }
-
-    let unique = dedup_run_ids(run_ids);
-    let mut state = InspectBatchState::new(unique.len());
-    let mut offset = 0;
-    while offset < unique.len() {
-        let remaining = &unique[offset..];
-        if is_cancelled(cancel) {
-            state.cancel_remaining(remaining);
-            break;
-        }
-        let end = (offset + RUN_LIST_REPORT_LIMIT).min(unique.len());
-        let chunk = &unique[offset..end];
-        let params = RunListParams {
-            run_ids: chunk.to_vec(),
-            include_report: options.include_report,
-            ..RunListParams::default()
-        };
+    let mut plan = match InspectBatchPlan::start(run_ids, options) {
+        Ok(plan) => plan,
+        Err(early) => return early,
+    };
+    while let Some(params) = plan.next_batch() {
         let result: Result<Answer<RunList>, Error> = match serde_json::to_value(params)
             .map_err(Error::shape)
         {
             Ok(value) => {
                 let (raw_call, runtime) = connection.call(RUN_LIST.name).params(value).into_parts();
-                let cancel_cloned = options.cancel.clone();
+                let cancel_cloned = plan.cancel().cloned();
                 let raw = runtime
                     .wait(async move { race_cancel(cancel_cloned.as_ref(), raw_call).await });
                 raw.and_then(|value| serde_json::from_value(value).map_err(Error::shape))
             }
             Err(error) => Err(error),
         };
-        if !state.record_batch_result(chunk, remaining, options.include_report, cancel, result) {
+        if !plan.record(result) {
             break;
         }
-        offset = end;
     }
-    state.finish(run_ids)
+    plan.finish(run_ids)
 }
 
 /// Stops each selected Run in `targets`, blocking the calling thread (blocking

@@ -182,7 +182,8 @@ fn run_ended_and_terminal_engine_failures_confirm_termination() {
         &json!({}),
     );
     assert!(!run_ended_local.is_answer());
-    assert!(confirms_run_ended_error(&run_ended_local));
+    assert!(!confirms_run_ended_error(&run_ended_local));
+    assert!(!confirms_run_ended(&Err(run_ended_local)));
 
     for code in [
         ErrorCode::LIMIT_REACHED.as_str(),

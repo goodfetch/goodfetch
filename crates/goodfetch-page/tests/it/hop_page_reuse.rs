@@ -65,6 +65,13 @@ struct HopSpy {
     /// When true, the next `Fetch.continueRequest` on a hidden hop page fails
     /// with `net::ERR_CONNECTION_RESET`.
     fail_next_hop: Arc<AtomicBool>,
+    /// When true, the next `Fetch.continueResponse` on a hidden hop page
+    /// delivers a cut stream (`net::ERR_INCOMPLETE_CHUNKED_ENCODING` with a
+    /// truncated 5-byte body against `Content-Length: 12`).
+    cut_next_hop: Arc<AtomicBool>,
+    /// When true, the next `Fetch.continueResponse` on a hidden hop page fails
+    /// post-pause with `net::ERR_CONTENT_DECODING_FAILED`.
+    fail_next_body_read: Arc<AtomicBool>,
     /// When true, hold `Fetch.continueRequest` on hidden hop pages until
     /// `release_held` is called (used to test concurrent hops in flight).
     hold_hops: Arc<AtomicBool>,
@@ -320,6 +327,8 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     let mut session_bg: BTreeMap<String, bool> = BTreeMap::new();
     // requestId -> (frame_id, url, responded, hidden)
     let mut paused: BTreeMap<String, (String, String, bool, bool)> = BTreeMap::new();
+    // requestIds whose `Network.getResponseBody` returns a truncated 5-byte body.
+    let mut cut_bodies: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // Held (answer, events) for concurrent hop testing.
     let mut held_messages: Vec<(Value, Vec<Value>)> = Vec::new();
 
@@ -479,10 +488,15 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     (json!({ "frameId": frame_id, "loaderId": url }), Vec::new())
                 }
             }
-            "Network.getResponseBody" => (
-                json!({ "body": "hello-hop-ok", "base64Encoded": false }),
-                Vec::new(),
-            ),
+            "Network.getResponseBody" => {
+                let req_id = params["requestId"].as_str().unwrap_or_default();
+                let body = if cut_bodies.remove(req_id) {
+                    "short"
+                } else {
+                    "hello-hop-ok"
+                };
+                (json!({ "body": body, "base64Encoded": false }), Vec::new())
+            }
             _ => match answered_with(&mut fake, &text, method, params, "page-target", &mut page) {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -687,33 +701,63 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
             && let Some(req_id) = params["requestId"].as_str()
             && let Some((frame_id, url, _, true)) = paused.remove(req_id)
         {
-            events.extend([
-                json!({
-                    "method": "Network.responseReceived",
+            let cut = spy.cut_next_hop.swap(false, Ordering::SeqCst);
+            let body_error = !cut && spy.fail_next_body_read.swap(false, Ordering::SeqCst);
+            events.push(json!({
+                "method": "Network.responseReceived",
+                "sessionId": sid,
+                "params": {
+                    "requestId": req_id,
+                    "loaderId": url,
+                    "timestamp": 0.0,
+                    "type": "Document",
+                    "response": {
+                        "url": url,
+                        "status": 200,
+                        "statusText": "OK",
+                        "headers": {
+                            "Content-Type": "text/plain",
+                            "Content-Length": "12",
+                        },
+                        "mimeType": "text/plain",
+                        "charset": "utf-8",
+                        "connectionReused": false,
+                        "connectionId": 1,
+                        "encodedDataLength": 12,
+                        "securityState": "insecure",
+                        "fromDiskCache": false,
+                        "fromServiceWorker": false,
+                    },
+                    "frameId": frame_id,
+                },
+            }));
+            if cut {
+                cut_bodies.insert(req_id.to_owned());
+                events.push(json!({
+                    "method": "Network.loadingFailed",
                     "sessionId": sid,
                     "params": {
                         "requestId": req_id,
-                        "loaderId": url,
                         "timestamp": 0.0,
                         "type": "Document",
-                        "response": {
-                            "url": url,
-                            "status": 200,
-                            "statusText": "OK",
-                            "headers": { "Content-Type": "text/plain" },
-                            "mimeType": "text/plain",
-                            "charset": "utf-8",
-                            "connectionReused": false,
-                            "connectionId": 1,
-                            "encodedDataLength": 12,
-                            "securityState": "insecure",
-                            "fromDiskCache": false,
-                            "fromServiceWorker": false,
-                        },
-                        "frameId": frame_id,
+                        "errorText": "net::ERR_INCOMPLETE_CHUNKED_ENCODING",
+                        "canceled": false,
                     },
-                }),
-                json!({
+                }));
+            } else if body_error {
+                events.push(json!({
+                    "method": "Network.loadingFailed",
+                    "sessionId": sid,
+                    "params": {
+                        "requestId": req_id,
+                        "timestamp": 0.0,
+                        "type": "Document",
+                        "errorText": "net::ERR_CONTENT_DECODING_FAILED",
+                        "canceled": false,
+                    },
+                }));
+            } else {
+                events.push(json!({
                     "method": "Network.loadingFinished",
                     "sessionId": sid,
                     "params": {
@@ -721,8 +765,8 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                         "timestamp": 0.0,
                         "encodedDataLength": 12.0,
                     },
-                }),
-            ]);
+                }));
+            }
         } else if method == "Fetch.failRequest"
             && let Some(sid) = session_id
             && let Some(req_id) = params["requestId"].as_str()
@@ -1211,6 +1255,89 @@ fn failed_aborted_or_dropped_hop_closes_page_and_next_opens_new() {
                 .await;
             assert_eq!(spy.hidden_created(), 4);
             assert_eq!(work.read(Row::HopPagesOpened), 4);
+
+            client.close().await;
+        },
+    ));
+}
+
+#[test]
+fn cut_or_post_pause_failed_hop_closes_page_and_next_opens_new() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine(
+        home.path(),
+        metrics,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Hop 1 succeeds whole (12 bytes) and keeps its page (hidden_created = 1).
+            let ok_1 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(ok_1["status"], json!(200));
+            assert_eq!(ok_1["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 1);
+
+            // Hop 2 returns FinishedBody::Cut (5 of 12 bytes) -> closes kept page (closed = 1).
+            spy.cut_next_hop.store(true, Ordering::SeqCst);
+            let cut = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(cut["status"], json!(200));
+            assert_eq!(cut["body_len"], json!(5));
+            spy.wait_for_closes(1).await;
+
+            // Hop 3 opens a fresh hidden target (hidden_created = 2) and keeps it.
+            let ok_3 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(ok_3["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 2);
+
+            // Hop 4 fails during post-pause EnginePendingBody::read -> closes page (closed = 2).
+            spy.fail_next_body_read.store(true, Ordering::SeqCst);
+            let err_id = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            let err_msg = client.answer(err_id).await;
+            assert_eq!(
+                err_msg["error"]["data"]["code"],
+                json!(goodfetch_protocol::page::NAVIGATION_FAILED.name),
+                "expected post-pause body read failure: {err_msg}"
+            );
+            spy.wait_for_closes(2).await;
+
+            // Hop 5 opens a fresh hidden target (hidden_created = 3) and succeeds.
+            let ok_5 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(ok_5["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 3);
+            assert_eq!(work.read(Row::HopPagesOpened), 3);
 
             client.close().await;
         },

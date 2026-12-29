@@ -709,6 +709,7 @@ pub(in crate::tiers) enum HopPurpose<'a> {
 enum CacheMode<'a> {
     Standard,
     Chain {
+        run_caching: &'a Arc<Caching>,
         deferred: Option<&'a cached::DeferredStores>,
         conditional_revisit: bool,
     },
@@ -1151,15 +1152,16 @@ impl HttpTier {
     }
 
     /// Maps a [`HopPurpose`] to its stage-composition [`HopPolicy`].
-    fn hop_policy<'a>(&self, purpose: HopPurpose<'a>) -> HopPolicy<'a> {
+    fn hop_policy<'a>(&'a self, purpose: HopPurpose<'a>) -> HopPolicy<'a> {
         match purpose {
             HopPurpose::DeferredDocument {
                 following,
                 deferred,
             } => HopPolicy {
                 use_backend: true,
-                cache: if self.config.caching.is_some() {
+                cache: if let Some(run_caching) = &self.config.caching {
                     CacheMode::Chain {
+                        run_caching,
                         deferred: Some(deferred),
                         conditional_revisit: following.conditional_revisit,
                     }
@@ -1177,8 +1179,11 @@ impl HttpTier {
             }
             HopPurpose::Source { following } => HopPolicy {
                 use_backend: true,
-                cache: if self.config.caching.is_some() && following.conditional_revisit {
+                cache: if let Some(run_caching) = &self.config.caching
+                    && following.conditional_revisit
+                {
                     CacheMode::Chain {
+                        run_caching,
                         deferred: None,
                         conditional_revisit: true,
                     }
@@ -1221,15 +1226,27 @@ impl HttpTier {
                 let caching_enabled = self.config.caching.is_some();
                 let key = self.transport_key(effective_backend, caching_enabled);
                 let inner = if let Some(session) = &self.session.cookie_session {
-                    self.config.jars.with_jar(
-                        session,
-                        &key,
-                        self.config.caching.as_ref(),
-                        |session_caching| {
-                            let base = self.resolve_base_transport(effective_backend);
-                            answering(session_caching, &base)
-                        },
-                    )
+                    if !effective_backend && self.base.backend.is_some() {
+                        let (jar, session_caching) = self
+                            .config
+                            .jars
+                            .jar_and_caching(session, self.config.caching.as_ref());
+                        let base = self.resolve_base_transport(false);
+                        Arc::new(WithJar {
+                            transport: answering(session_caching.as_ref(), &base),
+                            jar,
+                        }) as Arc<dyn Transport>
+                    } else {
+                        self.config.jars.with_jar(
+                            session,
+                            &key,
+                            self.config.caching.as_ref(),
+                            |session_caching| {
+                                let base = self.resolve_base_transport(effective_backend);
+                                answering(session_caching, &base)
+                            },
+                        )
+                    }
                 } else {
                     let base = self.resolve_base_transport(effective_backend);
                     answering(self.config.caching.as_ref(), &base)
@@ -1247,7 +1264,7 @@ impl HttpTier {
                 self.apply_warc(policy.warc, tap_key, inner)
             }
             CacheMode::Bypass => {
-                let base = self.resolve_base_transport(false);
+                let base = self.resolve_base_transport(effective_backend);
                 let inner = if let Some(session) = &self.session.cookie_session {
                     let (jar, _) = self.config.jars.jar_and_caching(session, None);
                     Arc::new(WithJar {
@@ -1260,14 +1277,10 @@ impl HttpTier {
                 self.apply_warc(policy.warc, None, inner)
             }
             CacheMode::Chain {
+                run_caching,
                 deferred,
                 conditional_revisit,
             } => {
-                let Some(run_caching) = &self.config.caching else {
-                    unreachable!(
-                        "invariant: CacheMode::Chain is only selected when caching is Some"
-                    );
-                };
                 let base = self.resolve_base_transport(effective_backend);
                 let inner = if let Some(session) = &self.session.cookie_session {
                     let (jar, session_caching) =
@@ -1463,6 +1476,12 @@ impl HttpTier {
     /// # Errors
     ///
     /// A proxy open [`CallError`] when opening the Session's proxy failed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future while `proxy.ensure_open()` is in
+    /// flight leaves proxy opening uninitialized so a later `open_session` or
+    /// hop call retries it cleanly.
     pub async fn open_session(&self) -> Result<(), CallError> {
         let Some(proxy) = self
             .session

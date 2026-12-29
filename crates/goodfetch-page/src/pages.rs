@@ -1898,16 +1898,15 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded, observation) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    let body = FetchedBody::from(
-                        finish_hop_body(
-                            &self.pages.sessions,
-                            &session,
-                            engine_page,
-                            request.reuse,
-                            fetched.body,
-                        )
-                        .await,
-                    );
+                    let body = finish_hop_body(
+                        &self.pages.sessions,
+                        &session,
+                        engine_page,
+                        request.reuse,
+                        fetched.body,
+                    )
+                    .await
+                    .into();
                     (fetched.response, body, forwarded, fetched.observation)
                 }
                 browser_fetch::Opened::Paused {

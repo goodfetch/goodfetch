@@ -80,7 +80,7 @@ use url::Url;
 
 use super::provenance::page_response;
 use super::selected_doc;
-use super::served::{BrowserRead, PageCall, Served as ServedState, ServedPage};
+use super::served::{BrowserRead, LightCall, PageCall, Served as ServedState, ServedPage};
 use crate::gate::HandOver;
 use crate::served_calls::{Row, Verdict, verdict};
 use markup::{Shown, shown};
@@ -111,26 +111,13 @@ pub(super) fn answer(
     };
     match tiers.page_call(page_id, body_request_id)? {
         PageCall::Document(page) => answer_document(tiers, page_id, page, operation, params),
-        PageCall::Light {
-            choice,
-            escalated,
-            http,
-            hand_over,
-            stored_body,
-            browser,
-        } => {
+        PageCall::Light { call, browser } => {
             if let Some(browser) = browser
                 && let Some(served) = answer_browser(tiers, page_id, browser, operation, params)
             {
                 return Some(served);
             }
-            answer_light(
-                tiers,
-                page_id,
-                (choice, escalated, http, hand_over, stored_body),
-                operation,
-                params,
-            )
+            answer_light(tiers, page_id, call, operation, params)
         }
         PageCall::Browser(browser) => answer_browser(tiers, page_id, browser, operation, params),
     }
@@ -730,16 +717,17 @@ fn check_served_gate(
 fn answer_light(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
-    (choice, escalated, http, hand_over, stored_body): (
-        crate::choice::TierChoice,
-        Option<&'static str>,
-        super::http_tier::HttpTier,
-        Arc<HandOver>,
-        Option<goodfetch_protocol::page::BodyHandle>,
-    ),
+    call: LightCall,
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
+    let LightCall {
+        choice,
+        escalated,
+        http,
+        hand_over,
+        stored_body,
+    } = call;
     if let Some(call) = escalated {
         return Some(ready(Err(tiers.unserved_light(page_id, call))));
     }

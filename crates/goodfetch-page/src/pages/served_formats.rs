@@ -97,7 +97,7 @@ impl ServedFormatsReader {
     /// `cosmetic`, the Run's cosmetic rules for them. When `logs_provenance`
     /// is false, share measurement and Provenance capture are skipped while
     /// cosmetic removal and `removed_fields` tracking stay active.
-    pub(crate) fn of(
+    fn of(
         run: &RunIdentity,
         logs_provenance: bool,
         request: FormatsRequest,

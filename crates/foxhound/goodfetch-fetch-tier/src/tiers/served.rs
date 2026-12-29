@@ -311,6 +311,15 @@ impl NotDocument {
     }
 }
 
+/// Snapshot of a live `light_browser` page's call-dispatch inputs.
+pub(in crate::tiers) struct LightCall {
+    pub choice: TierChoice,
+    pub escalated: Option<&'static str>,
+    pub http: HttpTier,
+    pub hand_over: Arc<HandOver>,
+    pub stored_body: Option<BodyHandle>,
+}
+
 /// Unified call-dispatch snapshot for one tracked page in [`Served`].
 pub(in crate::tiers) enum PageCall {
     /// A served document-tier page (`http`, `browser_fetch`, `discovered_api`,
@@ -318,11 +327,7 @@ pub(in crate::tiers) enum PageCall {
     Document(Arc<ServedPage>),
     /// A live `light_browser` page, optionally carrying browser-read state.
     Light {
-        choice: TierChoice,
-        escalated: Option<&'static str>,
-        http: HttpTier,
-        hand_over: Arc<HandOver>,
-        stored_body: Option<BodyHandle>,
+        call: LightCall,
         browser: Option<BrowserRead>,
     },
     /// A browser-tier page carrying recorded browser-read state.
@@ -2002,11 +2007,13 @@ impl Served {
                 let stored_body =
                     body_request_id.and_then(|id| entry.light.bodies.get(id).cloned());
                 Some(PageCall::Light {
-                    choice: entry.light.choice.clone(),
-                    escalated: entry.light.escalated,
-                    http: entry.light.http.clone(),
-                    hand_over: Arc::clone(&entry.light.hand_over),
-                    stored_body,
+                    call: LightCall {
+                        choice: entry.light.choice.clone(),
+                        escalated: entry.light.escalated,
+                        http: entry.light.http.clone(),
+                        hand_over: Arc::clone(&entry.light.hand_over),
+                        stored_body,
+                    },
                     browser: entry.browser.as_deref().cloned(),
                 })
             }

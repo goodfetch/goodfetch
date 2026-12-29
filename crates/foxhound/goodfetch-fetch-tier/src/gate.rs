@@ -265,71 +265,8 @@ pub struct HandOverInputs {
 /// own request adds. Every tier the attempt runs on takes it whole.
 #[derive(Clone)]
 pub struct HandOver {
-    /// What every attempt of its Run hands over alike.
-    pub of_run: Arc<RunHandOver>,
-    /// The ID of its crawl request.
-    pub crawl_request: String,
-    /// The lease epoch of this attempt of its crawl request.
-    pub lease_epoch: u64,
-    /// The domain key of its crawl request, whose Permit its admission
-    /// holds.
-    pub domain_key: String,
-    /// Room for requests beside those the Run admitted.
-    pub second_copies: SecondCopies,
-    /// The attempt's lease.
-    pub lease: Arc<dyn LeaseCheck>,
-    /// The HTTP admission the Resource governor gave the attempt, given
-    /// back once its crawl request's own document is fetched.
-    pub fetch_admission: FetchAdmission,
-    /// The moment its crawl request's own send was reserved at its
-    /// Permit's grant, on a Politeness held in memory (#2171), until its
-    /// first send takes it.
-    pub reserved_send: ReservedSend,
-    /// The Page check its crawl request's Label declares of its own, which
-    /// judges the browser pages the attempt opens in place of their
-    /// Session's (ADR 0093).
-    pub page_check: Option<PageCheck>,
-    /// The main-content step its crawl request's Label chooses with
-    /// `content.extractor`, which every page the attempt serves or opens
-    /// reads its formats with over the Run's; none when the Label leaves
-    /// it to the Run.
-    pub extractor: Option<goodfetch_extractor::BuiltIn>,
-    /// The encoding `fetch.encoding` forces on the crawl request's own
-    /// document, its Label's else the Run's (ADR 0119); none of the
-    /// handler's own navigations takes it.
-    pub encoding: Option<&'static encoding_rs::Encoding>,
-    /// The types `crawl.content_types` lets the crawl request's own
-    /// document be, its Label's else the Run's (ADR 0119); none of the
-    /// handler's own navigations is judged by them.
-    pub content_types: ContentTypes,
-    /// The statuses `crawl.handle_statuses` hands to the handler as they are,
-    /// its Label's else the Run's (ADRs 0093 and 0118).
-    pub handle_statuses: std::collections::BTreeSet<u16>,
-    /// The readers of the untouched page its crawl request's Label reads
-    /// each document it is served with, built once per Run (ADR 0138).
-    pub untouched: Arc<crate::untouched::UntouchedReaders>,
-    /// Kept-responses configuration compiled once for this request's scope
-    /// (ADRs 0110 and 0140); `None` when `fetch.kept_responses.urls` is empty.
-    pub kept_config: Option<crate::kept_responses::KeptResponsesConfig>,
-    /// Per-attempt WARC 1.1 capture tap when `warc.enabled` is true (ADRs 0105,
-    /// 0122 and 0140 C5); observed through the browser page's existing
-    /// response observer.
-    pub warc: Option<crate::warc::WarcCapture>,
-    /// How the attempt fetches a site file, a robots.txt or an AI-use
-    /// signal file, when the copy its Run reads has none: from the own
-    /// HTTP transport of a Session of the Run's pool, never from a browser
-    /// page, whatever tier the attempt runs on (#2422); none when the
-    /// attempt reads no site file, or the Run has no transport.
-    pub site_files: Option<RobotsTxtFetch>,
-    /// Conditional request validators for a Continuous crawl revisit (ADR 0139);
-    /// `None` on batch crawls, first visits, and non-conditional revisits.
-    pub conditional_revisit: Option<ConditionalRevisit>,
-    /// The Label-scoped Session settings (such as `secrets.placeholders`,
-    /// ADRs 0092 and 0093) its crawl request's Label declares over the Run's.
-    pub label_settings: goodfetch_engine::settings::Values,
-    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
-    /// (spec #2194).
-    pub attempt_bytes: AttemptBytes,
+    /// Immutable caller-supplied attempt inputs exposed via [`std::ops::Deref`].
+    inputs: HandOverInputs,
     /// What a sample's browser run captures of the JSON calls its page
     /// makes, for the `discovered_api` tier's plan (ADR 0020); none on
     /// any other run ([`HandOver::capturing`]).
@@ -354,6 +291,14 @@ pub struct HandOver {
     /// preventing late document reads from charging or recording bytes after
     /// the losing branch's reservation was released (spec #2194).
     navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
+}
+
+impl std::ops::Deref for HandOver {
+    type Target = HandOverInputs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inputs
+    }
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -758,26 +703,7 @@ impl HandOver {
     #[must_use]
     pub fn new(inputs: HandOverInputs) -> Self {
         Self {
-            of_run: inputs.of_run,
-            crawl_request: inputs.crawl_request,
-            lease_epoch: inputs.lease_epoch,
-            domain_key: inputs.domain_key,
-            second_copies: inputs.second_copies,
-            lease: inputs.lease,
-            fetch_admission: inputs.fetch_admission,
-            reserved_send: inputs.reserved_send,
-            page_check: inputs.page_check,
-            extractor: inputs.extractor,
-            encoding: inputs.encoding,
-            content_types: inputs.content_types,
-            handle_statuses: inputs.handle_statuses,
-            untouched: inputs.untouched,
-            kept_config: inputs.kept_config,
-            warc: inputs.warc,
-            site_files: inputs.site_files,
-            conditional_revisit: inputs.conditional_revisit,
-            label_settings: inputs.label_settings,
-            attempt_bytes: inputs.attempt_bytes,
+            inputs,
             capture: None,
             kept_responses: None,
             secret_headers: std::collections::BTreeMap::new(),

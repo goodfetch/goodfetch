@@ -21,7 +21,8 @@ use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions, PluginIn
 use goodfetch_engine::plugin_index::PluginIndexStore;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunKindPlugin, StartError};
 use goodfetch_engine::plugin_kinds::{
-    Accounts, Failure, PluginCall, SdkCallBounds, accounted, call_sdk_handler_bounded,
+    Accounts, Failure, PluginCall, SdkCallBounds, SdkHandlerFailed, accounted,
+    call_sdk_handler_bounded,
 };
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::run::accounts::RunAccounts;
@@ -211,14 +212,14 @@ impl SdkFetchBackend {
                 cancel: options.cancel.as_ref(),
             },
             || unavailable(&self.name),
-            (
-                FETCH_HANDLER_FAILED.name,
-                &[
+            SdkHandlerFailed {
+                code: FETCH_HANDLER_FAILED.name,
+                extra_details: &[
                     ("backend", &self.name),
                     ("handler", &self.name),
                     ("url", &params.url),
                 ],
-            ),
+            },
         )
         .await
     }
@@ -365,10 +366,7 @@ impl<'a> FetchBackendDriver<'a> {
 
     async fn send(&self, params: &FetchRequestParams) -> Result<FetchRequestResult, Failure> {
         let on_malformed = || handler_failed(self.implementation.name(), &params.url);
-        let mut options = CallOptions::read(self.deadline.clone());
-        if let Ok(url) = url::Url::parse(&params.url) {
-            options = options.with_fetch_target(url.origin());
-        }
+        let options = CallOptions::read(self.deadline.clone());
         let received = self
             .implementation
             .request(params, options)

@@ -52,6 +52,7 @@ use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::checkpoint::{self, CHECKPOINT_FILE, Held};
 use crate::clock::Clock;
+use crate::engine_context::GroupRemovalSummary;
 use crate::group::errors::{internal, store_failed};
 use crate::group::identity::KeptIdentity;
 use crate::group::{failure_line, result_line, store};
@@ -60,18 +61,6 @@ use crate::product::Identity;
 use crate::runs::{FromCheckpoint, Resume, Resumed};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::user_store::UserStore;
-
-/// Result of a removal drain handoff on a leaving Group member (ADR 0055).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::group) struct RemovalSummary {
-    /// Run IDs handed off and resumed on another Group member.
-    pub(in crate::group) handed_off: Vec<String>,
-    /// Run IDs left checkpointed and still assigned to this Group member
-    /// because the drain grace expired or no target accepted them.
-    pub(in crate::group) left_checkpointed: Vec<String>,
-    /// Run IDs bound to this machine (ADR 0056) that stayed assigned here.
-    pub(in crate::group) machine_bound: Vec<String>,
-}
 
 /// Result of `runs adopt` bringing checkpointed Runs from a removed Group
 /// member's kept volume into another Group member (ADR 0055).
@@ -102,7 +91,7 @@ impl Peering {
     pub(in crate::group) async fn drain_and_handoff_for_removal(
         &self,
         grace: Duration,
-    ) -> RemovalSummary {
+    ) -> GroupRemovalSummary {
         let now = self.clock.now();
         let deadline = now + grace;
         let mut skip_checkpoint_handoff = BTreeSet::new();
@@ -141,7 +130,7 @@ impl Peering {
     /// Hands off local non-ended Runs assigned to this Group member before
     /// `deadline`, leaving machine-bound Runs and any Run not covered before
     /// `deadline` checkpointed and assigned to this member (ADR 0055).
-    pub(super) async fn handoff_local_runs(&self, deadline: Instant) -> RemovalSummary {
+    pub(super) async fn handoff_local_runs(&self, deadline: Instant) -> GroupRemovalSummary {
         self.handoff_local_runs_excluding(deadline, &BTreeSet::new())
             .await
     }
@@ -150,8 +139,8 @@ impl Peering {
         &self,
         deadline: Instant,
         skip_runs: &BTreeSet<RunId>,
-    ) -> RemovalSummary {
-        let mut summary = RemovalSummary::default();
+    ) -> GroupRemovalSummary {
+        let mut summary = GroupRemovalSummary::default();
         let Some((kept, _)) = store::identity(&self.store).await.ok().flatten() else {
             return summary;
         };

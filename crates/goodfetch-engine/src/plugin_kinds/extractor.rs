@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{
-    Accounts, Failure, PluginCall, Primitive, SdkCallBounds, accounted, call_sdk_handler_bounded,
+    Accounts, Failure, PluginCall, Primitive, SdkCallBounds, SdkHandlerFailed, accounted,
+    call_sdk_handler_bounded,
 };
 use crate::call_error::{CallError, named};
 use crate::client::Client;
@@ -148,14 +149,14 @@ impl SdkExtractor {
                 cancel: options.cancel.as_ref(),
             },
             || unavailable(&self.name),
-            (
-                EXTRACT_HANDLER_FAILED.name,
-                &[
+            SdkHandlerFailed {
+                code: EXTRACT_HANDLER_FAILED.name,
+                extra_details: &[
                     ("extractor", &self.name),
                     ("handler", &self.name),
                     ("url", &params.url),
                 ],
-            ),
+            },
         )
         .await
     }
@@ -553,7 +554,7 @@ mod tests {
             let (params, options) = captured
                 .lock()
                 .take()
-                .expect("content_with_options must have been called");
+                .expect("ExtractPrimitives::content must have been called");
             assert!(
                 options.forbid_network_callbacks,
                 "content_for_document must enforce forbid_network_callbacks(true)"
@@ -579,7 +580,7 @@ mod tests {
             let (params_no_file, options_no_file) = captured
                 .lock()
                 .take()
-                .expect("second call must invoke content_with_options");
+                .expect("second call must invoke ExtractPrimitives::content");
             assert!(options_no_file.forbid_network_callbacks);
             assert_eq!(params_no_file.url, "");
             assert_eq!(params_no_file.html, "");

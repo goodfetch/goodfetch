@@ -319,7 +319,8 @@ mod tests {
     use crate::audit::{AuditLog, Origin};
     use crate::clock::Clock;
     use crate::group::accepting;
-    use crate::group::peering::{LoopbackPeerServices, ask_lead, loopback};
+    use crate::group::peering::ask_lead;
+    use crate::group::peering::loopback::{self, LoopbackPeerServices};
     use crate::home::Home;
     use crate::sync::Mutex;
     use crate::tasks::{BlockingPolicy, TaskOwner};
@@ -636,7 +637,7 @@ mod tests {
                 },
             )
             .await;
-            let member_peering = Arc::new(member.peering);
+            let member_peering = Arc::clone(&member.peering);
             let feed_owner = TaskOwner::root(BlockingPolicy::Inline);
             feed_owner.spawn(feed_audit_log(
                 Arc::clone(&member_peering),

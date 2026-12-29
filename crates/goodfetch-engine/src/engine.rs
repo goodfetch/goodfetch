@@ -512,12 +512,7 @@ impl Engine {
     ) -> Result<(), TransportError> {
         let owner = TaskOwner::root(dependencies.blocking);
         let trace_mirror = crate::run_trace::TraceMirror::default();
-        let StartedEngine {
-            runs,
-            events,
-            context,
-            ..
-        } = self
+        let (runs, events, context) = self
             .start_runs_with_trace_mirror(
                 dependencies,
                 &owner,
@@ -525,7 +520,8 @@ impl Engine {
                 None,
                 Some(trace_mirror.clone()),
             )
-            .await;
+            .await
+            .into_core();
         let token: Arc<str> = Arc::from(token);
         let mut outcome = Ok(());
         loop {
@@ -645,12 +641,7 @@ impl Engine {
         let connection = Connection::rejoin(reader, writer);
         let owner = TaskOwner::root(dependencies.blocking);
         let trace_mirror = crate::run_trace::TraceMirror::default();
-        let StartedEngine {
-            runs,
-            events,
-            context,
-            ..
-        } = self
+        let (runs, events, context) = self
             .start_runs_with_trace_mirror(
                 dependencies,
                 &owner,
@@ -658,7 +649,8 @@ impl Engine {
                 None,
                 Some(trace_mirror.clone()),
             )
-            .await;
+            .await
+            .into_core();
         let connection_owner = owner.child_for(OwnerKind::Connection);
         tokio::select! {
             biased;
@@ -1065,7 +1057,7 @@ impl Engine {
         events: &Events,
         owner: &TaskOwner,
     ) -> (Arc<dyn LocalDispatcher>, DaemonDispatchSlot) {
-        let daemon_dispatch = DaemonDispatchSlot::new();
+        let daemon_dispatch = DaemonDispatchSlot::owned(owner.state_owner());
         let local_dispatcher = rpc::local_dispatcher(
             Arc::clone(&self.dispatch),
             runs.clone(),
@@ -1333,13 +1325,7 @@ impl Engine {
         } else {
             None
         };
-        let StartedEngine {
-            runs,
-            events,
-            context,
-            daemon_dispatch,
-            ..
-        } = self
+        let (runs, events, context) = self
             .start_runs(
                 dependencies,
                 &owner,
@@ -1348,7 +1334,8 @@ impl Engine {
                     .map(|(_, endpoint, _)| RunOwner::Attached(endpoint.clone())),
                 None,
             )
-            .await;
+            .await
+            .into_core();
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());
         let accepting = owner.part("private endpoint");
@@ -1389,7 +1376,6 @@ impl Engine {
             let _ = refused.logged();
         }
         accepting.stop().await;
-        daemon_dispatch.clear();
         context.clear_runtime_handles();
         drop(context);
         match ended {
@@ -1779,6 +1765,15 @@ struct StartedEngine {
     context: EngineContext,
     local_dispatcher: Arc<dyn LocalDispatcher>,
     daemon_dispatch: DaemonDispatchSlot,
+}
+
+impl StartedEngine {
+    /// Drops the Daemon-only handles (`local_dispatcher`, `daemon_dispatch`)
+    /// immediately so non-Daemon callers never keep an extra `Runs` clone
+    /// alive across `owner.stop().await`.
+    fn into_core(self) -> (Runs, Events, EngineContext) {
+        (self.runs, self.events, self.context)
+    }
 }
 
 struct EngineContextParts {

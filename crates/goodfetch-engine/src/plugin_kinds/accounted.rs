@@ -98,12 +98,7 @@ where
     clippy::disallowed_methods,
     reason = "unit tests drive accounted Plugin calls on a paused Clock (ADR 0059)"
 )]
-#[expect(
-    clippy::disallowed_types,
-    reason = "unit test recorder uses std::sync::Mutex only for synchronous pushes, never across an `.await`, outside loom (ADR 0060)"
-)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -114,6 +109,7 @@ mod tests {
     use crate::call_error::CallError;
     use crate::clock::Clock;
     use crate::plugin_kinds::{Accounts, PluginCall, Primitive};
+    use crate::sync::Mutex;
 
     #[derive(Debug, Default)]
     struct StubAccounts {
@@ -127,10 +123,7 @@ mod tests {
             &'call self,
             call: &'call PluginCall<'call>,
         ) -> BoxFuture<'call, Result<(), CallError>> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(("starts", call.time, call.failed));
+            self.events.lock().push(("starts", call.time, call.failed));
             let refuse = self.refuse_start;
             Box::pin(async move {
                 if refuse {
@@ -145,10 +138,7 @@ mod tests {
             &'call self,
             call: &'call PluginCall<'call>,
         ) -> BoxFuture<'call, Result<(), CallError>> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(("ended", call.time, call.failed));
+            self.events.lock().push(("ended", call.time, call.failed));
             let refuse = self.refuse_end;
             Box::pin(async move {
                 if refuse {
@@ -188,7 +178,7 @@ mod tests {
 
             assert_eq!(out, Ok("ok"));
             assert_eq!(
-                *accounts.events.lock().unwrap(),
+                *accounts.events.lock(),
                 vec![("starts", 0, None), ("ended", 13, None)]
             );
         });
@@ -226,7 +216,7 @@ mod tests {
                 ))
             );
             assert!(!invoked.load(Ordering::SeqCst));
-            assert_eq!(*accounts.events.lock().unwrap(), vec![("starts", 0, None)]);
+            assert_eq!(*accounts.events.lock(), vec![("starts", 0, None)]);
         });
     }
 
@@ -273,7 +263,7 @@ mod tests {
             .await;
             assert_eq!(err_kept, Err(TestErr::Failed("secret_unavailable")));
             assert_eq!(
-                *accounts.events.lock().unwrap(),
+                *accounts.events.lock(),
                 vec![
                     ("starts", 0, None),
                     ("ended", 5, None),

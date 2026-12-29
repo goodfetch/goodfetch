@@ -6113,7 +6113,7 @@ fn restarted_worker_returns_committed_records_before_first_local_rpc() {
     }
 
     // Boot 2: fresh Daemons on the EXACT SAME `root` directories (fresh `State`
-    // with `HostHandles = None`). Send ZERO local RPCs to WORKER_A before
+    // with unbound `BoundHost`). Send ZERO local RPCs to WORKER_A before
     // querying `dataset.page` on LEAD!
     let returned_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     {

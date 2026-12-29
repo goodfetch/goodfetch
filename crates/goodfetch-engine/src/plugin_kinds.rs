@@ -1,8 +1,9 @@
 //! The Plugin kinds' one call path (ADRs 0033, 0104, 0127 and 0129): each
-//! kind has one trait of primitives, which every form of implementation
-//! fills (the engine's own, a process Plugin through
-//! [`plugin_host`](crate::plugin_host), and a program's SDK handler), and a
-//! driver above them that does what they all share. The driver validates
+//! kind has a narrow primitive layer (either a shared trait when multiple
+//! forms exist — built-in, process Plugin through
+//! [`plugin_host`](crate::plugin_host), or SDK handler — or a concrete
+//! process-Plugin primitive when only one form exists) and a driver above it
+//! that does what they all share. The driver validates
 //! the input, waits for the answer under the call's deadline, checks the
 //! answer's shape and reads its failure into one typed [`Failure`]; an
 //! implementation answers for its narrow primitive alone.
@@ -124,6 +125,16 @@ pub struct SdkCallBounds<'a> {
     pub cancel: Option<&'a CancellationToken>,
 }
 
+/// Error code and backfill details applied when an SDK handler answers with
+/// its kind's `<kind>_handler_failed` code.
+#[derive(Clone, Copy)]
+pub struct SdkHandlerFailed<'a> {
+    /// The catalog error code to backfill.
+    pub code: &'a str,
+    /// Key-value detail pairs backfilled onto the answered error when missing.
+    pub extra_details: &'a [(&'a str, &'a str)],
+}
+
 enum SdkWaitOutcome {
     Answered(Result<Received, ClientRawError>),
     DeadlineExceeded(CallError),
@@ -179,7 +190,10 @@ pub async fn call_sdk_handler<P: Serialize + Sync>(
             cancel: None,
         },
         unavailable,
-        handler_failed,
+        SdkHandlerFailed {
+            code: handler_failed.0,
+            extra_details: handler_failed.1,
+        },
     )
     .await
 }
@@ -187,8 +201,8 @@ pub async fn call_sdk_handler<P: Serialize + Sync>(
 /// Calls an SDK handler over `client` with `method` and `params`, enforcing
 /// `bounds` (`deadline`, `enclosing` lease, and caller `cancel`, sending
 /// `$/cancel` if any fires), mapping a dropped Connection to `unavailable()`,
-/// and backfilling `extra_details` onto any answered `handler_failed_code`
-/// error (ADRs 0080 and 0104).
+/// and backfilling `handler_failed.extra_details` onto any answered
+/// `handler_failed.code` error (ADRs 0080 and 0104).
 ///
 /// # Errors
 ///
@@ -207,8 +221,12 @@ pub async fn call_sdk_handler_bounded<P: Serialize + Sync>(
     params: &P,
     bounds: SdkCallBounds<'_>,
     unavailable: impl Fn() -> CallError,
-    (handler_failed_code, extra_details): (&str, &[(&str, &str)]),
+    handler_failed: SdkHandlerFailed<'_>,
 ) -> Result<Received, CallFailure> {
+    let SdkHandlerFailed {
+        code: handler_failed_code,
+        extra_details,
+    } = handler_failed;
     if bounds.cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(CallFailure::Unavailable(sdk_caller_cancelled()));
     }

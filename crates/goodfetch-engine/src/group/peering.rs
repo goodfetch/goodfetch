@@ -99,237 +99,206 @@ pub(crate) struct PeerHost {
     pub(crate) local_dispatcher: Arc<dyn LocalDispatcher>,
 }
 
-/// Minimal test-only loopback fixture for isolated `group::peering` unit tests.
-#[cfg(test)]
-#[derive(Clone)]
-pub(super) struct LoopbackPeerServices {
-    pub(super) engine: Option<EngineContext>,
-    pub(super) audit: Option<AuditLog>,
-    pub(super) settings: Option<Settings>,
-    pub(super) run_index: Option<RunIndex>,
-    pub(super) refusals: Option<Refusals>,
-    pub(super) control_stores: Arc<ControlStateRegistry>,
-    pub(super) ledger: Option<Ledger>,
-    pub(super) response_cache: Option<ResponseCache>,
-    pub(super) events: Option<Events>,
-    pub(super) metrics: Option<Metrics>,
-    pub(super) home: Option<Home>,
-    pub(super) owner: Option<Arc<TaskOwner>>,
-    pub(super) governor: Option<Governor>,
-    pub(super) runs: Option<Runs>,
-    pub(super) live_view: Option<LiveView>,
-    pub(super) local_dispatcher: Option<Arc<dyn LocalDispatcher>>,
-    pub(super) sigterm_is_removal: bool,
-    pub(super) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
-    pub(super) group_membership_hooks: Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]>,
+/// Typed read view over engine services shared with [`Peering`]: production
+/// always implements this directly on [`PeerHost`], while isolated loopback
+/// unit tests supply a fixture from `#[cfg(test)] mod loopback`.
+pub(super) trait PeerServicesView: Send + Sync {
+    fn engine(&self) -> Option<&EngineContext>;
+    fn audit(&self) -> Option<&AuditLog>;
+    fn settings(&self) -> Option<&Settings>;
+    fn run_index(&self) -> Option<&RunIndex>;
+    fn refusals(&self) -> Option<Refusals>;
+    fn control_stores(&self) -> &Arc<ControlStateRegistry>;
+    fn ledger(&self) -> Option<&Ledger>;
+    fn response_cache(&self) -> Option<&ResponseCache>;
+    fn events(&self) -> Option<&Events>;
+    fn metrics(&self) -> Option<&Metrics>;
+    fn home(&self) -> Option<&Home>;
+    fn owner(&self) -> Option<&Arc<TaskOwner>>;
+    fn governor(&self) -> Option<&Governor>;
+    fn runs(&self) -> Option<&Runs>;
+    fn live_view(&self) -> Option<&LiveView>;
+    fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>>;
+    fn sigterm_is_removal(&self) -> bool;
+    fn peer_extensions(&self) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>;
+    fn group_membership_hooks(&self)
+    -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]>;
 }
 
-#[cfg(test)]
-impl Default for LoopbackPeerServices {
-    fn default() -> Self {
-        Self {
-            engine: None,
-            audit: None,
-            settings: None,
-            run_index: None,
-            refusals: None,
-            control_stores: Arc::new(ControlStateRegistry::with_defaults()),
-            ledger: None,
-            response_cache: None,
-            events: None,
-            metrics: None,
-            home: None,
-            owner: None,
-            governor: None,
-            runs: None,
-            live_view: None,
-            local_dispatcher: None,
-            sigterm_is_removal: false,
-            peer_extensions: Arc::new(BTreeMap::new()),
-            group_membership_hooks: Arc::new([]),
-        }
+impl PeerServicesView for PeerHost {
+    fn engine(&self) -> Option<&EngineContext> {
+        Some(&self.engine)
+    }
+
+    fn audit(&self) -> Option<&AuditLog> {
+        Some(self.engine.audit())
+    }
+
+    fn settings(&self) -> Option<&Settings> {
+        Some(self.engine.settings())
+    }
+
+    fn run_index(&self) -> Option<&RunIndex> {
+        Some(self.engine.run_index())
+    }
+
+    fn refusals(&self) -> Option<Refusals> {
+        Some(self.engine.refusals())
+    }
+
+    fn control_stores(&self) -> &Arc<ControlStateRegistry> {
+        self.engine.control_stores()
+    }
+
+    fn ledger(&self) -> Option<&Ledger> {
+        Some(self.engine.ledger())
+    }
+
+    fn response_cache(&self) -> Option<&ResponseCache> {
+        Some(self.engine.response_cache())
+    }
+
+    fn events(&self) -> Option<&Events> {
+        Some(self.engine.events())
+    }
+
+    fn metrics(&self) -> Option<&Metrics> {
+        Some(self.engine.metrics())
+    }
+
+    fn home(&self) -> Option<&Home> {
+        Some(self.engine.home())
+    }
+
+    fn owner(&self) -> Option<&Arc<TaskOwner>> {
+        Some(self.engine.owner())
+    }
+
+    fn governor(&self) -> Option<&Governor> {
+        Some(self.engine.governor())
+    }
+
+    fn runs(&self) -> Option<&Runs> {
+        Some(&self.runs)
+    }
+
+    fn live_view(&self) -> Option<&LiveView> {
+        self.live_view.as_ref()
+    }
+
+    fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
+        Some(&self.local_dispatcher)
+    }
+
+    fn sigterm_is_removal(&self) -> bool {
+        self.engine.sigterm_is_removal()
+    }
+
+    fn peer_extensions(&self) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
+        self.engine.peer_extensions()
+    }
+
+    fn group_membership_hooks(
+        &self,
+    ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
+        self.engine.group_membership_hooks()
     }
 }
 
 /// Engine services shared with the peer listener: production always carries a
-/// complete typed [`PeerHost`], while isolated loopback unit tests construct a
-/// minimal [`LoopbackPeerServices`] fixture.
+/// complete typed [`PeerHost`].
 #[derive(Clone)]
-pub(super) enum PeerServices {
-    Host(PeerHost),
-    #[cfg(test)]
-    Loopback(Box<LoopbackPeerServices>),
-}
-
-#[cfg(test)]
-impl Default for PeerServices {
-    fn default() -> Self {
-        Self::Loopback(Box::default())
-    }
-}
-
-#[cfg(test)]
-impl From<LoopbackPeerServices> for PeerServices {
-    fn from(services: LoopbackPeerServices) -> Self {
-        Self::Loopback(Box::new(services))
-    }
-}
+pub(super) struct PeerServices(Arc<dyn PeerServicesView>);
 
 impl PeerServices {
+    pub(super) fn from_view(view: Arc<dyn PeerServicesView>) -> Self {
+        Self(view)
+    }
+
     pub(super) fn engine(&self) -> Option<&EngineContext> {
-        match self {
-            Self::Host(host) => Some(&host.engine),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.engine.as_ref(),
-        }
+        self.0.engine()
     }
 
     pub(super) fn audit(&self) -> Option<&AuditLog> {
-        match self {
-            Self::Host(host) => Some(host.engine.audit()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.audit.as_ref(),
-        }
+        self.0.audit()
     }
 
     pub(super) fn settings(&self) -> Option<&Settings> {
-        match self {
-            Self::Host(host) => Some(host.engine.settings()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.settings.as_ref(),
-        }
+        self.0.settings()
     }
 
     pub(super) fn run_index(&self) -> Option<&RunIndex> {
-        match self {
-            Self::Host(host) => Some(host.engine.run_index()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.run_index.as_ref(),
-        }
+        self.0.run_index()
     }
 
     pub(super) fn refusals(&self) -> Option<Refusals> {
-        match self {
-            Self::Host(host) => Some(host.engine.refusals()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.refusals.clone(),
-        }
+        self.0.refusals()
     }
 
     pub(super) fn control_stores(&self) -> &Arc<ControlStateRegistry> {
-        match self {
-            Self::Host(host) => host.engine.control_stores(),
-            #[cfg(test)]
-            Self::Loopback(lb) => &lb.control_stores,
-        }
+        self.0.control_stores()
     }
 
     pub(super) fn ledger(&self) -> Option<&Ledger> {
-        match self {
-            Self::Host(host) => Some(host.engine.ledger()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.ledger.as_ref(),
-        }
+        self.0.ledger()
     }
 
     pub(super) fn response_cache(&self) -> Option<&ResponseCache> {
-        match self {
-            Self::Host(host) => Some(host.engine.response_cache()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.response_cache.as_ref(),
-        }
+        self.0.response_cache()
     }
 
     pub(super) fn events(&self) -> Option<&Events> {
-        match self {
-            Self::Host(host) => Some(host.engine.events()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.events.as_ref(),
-        }
+        self.0.events()
     }
 
     pub(super) fn metrics(&self) -> Option<&Metrics> {
-        match self {
-            Self::Host(host) => Some(host.engine.metrics()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.metrics.as_ref(),
-        }
+        self.0.metrics()
     }
 
     pub(super) fn home(&self) -> Option<&Home> {
-        match self {
-            Self::Host(host) => Some(host.engine.home()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.home.as_ref(),
-        }
+        self.0.home()
     }
 
     pub(super) fn owner(&self) -> Option<&Arc<TaskOwner>> {
-        match self {
-            Self::Host(host) => Some(host.engine.owner()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.owner.as_ref(),
-        }
+        self.0.owner()
     }
 
     pub(super) fn governor(&self) -> Option<&Governor> {
-        match self {
-            Self::Host(host) => Some(host.engine.governor()),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.governor.as_ref(),
-        }
+        self.0.governor()
     }
 
     pub(super) fn runs(&self) -> Option<&Runs> {
-        match self {
-            Self::Host(host) => Some(&host.runs),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.runs.as_ref(),
-        }
+        self.0.runs()
     }
 
     pub(super) fn live_view(&self) -> Option<&LiveView> {
-        match self {
-            Self::Host(host) => host.live_view.as_ref(),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.live_view.as_ref(),
-        }
+        self.0.live_view()
     }
 
     pub(super) fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
-        match self {
-            Self::Host(host) => Some(&host.local_dispatcher),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.local_dispatcher.as_ref(),
-        }
+        self.0.local_dispatcher()
     }
 
     pub(super) fn sigterm_is_removal(&self) -> bool {
-        match self {
-            Self::Host(host) => host.engine.sigterm_is_removal(),
-            #[cfg(test)]
-            Self::Loopback(lb) => lb.sigterm_is_removal,
-        }
+        self.0.sigterm_is_removal()
     }
 
     pub(super) fn peer_extensions(
         &self,
     ) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
-        match self {
-            Self::Host(host) => host.engine.peer_extensions(),
-            #[cfg(test)]
-            Self::Loopback(lb) => &lb.peer_extensions,
-        }
+        self.0.peer_extensions()
     }
 
     pub(super) fn group_membership_hooks(
         &self,
     ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
-        match self {
-            Self::Host(host) => host.engine.group_membership_hooks(),
-            #[cfg(test)]
-            Self::Loopback(lb) => &lb.group_membership_hooks,
-        }
+        self.0.group_membership_hooks()
+    }
+}
+
+impl From<PeerHost> for PeerServices {
+    fn from(host: PeerHost) -> Self {
+        Self(Arc::new(host))
     }
 }
 
@@ -522,7 +491,7 @@ pub(super) async fn start(
         lead_epoch,
         members,
         engine.clock(),
-        PeerServices::Host(host),
+        PeerServices::from(host),
     )?);
     peering.set_self_peer(Arc::downgrade(&peering));
     peering.hydrate_control_state().await;
@@ -563,59 +532,14 @@ pub(super) async fn start(
     };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
-    if kept.is_lead() {
-        group.spawn(control_state::replicate_control_state(
-            Arc::clone(&peering),
-            group.part("control state replication"),
-        ));
-        group.spawn(erasure::retry_pending_erasures(
-            Arc::clone(&peering),
-            group.part("group erasure retries"),
-        ));
-    }
-    group.spawn(Arc::clone(&peering).serve(listener, group.part("peer link")));
-    if let Some(redirect) = local_redirect {
-        group.spawn(limits::serve_local_redirect(
-            Arc::clone(&peering),
-            redirect,
-            group.part("group redirect"),
-        ));
-    }
-    group.spawn(renewal::keep_renewed(
-        Arc::clone(&peering),
-        group.part("certificate renewal"),
-    ));
-    group.spawn(routing::push_headroom(
-        Arc::clone(&peering),
-        group.part("headroom push"),
-    ));
-    if peering.is_unconfirmed() {
-        group.spawn(confirmation::confirm_majority(
-            Arc::clone(&peering),
-            group.part("lead confirmation"),
-        ));
-    }
-    if !kept.is_lead() {
-        group.spawn(run_index::feed_run_index(
-            Arc::clone(&peering),
-            group.part("run index feed"),
-        ));
-        group.spawn(audit::feed_audit_log(
-            Arc::clone(&peering),
-            group.part("audit log feed"),
-        ));
-        group.spawn(control_state::sync_control_state(
-            Arc::clone(&peering),
-            group.part("control state sync"),
-        ));
-        if let Some(hold) = erasure_sync_hold {
-            group.spawn(erasure::sync_pending_erasures(
-                Arc::clone(&peering),
-                hold,
-                group.part("group erasure sync"),
-            ));
-        }
-    }
+    spawn_peer_tasks(
+        &peering,
+        &group,
+        listener,
+        kept.is_lead(),
+        local_redirect,
+        erasure_sync_hold,
+    );
     engine.hold_peer_link(
         group,
         Arc::new(PeerLinkControlImpl {
@@ -623,6 +547,69 @@ pub(super) async fn start(
         }),
     );
     Ok(peering)
+}
+
+fn spawn_peer_tasks(
+    peering: &Arc<Peering>,
+    group: &TaskOwner,
+    listener: PeerListener,
+    is_lead: bool,
+    local_redirect: Option<limits::LocalRedirect>,
+    erasure_sync_hold: Option<crate::response_cache::ErasureSyncHold>,
+) {
+    if is_lead {
+        group.spawn(control_state::replicate_control_state(
+            Arc::clone(peering),
+            group.part("control state replication"),
+        ));
+        group.spawn(erasure::retry_pending_erasures(
+            Arc::clone(peering),
+            group.part("group erasure retries"),
+        ));
+    }
+    group.spawn(Arc::clone(peering).serve(listener, group.part("peer link")));
+    if let Some(redirect) = local_redirect {
+        group.spawn(limits::serve_local_redirect(
+            Arc::clone(peering),
+            redirect,
+            group.part("group redirect"),
+        ));
+    }
+    group.spawn(renewal::keep_renewed(
+        Arc::clone(peering),
+        group.part("certificate renewal"),
+    ));
+    group.spawn(routing::push_headroom(
+        Arc::clone(peering),
+        group.part("headroom push"),
+    ));
+    if peering.is_unconfirmed() {
+        group.spawn(confirmation::confirm_majority(
+            Arc::clone(peering),
+            group.part("lead confirmation"),
+        ));
+    }
+    if !is_lead {
+        group.spawn(run_index::feed_run_index(
+            Arc::clone(peering),
+            group.part("run index feed"),
+        ));
+        group.spawn(audit::feed_audit_log(
+            Arc::clone(peering),
+            group.part("audit log feed"),
+        ));
+        group.spawn(control_state::sync_control_state(
+            Arc::clone(peering),
+            group.part("control state sync"),
+        ));
+        if let Some(hold) = erasure_sync_hold {
+            group.spawn(erasure::sync_pending_erasures(
+                Arc::clone(peering),
+                hold,
+                group.part("group erasure sync"),
+            ));
+        }
+    }
 }
 
 /// The typed control handle of the running peer link on `engine`, if this
@@ -761,14 +748,7 @@ impl crate::engine_context::PeerLinkControl for PeerLinkControlImpl {
         Box<dyn std::future::Future<Output = crate::engine_context::GroupRemovalSummary> + Send>,
     > {
         let peering = Arc::clone(&self.peering);
-        Box::pin(async move {
-            let summary = peering.drain_and_handoff_for_removal(grace).await;
-            crate::engine_context::GroupRemovalSummary {
-                handed_off: summary.handed_off,
-                left_checkpointed: summary.left_checkpointed,
-                machine_bound: summary.machine_bound,
-            }
-        })
+        Box::pin(async move { peering.drain_and_handoff_for_removal(grace).await })
     }
 }
 

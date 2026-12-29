@@ -19,8 +19,8 @@ use goodfetch_protocol::group::{
 use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunOwner, Tags};
 use goodfetch_test_support::TestEnv;
 
-use super::super::loopback::{self, clock_at, identity, now};
-use super::super::{LoopbackPeerServices, ask_lead};
+use super::super::ask_lead;
+use super::super::loopback::{self, LoopbackPeerServices, clock_at, identity, now};
 use super::{KeptAdoptPeerClient, adopt_runs, place_for_adopt, prepare_checkpoint};
 use crate::engine_context::AdoptPeerClient as _;
 use crate::group::store;

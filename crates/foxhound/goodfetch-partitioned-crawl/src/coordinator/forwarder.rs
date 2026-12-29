@@ -4114,12 +4114,12 @@ mod tests {
             let epoch = LeadEpoch::new(1);
             if notice.get("record").is_some() {
                 ReportIncompleteForwardHandler(Arc::clone(&lead)).handle(
-                    crate::coordinator::test_ext_ctx(member, epoch),
+                    crate::coordinator::test_support::test_ext_ctx(member, epoch),
                     notice.clone(),
                 )
             } else {
                 crate::coordinator::handoff::ForwardRecoveredHandler(Arc::clone(&lead)).handle(
-                    crate::coordinator::test_ext_ctx(member, epoch),
+                    crate::coordinator::test_support::test_ext_ctx(member, epoch),
                     notice.clone(),
                 )
             }
@@ -4514,7 +4514,10 @@ mod tests {
         owner.wait().await;
         ReportIncompleteForwardHandler(after)
             .handle(
-                crate::coordinator::test_ext_ctx("part-0".to_owned(), LeadEpoch::new(1)),
+                crate::coordinator::test_support::test_ext_ctx(
+                    "part-0".to_owned(),
+                    LeadEpoch::new(1),
+                ),
                 earlier,
             )
             .await
@@ -4725,7 +4728,10 @@ mod tests {
             notice["record"]["undelivered_count"] = json!(4);
             crate::coordinator::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
                 .handle(
-                    crate::coordinator::test_ext_ctx("part-0".to_owned(), LeadEpoch::new(1)),
+                    crate::coordinator::test_support::test_ext_ctx(
+                        "part-0".to_owned(),
+                        LeadEpoch::new(1),
+                    ),
                     notice,
                 )
                 .await
@@ -5143,7 +5149,10 @@ mod tests {
             .insert(run.clone(), handle);
         ForwardStatusHandler(Arc::clone(state))
             .handle(
-                crate::coordinator::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                crate::coordinator::test_support::test_ext_ctx(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                ),
                 json!({"run_id":run}),
             )
             .await

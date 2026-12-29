@@ -245,8 +245,10 @@ fn an_engines_stop_ends_its_audit_logs_writer() {
     let (before, after) = goodfetch_test_support::runtime().block_on(async {
         let dependencies = dependencies(&env);
         let owner = TaskOwner::root(dependencies.blocking);
-        let started = engine.start_runs(dependencies, &owner, None, None).await;
-        let (runs, context) = (started.runs, started.context);
+        let (runs, _events, context) = engine
+            .start_runs(dependencies, &owner, None, None)
+            .await
+            .into_core();
         let origin = Origin {
             actor: Actor::ClientSurface {
                 surface: Surface::Cli,

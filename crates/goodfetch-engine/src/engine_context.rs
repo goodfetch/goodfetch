@@ -1774,7 +1774,9 @@ impl EngineContext {
         *self.held.group_peer.lock() = None;
         *self.held.local_dispatcher.lock() = None;
         *self.held.erasure.lock() = None;
-        *self.held.peer_link.lock() = None;
+        if let Some(held) = self.held.peer_link.lock().take() {
+            held.owner.cancel();
+        }
         self.ledger().set_authority(None);
         for hook in self.held.group_membership_hooks.iter() {
             hook.unbind_host();

@@ -95,8 +95,6 @@ use crate::accounts::{Carriage, NamedTokenGrant, Principal};
 use crate::call_error::CallError;
 use crate::client::{Client, Outgoing};
 use crate::clock::Clock;
-#[cfg(test)]
-use crate::composition::DaemonDispatch;
 use crate::composition::params::{Arrived, Preamble};
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
@@ -3278,7 +3276,7 @@ mod tests {
     use super::{Access, Dispatch, ForwardedCall, Line, Session, local_dispatcher, open_context};
     use crate::client::{Client, ClientRequestError};
     use crate::clock::Clock;
-    use crate::composition::{CallContext, Composition, Contribution, Handler};
+    use crate::composition::{CallContext, Composition, Contribution, DaemonDispatch, Handler};
     use crate::engine::{Dependencies, Engine};
     use crate::entropy::Entropy;
     use crate::home::{Home, RunStateLocation};
@@ -3868,8 +3866,8 @@ mod tests {
         arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
     };
 
-    fn stub_daemon_dispatch(accounts: bool, exposed: bool) -> Arc<super::DaemonDispatch> {
-        Arc::new(super::DaemonDispatch {
+    fn stub_daemon_dispatch(accounts: bool, exposed: bool) -> Arc<DaemonDispatch> {
+        Arc::new(DaemonDispatch {
             side: Arc::new(StubDaemonSide {
                 token: String::from("stub-token"),
                 accounts,

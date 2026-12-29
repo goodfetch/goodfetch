@@ -29,10 +29,10 @@ use rusqlite::Connection;
 use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 
+use super::super::Peering;
 use super::super::control_state::{replicate_control_state, sync_control_state};
 use super::super::erasure::{retry_pending_erasures, sync_pending_erasures};
-use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{LoopbackPeerServices, Peering};
+use super::super::loopback::{LoopbackPeerServices, clock_at, identity, name, now};
 use super::{
     GroupMemberLedger, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, serve_local_redirect,
     start_local_redirect,

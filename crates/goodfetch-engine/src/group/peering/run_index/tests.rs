@@ -11,8 +11,8 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunOwner, Tags};
 use goodfetch_test_support::{TestEnv, real_time_runtime};
 
-use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{LoopbackPeerServices, Peering};
+use super::super::Peering;
+use super::super::loopback::{LoopbackPeerServices, clock_at, identity, name, now};
 use super::{feed_run_index, reindex_to_lead};
 use crate::Identity;
 use crate::group::identity::KeptIdentity;

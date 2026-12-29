@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
-use super::{STORE, UserStore, test_ext_ctx, test_ext_ctx_with_peer, try_join_all_slots};
+use super::test_support::{test_ext_ctx, test_ext_ctx_with_peer};
+use super::{STORE, UserStore, try_join_all_slots};
 
 type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
 

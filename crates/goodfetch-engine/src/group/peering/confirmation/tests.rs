@@ -15,9 +15,9 @@ use goodfetch_protocol::group::{
 use goodfetch_test_support::real_time_runtime;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::super::loopback::{clock_at, closed_address, identity, lead, now};
+use super::super::Peering;
+use super::super::loopback::{LoopbackPeerServices, clock_at, closed_address, identity, lead, now};
 use super::super::wire::ask_peer;
-use super::super::{LoopbackPeerServices, Peering};
 use crate::group::CERTIFICATE_LIFETIME;
 use crate::group::identity::KeptIdentity;
 use crate::group::store;

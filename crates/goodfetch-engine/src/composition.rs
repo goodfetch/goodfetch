@@ -311,9 +311,18 @@ pub(crate) struct DaemonDispatchSlot {
 }
 
 impl DaemonDispatchSlot {
-    /// Creates an initially empty slot.
+    /// Creates an initially empty slot without a separate owner binding
+    /// (for isolated unit tests).
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an initially empty slot owned by `owner` so any panic unwinding
+    /// while holding the lock notifies the engine owner (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            inner: Arc::new(crate::sync::Mutex::owned(None, owner)),
+        }
     }
 
     /// Installs or replaces the running Daemon's dispatch handle.
@@ -326,9 +335,12 @@ impl DaemonDispatchSlot {
         self.inner.lock().clone()
     }
 
-    /// Clears the stored handle at shutdown so no reference cycle survives.
+    /// Clears the stored handle at shutdown without double-panicking if the
+    /// lock was interrupted during an unwind (ADR 0148).
     pub(crate) fn clear(&self) {
-        *self.inner.lock() = None;
+        if let Some(mut guard) = self.inner.lock_if_live() {
+            *guard = None;
+        }
     }
 }
 

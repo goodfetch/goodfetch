@@ -682,13 +682,6 @@ impl State {
         self.clock().unwrap_or_else(Clock::system).now()
     }
 
-    #[cfg(test)]
-    fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
-        let host = self.host.lock();
-        let host = host.as_ref()?;
-        Some((host.peer()?, host.run_index.clone(), host.clock))
-    }
-
     fn reconciler_handles(&self) -> Option<(Arc<dyn GroupPeer>, Clock, TaskStarter)> {
         let host = self.host.lock();
         let host = host.as_ref()?;
@@ -721,55 +714,8 @@ impl State {
         self.hydrate().await
     }
 
-    #[cfg(test)]
-    fn bind_store(&self, store: UserStore) {
-        let per_major = store
-            .path()
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let mut guard = self.host.lock();
-        if let Some(existing) = guard.as_mut() {
-            existing.store = store;
-            existing.per_major = per_major;
-            return;
-        }
-        let owner = Arc::new(goodfetch_engine::tasks::TaskOwner::root(
-            goodfetch_engine::tasks::BlockingPolicy::Inline,
-        ));
-        let version = goodfetch_protocol::connection::ProductVersion::parse("0.1.0")
-            .expect("invariant: valid test ProductVersion");
-        let run_index = RunIndex::of(
-            per_major.join(goodfetch_protocol::home::RUN_INDEX),
-            &version,
-            None,
-            Arc::clone(&owner),
-        );
-        let task_starter: &TaskStarter = &owner;
-        *guard = Some(BoundHost {
-            store,
-            per_major,
-            run_index,
-            clock: Clock::system(),
-            task_starter: task_starter.clone(),
-            peer_weak: None,
-        });
-    }
-
     fn bound_store(&self) -> Result<UserStore, CallError> {
         self.host().map(|host| host.store)
-    }
-
-    #[cfg(test)]
-    fn test_peer_context(
-        &self,
-        sender_member: impl Into<String>,
-        lead_epoch: LeadEpoch,
-    ) -> goodfetch_engine::PeerExtensionContext {
-        goodfetch_engine::PeerExtensionContext {
-            sender_member: sender_member.into(),
-            lead_epoch,
-            peer: self.peer().unwrap_or_else(|| Arc::new(TestStubPeer)),
-        }
     }
 
     async fn hydrate(self: &Arc<Self>) -> Result<(), CallError> {
@@ -3690,92 +3636,147 @@ fn epoch_millis(now: SystemTime) -> i64 {
 }
 
 #[cfg(test)]
-pub(super) struct TestStubPeer;
+pub(crate) mod test_support {
+    use super::*;
 
-#[cfg(test)]
-impl GroupPeer for TestStubPeer {
-    fn member_name(&self) -> &'static str {
-        "test-stub-peer"
+    impl State {
+        pub(super) fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
+            let host = self.host.lock();
+            let host = host.as_ref()?;
+            Some((host.peer()?, host.run_index.clone(), host.clock))
+        }
+
+        pub(super) fn bind_store(&self, store: UserStore) {
+            let per_major = store
+                .path()
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let mut guard = self.host.lock();
+            if let Some(existing) = guard.as_mut() {
+                existing.store = store;
+                existing.per_major = per_major;
+                return;
+            }
+            let owner = Arc::new(goodfetch_engine::tasks::TaskOwner::root(
+                goodfetch_engine::tasks::BlockingPolicy::Inline,
+            ));
+            let version = goodfetch_protocol::connection::ProductVersion::parse("0.1.0")
+                .expect("invariant: valid test ProductVersion");
+            let run_index = RunIndex::of(
+                per_major.join(goodfetch_protocol::home::RUN_INDEX),
+                &version,
+                None,
+                Arc::clone(&owner),
+            );
+            let task_starter: &TaskStarter = &owner;
+            *guard = Some(BoundHost {
+                store,
+                per_major,
+                run_index,
+                clock: Clock::system(),
+                task_starter: task_starter.clone(),
+                peer_weak: None,
+            });
+        }
+
+        pub(super) fn test_peer_context(
+            &self,
+            sender_member: impl Into<String>,
+            lead_epoch: LeadEpoch,
+        ) -> goodfetch_engine::PeerExtensionContext {
+            goodfetch_engine::PeerExtensionContext {
+                sender_member: sender_member.into(),
+                lead_epoch,
+                peer: self.peer().unwrap_or_else(|| Arc::new(TestStubPeer)),
+            }
+        }
     }
 
-    fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
-        Box::pin(async { Ok(false) })
+    pub(crate) struct TestStubPeer;
+
+    impl GroupPeer for TestStubPeer {
+        fn member_name(&self) -> &'static str {
+            "test-stub-peer"
+        }
+
+        fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn eligible_members(
+            &self,
+            _request: PlacementRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<goodfetch_protocol::group::MemberRoute>, CallError>>
+                    + Send,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn member_route(
+            &self,
+            _member: String,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<Option<goodfetch_protocol::group::MemberRoute>, CallError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn call_member_extension(
+            &self,
+            _member: String,
+            _peer_address: String,
+            _extension_method: String,
+            _payload: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+
+        fn call_lead_extension(
+            &self,
+            _extension_method: String,
+            _payload: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+
+        fn call_member_rpc(
+            &self,
+            _member: String,
+            _peer_address: String,
+            _method: String,
+            _params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
     }
 
-    fn eligible_members(
-        &self,
-        _request: PlacementRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Vec<goodfetch_protocol::group::MemberRoute>, CallError>>
-                + Send,
-        >,
-    > {
-        Box::pin(async { Ok(Vec::new()) })
+    pub(crate) fn test_ext_ctx(
+        sender_member: impl Into<String>,
+        lead_epoch: LeadEpoch,
+    ) -> goodfetch_engine::PeerExtensionContext {
+        goodfetch_engine::PeerExtensionContext {
+            sender_member: sender_member.into(),
+            lead_epoch,
+            peer: Arc::new(TestStubPeer),
+        }
     }
 
-    fn member_route(
-        &self,
-        _member: String,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Option<goodfetch_protocol::group::MemberRoute>, CallError>>
-                + Send,
-        >,
-    > {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn call_member_extension(
-        &self,
-        _member: String,
-        _peer_address: String,
-        _extension_method: String,
-        _payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        Box::pin(async { Ok(json!({ "ok": true })) })
-    }
-
-    fn call_lead_extension(
-        &self,
-        _extension_method: String,
-        _payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        Box::pin(async { Ok(json!({ "ok": true })) })
-    }
-
-    fn call_member_rpc(
-        &self,
-        _member: String,
-        _peer_address: String,
-        _method: String,
-        _params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        Box::pin(async { Ok(Value::Null) })
-    }
-}
-
-#[cfg(test)]
-pub(super) fn test_ext_ctx(
-    sender_member: impl Into<String>,
-    lead_epoch: LeadEpoch,
-) -> goodfetch_engine::PeerExtensionContext {
-    goodfetch_engine::PeerExtensionContext {
-        sender_member: sender_member.into(),
-        lead_epoch,
-        peer: Arc::new(TestStubPeer),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn test_ext_ctx_with_peer(
-    sender_member: impl Into<String>,
-    lead_epoch: LeadEpoch,
-    peer: Arc<dyn GroupPeer>,
-) -> goodfetch_engine::PeerExtensionContext {
-    goodfetch_engine::PeerExtensionContext {
-        sender_member: sender_member.into(),
-        lead_epoch,
-        peer,
+    pub(crate) fn test_ext_ctx_with_peer(
+        sender_member: impl Into<String>,
+        lead_epoch: LeadEpoch,
+        peer: Arc<dyn GroupPeer>,
+    ) -> goodfetch_engine::PeerExtensionContext {
+        goodfetch_engine::PeerExtensionContext {
+            sender_member: sender_member.into(),
+            lead_epoch,
+            peer,
+        }
     }
 }

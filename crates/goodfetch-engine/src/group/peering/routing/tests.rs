@@ -31,8 +31,10 @@ use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::super::loopback::{self, Lead, clock_at, identity, now, opened_store};
-use super::super::{LoopbackPeerServices, Peering, ask_lead};
+use super::super::loopback::{
+    self, Lead, LoopbackPeerServices, clock_at, identity, now, opened_store,
+};
+use super::super::{Peering, ask_lead};
 use crate::engine_context::{
     EventsRoute, ForwardedCall, LiveViewRoute, LocalDispatcher, RoutedCall,
 };

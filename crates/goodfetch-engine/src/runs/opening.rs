@@ -32,9 +32,9 @@ use super::slices::Limits;
 use super::writer::{retried, try_lock};
 use super::{
     Behind, ConnectionId, Decisions, EndedBy, FromCheckpoint, Keys, ReopenCheck, ReopenRedeclared,
-    Resume, Resumed, RunError, Start, StartError, Started, StorageExhausted, UncleanDiscard,
-    Unlocked, applied, critical_among, discard, durability_of, ledger_read_interval,
-    usage_thresholds,
+    Resume, Resumed, RunError, RunParts, Start, StartError, Started, StorageExhausted,
+    UncleanDiscard, Unlocked, applied, critical_among, discard, durability_of,
+    ledger_read_interval, usage_thresholds,
 };
 use crate::audit::{AuditLog, Origin};
 use crate::checkpoint;
@@ -134,6 +134,23 @@ struct ReopenContext<'a> {
     accepted_by: Option<&'a super::RollbackBy>,
     sdk_handlers: Option<&'a SdkHandlers>,
     reopen_check: Option<ReopenCheck>,
+}
+
+/// Inputs bundled after reopening a Run's disk state so `Opening::resume`
+/// stays focused on claim and reopen orchestration.
+struct ResumedActivationInputs {
+    run_id: RunId,
+    recorded: Recorded,
+    held: checkpoint::Held,
+    lifecycle: Lifecycle,
+    prior_redone: Option<goodfetch_protocol::run::RedoneReport>,
+    state: RunState,
+    lock: File,
+    settings: Option<RunSettings>,
+    unlocked: Unlocked,
+    detached: bool,
+    timeout: Option<Duration>,
+    checkpoint_interval: Option<Duration>,
 }
 
 /// Inputs that build a [`Disk`].
@@ -1149,12 +1166,55 @@ impl Opening {
             )
             .await?;
         let recorded = self.disk.recorded().await?;
+        let listed = recorded.weakened.clone();
+        let (kind, needs) = (recorded.kind, recorded.needs);
+        let run = self
+            .activate_resumed(ResumedActivationInputs {
+                run_id,
+                recorded,
+                held,
+                lifecycle,
+                prior_redone,
+                state,
+                lock,
+                settings,
+                unlocked,
+                detached,
+                timeout,
+                checkpoint_interval,
+            })
+            .await?;
+        Ok(Resumed::New {
+            run: Box::new(run),
+            kind,
+            needs,
+            listed,
+        })
+    }
+
+    async fn activate_resumed(
+        &self,
+        inputs: ResumedActivationInputs,
+    ) -> Result<RunParts, RunError> {
+        let ResumedActivationInputs {
+            run_id,
+            recorded,
+            held,
+            lifecycle,
+            prior_redone,
+            state,
+            lock,
+            settings,
+            unlocked,
+            detached,
+            timeout,
+            checkpoint_interval,
+        } = inputs;
         let folder = self.folder.clone();
         let progress_message = recorded
             .progress_message
             .as_deref()
             .and_then(ProgressMessage::parse);
-        let listed = recorded.weakened.clone();
         let (weakened, changed) = applied(&recorded, settings.as_ref(), &state)
             .await
             .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
@@ -1163,8 +1223,7 @@ impl Opening {
             .read_extra_limit_scopes(&state, &run_id, &folder)
             .await?;
         record_prior_redone(&state, prior_redone, &run_id, &folder).await?;
-        let (kind, needs) = (recorded.kind, recorded.needs);
-        let run = self
+        Ok(self
             .host
             .activate(Activation {
                 run_id,
@@ -1176,8 +1235,8 @@ impl Opening {
                 settings,
                 keys,
                 extra_limit_scopes,
-                kind,
-                needs,
+                kind: recorded.kind,
+                needs: recorded.needs,
                 tags: recorded.tags,
                 inputs: recorded.inputs,
                 fixed_settings: held.fixed_settings,
@@ -1196,13 +1255,7 @@ impl Opening {
                     was_running: held.lifecycle == Lifecycle::Running,
                 },
             })
-            .await?;
-        Ok(Resumed::New {
-            run: Box::new(run),
-            kind,
-            needs,
-            listed,
-        })
+            .await?)
     }
 
     async fn write_initial_rows(

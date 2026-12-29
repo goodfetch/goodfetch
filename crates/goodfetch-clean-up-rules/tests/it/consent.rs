@@ -1174,7 +1174,9 @@ function assertEq(actual, expected, label) {
     assertEq(h.api.setControl(false, 3), "resumed", "case14a release starts retry pass");
     assertEq(h.initConfigs.length, 2, "case14a retry pass started");
 
-    // 14b: GuardActions.clickElement + main-world eval receive "paused" BEFORE setControl(true).
+    // 14b: GuardActions.clickElement receiving "paused" BEFORE setControl(true) short-circuits
+    //      follow-up main-world eval via B1 (isPassPaused), and direct main-world eval receiving
+    //      "paused" BEFORE setControl(true) likewise suppresses Outcome(Failed) and waits.
     const h2 = makeHarness();
     assertEq(h2.api.start("__bind", true, false, 1), "started", "case14b start");
     h2.emit({ type: "popupFound", cmp: "vendor-b" });
@@ -1186,16 +1188,18 @@ function assertEq(actual, expected, label) {
     assertEq(clickReturn, false, "case14b clickElement must return boolean false on paused");
     h2.emit({ type: "eval", id: 77, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
     await h2.flush();
-    const eval1 = h2.sent.find((m) => m.kind === "eval");
-    h2.api.answer(eval1.id, "paused");
-    await h2.flush();
+    assertEq(
+      h2.sent.some((m) => m.kind === "eval"),
+      false,
+      "case14b paused pass short-circuits follow-up main-world eval without messaging engine",
+    );
     assertEq(h2.evalResps[0].result, false, "case14b evalResp must pass boolean false on paused");
     h2.emit({ type: "optOutResult", cmp: "vendor-b", result: false });
     await h2.flush();
     assertEq(
       h2.sent.some((m) => m.kind === "outcome"),
       false,
-      "case14b optOutResult(false) after paused click/eval must not emit Outcome(Failed)",
+      "case14b optOutResult(false) after paused click must not emit Outcome(Failed)",
     );
     assertEq(
       h2.sent.some((m) => m.kind === "settled"),
@@ -1206,6 +1210,33 @@ function assertEq(actual, expected, label) {
     assertEq(h2.sent.some((m) => m.kind === "settled"), true, "case14b settles on setControl(true)");
     assertEq(h2.api.setControl(false, 3), "resumed", "case14b release retries pass");
     assertEq(h2.initConfigs.length, 2, "case14b retry pass started");
+
+    const h2e = makeHarness();
+    assertEq(h2e.api.start("__bind", true, false, 1), "started", "case14b-eval start");
+    h2e.emit({ type: "popupFound", cmp: "vendor-be" });
+    h2e.emit({ type: "eval", id: 78, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
+    await h2e.flush();
+    const eval1 = h2e.sent.find((m) => m.kind === "eval");
+    if (!eval1) throw new Error(`case14b-eval missing eval1: ${JSON.stringify(h2e.sent)}`);
+    h2e.api.answer(eval1.id, "paused");
+    await h2e.flush();
+    assertEq(h2e.evalResps[0].result, false, "case14b-eval evalResp must pass boolean false on paused");
+    h2e.emit({ type: "optOutResult", cmp: "vendor-be", result: false });
+    await h2e.flush();
+    assertEq(
+      h2e.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case14b-eval optOutResult(false) after paused eval must not emit Outcome(Failed)",
+    );
+    assertEq(
+      h2e.sent.some((m) => m.kind === "settled"),
+      false,
+      "case14b-eval waits for control transition before settling",
+    );
+    assertEq(h2e.api.setControl(true, 2), "paused", "case14b-eval setControl(true)");
+    assertEq(h2e.sent.some((m) => m.kind === "settled"), true, "case14b-eval settles on setControl(true)");
+    assertEq(h2e.api.setControl(false, 3), "resumed", "case14b-eval release retries pass");
+    assertEq(h2e.initConfigs.length, 2, "case14b-eval retry pass started");
 
     // 14c: main-world eval returns "paused" during detectCmp before popupFound -> nothingDetected
     //      must wait for control transition rather than running heuristics or settling prematurely.
@@ -1584,7 +1615,8 @@ function assertEq(actual, expected, label) {
     assertEq(h.initConfigs.length, 2, "case20a retry pass started");
 
     // 20b: prehide(true) -> popupFound -> hide(true) -> undoPrehide() blocked false ->
-    //      autoconsentDone suppresses outcome & waits; fast-release Pass 2 sends Sheet(R).
+    //      autoconsentDone suppresses outcome, rolls back pass-owned #cmp-wall via Sheet("")
+    //      (dropping both stranded prehide opacity and suppressed hide), and fast-release starts Pass 2.
     const h2 = makeHarness();
     assertEq(h2.api.start("__bind", true, false, 1), "started", "case20b start");
     h2.domActions().prehide("#cmp");
@@ -1602,6 +1634,11 @@ function assertEq(actual, expected, label) {
     assertEq(s2c.length, 3, "case20b undoPrehide sent Sheet(R)");
     h2.api.answer(s2c[2].id, false);
     await h2.flush();
+    const s2d = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2d.length, 4, "case20b suppressed autoconsentDone rolls back pass-owned #cmp-wall");
+    assertEq(s2d[3].text, "", "case20b rollback sheet clears both stranded prehide and suppressed hide");
+    h2.api.answer(s2d[3].id, true);
+    await h2.flush();
     assertEq(
       h2.sent.some((m) => m.kind === "outcome"),
       false,
@@ -1614,10 +1651,6 @@ function assertEq(actual, expected, label) {
     );
     assertEq(h2.api.setControl(false, 2), "unchanged", "case20b fast-release without setControl(true)");
     assertEq(h2.initConfigs.length, 2, "case20b fast-release starts Pass 2");
-    const s2d = h2.sent.filter((m) => m.kind === "sheet");
-    assertEq(s2d.length, 4, "case20b Pass 2 immediately sends Sheet(R) clearing stranded prehide");
-    assertEq(s2d[3].text.includes("opacity: 0"), false, "case20b Pass 2 sheet drops prehide opacity");
-    assertEq(s2d[3].text.includes("#cmp-wall"), true, "case20b Pass 2 sheet keeps hiding rule R");
   }
 
   // 21. R9 invariant B2 + S1: clickNow() must gate on unprehide() success & hasPrehideState(),
@@ -2371,6 +2404,7 @@ function matchesCompound(node, simple) {
   if (!node) return false;
   let rest = simple.trim();
   if (!rest) return false;
+  if (rest === "*") return true;
   // Handle :not(...) pseudo-classes iteratively.
   while (true) {
     const notIdx = rest.indexOf(":not(");
@@ -2383,11 +2417,15 @@ function matchesCompound(node, simple) {
   }
   // Ignore unsupported :has(...) for simple matching when needed.
   if (rest.includes(":has(")) return false;
-  // Optional leading tag name
-  const tagMatch = /^[a-zA-Z][a-zA-Z0-9_-]*/.exec(rest);
-  if (tagMatch) {
-    if (node.localName !== tagMatch[0].toLowerCase()) return false;
-    rest = rest.slice(tagMatch[0].length);
+  // Optional leading tag name or universal selector
+  if (rest[0] === "*") {
+    rest = rest.slice(1);
+  } else {
+    const tagMatch = /^[a-zA-Z][a-zA-Z0-9_-]*/.exec(rest);
+    if (tagMatch) {
+      if (node.localName !== tagMatch[0].toLowerCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
   }
   while (rest.length > 0) {
     if (rest[0] === "#") {
@@ -2399,18 +2437,27 @@ function matchesCompound(node, simple) {
       if (!m || !node.classList.contains(m[1])) return false;
       rest = rest.slice(m[0].length);
     } else if (rest[0] === "[") {
-      const m = /^\[([a-zA-Z0-9_-]+)(?:=([^\]]+))?\]/.exec(rest);
+      const m = /^\[([a-zA-Z0-9_-]+)(?:([*^]?)=([^\]]+))?\]/.exec(rest);
       if (!m) return false;
       const attr = m[1];
-      if (m[2] === undefined) {
+      const op = m[2];
+      if (m[3] === undefined) {
         if (attr === "open") {
           if (node.open !== true && !node.hasAttribute("open")) return false;
         } else if (!node.hasAttribute(attr)) {
           return false;
         }
       } else {
-        const val = m[2].replace(/^['"]|['"]$/g, "");
-        if (node.getAttribute(attr) !== val) return false;
+        const val = m[3].replace(/^['"]|['"]$/g, "");
+        const actual = node.getAttribute(attr);
+        if (actual === null) return false;
+        if (op === "*") {
+          if (!actual.includes(val)) return false;
+        } else if (op === "^") {
+          if (!actual.startsWith(val)) return false;
+        } else if (actual !== val) {
+          return false;
+        }
       }
       rest = rest.slice(m[0].length);
     } else {
@@ -2424,7 +2471,7 @@ function selectorMatches(el, selector) {
   return selector.split(",").some((raw) => {
     const part = raw.trim();
     if (!part) return false;
-    const tokens = part.split(/\s+/);
+    const tokens = part.replace(/\s*>\s*/g, " > ").split(/\s+/);
     if (tokens.length === 1) return matchesCompound(el, tokens[0]);
     if (tokens.length === 2) {
       if (!matchesCompound(el, tokens[1])) return false;
@@ -2432,11 +2479,14 @@ function selectorMatches(el, selector) {
         if (matchesCompound(p, tokens[0])) return true;
       }
     }
+    if (tokens.length === 3 && tokens[1] === ">") {
+      return matchesCompound(el, tokens[2]) && matchesCompound(el.parentElement, tokens[0]);
+    }
     return false;
   });
 }
 
-function makeRealBundleEnv({ mode, onEval }) {
+function makeRealBundleEnv({ mode, onEval, url }) {
   const sent = [];
   let now = 0;
   let dialogCloseCount = 0;
@@ -2618,6 +2668,87 @@ function makeRealBundleEnv({ mode, onEval }) {
     // Starts hidden so CMP #1 (cookieyes) wins first, then Moove popup appears after.
     extraBanner.classList.add("moove-gdpr-info-bar-hidden");
     body.appendChild(extraBanner);
+  } else if (mode === "uniconsent-full") {
+    banner = new HTMLElement("div");
+    banner.classList.add("unic");
+    const box = new HTMLElement("div");
+    box.classList.add("unic-box");
+    const manageBtn1 = new HTMLElement("button");
+    manageBtn1.textContent = "Manage Options";
+    manageBtn1.innerText = "Manage Options";
+    const manageBtn2 = new HTMLElement("button");
+    manageBtn2.textContent = "Manage Options";
+    manageBtn2.innerText = "Manage Options";
+    const checkbox = new HTMLInputElement();
+    checkbox.setAttribute("type", "checkbox");
+    checkbox.checked = true;
+    const confirmBtn = new HTMLElement("button");
+    confirmBtn.textContent = "Confirm Choices";
+    confirmBtn.innerText = "Confirm Choices";
+    box.appendChild(manageBtn1);
+    box.appendChild(manageBtn2);
+    box.appendChild(checkbox);
+    box.appendChild(confirmBtn);
+    banner.appendChild(box);
+    body.appendChild(banner);
+  } else if (mode === "klaro") {
+    banner = new HTMLElement("div");
+    banner.classList.add("klaro");
+    const notice = new HTMLElement("div");
+    notice.classList.add("cookie-notice");
+    rejectBtn = new HTMLElement("button");
+    rejectBtn.classList.add("cn-decline");
+    rejectBtn.innerText = "Decline";
+    notice.appendChild(rejectBtn);
+    banner.appendChild(notice);
+    body.appendChild(banner);
+  } else if (mode === "heuristic-two-prompts") {
+    banner = new HTMLElement("dialog");
+    banner.id = "prompt-one";
+    banner.open = true;
+    banner._rect = { left: 0, top: 620, right: 200, bottom: 720, width: 200, height: 100 };
+    banner.innerText = "We use cookies to improve your browsing experience. Manage cookie settings.";
+    const acceptBtn1 = new HTMLElement("button");
+    acceptBtn1.innerText = "Accept all";
+    banner.appendChild(acceptBtn1);
+    body.appendChild(banner);
+    extraBanner = new HTMLElement("dialog");
+    extraBanner.id = "prompt-two";
+    extraBanner.open = true;
+    extraBanner._rect = { left: 220, top: 620, right: 420, bottom: 720, width: 200, height: 100 };
+    extraBanner.innerText = "We use cookies to personalize content. Manage cookie preferences.";
+    const acceptBtn2 = new HTMLElement("button");
+    acceptBtn2.innerText = "Accept all";
+    extraBanner.appendChild(acceptBtn2);
+  } else if (mode === "wix") {
+    banner = new HTMLElement("div");
+    banner.setAttribute("data-hook", "ccsu-banner-wrapper");
+    banner.innerText = "Wix Cookie Banner";
+    body.appendChild(banner);
+  } else if (mode === "trustarc-top") {
+    banner = new HTMLElement("div");
+    banner.id = "truste-consent-track";
+    rejectBtn = new HTMLElement("button");
+    rejectBtn.id = "truste-show-consent";
+    rejectBtn.innerText = "Cookie Settings";
+    banner.appendChild(rejectBtn);
+    body.appendChild(banner);
+  } else if (mode === "amazon") {
+    banner = new HTMLElement("div");
+    banner.id = "sp-cc-wrapper";
+    rejectBtn = new HTMLElement("a");
+    rejectBtn.id = "sp-cc-rejectall-link";
+    rejectBtn.innerText = "Reject all";
+    banner.appendChild(rejectBtn);
+    body.appendChild(banner);
+  } else if (mode === "sourcepoint") {
+    banner = new HTMLElement("div");
+    banner.id = "sp_message_container_123";
+    rejectBtn = new HTMLElement("button");
+    rejectBtn.classList.add("sp_choice_type_12");
+    rejectBtn.innerText = "Manage Options";
+    banner.appendChild(rejectBtn);
+    body.appendChild(banner);
   }
 
   const document = {
@@ -2657,10 +2788,12 @@ function makeRealBundleEnv({ mode, onEval }) {
     },
   };
 
+  const parsedUrl = new URL(url ?? "https://e2e.example/page");
   const sandbox = {
     console,
     crypto: globalThis.crypto,
     structuredClone: globalThis.structuredClone,
+    URL: globalThis.URL,
     Element,
     HTMLElement,
     HTMLInputElement,
@@ -2672,10 +2805,22 @@ function makeRealBundleEnv({ mode, onEval }) {
     MutationObserver: class { observe() {} disconnect() {} },
     CSS: { escape: (s) => s },
     performance: { now: () => now },
-    location: { href: "https://e2e.example/page", hostname: "e2e.example" },
+    location: {
+      href: parsedUrl.href,
+      hostname: parsedUrl.hostname,
+      pathname: parsedUrl.pathname,
+      search: parsedUrl.search,
+    },
     innerWidth: 1280,
     innerHeight: 720,
-    getComputedStyle: () => ({ position: "fixed", display: "block" }),
+    getComputedStyle: (el) => ({
+      position:
+        el?._position ??
+        (el?.localName === "button" || el?.localName === "a" || el?.localName === "input"
+          ? "static"
+          : "fixed"),
+      display: "block",
+    }),
     document,
     setTimeout: (fn, ms) => {
       const delay = ms >= 2000 ? ms : Math.min(ms || 0, 10);
@@ -2728,8 +2873,25 @@ function makeRealBundleEnv({ mode, onEval }) {
         body.children = body.children.filter((c) => c !== banner);
       }
     },
+    attachExtraBanner: () => {
+      if (extraBanner && !body.children.includes(extraBanner)) {
+        extraBanner.isConnected = true;
+        body.appendChild(extraBanner);
+      }
+    },
+    removeExtraBanner: () => {
+      if (extraBanner) {
+        extraBanner.isConnected = false;
+        body.children = body.children.filter((c) => c !== extraBanner);
+      }
+    },
   };
 }
+
+const unhandledRejections = [];
+process.on("unhandledRejection", (reason) => {
+  unhandledRejections.push(String(reason));
+});
 
 function assertEq(actual, expected, label) {
   if (actual !== expected) {
@@ -2889,7 +3051,8 @@ function assertEq(actual, expected, label) {
     );
 
     // 4b: borlabs waitFor + if-without-else while resumePassPending must NOT emit false Refused
-    //     or wipe resumePassPending.
+    //     or wipe resumePassPending; removing the banner before Pass 2 ensures Pass 1 would fail
+    //     if it leaked Outcome(Refused) instead of suppressing and handing off to Pass 2.
     const e2 = makeRealBundleEnv({ mode: "borlabs" });
     assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e4b start");
     await e2.waitUntil(() => e2.sent.some((m) => m.kind === "detected"), "e2e4b borlabs detected");
@@ -2898,6 +3061,7 @@ function assertEq(actual, expected, label) {
     // borlabs is now inside its optional waitFor step (vendorActing === true, 0 paused flags yet).
     assertEq(e2.api.setControl(true, 2), "paused", "e2e4b setControl(true) during borlabs waitFor");
     assertEq(e2.api.setControl(false, 3), "resumed", "e2e4b fast release sets resumePassPending");
+    e2.removeBanner();
     const answeredIds = new Set(pre ? [pre.id] : []);
     const pump = setInterval(() => {
       for (const m of e2.sent) {
@@ -2908,16 +3072,13 @@ function assertEq(actual, expected, label) {
       }
     }, 5);
     try {
-      // Remove borlabs banner BEFORE Pass 2 finishes? Keep it and verify Pass 2 runs:
-      // On Pass 1, borlabs must NOT emit Outcome(Refused) before Pass 2 runs; once Pass 2 runs
-      // and finishes, we observe 1 Outcome(Refused) (from Pass 2) and 1 settled, never 2 outcomes.
       await e2.waitUntil(
         () => e2.sent.some((m) => m.kind === "settled"),
         "e2e4b Pass 2 completes and settles",
       );
       await new Promise((r) => global.setTimeout(r, 80));
       const refused = e2.sent.filter((m) => m.kind === "outcome" && m.action === "refused");
-      assertEq(refused.length, 1, "e2e4b exactly 1 Refused from Pass 2 (Pass 1 suppressed)");
+      assertEq(refused.length, 0, "e2e4b Pass 1 suppressed and Pass 2 saw removed banner (0 Refused)");
     } finally {
       clearInterval(pump);
     }
@@ -3055,14 +3216,12 @@ function assertEq(actual, expected, label) {
       "e2e6b superseded Uniconsent must emit 0 leaked clicks into Pass 2",
     );
 
-    // 6c: Evidon click in flight -> supersede with Pass 2 -> answer click false -> 0 leaked overlay sheets.
+    // 6c: Evidon click in flight -> setControl(true) -> answer click false -> Pass 2 starts ->
+    //     0 leaked evidon-prefdiag-overlay hideElements sheets.
     const e3 = makeRealBundleEnv({ mode: "evidon" });
     assertEq(e3.api.start("__bind", true, false, 1), "started", "e2e6c start");
     await e3.waitUntil(() => e3.sent.some((m) => m.kind === "click"), "e2e6c Evidon decline click in flight");
     const evClick = e3.sent.find((m) => m.kind === "click");
-    // Pause via control, remove banner, and release once Evidon isn't acting (or supersede via restart?
-    // First answer click "paused" -> setControl(true) -> setControl(false) starts Pass 2, OR even
-    // stronger: supersede Pass 1 with Pass 2 while click is in flight via fast-release after setControl!).
     assertEq(e3.api.setControl(true, 2), "paused", "e2e6c setControl(true)");
     e3.removeBanner();
     e3.api.answer(evClick.id, false);
@@ -3141,6 +3300,472 @@ function assertEq(actual, expected, label) {
       () => e.sent.some((m) => m.kind === "outcome" && m.action === "hidden" && m.rule === "heuristic"),
       "e2e8 Pass 2 emits truthful Outcome(Hidden)",
     );
+  }
+
+  // E2E 9 (R11 B1 real-bundle): pre-SET_CONTROL(true) `"paused"` replies must stop acting sites
+  // across (a) wbd-legal-terms (popupFound/handlePopup/doOptOut/isolated eval), (b) Uniconsent
+  // (popupFound/handlePopup/doOptOut/HTMLElement.prototype.click), and (c) Klaro
+  // (proto.mainWorldEval/evaluate).
+  {
+    // 9a: wbd-legal-terms — earlier main-world eval returns "paused" before SET_CONTROL(true).
+    let pass1Paused = true;
+    const e1 = makeRealBundleEnv({
+      mode: "wbd-ltp",
+      onEval: (msg, api) => {
+        if (pass1Paused && msg.snippet === "EVAL_CONSENTMANAGER_1") {
+          queueMicrotask(() => api?.answer(msg.id, "paused"));
+          return;
+        }
+        queueMicrotask(() => api?.answer(msg.id, false));
+      },
+    });
+    assertEq(e1.api.start("__bind", true, false, 1), "started", "e2e9a start");
+    await new Promise((r) => global.setTimeout(r, 120));
+    assertEq(e1.dialogCloseCount(), 0, "e2e9a wbd-legal-terms must not close dialog after pre-SET_CONTROL paused eval");
+    assertEq(e1.body.classList.contains("is-NoScroll"), true, "e2e9a removeClass must not run after pre-SET_CONTROL paused eval");
+    assertEq(e1.sent.some((m) => m.kind === "outcome"), false, "e2e9a 0 outcomes while paused");
+    assertEq(e1.sent.some((m) => m.kind === "settled"), false, "e2e9a waits for control transition");
+    pass1Paused = false;
+    assertEq(e1.api.setControl(false, 2), "unchanged", "e2e9a fast-release starts Pass 2");
+    await e1.waitUntil(
+      () => e1.dialogCloseCount() === 1
+        && e1.sent.some((m) => m.kind === "outcome" && m.action === "hidden" && m.rule === "wbd-legal-terms"),
+      "e2e9a Pass 2 closes dialog and emits Outcome(Hidden)",
+    );
+
+    // 9b: Uniconsent — (i) pre-popupFound "paused" eval blocks all raw clicks, and (ii) in-optOut
+    //     sheetBlocked (blocked prehide/unprehide) stops subsequent HTMLElement.prototype.click calls.
+    let uniPaused = true;
+    const e2 = makeRealBundleEnv({
+      mode: "uniconsent-full",
+      onEval: (msg, api) => {
+        if (uniPaused && msg.snippet === "EVAL_CONSENTMANAGER_1") {
+          queueMicrotask(() => api?.answer(msg.id, "paused"));
+          return;
+        }
+        queueMicrotask(() => api?.answer(msg.id, false));
+      },
+    });
+    assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e9b start");
+    await new Promise((r) => global.setTimeout(r, 120));
+    assertEq(e2.sent.filter((m) => m.kind === "click").length, 0, "e2e9b Uniconsent emits 0 clicks after pre-SET_CONTROL paused eval");
+    assertEq(e2.sent.some((m) => m.kind === "outcome"), false, "e2e9b 0 outcomes while paused");
+    assertEq(e2.sent.some((m) => m.kind === "settled"), false, "e2e9b waits for control transition");
+
+    // 9b-ii: Uniconsent queued raw HTMLElement.prototype.click stopped when pausedByControl is set
+    //        by a held main-world eval replying "paused" while click #1 is in flight (clickPaused === false).
+    let heldCmEval = null;
+    const e2q = makeRealBundleEnv({
+      mode: "uniconsent-full",
+      onEval: (msg, api) => {
+        if (heldCmEval === null && msg.snippet === "EVAL_CONSENTMANAGER_1") {
+          heldCmEval = msg;
+          return;
+        }
+        queueMicrotask(() => api?.answer(msg.id, false));
+      },
+    });
+    const ans9bq = new Set();
+    const pump9bq = setInterval(() => {
+      for (const m of e2q.sent) {
+        if (m.kind === "sheet" && !ans9bq.has(m.id)) {
+          ans9bq.add(m.id);
+          e2q.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e2q.api.start("__bind", true, false, 1), "started", "e2e9b-ii start");
+      await e2q.waitUntil(
+        () => heldCmEval !== null && e2q.sent.some((m) => m.kind === "click"),
+        "e2e9b-ii Uniconsent click #1 in flight alongside held eval",
+      );
+      const c1 = e2q.sent.find((m) => m.kind === "click");
+      // Mark pass paused via eval("paused") before click #1 resolves true (no SET_CONTROL(true)!).
+      e2q.api.answer(heldCmEval.id, "paused");
+      await new Promise((r) => global.setTimeout(r, 20));
+      e2q.api.answer(c1.id, true);
+      await new Promise((r) => global.setTimeout(r, 120));
+      assertEq(
+        e2q.sent.filter((m) => m.kind === "click").length,
+        1,
+        "e2e9b-ii queued Uniconsent raw clicks must not fire after pausedByControl",
+      );
+      assertEq(e2q.sent.some((m) => m.kind === "outcome"), false, "e2e9b-ii 0 false outcomes");
+    } finally {
+      clearInterval(pump9bq);
+    }
+
+    // 9c: Klaro — EVAL_KLARO_TRY_API_OPT_OUT returns "paused" before SET_CONTROL(true) ->
+    //     0 clicks, 0 follow-up EVAL_KLARO_OPEN_POPUP, 0 outcomes; release completes in Pass 2.
+    let klaroTryCount = 0;
+    const e3 = makeRealBundleEnv({
+      mode: "klaro",
+      onEval: (msg, api) => {
+        if (msg.snippet === "EVAL_KLARO_TRY_API_OPT_OUT") {
+          klaroTryCount += 1;
+          queueMicrotask(() => api?.answer(msg.id, klaroTryCount === 1 ? "paused" : true));
+          return;
+        }
+        queueMicrotask(() => api?.answer(msg.id, false));
+      },
+    });
+    assertEq(e3.api.start("__bind", true, false, 1), "started", "e2e9c start");
+    const answered9c = new Set();
+    const pump9c = setInterval(() => {
+      for (const m of e3.sent) {
+        if (m.kind === "sheet" && !answered9c.has(m.id)) {
+          answered9c.add(m.id);
+          e3.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      await e3.waitUntil(() => klaroTryCount >= 1, "e2e9c Klaro EVAL_KLARO_TRY_API_OPT_OUT sent");
+      await new Promise((r) => global.setTimeout(r, 120));
+      assertEq(
+        e3.sent.filter((m) => m.kind === "eval" && m.snippet === "EVAL_KLARO_OPEN_POPUP").length,
+        0,
+        "e2e9c Klaro must NOT emit EVAL_KLARO_OPEN_POPUP after pre-SET_CONTROL paused eval",
+      );
+      assertEq(e3.sent.filter((m) => m.kind === "click").length, 0, "e2e9c Klaro emits 0 clicks after paused eval");
+      assertEq(e3.sent.some((m) => m.kind === "outcome"), false, "e2e9c 0 outcomes while paused");
+      assertEq(e3.sent.some((m) => m.kind === "settled"), false, "e2e9c waits for control transition");
+      assertEq(e3.api.setControl(false, 2), "unchanged", "e2e9c fast-release starts Pass 2");
+      await e3.waitUntil(
+        () => e3.sent.some((m) => m.kind === "outcome" && m.action === "refused" && m.rule === "Klaro")
+          && e3.sent.some((m) => m.kind === "settled"),
+        "e2e9c Pass 2 completes Klaro refusal and settles",
+      );
+    } finally {
+      clearInterval(pump9c);
+    }
+  }
+
+  // E2E 10 (R11 B2 real-bundle): Pass 1 hides #prompt-one -> SPA restart() -> Pass 2
+  // hidePrompt(#prompt-two) interrupted by setControl(true) while real engine (consent.rs:1389)
+  // rejects non-empty sheets under control -> #prompt-two is NOT left display:none under control
+  // or after release, and #prompt-one is restored on release.
+  {
+    const e = makeRealBundleEnv({ mode: "heuristic-two-prompts" });
+    let engineControlHeld = false;
+    let activeSheet = "";
+    const answered10 = new Set();
+    const applyEngineSheet = (m) => {
+      answered10.add(m.id);
+      const isClear = m.text.trim() === "";
+      const allowed = isClear || !engineControlHeld;
+      if (allowed) activeSheet = m.text;
+      e.api.answer(m.id, allowed);
+    };
+    assertEq(e.api.start("__bind", true, false, 1), "started", "e2e10 start");
+    await e.waitUntil(() => e.sent.filter((m) => m.kind === "sheet").length >= 1, "e2e10 Pass 1 hide #prompt-one");
+    const s1 = e.sent.filter((m) => m.kind === "sheet")[0];
+    assertEq(s1.text.includes("#prompt-one"), true, "e2e10 s1 hides #prompt-one");
+    applyEngineSheet(s1);
+    await e.waitUntil(
+      () => e.sent.some((m) => m.kind === "outcome" && m.action === "hidden")
+        && e.sent.some((m) => m.kind === "settled"),
+      "e2e10 Pass 1 commits #prompt-one",
+    );
+    assertEq(activeSheet.includes("#prompt-one"), true, "e2e10 activeSheet has #prompt-one");
+
+    // SPA route change adds #prompt-two and calls restart().
+    e.attachExtraBanner();
+    assertEq(e.api.restart(), "restarted", "e2e10 SPA restart");
+    await e.waitUntil(() => e.sent.filter((m) => m.kind === "sheet").length >= 2, "e2e10 Pass 2 hide #prompt-two");
+    const s2 = e.sent.filter((m) => m.kind === "sheet")[1];
+    assertEq(s2.text.includes("#prompt-one") && s2.text.includes("#prompt-two"), true, "e2e10 s2 carries both prompts");
+
+    // Engine applied s2 just before control takeover, then person takes control before s2 reply reaches JS.
+    activeSheet = s2.text;
+    engineControlHeld = true;
+    assertEq(e.api.setControl(true, 2), "paused", "e2e10 setControl(true) while s2 reply in flight");
+    answered10.add(s2.id);
+    e.api.answer(s2.id, true);
+
+    const pump10 = setInterval(() => {
+      for (const m of e.sent) {
+        if (m.kind === "sheet" && !answered10.has(m.id)) {
+          applyEngineSheet(m);
+        }
+      }
+    }, 5);
+    try {
+      await e.waitUntil(
+        () => !activeSheet.includes("#prompt-two"),
+        "e2e10 under control: unhide sends Sheet(\"\") clearing #prompt-two",
+      );
+      assertEq(activeSheet, "", "e2e10 activeSheet cleared to empty under control");
+      assertEq(
+        e.sent.filter((m) => m.kind === "outcome" && m.action === "hidden").length,
+        1,
+        "e2e10 no false Outcome(Hidden) for #prompt-two under control",
+      );
+
+      // User dismissed #prompt-two during control; release restores #prompt-one without #prompt-two.
+      e.removeExtraBanner();
+      engineControlHeld = false;
+      assertEq(e.api.setControl(false, 3), "resumed", "e2e10 release starts Pass 3");
+      await e.waitUntil(
+        () => activeSheet.includes("#prompt-one"),
+        "e2e10 Pass 3 reconciles and restores #prompt-one on release",
+      );
+      assertEq(activeSheet.includes("#prompt-two"), false, "e2e10 #prompt-two stays absent after release");
+      assertEq(activeSheet.includes("#prompt-one"), true, "e2e10 #prompt-one restored on release");
+    } finally {
+      clearInterval(pump10);
+    }
+  }
+
+  // E2E 11 (R11 B3 real-bundle): vendor hiding rules (wix hide + TrustArc-top hideElements)
+  // interrupted by setControl(true) AND fast-release resumePassPending when hasPrehideState() === false
+  // must roll back pass-owned hiding CSS rather than leaving banners silently display:none.
+  {
+    // 11a: wix (no prehide) interrupted by setControl(true) after s1 applied on engine.
+    const e1 = makeRealBundleEnv({ mode: "wix" });
+    let ctrl11a = false;
+    let sheet11a = "";
+    const ans11a = new Set();
+    const apply11a = (m) => {
+      ans11a.add(m.id);
+      const ok = m.text.trim() === "" || !ctrl11a;
+      if (ok) sheet11a = m.text;
+      e1.api.answer(m.id, ok);
+    };
+    assertEq(e1.api.start("__bind", true, false, 1), "started", "e2e11a start");
+    await e1.waitUntil(() => e1.sent.some((m) => m.kind === "sheet"), "e2e11a wix hide sheet");
+    const w1 = e1.sent.find((m) => m.kind === "sheet");
+    assertEq(w1.text.includes("ccsu-banner-wrapper"), true, "e2e11a wix targets banner");
+    sheet11a = w1.text;
+    ctrl11a = true;
+    assertEq(e1.api.setControl(true, 2), "paused", "e2e11a setControl(true)");
+    ans11a.add(w1.id);
+    e1.api.answer(w1.id, true);
+    const pump11a = setInterval(() => {
+      for (const m of e1.sent) {
+        if (m.kind === "sheet" && !ans11a.has(m.id)) apply11a(m);
+      }
+    }, 5);
+    try {
+      await e1.waitUntil(() => e1.sent.some((m) => m.kind === "settled"), "e2e11a settles under control");
+      assertEq(sheet11a, "", "e2e11a wix banner must NOT stay display:none under control");
+      assertEq(e1.sent.some((m) => m.kind === "outcome"), false, "e2e11a 0 false Outcome under control");
+      ctrl11a = false;
+      assertEq(e1.api.setControl(false, 3), "resumed", "e2e11a release starts Pass 2");
+      await e1.waitUntil(
+        () => e1.sent.some((m) => m.kind === "outcome" && m.rule === "wix")
+          && sheet11a.includes("ccsu-banner-wrapper"),
+        "e2e11a Pass 2 hides wix and emits truthful Outcome",
+      );
+    } finally {
+      clearInterval(pump11a);
+    }
+
+    // 11b: wix interrupted by fast-release resumePassPending (no setControl(true)).
+    const e2 = makeRealBundleEnv({ mode: "wix" });
+    let sheet11b = "";
+    const ans11b = new Set();
+    assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e11b start");
+    await e2.waitUntil(() => e2.sent.some((m) => m.kind === "sheet"), "e2e11b wix hide sheet");
+    const w2 = e2.sent.find((m) => m.kind === "sheet");
+    assertEq(e2.api.setControl(false, 2), "unchanged", "e2e11b fast-release sets resumePassPending");
+    e2.removeBanner();
+    sheet11b = w2.text;
+    ans11b.add(w2.id);
+    e2.api.answer(w2.id, true);
+    const pump11b = setInterval(() => {
+      for (const m of e2.sent) {
+        if (m.kind === "sheet" && !ans11b.has(m.id)) {
+          ans11b.add(m.id);
+          sheet11b = m.text;
+          e2.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      await e2.waitUntil(() => e2.sent.some((m) => m.kind === "settled"), "e2e11b Pass 2 settles");
+      assertEq(sheet11b, "", "e2e11b wix banner rolled back on resumePassPending");
+      assertEq(e2.sent.some((m) => m.kind === "outcome"), false, "e2e11b 0 false Outcome");
+    } finally {
+      clearInterval(pump11b);
+    }
+
+    // 11c: TrustArc-top hideElements (held <style>) + unprehide cleared -> setControl(true) during click.
+    const e3 = makeRealBundleEnv({ mode: "trustarc-top" });
+    let ctrl11c = false;
+    let sheet11c = "";
+    const ans11c = new Set();
+    const apply11c = (m) => {
+      ans11c.add(m.id);
+      const ok = m.text.trim() === "" || !ctrl11c;
+      if (ok) sheet11c = m.text;
+      e3.api.answer(m.id, ok);
+    };
+    assertEq(e3.api.start("__bind", true, false, 1), "started", "e2e11c start");
+    const pump11c = setInterval(() => {
+      for (const m of e3.sent) {
+        if (m.kind === "sheet" && !ans11c.has(m.id)) apply11c(m);
+      }
+    }, 5);
+    try {
+      await e3.waitUntil(() => e3.sent.some((m) => m.kind === "click"), "e2e11c TrustArc-top click in flight");
+      // At this point clickNow has already cleared prehide (hasPrehideState() === false), while
+      // hideElements's display:none rule for #truste-consent-track IS applied in sheet11c.
+      assertEq(sheet11c.includes("truste-consent-track"), true, "e2e11c hideElements applied before click");
+      assertEq(sheet11c.includes("opacity: 0"), false, "e2e11c prehide already cleared before click");
+      ctrl11c = true;
+      assertEq(e3.api.setControl(true, 2), "paused", "e2e11c setControl(true) while click in flight");
+      await e3.waitUntil(() => sheet11c === "", "e2e11c TrustArc-top hideElements cleared immediately under control");
+      const taClick = e3.sent.find((m) => m.kind === "click");
+      e3.api.answer(taClick.id, "paused");
+      await e3.waitUntil(() => e3.sent.some((m) => m.kind === "settled"), "e2e11c settles cleanly");
+      assertEq(sheet11c, "", "e2e11c sheet stays clear under control");
+    } finally {
+      clearInterval(pump11c);
+    }
+
+    // 11d: TrustArc-top hideElements + fast-release resumePassPending (no setControl(true)) during click.
+    const e4 = makeRealBundleEnv({ mode: "trustarc-top" });
+    let sheet11d = "";
+    const ans11d = new Set();
+    const pump11d = setInterval(() => {
+      for (const m of e4.sent) {
+        if (m.kind === "sheet" && !ans11d.has(m.id)) {
+          ans11d.add(m.id);
+          sheet11d = m.text;
+          e4.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e4.api.start("__bind", true, false, 1), "started", "e2e11d start");
+      await e4.waitUntil(() => e4.sent.some((m) => m.kind === "click"), "e2e11d TrustArc-top click in flight");
+      assertEq(sheet11d.includes("truste-consent-track"), true, "e2e11d hideElements applied before click");
+      assertEq(e4.api.setControl(false, 2), "unchanged", "e2e11d fast-release sets resumePassPending");
+      e4.removeBanner();
+      const taClick4 = e4.sent.find((m) => m.kind === "click");
+      e4.api.answer(taClick4.id, true);
+      await e4.waitUntil(() => e4.sent.some((m) => m.kind === "settled"), "e2e11d Pass 2 settles");
+      assertEq(sheet11d, "", "e2e11d TrustArc-top hideElements rolled back on resumePassPending");
+    } finally {
+      clearInterval(pump11d);
+    }
+  }
+
+  // E2E 12 (R11 B4 real-bundle): amazon.com (wait: 5000) and SourcePoint (raw waitFor 200x100ms)
+  // under setControl(true) settle promptly (<500ms, zero 5-20s stall, zero unhandled rejections).
+  {
+    // 12a: amazon.com inside wait(5000) settles in <500ms on setControl(true).
+    const e1 = makeRealBundleEnv({ mode: "amazon" });
+    const ans12a = new Set();
+    const pump12a = setInterval(() => {
+      for (const m of e1.sent) {
+        if (m.kind === "sheet" && !ans12a.has(m.id)) {
+          ans12a.add(m.id);
+          e1.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e1.api.start("__bind", true, false, 1), "started", "e2e12a start");
+      await e1.waitUntil(() => e1.sent.some((m) => m.kind === "detected"), "e2e12a amazon detected");
+      await new Promise((r) => global.setTimeout(r, 40));
+      const t0 = Date.now();
+      assertEq(e1.api.setControl(true, 2), "paused", "e2e12a setControl(true) during wait(5000)");
+      await e1.waitUntil(() => e1.sent.some((m) => m.kind === "settled"), "e2e12a amazon settles promptly", 500);
+      const elapsed = Date.now() - t0;
+      if (elapsed >= 500) {
+        throw new Error(`e2e12a amazon stalled for ${elapsed}ms under setControl(true)`);
+      }
+      assertEq(e1.sent.filter((m) => m.kind === "click").length, 0, "e2e12a 0 clicks under control");
+      assertEq(e1.sent.some((m) => m.kind === "outcome"), false, "e2e12a 0 outcomes under control");
+    } finally {
+      clearInterval(pump12a);
+    }
+
+    // 12b: SourcePoint inside raw waitFor(() => this.isManagerOpen(), 200, 100) settles in <500ms
+    //      on setControl(true) with zero unhandled rejections.
+    const e2 = makeRealBundleEnv({
+      mode: "sourcepoint",
+      url: "https://cdn.privacy-mgmt.com/index.html?message_id=123",
+    });
+    const ans12b = new Set();
+    const pump12b = setInterval(() => {
+      for (const m of e2.sent) {
+        if (m.kind === "sheet" && !ans12b.has(m.id)) {
+          ans12b.add(m.id);
+          e2.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e2.api.start("__bind", true, false, 1), "started", "e2e12b start");
+      await e2.waitUntil(() => e2.sent.some((m) => m.kind === "click"), "e2e12b SourcePoint manage click");
+      const spClick = e2.sent.find((m) => m.kind === "click");
+      e2.api.answer(spClick.id, true);
+      await new Promise((r) => global.setTimeout(r, 30));
+      const t0 = Date.now();
+      assertEq(e2.api.setControl(true, 2), "paused", "e2e12b setControl(true) during isManagerOpen waitFor");
+      await e2.waitUntil(() => e2.sent.some((m) => m.kind === "settled"), "e2e12b SourcePoint settles promptly", 500);
+      const elapsed = Date.now() - t0;
+      if (elapsed >= 500) {
+        throw new Error(`e2e12b SourcePoint stalled for ${elapsed}ms under setControl(true)`);
+      }
+      assertEq(e2.sent.some((m) => m.kind === "outcome"), false, "e2e12b 0 outcomes under control");
+    } finally {
+      clearInterval(pump12b);
+    }
+
+    // 12b-ii: SourcePoint manage click answered "paused" + fast-release resumePassPending exits
+    //         isManagerOpen waitFor on poll 0 and settles Pass 2 in <500ms with 0 unhandled rejections.
+    const e2r = makeRealBundleEnv({
+      mode: "sourcepoint",
+      url: "https://cdn.privacy-mgmt.com/index.html?message_id=456",
+    });
+    const ans12br = new Set();
+    const pump12br = setInterval(() => {
+      for (const m of e2r.sent) {
+        if (m.kind === "sheet" && !ans12br.has(m.id)) {
+          ans12br.add(m.id);
+          e2r.api.answer(m.id, true);
+        }
+      }
+    }, 5);
+    try {
+      assertEq(e2r.api.start("__bind", true, false, 1), "started", "e2e12b-ii start");
+      await e2r.waitUntil(() => e2r.sent.some((m) => m.kind === "click"), "e2e12b-ii SourcePoint click");
+      const spClick2 = e2r.sent.find((m) => m.kind === "click");
+      const t0 = Date.now();
+      assertEq(e2r.api.setControl(true, 2), "paused", "e2e12b-ii setControl(true)");
+      assertEq(e2r.api.setControl(false, 3), "resumed", "e2e12b-ii fast-release resumePassPending");
+      // Make Pass 2 take SourcePoint's direct reject (.sp_choice_type_13) path so Pass 2 completes promptly.
+      const rejectBtn = new e2r.body.constructor("button");
+      rejectBtn.classList.add("sp_choice_type_13");
+      rejectBtn.innerText = "Reject All";
+      e2r.banner.appendChild(rejectBtn);
+      e2r.api.answer(spClick2.id, "paused");
+      await e2r.waitUntil(
+        () => e2r.sent.filter((m) => m.kind === "click").length >= 2,
+        "e2e12b-ii Pass 1 exited on poll 0 and Pass 2 clicked reject promptly",
+        500,
+      );
+      const elapsed = Date.now() - t0;
+      if (elapsed >= 500) {
+        throw new Error(`e2e12b-ii SourcePoint stalled for ${elapsed}ms under resumePassPending`);
+      }
+      const spClickPass2 = e2r.sent.filter((m) => m.kind === "click")[1];
+      e2r.api.answer(spClickPass2.id, true);
+      await e2r.waitUntil(
+        () => e2r.sent.some((m) => m.kind === "outcome" && m.action === "refused" && m.rule === "Sourcepoint-frame")
+          && e2r.sent.some((m) => m.kind === "settled"),
+        "e2e12b-ii Pass 2 emits truthful Outcome(Refused) and settles",
+      );
+    } finally {
+      clearInterval(pump12br);
+    }
+
+    assertEq(unhandledRejections.length, 0, `e2e12 zero unhandled rejections: ${JSON.stringify(unhandledRejections)}`);
   }
 })().catch((err) => {
   console.error(err);

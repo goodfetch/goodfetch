@@ -459,3 +459,194 @@ fn headful_human_channel_excludes_linux_headless_xvfb() {
     assert!(is_visible_headful(true, Window::Headless, true, false));
     assert!(is_visible_headful(true, Window::Headful, true, false));
 }
+
+/// Pure `challenge.solver` resolution across Run and Session scopes: unset
+/// yields `None`, Run-level sets a solver, Session overrides Run, and Session
+/// `null` clears Run's solver (ADRs 0033, 0104, 0150).
+///
+/// Covers: `setting:challenge.solver`
+#[test]
+fn resolve_challenge_solver_handles_unset_run_session_override_and_clear() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use super::resolve_challenge_solver_resolved;
+
+    let read_values = |v: Value| {
+        Values::read(SettingsLayer::Run, v.as_object().unwrap(), Product::Collie).unwrap()
+    };
+
+    let empty_run = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let empty_session = Values::default();
+    assert_eq!(
+        resolve_challenge_solver_resolved(Some(&empty_run), &empty_session),
+        None
+    );
+
+    let run_with_solver = resolve(
+        &Layers {
+            run: read_values(json!({ "challenge": { "solver": "run_solver" } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_challenge_solver_resolved(Some(&run_with_solver), &empty_session).as_deref(),
+        Some("run_solver")
+    );
+
+    let session_override = read_values(json!({ "challenge": { "solver": "session_solver" } }));
+    assert_eq!(
+        resolve_challenge_solver_resolved(Some(&run_with_solver), &session_override).as_deref(),
+        Some("session_solver")
+    );
+
+    let session_clear = read_values(json!({ "challenge": { "solver": null } }));
+    assert_eq!(
+        resolve_challenge_solver_resolved(Some(&run_with_solver), &session_clear),
+        None
+    );
+}
+
+/// Pure page-identity re-check for `needs_human` handover (ADR 0033; story:8-86):
+/// confirms only when URL, events URL, document generation, loader ID, and
+/// challenge `BlockCause` all match, and refuses with a specific reason on any
+/// navigation, reload, same-document URL change, DOM tampering, or context
+/// change.
+///
+/// Covers: `story:8-86`
+#[test]
+fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
+    use super::{ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage};
+
+    let baseline = ChallengedPageIdentity {
+        url: "https://example.test/challenge".to_owned(),
+        loader: Some("loader-1".to_owned()),
+        generation: 3,
+        block_cause: BlockCause::Challenge,
+    };
+    let unchanged = ReCheckedPage {
+        live_url: "https://example.test/challenge".to_owned(),
+        live_loader: Some("loader-1".to_owned()),
+        generation: 3,
+        events_url: Some("https://example.test/challenge".to_owned()),
+        detected_cause: Some(BlockCause::Challenge),
+    };
+    assert_eq!(baseline.verify(&unchanged), NeedsHumanCheck::Confirmed);
+
+    // Live URL moved to a look-alike page.
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            live_url: "https://evil.test/login".to_owned(),
+            ..unchanged.clone()
+        }),
+        NeedsHumanCheck::Refused("page_url_changed")
+    );
+
+    // Same-document URL change (pushState / hash) seen in PageEvents.
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            events_url: Some("https://example.test/challenge#login".to_owned()),
+            ..unchanged.clone()
+        }),
+        NeedsHumanCheck::Refused("page_url_changed")
+    );
+
+    // Document generation incremented (reloaded / replaced).
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            generation: 4,
+            ..unchanged.clone()
+        }),
+        NeedsHumanCheck::Refused("page_document_changed")
+    );
+
+    // Same URL reloaded under a different loader ID.
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            live_loader: Some("loader-2".to_owned()),
+            ..unchanged.clone()
+        }),
+        NeedsHumanCheck::Refused("page_document_changed")
+    );
+
+    // DOM replaced in place so challenge markers disappeared.
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            detected_cause: None,
+            ..unchanged.clone()
+        }),
+        NeedsHumanCheck::Refused("page_no_longer_challenged")
+    );
+
+    // Challenge context changed from Challenge to Captcha.
+    assert_eq!(
+        baseline.verify(&ReCheckedPage {
+            detected_cause: Some(BlockCause::Captcha),
+            ..unchanged
+        }),
+        NeedsHumanCheck::Refused("challenge_context_changed")
+    );
+}
+
+/// Refusing a solver's `needs_human` handover suppresses the Human pause step
+/// even when `human_paused` was enabled, so `SolversEnded` lands in `Unsolved`
+/// rather than steering a person to a look-alike page (ADR 0033; story:8-86).
+///
+/// Covers: `story:8-86`
+#[test]
+fn refuse_human_pause_prevents_human_pause_transition_after_needs_human_refused() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut ladder = ChallengeLadder::new(
+            BlockCause::Challenge,
+            "https://example.test/challenge".to_owned(),
+            403,
+            PresentSteps {
+                solving: true,
+                human_paused: true,
+                ..PresentSteps::default()
+            },
+            ChallengeTimeouts {
+                wait: Duration::from_secs(15),
+                ladder: Duration::from_secs(180),
+            },
+            paused_clock(),
+        );
+        ladder.apply(FilterRetryEnded).unwrap();
+        ladder.apply(WaitEnded).unwrap();
+        assert_eq!(ladder.state(), Solving);
+        assert!(ladder.human_pause_present());
+
+        ladder.record_step(
+            ChallengeStep::ChallengeSolver,
+            ChallengeStepOutcome::NeedsHumanRefused,
+            "page_url_changed",
+        );
+        ladder.refuse_human_pause();
+        assert_eq!(
+            ladder.apply(SolversEnded).unwrap(),
+            TransitionOutcome::Changed { next: Unsolved }
+        );
+        assert_eq!(ladder.state(), Unsolved);
+
+        let err = ladder.unsolved_error();
+        let details: ChallengeUnsolvedDetails =
+            serde_json::from_value(Value::Object(err.details().unwrap().clone())).unwrap();
+        assert_eq!(details.steps.len(), 1);
+        assert_eq!(details.steps[0].step, ChallengeStep::ChallengeSolver);
+        assert_eq!(
+            details.steps[0].outcome,
+            ChallengeStepOutcome::NeedsHumanRefused
+        );
+        assert_eq!(details.steps[0].reason, "page_url_changed");
+    });
+}

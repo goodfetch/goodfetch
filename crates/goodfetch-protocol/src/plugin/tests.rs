@@ -296,3 +296,72 @@ fn check_hello_verifies_declared_extractor_content_types_against_manifest() {
         })
     );
 }
+
+#[test]
+fn challenge_solve_result_supports_needs_human_and_denies_unknown_fields() {
+    use super::kinds::{ChallengeSolveParams, ChallengeSolveResult};
+
+    let needs_human_only: ChallengeSolveResult =
+        serde_json::from_value(json!({ "needs_human": true })).unwrap();
+    assert_eq!(
+        needs_human_only,
+        ChallengeSolveResult {
+            solved: false,
+            token: None,
+            needs_human: true,
+            reason: None,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&needs_human_only).unwrap(),
+        json!({ "solved": false, "needs_human": true })
+    );
+
+    let with_reason: ChallengeSolveResult = serde_json::from_value(json!({
+        "solved": false,
+        "needs_human": true,
+        "reason": "interactive verification required"
+    }))
+    .unwrap();
+    assert_eq!(
+        with_reason.reason.as_deref(),
+        Some("interactive verification required")
+    );
+
+    let solved: ChallengeSolveResult =
+        serde_json::from_value(json!({ "solved": true, "token": "tok-1" })).unwrap();
+    assert!(solved.solved);
+    assert!(!solved.needs_human);
+    assert_eq!(solved.token.as_deref(), Some("tok-1"));
+    assert_eq!(
+        serde_json::to_value(&solved).unwrap(),
+        json!({ "solved": true, "token": "tok-1" })
+    );
+
+    assert!(
+        serde_json::from_value::<ChallengeSolveResult>(json!({
+            "solved": false,
+            "unexpected": 1
+        }))
+        .is_err()
+    );
+
+    let params: ChallengeSolveParams = serde_json::from_value(json!({
+        "url": "https://example.test/challenge",
+        "kind": "challenge",
+        "session_id": "sess-1",
+        "page_id": "page-1",
+        "handler": "custom"
+    }))
+    .unwrap();
+    assert_eq!(params.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(params.page_id.as_deref(), Some("page-1"));
+
+    let legacy_params: ChallengeSolveParams = serde_json::from_value(json!({
+        "url": "https://example.test/challenge",
+        "kind": "challenge"
+    }))
+    .unwrap();
+    assert_eq!(legacy_params.session_id, None);
+    assert_eq!(legacy_params.page_id, None);
+}

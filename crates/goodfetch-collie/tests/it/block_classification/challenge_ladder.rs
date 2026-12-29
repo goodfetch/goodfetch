@@ -109,7 +109,7 @@ fn start_goto_into_ladder(
 }
 
 /// Reads all `challenge_ladder` Provenance entries written to `run_id`'s Run trace.
-fn ladder_trace_entries(env: &TestEnv, run_id: &str) -> Vec<Value> {
+pub(super) fn ladder_trace_entries(env: &TestEnv, run_id: &str) -> Vec<Value> {
     let path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PROVENANCE);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -486,7 +486,7 @@ fn challenge_timeout_settings_validate_and_override_per_session() {
 /// reaching configuration, and returns its endpoint and bearer token (Live view
 /// is enabled by default on a Daemon, so it serves as a configured human
 /// channel for #1067).
-fn start_daemon<'a>(
+pub(super) fn start_daemon<'a>(
     env: &'a TestEnv,
     cache: &Path,
     proving_ground: &ProvingGround,
@@ -511,7 +511,7 @@ fn start_daemon<'a>(
 
 /// Polls `needs_you.list` on a person's `DaemonClient` until a `human_pause`
 /// item matching `predicate` appears.
-fn wait_for_human_pause_item(
+pub(super) fn wait_for_human_pause_item(
     person: &mut DaemonClient,
     next_id: &mut i64,
     label: &str,

@@ -17,6 +17,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::notifications::BUILT_IN_TYPES;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::plugin::PluginKindName;
+use goodfetch_protocol::plugin::kinds::CHALLENGE_SOLVER;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use serde_json::{Map, Value};
 
@@ -240,6 +241,52 @@ pub(crate) fn check_extractor_known(
             fix: Some(format!(
                 "Install an Extractor Plugin named `{name}`, register an SDK handler under `{name}` on `connect()`, or set `content.extractor` to a built-in ({}).",
                 CONTENT_EXTRACTORS.join(", ")
+            )),
+        },
+    ))
+}
+
+/// Checks that `challenge.solver`, when set, names either an installed
+/// Challenge solver Plugin or an SDK handler registered on this Connection
+/// (ADRs 0033, 0104 and 0150).
+///
+/// # Errors
+///
+/// `setting_invalid` naming `challenge.solver` with a `fix` naming both
+/// installing a Plugin and registering an SDK handler.
+pub(crate) fn check_challenge_solver_known(
+    resolved: &Resolved,
+    handlers: &BTreeMap<String, BTreeSet<String>>,
+    store: &PluginStore,
+) -> Result<(), CallError> {
+    let Some(effective) = resolved.effective(&CHALLENGE_SOLVER) else {
+        return Ok(());
+    };
+    let Some(name) = effective.value.as_str() else {
+        return Ok(());
+    };
+    if handlers
+        .get(PluginKindName::CHALLENGE.as_str())
+        .is_some_and(|registered| registered.contains(name))
+    {
+        return Ok(());
+    }
+    if store.resolve(name, &PluginKindName::CHALLENGE).is_ok() {
+        return Ok(());
+    }
+    Err(CallError::new(
+        &SETTING_INVALID,
+        format!(
+            "{} names `{name}`, which is neither an installed Challenge solver Plugin nor a registered SDK handler.",
+            named::setting(CHALLENGE_SOLVER.name),
+        ),
+        &SettingInvalidDetails {
+            key: CHALLENGE_SOLVER.name.to_owned(),
+            layer: Some(effective.layer),
+            reason: format!("unknown Challenge solver `{name}`"),
+            limit: None,
+            fix: Some(format!(
+                "Install a Challenge solver Plugin named `{name}`, register an SDK handler under `{name}` on `connect()`, or clear `challenge.solver`."
             )),
         },
     ))

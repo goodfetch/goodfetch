@@ -108,6 +108,7 @@ use goodfetch_protocol::page::{
     DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, RUN_NEW_PAGE,
     SessionId,
 };
+use goodfetch_protocol::plugin::kinds::CHALLENGE_SOLVER;
 use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, RunId};
 use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
@@ -2542,7 +2543,8 @@ impl Sessions {
     ) -> Result<Values, CallError> {
         let own = own_settings(raw, run, context)?;
         validate_strict_replay_override(run, &[&own], source_override, context).await?;
-        extractor_installed(own, run, context).await
+        let own = extractor_installed(own, run, context).await?;
+        challenge_solver_installed(own, run, context).await
     }
 
     /// Opens a page in the default Session of the live Run `run_id`, opened
@@ -6295,6 +6297,36 @@ async fn extractor_installed(
                 reason: format!(
                     "{error}: name a built-in ({}), install an Extractor Plugin, or register an SDK handler",
                     CONTENT_EXTRACTORS.join(", ")
+                ),
+            },
+            context,
+        )),
+    }
+}
+
+/// Checks that any Session-level `challenge.solver` names an installed
+/// Challenge solver Plugin or a registered SDK handler on this Connection
+/// (ADRs 0033, 0104 and 0150). Nothing starts here.
+async fn challenge_solver_installed(
+    values: Values,
+    run: &Arc<BrowserRun>,
+    context: &CallContext,
+) -> Result<Values, CallError> {
+    let Some(name) = values
+        .get(CHALLENGE_SOLVER.name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(values);
+    };
+    match run.plugins.check_challenge_solver(&name).await {
+        Ok(()) => Ok(values),
+        Err(error) => Err(settings_error(
+            &SettingsError::Invalid {
+                key: CHALLENGE_SOLVER.name.to_owned(),
+                layer: Some(SettingsLayer::Run),
+                reason: format!(
+                    "{error}: install a Challenge solver Plugin, register an SDK handler on `connect()`, or clear `challenge.solver`"
                 ),
             },
             context,

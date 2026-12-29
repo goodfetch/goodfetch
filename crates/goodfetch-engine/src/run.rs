@@ -979,9 +979,9 @@ async fn check_run_plugins_in_product(
     Ok(())
 }
 
-/// Checks that `content.extractor`, when resolved to a non-built-in name on
-/// `run.start`, names either an installed Extractor Plugin or an SDK handler
-/// registered on this Connection (ADR 0104).
+/// Checks that `content.extractor` (when non-built-in) and `challenge.solver`
+/// (when set) on `run.start` name either an installed Plugin of their kind or
+/// an SDK handler registered on this Connection (ADRs 0033 and 0104).
 async fn check_run_extractor_known(
     resolved: &crate::settings::Resolved,
     context: &CallContext,
@@ -992,7 +992,10 @@ async fn check_run_extractor_known(
     context
         .engine()
         .owner()
-        .blocking(move || crate::sdk_handlers::check_extractor_known(&resolved, &handlers, &store))
+        .blocking(move || {
+            crate::sdk_handlers::check_extractor_known(&resolved, &handlers, &store)?;
+            crate::sdk_handlers::check_challenge_solver_known(&resolved, &handlers, &store)
+        })
         .await
 }
 

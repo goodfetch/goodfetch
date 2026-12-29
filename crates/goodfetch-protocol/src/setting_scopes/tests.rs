@@ -11,6 +11,7 @@ use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, LOCATOR_TEST_ID_ATTRIBUTE};
+use crate::plugin::kinds::CHALLENGE_SOLVER;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_SOURCE,
@@ -48,6 +49,7 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_run_wide_setting(&TIMEOUT_NAVIGATION, &[Connection, Run])]
 #[case::challenge_wait_applies_to_a_session(&TIMEOUT_CHALLENGE_WAIT, &[Connection, Run, Session])]
 #[case::challenge_ladder_timeout_applies_to_a_session(&TIMEOUT_CHALLENGE, &[Connection, Run, Session])]
+#[case::challenge_solver_applies_to_a_session(&CHALLENGE_SOLVER, &[Connection, Run, Session])]
 #[case::configuration_alone_sets_the_providers(&PROXY_PROVIDERS, &[])]
 fn a_setting_applies_to_the_scopes_adr_0083_gives_it(
     #[case] setting: &Setting,

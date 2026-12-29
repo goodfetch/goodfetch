@@ -3308,6 +3308,16 @@ class SessionBrowserSettings(TypedDict):
     """
 
 
+class SessionChallengeSettings(TypedDict):
+    """The `challenge` settings of `SessionSettings`."""
+
+    solver: NotRequired[str | None]
+    """The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `challenge.solver`.
+    """
+
+
 class SessionConsentSettings(TypedDict):
     """The `consent` settings of `SessionSettings`."""
 
@@ -3604,6 +3614,8 @@ class SessionSettings(TypedDict):
     action: NotRequired[SessionActionSettings]
 
     browser: NotRequired[SessionBrowserSettings]
+
+    challenge: NotRequired[SessionChallengeSettings]
 
     code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
     """Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.

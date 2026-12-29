@@ -2277,21 +2277,39 @@ impl RunPlugins {
     }
 
     /// Checks that a Plugin of the Extractor kind is installed under
-    /// `name`, as a setting that names it is set: nothing starts.
+    /// `name`, or registered as an SDK handler on this Connection: nothing starts.
     ///
     /// # Errors
     ///
     /// Why the store holds no such Plugin, which names it and no path.
     pub async fn check_extractor(&self, name: &str) -> Result<(), StoreError> {
-        if self.sdk_handlers.as_ref().is_some_and(|handlers| {
-            handlers.has(goodfetch_protocol::plugin::extractor::EXTRACTOR.name, name)
-        }) {
+        self.check_kind(name, &PluginKindName::EXTRACT).await
+    }
+
+    /// Checks that a Challenge solver Plugin is installed under `name`, or
+    /// registered as an SDK handler on this Connection: nothing starts
+    /// (ADRs 0033 and 0104).
+    ///
+    /// # Errors
+    ///
+    /// Why the store holds no such Plugin, which names it and no path.
+    pub async fn check_challenge_solver(&self, name: &str) -> Result<(), StoreError> {
+        self.check_kind(name, &PluginKindName::CHALLENGE).await
+    }
+
+    async fn check_kind(&self, name: &str, kind: &PluginKindName) -> Result<(), StoreError> {
+        if self
+            .sdk_handlers
+            .as_ref()
+            .is_some_and(|handlers| handlers.has(kind.as_str(), name))
+        {
             return Ok(());
         }
         let store = self.store.clone();
         let name = name.to_owned();
+        let expected = *kind;
         self.owner
-            .blocking(move || store.resolve(&name, &PluginKindName::EXTRACT).map(drop))
+            .blocking(move || store.resolve(&name, &expected).map(drop))
             .await
     }
 }

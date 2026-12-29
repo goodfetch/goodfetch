@@ -152,6 +152,7 @@ mod blocking_off;
 mod borrow;
 mod cdp_session;
 mod challenge_ladder;
+mod challenge_solver;
 mod clean_up;
 mod discovery;
 mod hooks;

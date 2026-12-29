@@ -1769,7 +1769,16 @@ impl<'owner> Session<'owner> {
                     .engine
                     .owner()
                     .blocking(move || {
-                        sdk_handlers::check_extractor_known(&resolved, &handlers_copy, &store_copy)
+                        sdk_handlers::check_extractor_known(
+                            &resolved,
+                            &handlers_copy,
+                            &store_copy,
+                        )?;
+                        sdk_handlers::check_challenge_solver_known(
+                            &resolved,
+                            &handlers_copy,
+                            &store_copy,
+                        )
                     })
                     .await?;
             }

@@ -36,6 +36,7 @@ use goodfetch_protocol::catalog::{OperationClass, PluginKind, Setting};
 use goodfetch_protocol::entries;
 use goodfetch_protocol::plugin::extractor::{EXTRACT_CONTENT, EXTRACTOR};
 use goodfetch_protocol::plugin::hook::{HOOK, HOOK_CALL};
+use goodfetch_protocol::plugin::kinds::{CHALLENGE_SOLVE, CHALLENGE_SOLVER_KIND};
 use goodfetch_protocol::plugin::notification::{NOTIFICATION_CHANNEL, NOTIFICATION_SEND};
 use goodfetch_protocol::plugin::secret::{SECRET_PROVIDER, SECRET_RESOLVE};
 use goodfetch_protocol::plugin::{PLUGIN_CRASHED, PLUGIN_QUARANTINED, PluginKindName};
@@ -101,6 +102,7 @@ pub use crate::plugin_host::spend::{
     plugin_price_unknown,
 };
 
+pub mod challenge;
 pub mod content_type_extractor;
 pub mod extractor;
 pub mod hook;
@@ -288,6 +290,8 @@ fn class_name<S: serde::Serializer>(
 /// implementation with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primitive {
+    /// The Challenge solver's `challenge.solve`.
+    ChallengeSolve,
     /// The Extractor's `extract.content`.
     ExtractContent,
     /// The Hook's `hook.call`.
@@ -300,7 +304,8 @@ pub enum Primitive {
 
 impl Primitive {
     /// Every primitive of Collie's kinds.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::ChallengeSolve,
         Self::ExtractContent,
         Self::HookCall,
         Self::NotificationSend,
@@ -310,6 +315,7 @@ impl Primitive {
     /// Its kind.
     pub fn kind(self) -> &'static PluginKind {
         match self {
+            Self::ChallengeSolve => &CHALLENGE_SOLVER_KIND,
             Self::ExtractContent => &EXTRACTOR,
             Self::HookCall => &HOOK,
             Self::NotificationSend => &NOTIFICATION_CHANNEL,
@@ -320,6 +326,7 @@ impl Primitive {
     /// Its method's name on the wire, with its kind's.
     pub fn method(self) -> &'static str {
         match self {
+            Self::ChallengeSolve => CHALLENGE_SOLVE,
             Self::ExtractContent => EXTRACT_CONTENT,
             Self::HookCall => HOOK_CALL,
             Self::NotificationSend => NOTIFICATION_SEND,
@@ -327,14 +334,17 @@ impl Primitive {
         }
     }
 
-    /// The class the engine gives each of its calls: reading a page's main
-    /// content, running a Hook (whose own Effects are gated and journaled
-    /// individually) or resolving a secret changes nothing by itself; sending
-    /// a Notification to an external channel is an Effect, so an abandoned
-    /// call is reported uncertain and never repeated blindly.
+    /// The class the engine gives each of its calls: calling a Challenge
+    /// solver (whose own page actions go through engine operations), reading a
+    /// page's main content, running a Hook (whose own Effects are gated and
+    /// journaled individually) or resolving a secret changes nothing by itself;
+    /// sending a Notification to an external channel is an Effect, so an
+    /// abandoned call is reported uncertain and never repeated blindly.
     pub fn class(self) -> OperationClass {
         match self {
-            Self::ExtractContent | Self::HookCall | Self::SecretResolve => OperationClass::Read,
+            Self::ChallengeSolve | Self::ExtractContent | Self::HookCall | Self::SecretResolve => {
+                OperationClass::Read
+            }
             Self::NotificationSend => OperationClass::Effect,
         }
     }

@@ -496,3 +496,116 @@ fn chosen_sdk_handler_key_in_resolved_detects_config_and_label_code_source() {
         Some("secrets.placeholders.otp.code_source")
     );
 }
+
+/// `challenge.solver` names at most one installed Challenge solver Plugin or
+/// registered SDK handler; unset (`null`) passes, an unknown name fails with
+/// `setting_invalid`, a lone registered handler sets `challenge.solver` with
+/// origin `registered`, and two registered handlers without `challenge.solver`
+/// fail with `setting_invalid` (ADRs 0033, 0104, 0150).
+///
+/// Covers: `setting:challenge.solver`, `error:setting_invalid`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test writes a fixture manifest into a tempdir on its own thread"
+)]
+fn challenge_solver_selection_checks_registered_installed_ambiguous_and_unset() {
+    use super::check_challenge_solver_known;
+
+    let kinds = carried(Product::Collie);
+    let dir = tempfile::tempdir().unwrap();
+    let store = PluginStore::new(dir.path().to_path_buf());
+
+    // Unset (`null` default) passes cleanly.
+    let default_resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    check_challenge_solver_known(&default_resolved, &BTreeMap::new(), &store).unwrap();
+
+    // Lone registered handler sets `challenge.solver` in `registered` origin.
+    let one_handler = handlers(&[("challenge", &["my_solver"])]);
+    let reg = registered(&one_handler, &kinds).unwrap();
+    assert_eq!(
+        Value::Object(reg),
+        json!({ "challenge.solver": "my_solver" })
+    );
+
+    // Two registered handlers without explicit `challenge.solver` fail `check_ambiguous`.
+    let two_handlers = handlers(&[("challenge", &["alpha", "beta"])]);
+    let ambig = check_ambiguous(&two_handlers, &kinds, &default_resolved).unwrap_err();
+    assert_eq!(ambig.code(), SETTING_INVALID.name);
+    assert_eq!(
+        ambig
+            .details()
+            .and_then(|d| d.get("key"))
+            .and_then(Value::as_str),
+        Some("challenge.solver")
+    );
+
+    // Setting `challenge.solver` to an unknown name fails `check_challenge_solver_known`.
+    let mut run_values = Map::new();
+    run_values.insert("challenge".to_owned(), json!({ "solver": "alpha" }));
+    let with_alpha = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_values, Product::Collie).unwrap(),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let unknown = check_challenge_solver_known(&with_alpha, &BTreeMap::new(), &store).unwrap_err();
+    assert_eq!(unknown.code(), SETTING_INVALID.name);
+    assert_eq!(
+        unknown
+            .details()
+            .and_then(|d| d.get("key"))
+            .and_then(Value::as_str),
+        Some("challenge.solver")
+    );
+
+    // Setting `challenge.solver` to a registered handler passes both ambiguity and known checks.
+    check_ambiguous(&two_handlers, &kinds, &with_alpha).unwrap();
+    check_challenge_solver_known(&with_alpha, &two_handlers, &store).unwrap();
+
+    // Setting `challenge.solver` to an installed Challenge solver Plugin passes,
+    // and registering an SDK handler with the same name clashes.
+    let bundle = dir.path().join("installed_solver").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("goodfetch-plugin.json"),
+        json!({
+            "manifest_version": "0.1",
+            "name": "installed_solver",
+            "version": "1.0.0",
+            "kinds": ["challenge"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut installed_run = Map::new();
+    installed_run.insert(
+        "challenge".to_owned(),
+        json!({ "solver": "installed_solver" }),
+    );
+    let with_installed = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &installed_run, Product::Collie).unwrap(),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    check_challenge_solver_known(&with_installed, &BTreeMap::new(), &store).unwrap();
+
+    let clash = check_clashes(
+        &handlers(&[("challenge", &["installed_solver"])]),
+        &kinds,
+        &store,
+    )
+    .unwrap_err();
+    assert_eq!(clash.code(), SETTING_INVALID.name);
+}

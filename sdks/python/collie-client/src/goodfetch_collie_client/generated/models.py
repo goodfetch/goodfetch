@@ -1290,6 +1290,10 @@ class ChallengeSolveParams(BaseModel):
     """The registered SDK handler's name; absent for a process Plugin."""
     kind: str
     """The challenge kind identifier."""
+    page_id: str | None = None
+    """The Page ID of the challenged page, when available (ADR 0033)."""
+    session_id: str | None = None
+    """The Session ID holding the challenged page, when available (ADR 0033)."""
     url: str
     """The URL where the challenge appeared."""
 
@@ -1304,8 +1308,24 @@ class ChallengeSolveResult(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
-    solved: bool
-    """Whether the challenge was solved."""
+    needs_human: bool | None = None
+    """
+    Whether the solver asks the engine to hand over to a Human pause
+    (ADR 0033). Mutually exclusive with `solved = true`. Before opening a
+    Human pause, the engine re-checks that the page is still the challenged
+    one and refuses with `needs_human_refused` if the page moved or no
+    longer matches.
+    """
+    reason: str | None = None
+    """
+    Optional short reason explaining why the solver could not clear the
+    challenge or why it requested a Human pause.
+    """
+    solved: bool | None = False
+    """
+    Whether the challenge was solved. The engine still verifies clearance
+    through the Page check before declaring the challenge passed (ADR 0033).
+    """
     token: str | None = None
     """Optional token produced by solving the challenge."""
 

@@ -5507,6 +5507,14 @@ export interface ChallengeSolveParams {
    */
   kind: string;
   /**
+   * The Page ID of the challenged page, when available (ADR 0033).
+   */
+  pageId?: string | null;
+  /**
+   * The Session ID holding the challenged page, when available (ADR 0033).
+   */
+  sessionId?: string | null;
+  /**
    * The URL where the challenge appeared.
    */
   url: string;
@@ -5521,9 +5529,23 @@ export interface ChallengeSolveParams {
  */
 export interface ChallengeSolveResult {
   /**
-   * Whether the challenge was solved.
+   * Whether the solver asks the engine to hand over to a Human pause
+   * (ADR 0033). Mutually exclusive with `solved = true`. Before opening a
+   * Human pause, the engine re-checks that the page is still the challenged
+   * one and refuses with `needs_human_refused` if the page moved or no
+   * longer matches.
    */
-  solved: boolean;
+  needsHuman?: boolean;
+  /**
+   * Optional short reason explaining why the solver could not clear the
+   * challenge or why it requested a Human pause.
+   */
+  reason?: string | null;
+  /**
+   * Whether the challenge was solved. The engine still verifies clearance
+   * through the Page check before declaring the challenge passed (ADR 0033).
+   */
+  solved?: boolean;
   /**
    * Optional token produced by solving the challenge.
    */

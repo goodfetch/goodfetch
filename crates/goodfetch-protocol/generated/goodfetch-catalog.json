@@ -4329,6 +4329,22 @@
           "description": "The challenge kind identifier.",
           "type": "string"
         },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "The Page ID of the challenged page, when available (ADR 0033).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID holding the challenged page, when available (ADR 0033).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "url": {
           "arrived_in": "0.1",
           "description": "The URL where the challenge appeared.",
@@ -4345,9 +4361,23 @@
       "additionalProperties": false,
       "description": "What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.",
       "properties": {
+        "needs_human": {
+          "arrived_in": "0.1",
+          "description": "Whether the solver asks the engine to hand over to a Human pause\n(ADR 0033). Mutually exclusive with `solved = true`. Before opening a\nHuman pause, the engine re-checks that the page is still the challenged\none and refuses with `needs_human_refused` if the page moved or no\nlonger matches.",
+          "type": "boolean"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Optional short reason explaining why the solver could not clear the\nchallenge or why it requested a Human pause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "solved": {
           "arrived_in": "0.1",
-          "description": "Whether the challenge was solved.",
+          "default": false,
+          "description": "Whether the challenge was solved. The engine still verifies clearance\nthrough the Page check before declaring the challenge passed (ADR 0033).",
           "type": "boolean"
         },
         "token": {
@@ -4359,9 +4389,6 @@
           ]
         }
       },
-      "required": [
-        "solved"
-      ],
       "type": "object"
     },
     "ChallengeSolverUnavailableDetails": {
@@ -54917,7 +54944,8 @@
         ],
         "scopes": [
           "connection",
-          "run"
+          "run",
+          "session"
         ],
         "value": {
           "type": "string"

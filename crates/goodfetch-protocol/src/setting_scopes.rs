@@ -35,6 +35,7 @@ use crate::page::{
     ACTION_FORCE, BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS,
     CONTENT_EXTRACTOR, LIVE_VIEW_HIDING, LOCATOR_TEST_ID_ATTRIBUTE,
 };
+use crate::plugin::kinds::CHALLENGE_SOLVER;
 use crate::secrets::code_sources::CODE_SOURCES;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
@@ -54,7 +55,7 @@ const PROXY_PREFIX: &str = "proxy.";
 /// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 17] = [
+const SESSION_SETTINGS: [&Setting; 18] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -70,6 +71,7 @@ const SESSION_SETTINGS: [&Setting; 17] = [
     &SESSION_RECOVERY_AGENT,
     &TIMEOUT_CHALLENGE_WAIT,
     &TIMEOUT_CHALLENGE,
+    &CHALLENGE_SOLVER,
     &SECRETS_PLACEHOLDERS,
     &CODE_SOURCES,
 ];

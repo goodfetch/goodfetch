@@ -15,6 +15,7 @@ use goodfetch_protocol::catalog::{Product, Setting, ValueKind};
 use goodfetch_protocol::entries::others_part;
 use goodfetch_protocol::page::LOCATOR_TEST_ID_ATTRIBUTE;
 use goodfetch_protocol::plugin::hook::HOOKS;
+use goodfetch_protocol::plugin::kinds::CHALLENGE_SOLVER;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
 use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
@@ -353,6 +354,11 @@ fn leaf(
     {
         check_test_id_attribute(attr, Some(layer))?;
     }
+    if name == CHALLENGE_SOLVER.name
+        && let Some(solver) = value.as_str()
+    {
+        check_challenge_solver(solver, Some(layer))?;
+    }
     let Some(part) = others_part(key.setting, value, engine) else {
         values.applied.insert(name, value.clone());
         return Ok(());
@@ -397,6 +403,20 @@ fn check_test_id_attribute(name: &str, layer: Option<SettingsLayer>) -> Result<(
         reason: format!(
             "`{name}` is not a valid HTML attribute name: give a non-empty name without whitespace, quotes, `/`, `=`, `>`, or control characters"
         ),
+    })
+}
+
+/// Checks that `challenge.solver` names a non-blank Challenge solver Plugin
+/// or registered SDK handler (ADRs 0033, 0104 and 0150; `null` clears it).
+fn check_challenge_solver(solver: &str, layer: Option<SettingsLayer>) -> Result<(), SettingsError> {
+    if !solver.trim().is_empty() {
+        return Ok(());
+    }
+    Err(SettingsError::Invalid {
+        key: CHALLENGE_SOLVER.name.to_owned(),
+        layer,
+        reason: "expected one Challenge solver Plugin or SDK handler name (use `null` to clear)"
+            .to_owned(),
     })
 }
 

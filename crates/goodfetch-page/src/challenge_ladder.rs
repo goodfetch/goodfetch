@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::settings::{RunSettings, Values};
+use goodfetch_engine::settings::{Resolved, RunSettings, Values};
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
 use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
@@ -18,6 +18,7 @@ use goodfetch_protocol::page::challenge::{
     ChallengeStep, ChallengeStepOutcome, ChallengeStepRecord, ChallengeUnsolvedDetails,
 };
 use goodfetch_protocol::page::{CHALLENGE_UNSOLVED, PageId, SessionId};
+use goodfetch_protocol::plugin::kinds::CHALLENGE_SOLVER;
 use goodfetch_protocol::settings::{
     SESSION_RECOVERY_HUMAN_PAUSE, TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT,
 };
@@ -146,6 +147,112 @@ pub(crate) fn resolve_human_pause_present(
     )
 }
 
+/// Resolves `challenge.solver` for a Session (`session_own` over
+/// `run_settings`): returns `Some(name)` when one solver Plugin or SDK handler
+/// is configured, or `None` when unset or explicitly cleared with `null`
+/// (ADRs 0033, 0104 and 0150; ticket #4400).
+pub(crate) fn resolve_challenge_solver(
+    run_settings: Option<&RunSettings>,
+    session_own: &Values,
+) -> Option<String> {
+    resolve_challenge_solver_resolved(run_settings.map(RunSettings::resolved), session_own)
+}
+
+/// Resolves `challenge.solver` from an already-resolved Run settings view and
+/// Session-own overrides.
+pub(crate) fn resolve_challenge_solver_resolved(
+    run_resolved: Option<&Resolved>,
+    session_own: &Values,
+) -> Option<String> {
+    if let Some(value) = session_own.get(CHALLENGE_SOLVER.name) {
+        return value
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
+    }
+    run_resolved
+        .and_then(|r| r.effective(&CHALLENGE_SOLVER))
+        .and_then(|e| e.value.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether two URLs match ignoring any `#fragment` suffix (HTTP responses strip
+/// fragments while `Page.getFrameTree` preserves them).
+pub(crate) fn urls_match_ignoring_fragment(left: &str, right: &str) -> bool {
+    left.split('#').next() == right.split('#').next()
+}
+
+/// Snapshot of the challenged page's identity captured immediately before Step
+/// 4 invokes `challenge.solve`, used to re-verify a solver's `needs_human`
+/// handover before opening a Human pause (ADR 0033; story:8-86).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChallengedPageIdentity {
+    /// Exact main-frame URL (including any `#fragment`) reported by the browser.
+    pub(crate) url: String,
+    /// Main-frame document `loaderId`, when reported by the browser.
+    pub(crate) loader: Option<String>,
+    /// Main-frame document generation counter in `PageEvents`.
+    pub(crate) generation: u64,
+    /// Challenge Block cause (`challenge` or `captcha`).
+    pub(crate) block_cause: BlockCause,
+}
+
+/// Live page state observed immediately after a solver returns `needs_human`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReCheckedPage {
+    /// Current main-frame URL (including any `#fragment`) from `Page.getFrameTree`.
+    pub(crate) live_url: String,
+    /// Current main-frame `loaderId` from `Page.getFrameTree`.
+    pub(crate) live_loader: Option<String>,
+    /// Current `PageEvents` document generation counter.
+    pub(crate) generation: u64,
+    /// Current URL observed by `PageEvents`, if any.
+    pub(crate) events_url: Option<String>,
+    /// Challenge Block cause currently detected on the live page (`None` if no
+    /// longer classified as a challenge).
+    pub(crate) detected_cause: Option<BlockCause>,
+}
+
+/// Outcome of re-checking page identity and challenge context before opening a
+/// Human pause from a solver's `needs_human` answer (ADR 0033; story:8-86).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeedsHumanCheck {
+    /// Page identity, URL, document, and challenge context all still match.
+    Confirmed,
+    /// Page moved, reloaded, or is no longer the challenged page.
+    Refused(&'static str),
+}
+
+impl ChallengedPageIdentity {
+    /// Verifies that `observed` still represents this exact challenged page and
+    /// challenge context, refusing handover on any URL, document, or challenge
+    /// context drift.
+    pub(crate) fn verify(&self, observed: &ReCheckedPage) -> NeedsHumanCheck {
+        if observed.live_url != self.url {
+            return NeedsHumanCheck::Refused("page_url_changed");
+        }
+        if observed
+            .events_url
+            .as_deref()
+            .is_some_and(|url| url != self.url)
+        {
+            return NeedsHumanCheck::Refused("page_url_changed");
+        }
+        if observed.generation != self.generation {
+            return NeedsHumanCheck::Refused("page_document_changed");
+        }
+        if observed.live_loader != self.loader {
+            return NeedsHumanCheck::Refused("page_document_changed");
+        }
+        match observed.detected_cause.as_ref() {
+            Some(cause) if *cause == self.block_cause => NeedsHumanCheck::Confirmed,
+            Some(_) => NeedsHumanCheck::Refused("challenge_context_changed"),
+            None => NeedsHumanCheck::Refused("page_no_longer_challenged"),
+        }
+    }
+}
+
 /// Which timeout bounds the next non-Human-pause wait window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoundedWindow {
@@ -241,6 +348,24 @@ impl ChallengeLadder {
             self.active_since = Some(now);
         }
         self.remaining_budget
+    }
+
+    /// Whether the Human pause step is available for this Challenge ladder.
+    pub(crate) const fn human_pause_present(&self) -> bool {
+        self.present.human_paused
+    }
+
+    /// Disallows transitioning to [`LadderState::HumanPaused`] for the rest of
+    /// this ladder after a solver's `needs_human` handover failed the page
+    /// identity re-check (`needs_human_refused`, ADR 0033; story:8-86).
+    pub(crate) fn refuse_human_pause(&mut self) {
+        self.present.human_paused = false;
+    }
+
+    /// The bounded window for step 4 (`timeout.plugin` capped by the remaining
+    /// `timeout.challenge` budget).
+    pub(crate) fn solver_window(&mut self, plugin_timeout: Duration) -> BoundedWindow {
+        self.bounded_window(plugin_timeout)
     }
 
     /// The bounded sleep window for step 2 (`timeout.challenge_wait` capped by

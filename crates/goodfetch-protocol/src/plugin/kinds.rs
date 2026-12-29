@@ -342,6 +342,14 @@ pub struct ChallengeSolveParams {
     /// The challenge kind identifier.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub kind: String,
+    /// The Session ID holding the challenged page, when available (ADR 0033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: Option<String>,
+    /// The Page ID of the challenged page, when available (ADR 0033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: Option<String>,
     /// The registered SDK handler's name; absent for a process Plugin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -349,16 +357,31 @@ pub struct ChallengeSolveParams {
 }
 
 /// What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChallengeSolveResult {
-    /// Whether the challenge was solved.
+    /// Whether the challenge was solved. The engine still verifies clearance
+    /// through the Page check before declaring the challenge passed (ADR 0033).
+    #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub solved: bool,
     /// Optional token produced by solving the challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub token: Option<String>,
+    /// Whether the solver asks the engine to hand over to a Human pause
+    /// (ADR 0033). Mutually exclusive with `solved = true`. Before opening a
+    /// Human pause, the engine re-checks that the page is still the challenged
+    /// one and refuses with `needs_human_refused` if the page moved or no
+    /// longer matches.
+    #[serde(default, skip_serializing_if = "crate::plugin::approvals::is_false")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub needs_human: bool,
+    /// Optional short reason explaining why the solver could not clear the
+    /// challenge or why it requested a Human pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<String>,
 }
 
 /// What `challenge_handler_failed` details.

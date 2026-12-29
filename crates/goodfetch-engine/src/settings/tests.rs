@@ -4759,3 +4759,76 @@ fn check_beneath_matches_beneath_for_model_refusal_and_valid_override() {
     assert_eq!(check_err.code(), "setting_locked");
     assert_eq!(check_err.code(), beneath_err.code());
 }
+
+/// `challenge.solver` accepts a single non-empty solver name or `null` (unset),
+/// and refuses lists (fallback across services is never a list in this key) or
+/// empty/whitespace names with `setting_invalid` (ADRs 0033, 0104, 0150).
+///
+/// Covers: `setting:challenge.solver`, `error:setting_invalid`
+#[test]
+fn challenge_solver_setting_accepts_one_name_or_null_and_refuses_lists_or_blank() {
+    use goodfetch_protocol::plugin::kinds::CHALLENGE_SOLVER;
+
+    let default_resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    assert_eq!(default_resolved.value(&CHALLENGE_SOLVER), &Value::Null);
+
+    let one = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ "challenge": { "solver": "custom_solver" } })),
+        Product::Collie,
+    )
+    .unwrap();
+    let with_one = resolve(
+        &Layers {
+            run: one,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(with_one.value(&CHALLENGE_SOLVER), &json!("custom_solver"));
+
+    // Clearable via `null`.
+    let cleared = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ "challenge": { "solver": null } })),
+        Product::Collie,
+    )
+    .unwrap();
+    let with_clear = resolve(
+        &Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                &nested(json!({ "challenge": { "solver": "custom_solver" } })),
+                Product::Collie,
+            )
+            .unwrap(),
+            run: cleared,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(with_clear.value(&CHALLENGE_SOLVER), &Value::Null);
+
+    // Lists and empty/whitespace names are refused with `setting_invalid`.
+    let assert_refused = |invalid: Value| {
+        let err = Values::read(
+            SettingsLayer::Run,
+            &nested(json!({ "challenge": { "solver": invalid } })),
+            Product::Collie,
+        )
+        .expect_err("invalid challenge.solver must be refused");
+        assert_eq!(err.code(), "setting_invalid", "{err:?}");
+        assert!(
+            matches!(&err, SettingsError::Invalid { key, .. } if key == CHALLENGE_SOLVER.name),
+            "expected key `challenge.solver`, got {err:?}"
+        );
+    };
+    assert_refused(json!(["solver_a", "solver_b"]));
+    assert_refused(json!(["solver_a"]));
+    assert_refused(json!(""));
+    assert_refused(json!("   "));
+}

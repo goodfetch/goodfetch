@@ -4,11 +4,13 @@
 //! Enforces Invariant 1 across four independent planes before any Step 4 exit
 //! may transition into `HumanPaused`:
 //! 1. main frame and full descendant frame tree (same-origin + OOPIFs),
-//! 2. CDP pierced DOM (`DOM.getDocument(depth: -1, pierce: true)` — light DOM,
-//!    open and closed author shadow roots, `<template>`, same-origin
-//!    `contentDocument`),
-//! 3. guard-world node preservation, rendered `innerText`, and CSSOM
-//!    (`adoptedStyleSheets` and `styleSheets`),
+//! 2. CDP pierced DOM (`DOM.getDocument(depth: -1, pierce: true)` across the
+//!    main target and every attached OOPIF — light DOM, open and closed author
+//!    shadow roots, `<template>`, same-origin `contentDocument`),
+//! 3. guard-world node preservation, rendered `innerText`, CSSOM
+//!    (`adoptedStyleSheets` and `styleSheets`), Web Animations
+//!    (`getAnimations`), and computed visual properties across the main frame,
+//!    open shadow roots, same-origin child frames, and every attached OOPIF,
 //! 4. persistent mutator epochs (`init_scripts`, `routes`, `external_drivers`).
 
 use std::collections::BTreeMap;
@@ -21,9 +23,10 @@ pub(crate) fn urls_match_ignoring_fragment(left: &str, right: &str) -> bool {
     left.split('#').next() == right.split('#').next()
 }
 
-/// Guard-world runtime DOM and CSSOM fingerprint of a challenged document
-/// captured immediately before Step 4 invokes `challenge.solve` and re-checked
-/// before opening a Human pause (ADR 0033; story:8-86).
+/// Guard-world runtime DOM, CSSOM, Web Animations, and computed visual
+/// fingerprint of a challenged document (main frame or OOPIF) captured
+/// immediately before Step 4 invokes `challenge.solve` and re-checked before
+/// opening a Human pause (ADR 0033; story:8-86).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ChallengeGuardDom {
     /// Normalized `document.title`.
@@ -41,28 +44,54 @@ pub(crate) struct ChallengeGuardDom {
     /// open shadow root sheets, and accessible same-origin child document
     /// stylesheets.
     pub(crate) stylesheet_signature: String,
+    /// Signature of Web Animations (`getAnimations({ subtree: true })` — count,
+    /// target tag/id/pseudo, keyframes, composite, fill, and `playState`)
+    /// across the document, open shadow roots, and accessible same-origin child
+    /// documents.
+    pub(crate) animation_signature: String,
+    /// Signature of computed visual-presentation properties (`position`,
+    /// `transform`, `clipPath`, `filter`, `backgroundImage`, `backgroundColor`,
+    /// `color`, `fontSize`, `display`, `visibility`, `opacity`, `zIndex`) on
+    /// `documentElement`, `body`, initial `body.children`, open shadow root
+    /// children, and accessible same-origin child documents.
+    pub(crate) visual_signature: String,
 }
 
 impl ChallengeGuardDom {
     /// Strict same-document verification: root/body preservation, rendered
-    /// text, title, password input bound, and CSSOM rules must match.
+    /// text, title, password input bound, CSSOM rules, Web Animations, and
+    /// computed visual properties must match.
     pub(crate) fn matches_same_document(&self, observed: &Self) -> bool {
         observed.root_preserved
             && observed.password_inputs <= self.password_inputs
             && observed.title == self.title
             && observed.body_text == self.body_text
             && observed.stylesheet_signature == self.stylesheet_signature
+            && observed.animation_signature == self.animation_signature
+            && observed.visual_signature == self.visual_signature
     }
 
     /// Verification after an engine-initiated reload of the fixed pre-Step-4
     /// URL: tolerates a new DOM tree and server-rotated dynamic text tokens
     /// (checked via [`PiercedReloadIdentity::normalized_text_digest`]) while
-    /// refusing spoofed title, added password inputs, or mutated CSSOM.
+    /// refusing spoofed title, added password inputs, mutated CSSOM, injected
+    /// Web Animations, or visual overlays/off-screen transforms.
     pub(crate) fn matches_after_engine_reload(&self, observed: &Self) -> bool {
         observed.password_inputs <= self.password_inputs
             && observed.title == self.title
             && observed.stylesheet_signature == self.stylesheet_signature
+            && observed.animation_signature == self.animation_signature
+            && observed.visual_signature == self.visual_signature
     }
+}
+
+/// Guard-world runtime DOM, CSSOM, Web Animations, and visual fingerprint of
+/// one attached cross-origin OOPIF target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OopifGuardDom {
+    pub(crate) frame_id: String,
+    pub(crate) base_url: String,
+    pub(crate) guard_dom: ChallengeGuardDom,
 }
 
 /// One descendant frame (same-origin or OOPIF) tracked in page identity.
@@ -159,8 +188,12 @@ pub(crate) struct ChallengedPageIdentity {
     pub(crate) child_frames: BTreeMap<String, ChildFrameIdentity>,
     /// CDP pierced DOM digest and reload structure.
     pub(crate) pierced_dom: PiercedDomIdentity,
-    /// Guard-world runtime DOM and CSSOM fingerprint.
+    /// Guard-world runtime DOM, CSSOM, Web Animations, and visual fingerprint
+    /// of the main frame.
     pub(crate) guard_dom: ChallengeGuardDom,
+    /// Guard-world fingerprints of every attached cross-origin OOPIF target,
+    /// ordered by root `frame_id`.
+    pub(crate) oopif_guard_doms: Vec<OopifGuardDom>,
 }
 
 /// Fast-path metadata slice verified before running guard JS or block
@@ -195,8 +228,12 @@ pub(crate) struct ReCheckedPage {
     pub(crate) detected_cause: Option<BlockCause>,
     /// Live CDP pierced DOM snapshot read during re-check.
     pub(crate) pierced_dom: PiercedDomIdentity,
-    /// Live guard-world runtime DOM and CSSOM fingerprint read during re-check.
+    /// Live guard-world runtime DOM, CSSOM, Web Animations, and visual
+    /// fingerprint of the main frame read during re-check.
     pub(crate) guard_dom: ChallengeGuardDom,
+    /// Live guard-world fingerprints of every attached cross-origin OOPIF
+    /// target, ordered by root `frame_id`.
+    pub(crate) oopif_guard_doms: Vec<OopifGuardDom>,
 }
 
 /// Outcome of re-checking page identity and challenge context before opening a
@@ -289,6 +326,10 @@ impl ChallengedPageIdentity {
             RecheckMode::StrictSameDocument => {
                 observed.pierced_dom.exact_digest == self.pierced_dom.exact_digest
                     && self.guard_dom.matches_same_document(&observed.guard_dom)
+                    && oopif_guards_match_same_document(
+                        &self.oopif_guard_doms,
+                        &observed.oopif_guard_doms,
+                    )
             }
             RecheckMode::AfterEngineReload => {
                 self.pierced_dom
@@ -297,6 +338,10 @@ impl ChallengedPageIdentity {
                     && self
                         .guard_dom
                         .matches_after_engine_reload(&observed.guard_dom)
+                    && oopif_guards_match_after_engine_reload(
+                        &self.oopif_guard_doms,
+                        &observed.oopif_guard_doms,
+                    )
             }
         };
         if !dom_ok {
@@ -304,6 +349,40 @@ impl ChallengedPageIdentity {
         }
         NeedsHumanCheck::Confirmed
     }
+}
+
+fn oopif_guards_match_same_document(
+    expected: &[OopifGuardDom],
+    observed: &[OopifGuardDom],
+) -> bool {
+    expected.len() == observed.len()
+        && expected.iter().zip(observed).all(|(exp, obs)| {
+            obs.frame_id == exp.frame_id
+                && obs.base_url == exp.base_url
+                && exp.guard_dom.matches_same_document(&obs.guard_dom)
+        })
+}
+
+fn oopif_guards_match_after_engine_reload(
+    expected: &[OopifGuardDom],
+    observed: &[OopifGuardDom],
+) -> bool {
+    if expected.len() != observed.len() {
+        return false;
+    }
+    let mut used = vec![false; observed.len()];
+    expected.iter().all(|exp| {
+        if let Some((idx, _)) = observed.iter().enumerate().find(|(idx, obs)| {
+            !used[*idx]
+                && obs.base_url == exp.base_url
+                && exp.guard_dom.matches_after_engine_reload(&obs.guard_dom)
+        }) {
+            used[idx] = true;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn child_frame_base_urls(frames: &BTreeMap<String, ChildFrameIdentity>) -> Vec<(usize, &str)> {

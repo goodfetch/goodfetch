@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use crate::errors::invalid_transition;
 
 pub(crate) use self::identity::{
-    ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
+    ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck, OopifGuardDom,
     PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedMetadata, ReCheckedPage,
     RecheckMode, urls_match_ignoring_fragment,
 };

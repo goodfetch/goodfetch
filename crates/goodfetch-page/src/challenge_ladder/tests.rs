@@ -525,7 +525,8 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     use super::{
         ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
-        PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage, RecheckMode,
+        OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
+        RecheckMode,
     };
 
     let base_guard = ChallengeGuardDom {
@@ -534,6 +535,21 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         body_text: "Checking if the site connection is secure".to_owned(),
         root_preserved: true,
         stylesheet_signature: "s0=inline:body { color: black; }".to_owned(),
+        animation_signature: "n=0".to_owned(),
+        visual_signature: "body=body|pos=static|tr=none".to_owned(),
+    };
+    let base_oopif_guard = OopifGuardDom {
+        frame_id: "F1".to_owned(),
+        base_url: "https://example.test/dd-frame".to_owned(),
+        guard_dom: ChallengeGuardDom {
+            title: String::new(),
+            password_inputs: 0,
+            body_text: "DataDome frame".to_owned(),
+            root_preserved: true,
+            stylesheet_signature: String::new(),
+            animation_signature: "n=0".to_owned(),
+            visual_signature: "body=body|pos=static|tr=none".to_owned(),
+        },
     };
     let base_reload = PiercedReloadIdentity {
         closed_shadow_roots: 0,
@@ -575,6 +591,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         child_frames: base_frames.clone(),
         pierced_dom: base_pierced.clone(),
         guard_dom: base_guard.clone(),
+        oopif_guard_doms: vec![base_oopif_guard.clone()],
     };
     let unchanged = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
@@ -586,6 +603,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         detected_cause: Some(BlockCause::Challenge),
         pierced_dom: base_pierced,
         guard_dom: base_guard.clone(),
+        oopif_guard_doms: vec![base_oopif_guard.clone()],
     };
     let strict = |page: &ReCheckedPage| baseline.verify(page, RecheckMode::StrictSameDocument);
     assert_eq!(strict(&unchanged), NeedsHumanCheck::Confirmed);
@@ -676,6 +694,15 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
             body_text: "Checking if the site connection is secure Ray ID 999999".to_owned(),
             ..base_guard
         },
+        oopif_guard_doms: vec![OopifGuardDom {
+            frame_id: "F_NEW".to_owned(),
+            guard_dom: ChallengeGuardDom {
+                root_preserved: false,
+                body_text: "DataDome frame Token 999999".to_owned(),
+                ..base_oopif_guard.guard_dom
+            },
+            ..base_oopif_guard
+        }],
     };
     assert_eq!(
         baseline.verify(&reloaded, RecheckMode::AfterEngineReload),
@@ -765,6 +792,14 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 #[case::landmark_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.body_landmarks.push("div#overlay".to_owned()))]
 #[case::text_digest_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.normalized_text_digest[0] ^= 0xff)]
 #[case::cssom_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.stylesheet_signature.push_str("|s1=inline:body::before{content:'Sign in'}"))]
+#[case::waapi_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
+#[case::waapi_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
+#[case::visual_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.visual_signature = "body=body|pos=fixed|tr=matrix(1, 0, 0, 1, -99999, 0)".to_owned())]
+#[case::visual_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.visual_signature = "body=body|pos=fixed|tr=matrix(1, 0, 0, 1, -99999, 0)".to_owned())]
+#[case::oopif_cssom_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
+#[case::oopif_cssom_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
+#[case::oopif_waapi_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
+#[case::oopif_visual_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.visual_signature = "body=body|pos=fixed|tr=none".to_owned())]
 fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
     #[case] mode: super::RecheckMode,
     #[case] mutate: fn(&mut crate::challenge_ladder::ReCheckedPage),
@@ -773,7 +808,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
 
     use super::{
         ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
-        PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
+        OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
     };
 
     let base_guard = ChallengeGuardDom {
@@ -782,6 +817,21 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         body_text: "Checking if the site connection is secure".to_owned(),
         root_preserved: true,
         stylesheet_signature: "s0=inline:body { color: black; }".to_owned(),
+        animation_signature: "n=0".to_owned(),
+        visual_signature: "body=body|pos=static|tr=none".to_owned(),
+    };
+    let base_oopif = OopifGuardDom {
+        frame_id: "F1".to_owned(),
+        base_url: "https://example.test/dd-frame".to_owned(),
+        guard_dom: ChallengeGuardDom {
+            title: String::new(),
+            password_inputs: 0,
+            body_text: "DataDome frame".to_owned(),
+            root_preserved: true,
+            stylesheet_signature: String::new(),
+            animation_signature: "n=0".to_owned(),
+            visual_signature: "body=body|pos=static|tr=none".to_owned(),
+        },
     };
     let base_pierced = PiercedDomIdentity {
         exact_digest: [1_u8; 32],
@@ -812,6 +862,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         child_frames: base_frames.clone(),
         pierced_dom: base_pierced.clone(),
         guard_dom: base_guard.clone(),
+        oopif_guard_doms: vec![base_oopif.clone()],
     };
     let mut observed = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
@@ -823,6 +874,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         detected_cause: Some(BlockCause::Challenge),
         pierced_dom: base_pierced,
         guard_dom: base_guard,
+        oopif_guard_doms: vec![base_oopif],
     };
     mutate(&mut observed);
     assert_eq!(

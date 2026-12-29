@@ -184,7 +184,13 @@ impl Pages {
         params: PageNewCdpSessionParams,
         context: &CallContext,
     ) -> Result<CdpSessionOpened, CallError> {
-        let page = self.sessions.page(&params.page_id).await?;
+        let page = super::page_after_challenge_idle(
+            &self.sessions,
+            &params.page_id,
+            PAGE_NEW_CDP_SESSION.name,
+            context,
+        )
+        .await?;
         check_chromium_family(
             &page,
             PAGE_NEW_CDP_SESSION.name,

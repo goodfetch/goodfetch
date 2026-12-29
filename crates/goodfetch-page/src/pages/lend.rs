@@ -418,7 +418,13 @@ impl Pages {
         params: PageLendParams,
         context: &CallContext,
     ) -> Result<CdpEndpointOpened, CallError> {
-        let page = self.sessions.page(&params.page_id).await?;
+        let page = super::page_after_challenge_idle(
+            &self.sessions,
+            &params.page_id,
+            PAGE_LEND.name,
+            context,
+        )
+        .await?;
         check_chromium_family(
             &page,
             PAGE_LEND.name,

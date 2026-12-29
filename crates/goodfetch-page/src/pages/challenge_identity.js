@@ -1,6 +1,8 @@
-// Snapshots or re-checks runtime DOM node preservation, rendered text, and
-// CSSOM stylesheets in the guard's isolated world so page scripts cannot
-// observe or forge the check (ADR 0033; story:8-86).
+// Snapshots or re-checks runtime DOM node preservation, rendered text, CSSOM
+// stylesheets, Web Animations (`getAnimations`), and computed visual properties
+// in the guard's isolated world so page scripts cannot observe or forge the
+// check (ADR 0033; story:8-86). Runs in both the main frame and every attached
+// cross-origin OOPIF target.
 // oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function challengeIdentity(argument) {
   const key = Symbol.for("goodfetch.challenge_identity");
@@ -71,6 +73,91 @@ function challengeIdentity(argument) {
     }
   };
 
+  const animationParts = [];
+  const readAnimation = (anim) => {
+    const effect = anim.effect;
+    const target = effect && "target" in effect ? effect.target : null;
+    const tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+    const id = target && target.id ? target.id : "";
+    const pseudo =
+      effect && "pseudoElement" in effect && effect.pseudoElement ? effect.pseudoElement : "";
+    const composite =
+      effect && "composite" in effect && effect.composite ? String(effect.composite) : "";
+    let fill = "";
+    if (effect && typeof effect.getTiming === "function") {
+      const timing = effect.getTiming();
+      fill = timing && timing.fill ? String(timing.fill) : "";
+    }
+    let keyframes = "";
+    if (effect && typeof effect.getKeyframes === "function") {
+      keyframes = effect
+        .getKeyframes()
+        .map((kf) =>
+          Object.keys(kf)
+            .toSorted()
+            .map((prop) => `${prop}=${String(kf[prop])}`)
+            .join(","),
+        )
+        .join(";");
+    }
+    return `${tag}#${id}${pseudo}|${anim.playState || ""}|${composite}|${fill}|${keyframes}`;
+  };
+  const collectAnimations = (owner, prefix) => {
+    if (!owner || typeof owner.getAnimations !== "function") return;
+    const anims = owner.getAnimations({ subtree: true });
+    animationParts.push(`${prefix}n=${anims.length}`);
+    for (let i = 0; i < anims.length; i += 1) {
+      animationParts.push(`${prefix}a${i}=${readAnimation(anims[i])}`);
+    }
+  };
+
+  const visualParts = [];
+  const readVisualProps = (el) => {
+    if (!el || !el.isConnected) return "disconnected";
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || globalThis;
+    if (!view || typeof view.getComputedStyle !== "function") return "no-view";
+    const style = view.getComputedStyle(el);
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const id = el.id ? `#${el.id}` : "";
+    return [
+      `${tag}${id}`,
+      `pos=${style.position}`,
+      `tr=${style.transform}`,
+      `cp=${style.clipPath}`,
+      `fl=${style.filter}`,
+      `bg=${style.backgroundImage}`,
+      `bc=${style.backgroundColor}`,
+      `c=${style.color}`,
+      `fs=${style.fontSize}`,
+      `d=${style.display}`,
+      `v=${style.visibility}`,
+      `o=${style.opacity}`,
+      `z=${style.zIndex}`,
+    ].join("|");
+  };
+  const collectDocVisuals = (doc, prefix) => {
+    if (!doc) return;
+    if (doc.documentElement) {
+      visualParts.push(`${prefix}root=${readVisualProps(doc.documentElement)}`);
+    }
+    if (doc.body) {
+      visualParts.push(`${prefix}body=${readVisualProps(doc.body)}`);
+      const kids = [...doc.body.children];
+      visualParts.push(`${prefix}children=${kids.length}`);
+      for (let i = 0; i < kids.length; i += 1) {
+        visualParts.push(`${prefix}c${i}=${readVisualProps(kids[i])}`);
+      }
+    }
+  };
+  const collectShadowVisuals = (shadowRoot, prefix) => {
+    if (!shadowRoot) return;
+    const kids = [...shadowRoot.children];
+    visualParts.push(`${prefix}children=${kids.length}`);
+    for (let i = 0; i < kids.length; i += 1) {
+      visualParts.push(`${prefix}c${i}=${readVisualProps(kids[i])}`);
+    }
+  };
+
   let passwordInputs = 0;
   const seenDocs = new Set();
   const walkTree = (container, prefix) => {
@@ -90,6 +177,8 @@ function challengeIdentity(argument) {
         const subPrefix = `${prefix}sh${shadowIndex}:`;
         shadowIndex += 1;
         collectSheets(el.shadowRoot, subPrefix);
+        collectAnimations(el.shadowRoot, subPrefix);
+        collectShadowVisuals(el.shadowRoot, subPrefix);
         walkTree(el.shadowRoot, subPrefix);
       }
       if (tag === "iframe" || tag === "frame" || tag === "object" || tag === "embed") {
@@ -100,10 +189,12 @@ function challengeIdentity(argument) {
             const subPrefix = `${prefix}f${frameIndex}:`;
             frameIndex += 1;
             collectSheets(subDoc, subPrefix);
+            collectAnimations(subDoc, subPrefix);
+            collectDocVisuals(subDoc, subPrefix);
             walkTree(subDoc, subPrefix);
           }
         } catch {
-          // Cross-origin frame stylesheets are opaque to JS; CDP tracks the frame tree.
+          // Cross-origin OOPIF documents are verified independently in each OOPIF's guard world and via CDP DOM.getDocument.
         }
       }
     }
@@ -111,6 +202,8 @@ function challengeIdentity(argument) {
 
   seenDocs.add(document);
   collectSheets(document, "");
+  collectAnimations(document, "");
+  collectDocVisuals(document, "");
   if (root) {
     walkTree(document, "");
   }
@@ -118,8 +211,7 @@ function challengeIdentity(argument) {
   const rawBodyText = body ? collapse(body.innerText || "") : "";
   const bodyText =
     rawBodyText.length > 4096 ? `${rawBodyText.length}:${rawBodyText.slice(0, 4096)}` : rawBodyText;
-  const rawSheets = sheetParts.join("\u001f");
-  const digestSheets = (text) => {
+  const digestText = (text) => {
     let h1 = 0x811c9dc5;
     let h2 = 0x9e3779b9;
     for (let i = 0; i < text.length; i += 1) {
@@ -129,14 +221,16 @@ function challengeIdentity(argument) {
     }
     return `${text.length}:${h1.toString(16)}:${h2.toString(16)}`;
   };
-  const stylesheetSignature =
-    rawSheets.length > 16384 ? `${digestSheets(rawSheets)}:${rawSheets.slice(0, 4096)}` : rawSheets;
+  const boundSignature = (raw) =>
+    raw.length > 16384 ? `${digestText(raw)}:${raw.slice(0, 4096)}` : raw;
 
   return {
     title: collapse(document.title || ""),
     password_inputs: passwordInputs,
     body_text: bodyText,
     root_preserved: rootPreserved,
-    stylesheet_signature: stylesheetSignature,
+    stylesheet_signature: boundSignature(sheetParts.join("\u001f")),
+    animation_signature: boundSignature(animationParts.join("\u001f")),
+    visual_signature: boundSignature(visualParts.join("\u001f")),
   };
 }

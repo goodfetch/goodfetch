@@ -21,7 +21,9 @@ use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
-use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeStepOutcome};
+use goodfetch_protocol::page::challenge::{
+    ChallengeStep, ChallengeStepOutcome, ChallengeStepRecord,
+};
 use goodfetch_protocol::page::{Navigated, PAGE_CRASHED, PageId, PageResponse, WaitUntil};
 use goodfetch_protocol::plugin::PluginKindName;
 use goodfetch_protocol::plugin::kinds::{
@@ -34,11 +36,12 @@ use super::arrival;
 use super::blocked;
 use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::cdp::driver::{Arrived, ArrivedDocument};
-use crate::cdp::{CdpPage, ChildFrameSnapshot, PiercedDomSnapshot};
+use crate::cdp::{CdpPage, ChildFrameSnapshot, OopifSnapshotTarget, PiercedDomSnapshot};
 use crate::challenge_ladder::{
     BoundedWindow, ChallengeGuardDom, ChallengeLadder, ChallengedPageIdentity, ChildFrameIdentity,
-    LadderEvent, NeedsHumanCheck, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity,
-    ReCheckedMetadata, ReCheckedPage, RecheckMode, urls_match_ignoring_fragment,
+    LadderEvent, NeedsHumanCheck, OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity,
+    PiercedReloadIdentity, ReCheckedMetadata, ReCheckedPage, RecheckMode,
+    urls_match_ignoring_fragment,
 };
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination};
@@ -201,10 +204,7 @@ impl Pages {
                 );
                 ladder.refuse_human_pause();
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&ctx.page.run.trace, || {
-                    ladder.trace_entry(ctx.page_id, &ctx.page.session, &record)
-                })
-                .await;
+                trace_step(ctx.page_id, ctx.page, ladder, &record).await;
                 return Ok(SolverStepOutcome::Continue);
             }
             Ok(ChallengedSnapshot::Unavailable) => None,
@@ -395,10 +395,7 @@ impl Pages {
                     "needs_human",
                 );
                 let _ = ladder.apply(LadderEvent::NeedsHumanConfirmed)?;
-                trace::provenance_with(&recheck.ctx.page.run.trace, || {
-                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
-                })
-                .await;
+                trace_step(recheck.ctx.page_id, recheck.ctx.page, ladder, &record).await;
                 Ok(SolverStepOutcome::Continue)
             }
             NeedsHumanCheck::Confirmed => {
@@ -408,10 +405,7 @@ impl Pages {
                     "needs_human_no_channel",
                 );
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&recheck.ctx.page.run.trace, || {
-                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
-                })
-                .await;
+                trace_step(recheck.ctx.page_id, recheck.ctx.page, ladder, &record).await;
                 Ok(SolverStepOutcome::Continue)
             }
             NeedsHumanCheck::Refused(reason) => {
@@ -422,10 +416,7 @@ impl Pages {
                 );
                 ladder.refuse_human_pause();
                 let _ = ladder.apply(LadderEvent::SolversEnded)?;
-                trace::provenance_with(&recheck.ctx.page.run.trace, || {
-                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
-                })
-                .await;
+                trace_step(recheck.ctx.page_id, recheck.ctx.page, ladder, &record).await;
                 Ok(SolverStepOutcome::Continue)
             }
         }
@@ -458,23 +449,19 @@ impl Pages {
             None
         };
         let _ = ladder.apply(LadderEvent::SolversEnded)?;
-        trace::provenance_with(&recheck.ctx.page.run.trace, || {
-            ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
-        })
-        .await;
+        trace_step(recheck.ctx.page_id, recheck.ctx.page, ladder, &record).await;
         if let Some(refused) = refused_reason {
             let refused_record = ladder.record_step(
                 ChallengeStep::ChallengeSolver,
                 ChallengeStepOutcome::NeedsHumanRefused,
                 refused,
             );
-            trace::provenance_with(&recheck.ctx.page.run.trace, || {
-                ladder.trace_entry(
-                    recheck.ctx.page_id,
-                    &recheck.ctx.page.session,
-                    &refused_record,
-                )
-            })
+            trace_step(
+                recheck.ctx.page_id,
+                recheck.ctx.page,
+                ladder,
+                &refused_record,
+            )
             .await;
         }
         Ok(SolverStepOutcome::Continue)
@@ -513,11 +500,14 @@ impl Pages {
             return Ok(refused);
         }
 
-        let live_guard_dom = match read_challenge_dom(page, "verify", expected.dom_token).await {
-            Ok(Some(dom)) => dom,
-            Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-            Ok(None) | Err(_) => return Ok(NeedsHumanCheck::Refused("page_identity_unavailable")),
-        };
+        let (live_guard_dom, live_oopif_guards) =
+            match read_challenge_guards(page, &snap.oopifs, "verify", expected.dom_token).await {
+                Ok(Some(guards)) => guards,
+                Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
+                Ok(None) | Err(_) => {
+                    return Ok(NeedsHumanCheck::Refused("page_identity_unavailable"));
+                }
+            };
 
         let mut probe_response = recheck.challenged_response.clone();
         let judging = arrival::judging(
@@ -562,6 +552,7 @@ impl Pages {
             detected_cause,
             pierced_dom,
             guard_dom: live_guard_dom,
+            oopif_guard_doms: live_oopif_guards,
         };
         Ok(expected.verify(&observed, mode))
     }
@@ -590,10 +581,7 @@ impl Pages {
                     "timeout.challenge",
                 );
                 let _ = ladder.apply(LadderEvent::LadderDeadline)?;
-                trace::provenance_with(&recheck.ctx.page.run.trace, || {
-                    ladder.trace_entry(recheck.ctx.page_id, &recheck.ctx.page.session, &record)
-                })
-                .await;
+                trace_step(recheck.ctx.page_id, recheck.ctx.page, ladder, &record).await;
                 Ok(SolverStepOutcome::LadderTimedOut)
             }
         }
@@ -663,10 +651,7 @@ impl Pages {
                                     "timeout.challenge",
                                 );
                                 let _ = ladder.apply(LadderEvent::LadderDeadline)?;
-                                trace::provenance_with(&page.run.trace, || {
-                                    ladder.trace_entry(page_id, &page.session, &record)
-                                })
-                                .await;
+                                trace_step(page_id, page, ladder, &record).await;
                                 return Ok(RejudgeOutcome::LadderTimedOut);
                             }
                             arrived = navigate => arrived,
@@ -766,10 +751,7 @@ impl Pages {
                     "page_check_passed",
                 );
                 let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                trace_step(page_id, page, ladder, &record).await;
                 Ok(RejudgeOutcome::Passed(
                     Navigated {
                         response: Some(response),
@@ -811,10 +793,7 @@ async fn resolve_run_solver(
                 "timeout.challenge",
             );
             let _ = ladder.apply(LadderEvent::LadderDeadline)?;
-            trace::provenance_with(&page.run.trace, || {
-                ladder.trace_entry(page_id, &page.session, &record)
-            })
-            .await;
+            trace_step(page_id, page, ladder, &record).await;
             return Ok(SolverStart::Outcome(SolverStepOutcome::LadderTimedOut));
         }
         started = page.run.plugins.plugin_of_kind_for_run(
@@ -887,18 +866,52 @@ fn convert_pierced_dom(dom: PiercedDomSnapshot) -> PiercedDomIdentity {
     }
 }
 
-async fn read_challenge_dom(
+async fn trace_step(
+    page_id: &PageId,
     page: &OpenPage,
+    ladder: &ChallengeLadder,
+    record: &ChallengeStepRecord,
+) {
+    trace::provenance_with(&page.run.trace, || {
+        ladder.trace_entry(page_id, &page.session, record)
+    })
+    .await;
+}
+
+async fn read_challenge_guards(
+    page: &OpenPage,
+    oopifs: &[OopifSnapshotTarget],
     mode: &'static str,
     token: u64,
-) -> Result<Option<ChallengeGuardDom>, CallError> {
-    Reads::of(CdpPage::of(&page.driver))
-        .in_page_typed::<_, ChallengeGuardDom>(
-            CHALLENGE_IDENTITY_READ,
-            ChallengeIdentityArg { mode, token },
-            "challenge_identity",
-        )
-        .await
+) -> Result<Option<(ChallengeGuardDom, Vec<OopifGuardDom>)>, CallError> {
+    let reads = Reads::of(CdpPage::of(&page.driver));
+    let arg = ChallengeIdentityArg { mode, token };
+    let Some(main) = reads
+        .in_page_typed::<_, ChallengeGuardDom>(CHALLENGE_IDENTITY_READ, &arg, "challenge_identity")
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut per_oopif = Vec::with_capacity(oopifs.len());
+    for oopif in oopifs {
+        let Some((_, guard_dom)) = reads
+            .in_target_frame_typed::<_, ChallengeGuardDom>(
+                (&oopif.session, &oopif.frame_id),
+                CHALLENGE_IDENTITY_READ,
+                &arg,
+                "challenge_identity",
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        per_oopif.push(OopifGuardDom {
+            frame_id: oopif.frame_id.clone(),
+            base_url: oopif.base_url.clone(),
+            guard_dom,
+        });
+    }
+    Ok(Some((main, per_oopif)))
 }
 
 async fn snapshot_challenged_identity(
@@ -928,11 +941,12 @@ async fn snapshot_challenged_identity(
         }
         let mutator_epochs = read_mutator_epochs(page);
         let dom_token = NEXT_DOM_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let guard_dom = match read_challenge_dom(page, "snapshot", dom_token).await {
-            Ok(Some(dom)) => dom,
-            Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-            Ok(None) | Err(_) => return Ok(ChallengedSnapshot::Unavailable),
-        };
+        let (guard_dom, oopif_guard_doms) =
+            match read_challenge_guards(page, &snap.oopifs, "snapshot", dom_token).await {
+                Ok(Some(guards)) => guards,
+                Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
+                Ok(None) | Err(_) => return Ok(ChallengedSnapshot::Unavailable),
+            };
         let gen_after = page.owner.document_generation();
         if gen_after != gen_before {
             continue;
@@ -952,6 +966,7 @@ async fn snapshot_challenged_identity(
                 child_frames: convert_child_frames(snap.child_frames),
                 pierced_dom: convert_pierced_dom(snap.pierced_dom),
                 guard_dom,
+                oopif_guard_doms,
             },
         )));
     }

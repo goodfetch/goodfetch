@@ -297,6 +297,35 @@ pub(super) fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError
     Ok(())
 }
 
+/// Returns the open page `page_id` once any active Challenge ladder started by
+/// another Connection has finished, while allowing the authorized Step 4
+/// Challenge solver Connection through immediately so solver-side mutators
+/// remain tracked by `PageMutatorEpochs` (ADR 0033; #4400).
+pub(super) async fn page_after_challenge_idle(
+    sessions: &Sessions,
+    page_id: &PageId,
+    operation: &'static str,
+    context: &CallContext,
+) -> Result<OpenPage, CallError> {
+    loop {
+        let page = sessions.page(page_id).await?;
+        if !page.owner.is_challenge_active()
+            || page.owner.is_authorized_challenge_solver(context.client())
+        {
+            return Ok(page);
+        }
+        check_lease(&page, operation)?;
+        tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Err(crate::browser_host::cancelled_by_client());
+            }
+            ended = page.life.wait_ended() => return Err(ended),
+            () = page.owner.wait_until_challenge_idle() => {}
+        }
+    }
+}
+
 /// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
 struct PageRuns {
     sessions: Sessions,
@@ -1002,12 +1031,35 @@ fn with_route_handlers(
             &PAGE_ROUTE,
             move |params: PageRouteParams, context: CallContext| {
                 let owner = route_sessions.page_owner(&params.page_id);
-                let armed = owner.as_ref().map_or_else(
-                    || Err(sessions::page_closed(&params.page_id)),
-                    |owner| owner.arm_route(&params.url, context.client(), &context.id()),
-                );
+                let deferred_for_challenge = owner.as_ref().is_some_and(|owner| {
+                    owner.is_challenge_active()
+                        && !owner.is_authorized_challenge_solver(context.client())
+                });
+                let armed = if deferred_for_challenge {
+                    None
+                } else {
+                    Some(owner.as_ref().map_or_else(
+                        || Err(sessions::page_closed(&params.page_id)),
+                        |owner| owner.arm_route(&params.url, context.client(), &context.id()),
+                    ))
+                };
+                let sessions = route_sessions.clone();
                 async move {
-                    let armed = armed?;
+                    let (owner, armed) = if let Some(armed) = armed {
+                        (owner, armed?)
+                    } else {
+                        let page = page_after_challenge_idle(
+                            &sessions,
+                            &params.page_id,
+                            PAGE_ROUTE.name,
+                            &context,
+                        )
+                        .await?;
+                        let armed =
+                            page.owner
+                                .arm_route(&params.url, context.client(), &context.id())?;
+                        (Some(page.owner.clone()), armed)
+                    };
                     if let Some(owner) = owner {
                         owner.ensure_fetch().await?;
                     }
@@ -3837,21 +3889,23 @@ impl Pages {
         self.opened_with(page_id, context, || {}).await
     }
 
-    /// As [`Self::opened`], running `on_challenge_wait` immediately before
-    /// parking behind an active Challenge ladder (so callers such as
+    /// As [`Self::opened`], running `on_before_blocking_gate` immediately
+    /// before parking behind an active Challenge ladder or entering a blocking
+    /// consent/unjudged-ladder/wall-ask gate (so callers such as
     /// `page.add_init_script` drop any arrival-acquired `PendingInitScript`
-    /// before blocking on `wait_until_challenge_idle()`).
+    /// before `wait_until_challenge_idle()`, `run_challenge_ladder`,
+    /// `recover_logged_out`, or a Human pause).
     async fn opened_with(
         &self,
         page_id: &PageId,
         context: Option<&CallContext>,
-        mut on_challenge_wait: impl FnMut(),
+        mut on_before_blocking_gate: impl FnMut() + Send,
     ) -> Result<OpenPage, CallError> {
         let mut page = self.sessions.page(page_id).await?;
         let mut active_solver =
             context.is_some_and(|ctx| page.owner.is_authorized_challenge_solver(ctx.client()));
         while page.owner.is_challenge_active() && !active_solver {
-            on_challenge_wait();
+            on_before_blocking_gate();
             if let Some(context) = context {
                 page.life
                     .call(PageEvent::Read, async {
@@ -3881,16 +3935,19 @@ impl Pages {
                 .await?;
         }
         if !active_solver {
-            self.consent_verdict(
+            self.consent_verdict_with(
                 page_id,
                 &page,
                 ConsentObserved::None,
                 ConsentDeadline::start_action(&page),
                 context,
+                &mut on_before_blocking_gate,
             )
             .await?;
-            self.judge_unjudged(&page, page_id, None, context).await?;
-            self.wall_ask_verdict(page_id, &page, context).await?;
+            self.judge_unjudged_with(&page, page_id, None, context, &mut on_before_blocking_gate)
+                .await?;
+            self.wall_ask_verdict_with(page_id, &page, context, &mut on_before_blocking_gate)
+                .await?;
         }
         page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
@@ -3904,9 +3961,21 @@ impl Pages {
         page: &OpenPage,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
+        self.wall_ask_verdict_with(page_id, page, context, &mut || {})
+            .await
+    }
+
+    async fn wall_ask_verdict_with(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        context: Option<&CallContext>,
+        on_before_block: &mut (dyn FnMut() + Send),
+    ) -> Result<(), CallError> {
         let Some(ask) = page.owner.take_wall_ask() else {
             return Ok(());
         };
+        on_before_block();
         let form = context.map_or(Form::Catalog, CallContext::form);
         match Box::pin(self.pause_with_origin(
             goodfetch_protocol::page::pause::PagePauseParams {
@@ -4054,6 +4123,26 @@ impl Pages {
         deadline: ConsentDeadline,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
+        self.consent_verdict_with(
+            page_id,
+            page,
+            consent_observed,
+            deadline,
+            context,
+            &mut || {},
+        )
+        .await
+    }
+
+    async fn consent_verdict_with(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        consent_observed: ConsentObserved,
+        deadline: ConsentDeadline,
+        context: Option<&CallContext>,
+        on_before_block: &mut (dyn FnMut() + Send),
+    ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
             page.owner
@@ -4062,6 +4151,9 @@ impl Pages {
         } else {
             None
         };
+        if page.owner.has_pending_consent() {
+            on_before_block();
+        }
         let waited = tokio::select! {
             biased;
             waited = page.owner.await_consent_verdict_until(
@@ -4089,6 +4181,7 @@ impl Pages {
         }
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
         if let Some((domain, wall)) = page.owner.take_consent_ask() {
+            on_before_block();
             let before = crate::consent::snapshot_consent_state(&page.driver).await;
             let paused = match Box::pin(self.pause_with_origin(
                 goodfetch_protocol::page::pause::PagePauseParams {
@@ -4246,9 +4339,26 @@ impl Pages {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let mut noop = || {};
+            self.judge_unjudged_with(page, page_id, waiting, context, &mut noop)
+                .await
+        })
+    }
+
+    fn judge_unjudged_with<'a>(
+        &'a self,
+        page: &'a OpenPage,
+        page_id: &'a PageId,
+        waiting: Option<&'static str>,
+        context: Option<&'a CallContext>,
+        on_before_block: &'a mut (dyn FnMut() + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
+    {
+        Box::pin(async move {
             match self.judge_unjudged_once(page, page_id, waiting).await {
                 Ok(()) => Ok(()),
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
+                    on_before_block();
                     let events = context.map(CallContext::events);
                     let form = context.map_or(Form::Catalog, CallContext::form);
                     let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
@@ -4278,6 +4388,7 @@ impl Pages {
                     Ok(())
                 }
                 Err(UnjudgedOutcome::Recoverable { error, requested }) => {
+                    on_before_block();
                     let events = context.map(CallContext::events);
                     let deadline = page.driver.navigation_deadline(None)?;
                     Box::pin(self.recover_logged_out(

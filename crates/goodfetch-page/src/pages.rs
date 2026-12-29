@@ -161,6 +161,7 @@ mod plugin_extractor;
 mod recovery_ladder;
 mod scroll_collect;
 pub(crate) mod served_formats;
+mod settlement;
 mod storage;
 mod waits;
 
@@ -176,26 +177,11 @@ pub(super) enum ConsentObserved {
     },
 }
 
-/// What a navigation's one composed detection read found (ADR 0140's C4):
-/// its Block cause, whether Consent detected a prompt, and the read passed
-/// on to `recovery::judge_with_read`.
-struct DetectedNavigation {
-    block: Option<crate::blocks::Block>,
-    consent_observed: ConsentObserved,
-    read: recovery::NavigationRead,
-}
-
-/// Failure outcome from [`Pages::judge_unjudged_once`].
-enum UnjudgedOutcome {
-    /// A Challenge or Captcha that enters the Challenge ladder.
-    Challenge {
-        initial: Box<challenge_ladder::ChallengeInitial>,
-        requested: String,
-    },
-    /// A Page check failure (`logged_out`) that enters lost-login recovery.
-    Recoverable { error: CallError, requested: String },
-    /// Any other terminal failure (`blocked`, read failure, etc.).
-    Error(CallError),
+/// Whether composed detection includes the Consent prompt runner first pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConsentDetection {
+    Enabled,
+    Off,
 }
 
 /// What the page crate adds to the engine (ADR 0087): its run state's
@@ -1188,10 +1174,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            NavigateTarget {
-                                destination: Destination::Url(&params.url),
-                                navigating: Navigating::Program,
-                            },
+                            (Destination::Url(&params.url), Navigating::Program),
                             params.wait_until.unwrap_or_default(),
                             params.timeout,
                             Charge::OneRequest,
@@ -1209,10 +1192,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            NavigateTarget {
-                                destination: Destination::Reload,
-                                navigating: Navigating::Program,
-                            },
+                            (Destination::Reload, Navigating::Program),
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1230,10 +1210,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            NavigateTarget {
-                                destination: Destination::Back,
-                                navigating: Navigating::Program,
-                            },
+                            (Destination::Back, Navigating::Program),
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1251,10 +1228,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            NavigateTarget {
-                                destination: Destination::Forward,
-                                navigating: Navigating::Program,
-                            },
+                            (Destination::Forward, Navigating::Program),
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1264,12 +1238,6 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                 }
             },
         ))
-}
-
-/// Destination and caller role passed to [`Pages::navigate`].
-struct NavigateTarget<'a> {
-    destination: Destination<'a>,
-    navigating: Navigating,
 }
 
 /// Original action deadline anchored when a navigation's consent check begins
@@ -1354,61 +1322,6 @@ impl ConsentDeadline {
             )
             .non_retryable()
     }
-}
-
-/// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
-struct FinishNavTarget<'a> {
-    destination: Destination<'a>,
-    wait_until: WaitUntil,
-    #[expect(
-        clippy::option_option,
-        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
-    )]
-    timeout: Option<Option<u64>>,
-    /// Original action deadline (tightened by any explicit per-call
-    /// `timeout` argument on `page.goto`/`reload`/`go_back`/`go_forward`,
-    /// ADR 0080) preserved across detection, recovery, and consent verdict.
-    consent_deadline: ConsentDeadline,
-}
-
-/// Arrived document and navigation state passed to [`Pages::finish_navigation`].
-struct FinishNavOutcome {
-    arrived: crate::cdp::driver::ArrivedDocument,
-    read_encoding: bool,
-    blocked_before: u64,
-    run_hooks: bool,
-    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
-}
-
-/// Navigation target and call context passed to [`Pages::finish_blocked_navigation`].
-struct BlockedNavContext<'a> {
-    destination: Destination<'a>,
-    wait_until: WaitUntil,
-    events: &'a goodfetch_engine::events::Events,
-    context: &'a CallContext,
-}
-
-/// Classified blocked response passed to [`Pages::finish_blocked_navigation`].
-struct BlockedNavDocument {
-    response: PageResponse,
-    block: Block,
-    touched: bool,
-    received: std::time::SystemTime,
-}
-
-/// Filter-list and scriptlet provenance captured across navigation settlement.
-struct NavProvenance {
-    blocked_before: u64,
-    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
-}
-
-/// Settled navigation outcome passed to [`Pages::complete_settled_navigation`].
-struct SettledNav {
-    operation: &'static str,
-    navigated: Navigated,
-    consent_observed: ConsentObserved,
-    consent_deadline: ConsentDeadline,
-    wait_until: WaitUntil,
 }
 
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
@@ -2449,7 +2362,7 @@ impl Pages {
     /// network serves is charged as one `requests` Usage to the page's Run
     /// before the navigation is sent (issue 3416). A program's navigation
     /// marks the page's send window before it goes out (ADR 0106).
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = target.destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = target.0.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
     #[expect(
         clippy::option_option,
         reason = "the param's three states as the protocol carries them (ADR 0080)"
@@ -2457,26 +2370,14 @@ impl Pages {
     async fn navigate(
         &self,
         page_id: &PageId,
-        target: NavigateTarget<'_>,
+        target: (Destination<'_>, Navigating),
         wait_until: WaitUntil,
         timeout: Option<Option<u64>>,
         charge: Charge,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
-        let NavigateTarget {
-            destination,
-            navigating,
-        } = target;
-        self.navigate_with_before(
-            page_id,
-            (destination, navigating),
-            wait_until,
-            timeout,
-            charge,
-            None,
-            context,
-        )
-        .await
+        self.navigate_with_before(page_id, target, wait_until, timeout, charge, None, context)
+            .await
     }
 
     #[expect(
@@ -2568,16 +2469,14 @@ impl Pages {
         record_arrived_observation(&page, &arrived);
         let consent_deadline =
             ConsentDeadline::start_navigation(&page, nav_deadline.as_ref(), nav_started, spent);
-        Box::pin(self.finish_navigation(
+        Box::pin(self.finish_explicit_navigation(
             page_id,
             &page,
-            FinishNavTarget {
+            settlement::ExplicitNavigation {
                 destination,
                 wait_until,
                 timeout,
                 consent_deadline,
-            },
-            FinishNavOutcome {
                 arrived,
                 read_encoding,
                 blocked_before,
@@ -2588,321 +2487,6 @@ impl Pages {
             context,
         ))
         .await
-    }
-
-    async fn dispatch_nav_hook(
-        run_hooks: bool,
-        page_id: &PageId,
-        page: &OpenPage,
-        stage: goodfetch_protocol::plugin::HookStageName,
-        url: Option<&str>,
-    ) -> Result<(), CallError> {
-        if run_hooks {
-            hooks::dispatch(page_id, page, stage, url).await?;
-        }
-        Ok(())
-    }
-
-    async fn finish_navigation(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        target: FinishNavTarget<'_>,
-        outcome: FinishNavOutcome,
-        events: &goodfetch_engine::events::Events,
-        context: &CallContext,
-    ) -> Result<Navigated, CallError> {
-        use goodfetch_protocol::plugin::HookStageName;
-
-        let mut response = outcome.arrived.response;
-        Self::dispatch_nav_hook(
-            outcome.run_hooks,
-            page_id,
-            page,
-            HookStageName::AFTER_NAVIGATION,
-            Some(response.url.as_str()),
-        )
-        .await?;
-        // Every document a Session's navigation reached is judged in one
-        // composed detection read (ADR 0140's C4, #3239): Block markers,
-        // Page check / built-in detector / Wall detection, Consent prompt
-        // runner first-pass state, and `document.characterSet`. Its Block
-        // cause is classified first (ADRs 0088 and 0092), unless it checks
-        // the browser and the Filter lists touched its navigation, which
-        // loads it once more with blocking off (ADR 0047); then its Page
-        // check (ADRs 0006 and 0092).
-        page.owner.mark_document_judged(&response.request_id);
-        let mut received = page
-            .owner
-            .response_answered_at(&response.request_id)
-            .unwrap_or_else(|| page.clock.wall());
-        let judging = arrival::judging(page, page_id, target.destination, self.blocks.as_ref());
-        let DetectedNavigation {
-            mut block,
-            mut consent_observed,
-            mut read,
-        } = self
-            .detect_navigation_with_deadline(
-                page,
-                &judging,
-                &mut response,
-                outcome.arrived.loader.as_deref(),
-                outcome.read_encoding,
-                &target.consent_deadline,
-            )
-            .await?;
-        if block.is_none() {
-            block = self
-                .reclassify_replaced_navigation(
-                    page,
-                    &mut response,
-                    &mut received,
-                    &mut read,
-                    &mut consent_observed,
-                )
-                .await;
-        }
-        let touched = page.owner.filter_lists_blocked() > outcome.blocked_before;
-        let provenance = NavProvenance {
-            blocked_before: outcome.blocked_before,
-            applied_scriptlets: outcome.applied_scriptlets,
-        };
-        let navigated = if let Some(block) = block {
-            let nav = BlockedNavContext {
-                destination: target.destination,
-                wait_until: target.wait_until,
-                events,
-                context,
-            };
-            let doc = BlockedNavDocument {
-                response,
-                block,
-                touched,
-                received,
-            };
-            self.finish_blocked_navigation(page_id, page, nav, doc, provenance)
-                .await?
-        } else {
-            let judged = recovery::judge_with_read(&judging, &response, read).await;
-            let first = blocking_off::FirstLoad {
-                destination: target.destination,
-                wait_until: target.wait_until,
-                timeout: target.timeout,
-                response,
-                judged,
-                block: None,
-                touched,
-                consent_observed,
-            };
-            Box::pin(self.settle_navigation(
-                page_id,
-                page,
-                first,
-                target.consent_deadline,
-                provenance,
-                events,
-                context,
-            ))
-            .await?
-        };
-        Self::dispatch_nav_hook(
-            outcome.run_hooks,
-            page_id,
-            page,
-            HookStageName::PAGE_READY,
-            navigated.response.as_ref().map(|resp| resp.url.as_str()),
-        )
-        .await?;
-        Ok(navigated)
-    }
-
-    async fn finish_blocked_navigation(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        nav: BlockedNavContext<'_>,
-        doc: BlockedNavDocument,
-        provenance: NavProvenance,
-    ) -> Result<Navigated, CallError> {
-        let BlockedNavContext {
-            destination,
-            wait_until,
-            events,
-            context,
-        } = nav;
-        let BlockedNavDocument {
-            response,
-            block,
-            touched,
-            received,
-        } = doc;
-        stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-        if !block.checks_the_browser() {
-            page.owner.discard_cached_navigation();
-            return Err(blocked::blocked(block, &response, received));
-        }
-        let initial = challenge_ladder::ChallengeInitial {
-            response,
-            block,
-            touched,
-        };
-        let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
-            page_id,
-            page,
-            destination,
-            wait_until,
-            initial,
-            Some(events),
-            context.form(),
-        ))
-        .await?;
-        self.complete_settled_navigation(
-            page_id,
-            page,
-            SettledNav {
-                operation: destination.operation(),
-                navigated,
-                consent_observed,
-                consent_deadline: ConsentDeadline::start_action(page),
-                wait_until,
-            },
-            provenance,
-            context,
-        )
-        .await
-    }
-
-    /// Reclassifies a replaced document and updates `read` / `consent_observed`
-    /// loaders when `response` advanced to a replacement document.
-    async fn reclassify_replaced_navigation(
-        &self,
-        page: &OpenPage,
-        response: &mut PageResponse,
-        received: &mut std::time::SystemTime,
-        read: &mut recovery::NavigationRead,
-        consent_observed: &mut ConsentObserved,
-    ) -> Option<Block> {
-        let initial_request_id = response.request_id.clone();
-        let block = self
-            .reclassify_replaced_document(page, response, received, read.markers())
-            .await;
-        if response.request_id != initial_request_id {
-            let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
-            record_navigation_observation(page, Some(&replacement_loader));
-            read.set_loader(replacement_loader.clone());
-            if let ConsentObserved::Detected { loader } = consent_observed {
-                *loader = Some(replacement_loader);
-            }
-        }
-        block
-    }
-
-    /// When a fast inline JS redirect or challenge clearance script commits a
-    /// replacement document before `detect_navigation` reads the initial DOM,
-    /// fetches the initial response body via CDP and classifies it through the
-    /// `BlockClassifier` seam instead of hardcoding rules in `goodfetch-page`.
-    /// If the initial document was not a block, advances `response`/`received`
-    /// to the replacement document and classifies it instead.
-    async fn reclassify_replaced_document(
-        &self,
-        page: &OpenPage,
-        response: &mut PageResponse,
-        received: &mut std::time::SystemTime,
-        markers: &[String],
-    ) -> Option<Block> {
-        if !crate::blocks::enabled(&page.run.identity)
-            || self.blocks.markers(response.status).is_empty()
-        {
-            return None;
-        }
-        let (current_loader, current_response, current_received) = page.owner.current_document()?;
-        if current_loader == PageEvents::loader_of(&response.request_id) {
-            return None;
-        }
-        let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
-        if !block_plan.markers.is_empty() {
-            if let Some(body) = page.owner.response_body_text(&response.request_id).await {
-                if let Some(found) = self.blocks.classify(response, block_plan.party, &body) {
-                    return Some(found);
-                }
-            } else if current_response.url == response.url
-                && current_response.status < 400
-                && let Some(found) = self
-                    .blocks
-                    .classify_self_reloaded(response, block_plan.party)
-            {
-                return Some(found);
-            }
-        }
-        page.owner
-            .mark_document_judged(&current_response.request_id);
-        *response = current_response;
-        *received = current_received;
-        let current_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
-        current_plan.classify(response, markers)
-    }
-
-    /// Runs the shared post-settlement checks (consent verdict, wall ask
-    /// verdict, Response cache commit, navigation Provenance, and page state
-    /// persistence) once a navigation or its Challenge/recovery ladder passed.
-    async fn complete_settled_navigation(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        settled: SettledNav,
-        provenance: NavProvenance,
-        context: &CallContext,
-    ) -> Result<Navigated, CallError> {
-        let SettledNav {
-            operation,
-            navigated,
-            consent_observed,
-            consent_deadline,
-            wait_until,
-        } = settled;
-        let NavProvenance {
-            blocked_before,
-            applied_scriptlets,
-        } = provenance;
-        // A consent wall the runner found on the navigation's document is
-        // the navigation's, once the runner judged it (ADR 0048).
-        if let Err(error) = self
-            .consent_verdict(
-                page_id,
-                page,
-                consent_observed,
-                consent_deadline,
-                Some(context),
-            )
-            .await
-        {
-            page.owner.discard_cached_navigation();
-            return Err(error);
-        }
-        self.wall_ask_verdict(page_id, page, Some(context)).await?;
-        if wait_until == WaitUntil::Commit {
-            // `WaitUntil::Commit` returns before the document body finishes
-            // transferring; discard any held cache entry so an unfinished or
-            // cut document cannot enter the Response cache (ADR 0118, #4912).
-            page.owner.discard_cached_navigation();
-        } else {
-            page.owner.commit_cached_navigation().await;
-        }
-        record_navigation_provenance(
-            page_id,
-            page,
-            &navigated,
-            blocked_before,
-            applied_scriptlets,
-        )
-        .await;
-        self.sessions
-            .persist_page_state(
-                page,
-                crate::sessions::PersistContext::after_input(operation),
-            )
-            .await?;
-        Ok(navigated)
     }
 
     /// Runs pre-send lease and lifecycle checks, send-window marking,
@@ -2955,69 +2539,6 @@ impl Pages {
                 .await?;
         }
         Ok(())
-    }
-
-    /// Finishes the post-load checks of a navigation (blocking-off retry,
-    /// Page check, consent wall verdict and wall ask verdict), committing or
-    /// discarding any held main-frame Response cache entry accordingly
-    /// (ADR 0046).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "navigation settlement threads the original action deadline alongside provenance and call context"
-    )]
-    async fn settle_navigation(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        first: blocking_off::FirstLoad<'_>,
-        consent_deadline: ConsentDeadline,
-        provenance: NavProvenance,
-        events: &goodfetch_engine::events::Events,
-        context: &CallContext,
-    ) -> Result<Navigated, CallError> {
-        let destination = first.destination;
-        let wait_until = first.wait_until;
-        let timeout = first.timeout;
-        let (navigated, consent_observed, consent_deadline) = match Box::pin(
-            self.unless_blocking_broke_it(page_id, page, first, &consent_deadline, events),
-        )
-        .await
-        {
-            Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
-            Err(error) => {
-                page.owner.discard_cached_navigation();
-                let recovered = Box::pin(self.recover_logged_out(
-                    page_id,
-                    page,
-                    destination,
-                    wait_until,
-                    page.driver.navigation_deadline(timeout)?,
-                    error,
-                    Some(events),
-                    Some(context),
-                ))
-                .await?;
-                (
-                    recovered,
-                    ConsentObserved::None,
-                    ConsentDeadline::start_action(page),
-                )
-            }
-        };
-        self.complete_settled_navigation(
-            page_id,
-            page,
-            SettledNav {
-                operation: destination.operation(),
-                navigated,
-                consent_observed,
-                consent_deadline,
-                wait_until,
-            },
-            provenance,
-            context,
-        )
-        .await
     }
 
     /// Returns the page's snapshotted `locator.test_id_attribute` (zero settings
@@ -3646,16 +3167,18 @@ impl Pages {
                 })
                 .await?;
         }
-        self.consent_verdict(
-            page_id,
-            &page,
-            ConsentObserved::None,
-            ConsentDeadline::start_action(&page),
-            context,
-        )
-        .await?;
-        self.judge_unjudged(&page, page_id, None, context).await?;
-        self.wall_ask_verdict(page_id, &page, context).await?;
+        let judged_pending = self.judge_unjudged(&page, page_id, None, context).await?;
+        if !judged_pending {
+            self.consent_verdict(
+                page_id,
+                &page,
+                ConsentObserved::None,
+                ConsentDeadline::start_action(&page),
+                context,
+            )
+            .await?;
+            self.wall_ask_verdict(page_id, &page, context).await?;
+        }
         page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
     }
@@ -3726,14 +3249,15 @@ impl Pages {
         response: &mut PageResponse,
         loader: Option<&str>,
         read_encoding: bool,
-    ) -> Result<DetectedNavigation, CallError> {
+    ) -> Result<(Option<Block>, ConsentObserved, recovery::NavigationRead), CallError> {
         let deadline = ConsentDeadline::start_action(page);
-        self.detect_navigation_with_deadline(
+        self.detect_navigation_with(
             page,
             judging,
             response,
             loader,
             read_encoding,
+            ConsentDetection::Enabled,
             &deadline,
         )
         .await
@@ -3747,10 +3271,38 @@ impl Pages {
         loader: Option<&str>,
         read_encoding: bool,
         consent_deadline: &ConsentDeadline,
-    ) -> Result<DetectedNavigation, CallError> {
+    ) -> Result<(Option<Block>, ConsentObserved, recovery::NavigationRead), CallError> {
+        self.detect_navigation_with(
+            page,
+            judging,
+            response,
+            loader,
+            read_encoding,
+            ConsentDetection::Enabled,
+            consent_deadline,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "composed detection read threads the judging plan, response, loader, encoding, consent mode, and deadline"
+    )]
+    pub(super) async fn detect_navigation_with(
+        &self,
+        page: &OpenPage,
+        judging: &recovery::Judging<'_>,
+        response: &mut PageResponse,
+        loader: Option<&str>,
+        read_encoding: bool,
+        consent_detection: ConsentDetection,
+        consent_deadline: &ConsentDeadline,
+    ) -> Result<(Option<Block>, ConsentObserved, recovery::NavigationRead), CallError> {
         let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         let resolved_loader = loader.or_else(|| Some(PageEvents::loader_of(&response.request_id)));
-        let consent = if ConsentHandling::of(&page.run.identity) == ConsentHandling::Off {
+        let consent = if consent_detection == ConsentDetection::Off
+            || ConsentHandling::of(&page.run.identity) == ConsentHandling::Off
+        {
             recovery::ConsentCheck::Off
         } else {
             let wait_limit = consent_deadline.remaining(page.clock);
@@ -3785,11 +3337,7 @@ impl Pages {
             ConsentObserved::None
         };
         let block = block_plan.classify(response, read.markers());
-        Ok(DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        })
+        Ok((block, consent_observed, read))
     }
 
     /// Formats a `blocked` error for `block` on `response`, recording the
@@ -3920,174 +3468,6 @@ impl Pages {
             .page_owner(page_id)
             .and_then(|owner| blocked::consent_wall(&owner));
         walled.map_or(Ok(()), Err)
-    }
-
-    /// Judges the document the main frame of `page`, the page `page_id`,
-    /// committed last, unless a call judged it already, without running the
-    /// lost-login recovery ladder or Challenge ladder (used after a Human pause
-    /// ends so pause and ladders never recurse).
-    async fn judge_unjudged_once(
-        &self,
-        page: &OpenPage,
-        page_id: &PageId,
-        waiting: Option<&'static str>,
-    ) -> Result<(), UnjudgedOutcome> {
-        let Some((response, received, requested)) = page.owner.take_unjudged_document() else {
-            return Ok(());
-        };
-        record_navigation_observation(page, Some(PageEvents::loader_of(&response.request_id)));
-        record_scriptlets_for_url(page_id, page, &response.url, None).await;
-        let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), &response);
-        let judging =
-            arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref());
-        let detected = recovery::detect(
-            &judging,
-            &response,
-            recovery::DetectionPlan {
-                markers: block_plan.markers,
-                consent: recovery::ConsentCheck::Off,
-                read_encoding: false,
-                loader: Some(PageEvents::loader_of(&response.request_id)),
-            },
-        )
-        .await
-        .map_err(UnjudgedOutcome::Error)?;
-        if let Some(block) = block_plan.classify(&response, detected.markers()) {
-            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-            page.owner.discard_cached_navigation();
-            if block.checks_the_browser() {
-                return Err(UnjudgedOutcome::Challenge {
-                    initial: Box::new(challenge_ladder::ChallengeInitial {
-                        response,
-                        block,
-                        touched: false,
-                    }),
-                    requested,
-                });
-            }
-            return Err(UnjudgedOutcome::Error(blocked::blocked(
-                block, &response, received,
-            )));
-        }
-        match recovery::judge_with_read(&judging, &response, detected).await {
-            Ok(()) => {
-                page.life
-                    .call(PageEvent::Read, async {
-                        check_lease(page, waiting.unwrap_or(PAGE_GOTO.name))
-                    })
-                    .await
-                    .map_err(UnjudgedOutcome::Error)?;
-                page.owner.commit_cached_navigation().await;
-                self.sessions
-                    .persist_page_state(
-                        page,
-                        crate::sessions::PersistContext::after_input(
-                            waiting.unwrap_or(PAGE_GOTO.name),
-                        ),
-                    )
-                    .await
-                    .map_err(UnjudgedOutcome::Error)?;
-                Ok(())
-            }
-            Err(error) => {
-                page.owner.discard_cached_navigation();
-                Err(UnjudgedOutcome::Recoverable { error, requested })
-            }
-        }
-    }
-
-    /// Judges the document the main frame of `page`, the page `page_id`,
-    /// committed last, unless a call judged it already, as every page of a
-    /// Session is judged (ADRs 0006 and 0092): its Block cause first (running
-    /// the Challenge ladder on a Challenge or Captcha), then its Page check
-    /// (with lost-login recovery ladder on `logged_out`).
-    fn judge_unjudged<'a>(
-        &'a self,
-        page: &'a OpenPage,
-        page_id: &'a PageId,
-        waiting: Option<&'static str>,
-        context: Option<&'a CallContext>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            match self.judge_unjudged_once(page, page_id, waiting).await {
-                Ok(()) => Ok(()),
-                Err(UnjudgedOutcome::Challenge { initial, requested }) => {
-                    let events = context.map(CallContext::events);
-                    let form = context.map_or(Form::Catalog, CallContext::form);
-                    let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
-                        page_id,
-                        page,
-                        Destination::Url(&requested),
-                        WaitUntil::Load,
-                        *initial,
-                        events,
-                        form,
-                    ))
-                    .await?;
-                    if let Err(error) = self
-                        .consent_verdict(
-                            page_id,
-                            page,
-                            consent_observed,
-                            ConsentDeadline::start_action(page),
-                            context,
-                        )
-                        .await
-                    {
-                        page.owner.discard_cached_navigation();
-                        return Err(error);
-                    }
-                    page.owner.commit_cached_navigation().await;
-                    Ok(())
-                }
-                Err(UnjudgedOutcome::Recoverable { error, requested }) => {
-                    let events = context.map(CallContext::events);
-                    let deadline = page.driver.navigation_deadline(None)?;
-                    Box::pin(self.recover_logged_out(
-                        page_id,
-                        page,
-                        Destination::Url(&requested),
-                        WaitUntil::Load,
-                        deadline,
-                        error,
-                        events,
-                        context,
-                    ))
-                    .await?;
-                    if let Err(error) = self
-                        .consent_verdict(
-                            page_id,
-                            page,
-                            ConsentObserved::None,
-                            ConsentDeadline::start_action(page),
-                            context,
-                        )
-                        .await
-                    {
-                        page.owner.discard_cached_navigation();
-                        return Err(error);
-                    }
-                    page.owner.commit_cached_navigation().await;
-                    Ok(())
-                }
-                Err(UnjudgedOutcome::Error(error)) => Err(error),
-            }
-        })
-    }
-
-    /// Judges, for a wait such as `page.wait_for_url` that waited for the
-    /// navigation of the page `page_id`, the document it reached: its
-    /// Block cause and its Page check (ADRs 0006 and 0092).
-    async fn judge_waited(
-        &self,
-        page_id: &PageId,
-        operation: &'static str,
-        context: &CallContext,
-    ) -> Result<(), CallError> {
-        let page = self.sessions.page(page_id).await?;
-        self.judge_unjudged(&page, page_id, Some(operation), Some(context))
-            .await
     }
 
     /// The failure a route's handler, or else a dialog handler, left on
@@ -4430,20 +3810,6 @@ impl Pages {
     }
 }
 
-/// Ends Wall refetching for `url`'s domain when this Session previously
-/// cleared site data for that domain and later hit any Block cause or
-/// Challenge (ADR 0052:91-94).
-async fn stop_wall_refetch_on_block(page: &OpenPage, page_id: &PageId, url: &str, cause: &str) {
-    let Some(domain) = crate::interception::domain_key(url) else {
-        return;
-    };
-    if page.run.walls.session_cleared(&page.session, &domain) && !page.run.walls.is_stopped(&domain)
-    {
-        crate::walls::record_refetch_stop(&page.run, &page.session, page_id, url, &domain, cause)
-            .await;
-    }
-}
-
 /// Installs matching Filter-list scriptlets for `destination` when
 /// `filter_lists.page_scriptlets` is enabled on `page`.
 async fn prepare_navigation_scriptlets(
@@ -4454,71 +3820,6 @@ async fn prepare_navigation_scriptlets(
         Destination::Url(url) => page.owner.prepare_page_scriptlets(url).await,
         _ => None,
     }
-}
-
-/// Records Filter-list blocking and scriptlet Provenance for `navigated`.
-async fn record_navigation_provenance(
-    page_id: &PageId,
-    page: &OpenPage,
-    navigated: &Navigated,
-    blocked_before: u64,
-    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
-) {
-    record_page_blocking(page_id, page, navigated, blocked_before).await;
-    record_page_scriptlets(page_id, page, navigated, applied_scriptlets).await;
-}
-
-/// Records in Provenance whether Filter-list blocking was on for `navigated`'s
-/// document, which Clean-up rules version applied, and how many requests the
-/// Filter lists blocked during its load (ADR 0047).
-async fn record_page_blocking(
-    page_id: &PageId,
-    page: &OpenPage,
-    navigated: &Navigated,
-    blocked_before: u64,
-) {
-    let Some(response) = &navigated.response else {
-        return;
-    };
-    let blocking = page.owner.filter_lists_for(&response.url) == crate::interception::Lists::On;
-    let blocked_requests = if blocking {
-        page.owner
-            .filter_lists_blocked()
-            .saturating_sub(blocked_before)
-    } else {
-        0
-    };
-    let loader_id = PageEvents::loader_of(&response.request_id);
-    trace::provenance_with(&page.run.trace, || {
-        serde_json::json!({
-            "action": "page_blocking",
-            "page_id": page_id,
-            "loader_id": loader_id,
-            "session_id": &page.session,
-            "url": &response.url,
-            "actor": crate::navigation_provenance::ProvenanceActor::OrdinaryFiltering,
-            "blocking": blocking,
-            "clean_up_rules": blocking.then(|| page.owner.filter_lists_version()).flatten(),
-            "blocked_requests": blocked_requests,
-        })
-    })
-    .await;
-}
-
-/// Records in Provenance (and the Audit log for extra-list scriptlets) the
-/// Filter-list scriptlets installed for `navigated`'s document, attributing
-/// extra-list scriptlets to the configuration layer that set
-/// `filter_lists.extra` (ADR 0047).
-async fn record_page_scriptlets(
-    page_id: &PageId,
-    page: &OpenPage,
-    navigated: &Navigated,
-    applied: Option<crate::interception::AppliedScriptlets>,
-) {
-    let Some(response) = &navigated.response else {
-        return;
-    };
-    record_scriptlets_for_url(page_id, page, &response.url, applied).await;
 }
 
 /// Records Provenance and Audit entries for the scriptlets that applied to

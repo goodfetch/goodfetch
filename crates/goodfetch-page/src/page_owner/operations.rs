@@ -450,6 +450,21 @@ impl PageOwner {
         self.parts.request.interception.lists_blocked()
     }
 
+    /// Returns the `lists_blocked` count captured when the previous
+    /// main-frame document settled on this Page (#5213).
+    pub(crate) fn filter_lists_blocked_watermark(&self) -> u64 {
+        self.parts.request.interception.lists_blocked_watermark()
+    }
+
+    /// Advances the settled `lists_blocked` watermark to the current total
+    /// after a main-frame document settles (#5213).
+    pub(crate) fn advance_lists_blocked_watermark(&self) {
+        self.parts
+            .request
+            .interception
+            .advance_lists_blocked_watermark();
+    }
+
     /// Returns the Clean-up rules version digest active on this Page, if any.
     pub(crate) fn filter_lists_version(&self) -> Option<String> {
         self.parts.request.interception.blocking_version()

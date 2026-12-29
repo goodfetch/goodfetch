@@ -68,6 +68,7 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         navigation_cache_hit: AtomicBool::new(false),
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
+        lists_blocked_watermark: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
@@ -573,4 +574,49 @@ fn take_navigation_observation_is_destructive_and_resets_to_live() {
         page.take_navigation_observation(Some("bound-1")),
         NavigationObservation::Live
     );
+}
+
+#[test]
+fn lists_blocked_watermark_tracks_settled_delta_and_resets_on_replace_request() {
+    let (page_id, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+
+    assert_eq!(page.lists_blocked(), 0);
+    assert_eq!(page.lists_blocked_watermark(), 0);
+
+    state.blocked_by_lists();
+    state.blocked_by_lists();
+    assert_eq!(page.lists_blocked(), 2);
+    assert_eq!(
+        page.lists_blocked()
+            .saturating_sub(page.lists_blocked_watermark()),
+        2
+    );
+
+    // Settling a document advances the watermark so subsequent navigations
+    // see zero delta until new Filter-list blocks occur.
+    page.advance_lists_blocked_watermark();
+    assert_eq!(page.lists_blocked_watermark(), 2);
+    assert_eq!(
+        page.lists_blocked()
+            .saturating_sub(page.lists_blocked_watermark()),
+        0
+    );
+
+    state.blocked_by_lists();
+    assert_eq!(
+        page.lists_blocked()
+            .saturating_sub(page.lists_blocked_watermark()),
+        1
+    );
+
+    // Spare-page request replacement resets both counter and watermark.
+    page.replace_request();
+    assert_eq!(page.lists_blocked(), 0);
+    assert_eq!(page.lists_blocked_watermark(), 0);
 }

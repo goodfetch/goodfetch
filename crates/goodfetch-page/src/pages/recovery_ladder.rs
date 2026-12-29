@@ -744,11 +744,7 @@ impl Pages {
             }),
         );
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
-        let super::DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = Box::pin(self.detect_navigation(
+        let (block, consent_observed, read) = Box::pin(self.detect_navigation(
             page,
             &judging,
             &mut response,

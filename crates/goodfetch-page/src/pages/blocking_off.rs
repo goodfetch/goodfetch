@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::arrival::{arrived, judging};
 use super::blocked::blocked;
-use super::{ConsentDeadline, ConsentObserved, DetectedNavigation, Pages};
+use super::{ConsentDeadline, ConsentObserved, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
 use crate::interception::{self, Lists};
@@ -87,7 +87,7 @@ impl Pages {
         page: &OpenPage,
         first: FirstLoad<'_>,
         consent_deadline: &ConsentDeadline,
-        events: &Events,
+        events: Option<&Events>,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let FirstLoad {
             response,
@@ -332,11 +332,7 @@ impl Pages {
         );
         page.owner.mark_document_judged(&response.request_id);
         let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
-        let DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = self
+        let (block, consent_observed, read) = self
             .detect_navigation_with_deadline(
                 page,
                 &judging_ctx,
@@ -370,7 +366,7 @@ impl Pages {
         first: &FirstLoad<'_>,
         reason: Reason,
         consent_deadline: &ConsentDeadline,
-        events: &Events,
+        events: Option<&Events>,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let again = match first.destination {
             Destination::Url(url) => Destination::Url(url),
@@ -397,7 +393,7 @@ impl Pages {
         };
         let loaded = match navigated {
             Ok(navigated) => {
-                self.judged_again(page_id, page, again, navigated, consent_deadline, events)
+                self.judged_again_opt(page_id, page, again, navigated, consent_deadline, events)
                     .await
             }
             Err(failure) => Err(failure),
@@ -450,30 +446,6 @@ impl Pages {
             },
             consent_observed,
         ))
-    }
-
-    /// The second load's document, `navigated` to `again`: its response,
-    /// its Page check's verdict, its Block cause, and whether Consent
-    /// detected a prompt, judged in one composed detection read as the first
-    /// load's were; none when no document arrived.
-    async fn judged_again(
-        &self,
-        page_id: &PageId,
-        page: &OpenPage,
-        again: Destination<'_>,
-        navigated: NavigationArrived,
-        consent_deadline: &ConsentDeadline,
-        events: &Events,
-    ) -> Result<Option<Box<RetriedLoad>>, CallError> {
-        self.judged_again_opt(
-            page_id,
-            page,
-            again,
-            navigated,
-            consent_deadline,
-            Some(events),
-        )
-        .await
     }
 
     /// Records in Provenance that the page `page_id`'s document at `url`

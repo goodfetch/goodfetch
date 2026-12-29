@@ -420,7 +420,8 @@ fn run_partitioned_crawl(
         .collect();
     if !missing.is_empty() {
         let mut counts_per_part = Vec::new();
-        for (part_idx, name) in [(0_u32, PART_0), (1_u32, PART_1), (2_u32, PART_2)] {
+        let partition_slots = [(0_u32, PART_0), (1_u32, PART_1), (2_u32, PART_2)];
+        for (part_idx, name) in partition_slots {
             let run_file = per_major_runs(&root, name)
                 .join(format!("{CRAWL_ID}-p{part_idx}"))
                 .join("run.sqlite");
@@ -1028,8 +1029,8 @@ fn run_equivalence_crawl(
             "max_depth": 1,
             "handler": { "concurrency": 1 }
         });
-        if let Some(strat) = strategy {
-            crawl_settings["scope"] = json!({ "strategy": strat });
+        if let Some(scope_strategy) = strategy {
+            crawl_settings["scope"] = json!({ "strategy": scope_strategy });
         }
         let mut start_params = json!({
             "run_id": crawl_id_driver,
@@ -1145,7 +1146,8 @@ fn run_equivalence_crawl(
         work_items.extend(items);
         scope_hosts.extend(hosts);
     } else {
-        for (part_idx, name) in [(0_u32, PART_0), (1_u32, PART_1), (2_u32, PART_2)] {
+        let partition_slots = [(0_u32, PART_0), (1_u32, PART_1), (2_u32, PART_2)];
+        for (part_idx, name) in partition_slots {
             let run_file = per_major_runs(&root, name)
                 .join(format!("{crawl_id}-p{part_idx}"))
                 .join("run.sqlite");
@@ -1211,7 +1213,8 @@ fn single_and_multi_partition_crawls_match_across_scope_depth_headers_keys_and_r
     // Declared key deduplication suppresses d1-dup.
     assert!(!multi.work_items.contains_key("https://beta.test/d1-dup"));
     // Runtime seeds widen Scope and admit at depth 0, enabling depth-1 children.
-    for host in ["runtime-a.test", "runtime-b.test", "runtime-c.test"] {
+    let runtime_hosts = ["runtime-a.test", "runtime-b.test", "runtime-c.test"];
+    for host in runtime_hosts {
         assert_eq!(
             multi
                 .work_items

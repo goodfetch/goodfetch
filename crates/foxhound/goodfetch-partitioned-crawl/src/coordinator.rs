@@ -72,7 +72,7 @@ use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use self::balance::{
     DomainBudget, ForwardingEvidence, ForwardingUpdate, apply_incomplete_forwards_to_report,

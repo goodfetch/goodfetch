@@ -136,10 +136,6 @@ pub(in crate::coordinator) type InvalidGateTransition = InvalidTransition<GateSt
 
 /// Pure ADR 0128 transition table for Partition start admission: matches
 /// `state`, then `event`, with no wildcard arm.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of seven states by nine events, which ADR 0128 keeps in one function"
-)]
 pub(in crate::coordinator) fn transition(
     state: GateState,
     event: GateEvent,

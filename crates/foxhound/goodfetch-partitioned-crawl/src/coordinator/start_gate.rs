@@ -223,10 +223,6 @@ impl PartitionStartGate {
         self.token() == token
     }
 
-    pub(super) fn state(&self) -> GateState {
-        self.inner.lock().state
-    }
-
     pub(super) fn deadline(&self) -> tokio::time::Instant {
         self.inner.lock().deadline
     }

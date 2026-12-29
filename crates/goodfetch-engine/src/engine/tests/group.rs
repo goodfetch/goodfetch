@@ -825,7 +825,8 @@ fn startup_resume_assigned_runs_invokes_prepare_resume_standalone_and_pauses_on_
             )
             .await;
             assert!(formed.get("result").is_some(), "group.init: {formed}");
-            for (req_id, run_id) in [(2, &ok_id), (3, &fail_id)] {
+            let setup_runs = [(2, &ok_id), (3, &fail_id)];
+            for (req_id, run_id) in setup_runs {
                 let started = call(
                     &mut client,
                     req_id,

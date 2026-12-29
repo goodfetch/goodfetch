@@ -5,6 +5,8 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use serde_json::Map;
+
 use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
 use super::test_support::{test_ext_ctx, test_ext_ctx_with_peer};
 use super::{STORE, UserStore, try_join_all_slots};

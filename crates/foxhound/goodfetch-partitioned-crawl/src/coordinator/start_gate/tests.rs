@@ -16,6 +16,12 @@ use super::{
 use crate::coordinator::{PREPARED_TTL, PreparedPartition, StartTicket};
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 
+impl PartitionStartGate {
+    fn state(&self) -> GateState {
+        self.inner.lock().state
+    }
+}
+
 impl StartWaiter {
     pub(crate) fn has_ticket(&self, ticket: &StartTicket) -> bool {
         self.gate.matches_ticket(Some(ticket))
@@ -205,6 +211,10 @@ fn sample_ticket(token: &str) -> StartTicket {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs PartitionStartGate on a paused Tokio runtime with Clock::paused (ADR 0059)"
+)]
 async fn ticketed_gate_shares_decision_watch_and_rolls_back_held_domains() {
     let clock = Clock::paused(std::time::UNIX_EPOCH);
     let ticket = sample_ticket("t1");
@@ -256,6 +266,10 @@ async fn ticketed_gate_shares_decision_watch_and_rolls_back_held_domains() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs PartitionStartGate on a paused Tokio runtime with Clock::paused (ADR 0059)"
+)]
 async fn expired_released_receipt_never_flips_decision_to_cancelled() {
     let clock = Clock::paused(std::time::UNIX_EPOCH);
     let ticket = sample_ticket("t-release");
@@ -286,6 +300,10 @@ async fn expired_released_receipt_never_flips_decision_to_cancelled() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs PartitionStartGate on a paused Tokio runtime with Clock::paused (ADR 0059)"
+)]
 async fn unticketed_unheld_launched_drop_keeps_forwarder_and_held_domains() {
     let clock = Clock::paused(std::time::UNIX_EPOCH);
     let gate = PartitionStartGate::new(sample_prepared(), None, clock.now() + PREPARED_TTL);

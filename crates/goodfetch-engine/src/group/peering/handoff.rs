@@ -512,6 +512,50 @@ impl Peering {
             .collect())
     }
 
+    async fn assigned_rows_for_startup(&self) -> Option<Vec<RunIndexRow>> {
+        let Ok(Some((kept, lead_epoch))) = store::identity(&self.store).await else {
+            return None;
+        };
+        if kept.is_lead() {
+            return Some(
+                self.assigned_rows_on_lead(&self.name)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        let params = PeerRunIndexListAssignedParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: self.identity.product,
+            product_version: self.identity.product_version.clone(),
+            lead_epoch,
+            member: kept.name.clone(),
+            for_member: self.name.clone(),
+        };
+        match self
+            .ask_lead::<PeerRunIndexListAssignedResult>(
+                &kept,
+                GROUP_RUN_INDEX_LIST_ASSIGNED,
+                &params,
+            )
+            .await
+        {
+            Ok(answered) => {
+                if answered.lead_epoch > lead_epoch {
+                    let _ = self.admit_epoch(answered.lead_epoch).await;
+                }
+                Some(answered.rows)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    member = %self.name,
+                    "could not query Lead Daemon for assigned Runs on startup"
+                );
+                None
+            }
+        }
+    }
+
     /// On startup (restart or re-add), queries the group Run index for Runs
     /// still assigned to this Group member and resumes only those present on
     /// local disk, so a restarted member resumes its own Runs while a re-added
@@ -523,45 +567,8 @@ impl Peering {
         let Some(home) = self.services.home() else {
             return Vec::new();
         };
-        let Ok(Some((kept, lead_epoch))) = store::identity(&self.store).await else {
+        let Some(assigned) = self.assigned_rows_for_startup().await else {
             return Vec::new();
-        };
-        let assigned = if kept.is_lead() {
-            self.assigned_rows_on_lead(&self.name)
-                .await
-                .unwrap_or_default()
-        } else {
-            let params = PeerRunIndexListAssignedParams {
-                protocol_version: PEER_PROTOCOL_VERSION,
-                product: self.identity.product,
-                product_version: self.identity.product_version.clone(),
-                lead_epoch,
-                member: kept.name.clone(),
-                for_member: self.name.clone(),
-            };
-            match self
-                .ask_lead::<PeerRunIndexListAssignedResult>(
-                    &kept,
-                    GROUP_RUN_INDEX_LIST_ASSIGNED,
-                    &params,
-                )
-                .await
-            {
-                Ok(answered) => {
-                    if answered.lead_epoch > lead_epoch {
-                        let _ = self.admit_epoch(answered.lead_epoch).await;
-                    }
-                    answered.rows
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        member = %self.name,
-                        "could not query Lead Daemon for assigned Runs on startup"
-                    );
-                    return Vec::new();
-                }
-            }
         };
 
         let per_major = home.per_major(&self.identity.product_version);

@@ -21,7 +21,7 @@ use super::{Client, Reply, answer_all, crawl_on, dependencies, seeds, tiers};
 use crate::partition::{DomainHandoffSnapshot, TransferredCrawlRequest, read_fenced_domains};
 use crate::{CrawlRuntime, contribution_with};
 
-fn engine_with_runtime(runtime: CrawlRuntime) -> Engine {
+fn engine_with_runtime(runtime: &CrawlRuntime) -> Engine {
     let identity = Identity {
         product: Product::Foxhound,
         product_version: ProductVersion::parse("1.4.0").unwrap(),
@@ -32,7 +32,7 @@ fn engine_with_runtime(runtime: CrawlRuntime) -> Engine {
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(crate::url_of))
-        .with(contribution_with(&runtime));
+        .with(contribution_with(runtime));
     Engine::new(identity, &composition).unwrap()
 }
 
@@ -111,7 +111,7 @@ fn sqlite_pending_count(run_file: &std::path::Path, domain_key: &str) -> i64 {
 fn dropped_incoming_hold_commit_fences_sqlite_and_actor_atomically() {
     let env = TestEnv::new();
     let runtime = CrawlRuntime::new(tiers(), goodfetch_sink::Sinks::new());
-    let engine = engine_with_runtime(runtime.clone());
+    let engine = engine_with_runtime(&runtime);
     let run_id = RunId::parse("fence-hold-drop").unwrap();
 
     crawl_on(
@@ -131,9 +131,9 @@ fn dropped_incoming_hold_commit_fences_sqlite_and_actor_atomically() {
             // Actor barrier guarantees HoldIncoming ran to completion.
             let _ = runtime.seal_and_list_domains(&run_id).await.unwrap();
 
-            let (held, draining) = sqlite_fences(&run_file);
-            assert_eq!(held, vec!["held-drop.test".to_owned()]);
-            assert!(draining.is_empty());
+            let (held_domains, draining) = sqlite_fences(&run_file);
+            assert_eq!(held_domains, vec!["held-drop.test".to_owned()]);
+            assert_eq!(draining, Vec::<String>::new());
 
             let err = runtime
                 .admit_forwarded(&run_id, vec![forwarded_request("https://held-drop.test/a")])
@@ -163,7 +163,7 @@ fn dropped_incoming_hold_commit_fences_sqlite_and_actor_atomically() {
 fn dropped_unfence_and_activate_stay_consistent_across_sqlite_and_actor() {
     let env = TestEnv::new();
     let runtime = CrawlRuntime::new(tiers(), goodfetch_sink::Sinks::new());
-    let engine = engine_with_runtime(runtime.clone());
+    let engine = engine_with_runtime(&runtime);
     let run_id = RunId::parse("fence-unfence-activate-drop").unwrap();
 
     crawl_on(
@@ -237,7 +237,7 @@ fn dropped_unfence_and_activate_stay_consistent_across_sqlite_and_actor() {
 fn dropped_draining_out_transitions_stay_consistent_across_sqlite_and_actor() {
     let env = TestEnv::new();
     let runtime = CrawlRuntime::new(tiers(), goodfetch_sink::Sinks::new());
-    let engine = engine_with_runtime(runtime.clone());
+    let engine = engine_with_runtime(&runtime);
     let run_id = RunId::parse("fence-draining-drop").unwrap();
 
     crawl_on(
@@ -351,7 +351,7 @@ fn dropped_draining_out_transitions_stay_consistent_across_sqlite_and_actor() {
 fn dropped_commit_drained_and_preserving_held_evict_visits_and_keep_state_consistent() {
     let env = TestEnv::new();
     let runtime = CrawlRuntime::new(tiers(), goodfetch_sink::Sinks::new());
-    let engine = engine_with_runtime(runtime.clone());
+    let engine = engine_with_runtime(&runtime);
     let run_id = RunId::parse("fence-commit-drop").unwrap();
 
     crawl_on(
@@ -364,7 +364,8 @@ fn dropped_commit_drained_and_preserving_held_evict_visits_and_keep_state_consis
             // Install pending work items on `commit.test` and `preserve.test`
             // (both held_incoming so nothing leases before drain), then drain
             // and mark draining_out durable.
-            for domain in ["commit.test", "preserve.test"] {
+            let setup_domains = ["commit.test", "preserve.test"];
+            for domain in setup_domains {
                 let installed = runtime
                     .install_domain_handoff(
                         &run_id,

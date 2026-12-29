@@ -2232,7 +2232,8 @@ fn finalize_unproved_and_recover_leases_grant_no_replacement_on_crash() {
 fn handoff_preserves_headers_secret_headers_attempts_retried_from_and_scope_seeds() {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::sync::{AtomicU64, Ordering};
 
     use goodfetch_engine::egress::Policy;
     use goodfetch_engine::entropy::Entropy;
@@ -2408,7 +2409,7 @@ fn admit_transferred_enforces_scope_depth_key_headers_and_seed_widening() {
     use goodfetch_protocol::page::request::SecretHeader;
 
     let conn = Connection::open_in_memory().unwrap();
-    for stmt in [
+    let table_sets = [
         TABLES.statements,
         VISITED_TABLES.statements,
         SCOPE_TABLES.statements,
@@ -2419,10 +2420,8 @@ fn admit_transferred_enforces_scope_depth_key_headers_and_seed_widening() {
         goodfetch_frontier::trap_links::TABLES.statements,
         goodfetch_frontier::payload::TABLES.statements,
         crate::labels::TABLES.statements,
-    ]
-    .into_iter()
-    .flatten()
-    {
+    ];
+    for stmt in table_sets.into_iter().flatten() {
         conn.execute_batch(stmt).unwrap();
     }
     let mut declared = BTreeMap::new();
@@ -2519,7 +2518,9 @@ fn admit_transferred_enforces_scope_depth_key_headers_and_seed_widening() {
 #[test]
 fn coming_admit_routes_whole_transferred_request_through_partition_router() {
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+
+    use crate::sync::Mutex;
 
     use goodfetch_engine::egress::Policy;
     use goodfetch_frontier::{Candidate, Declared, Narrowing};
@@ -2548,13 +2549,15 @@ fn coming_admit_routes_whole_transferred_request_through_partition_router() {
         }
 
         fn forward(&self, items: Vec<crate::partition::RoutedCrawlRequest>) {
-            self.0.lock().unwrap().extend(items);
+            self.0.lock().extend(items);
         }
     }
 
     let (conn, base_inv) = open_handoff_purge_fixture();
     let router = Arc::new(CapturingRouter::default());
-    let invariants = base_inv.with_partition_router(Some(router.clone()));
+    let router_dyn: Arc<dyn crate::partition::PartitionRouter> =
+        Arc::<CapturingRouter>::clone(&router);
+    let invariants = base_inv.with_partition_router(Some(router_dyn));
     let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
     let mut positions = super::Positions::of(&conn).unwrap();
 
@@ -2636,7 +2639,7 @@ fn coming_admit_routes_whole_transferred_request_through_partition_router() {
     .unwrap();
     positions.flush_forwarded(invariants.partition_router());
 
-    let captured = router.0.lock().unwrap();
+    let captured = router.0.lock();
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0].target_partition, 1);
     assert_eq!(captured[0].map_epoch, 3);

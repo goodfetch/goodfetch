@@ -232,13 +232,6 @@ impl EngineLinkHandle {
         self.connector.is_some()
     }
 
-    /// Acquires a live [`EngineLink`], coalescing concurrent callers onto a
-    /// single connect/reconnect attempt when no open link is active.
-    #[cfg(test)]
-    pub(crate) async fn acquire(&self) -> Result<AcquiredLink, EngineLinkError> {
-        self.acquire_with_eviction(None).await
-    }
-
     /// Acquires a live [`EngineLink`], cancelling promptly when `cancel` fires.
     pub(crate) async fn acquire_cancellable(
         &self,
@@ -622,6 +615,12 @@ mod tests {
     use super::*;
     use crate::engine::{EngineConnector, EngineLinkConfig};
     use crate::sync::{AtomicUsize, Ordering};
+
+    impl EngineLinkHandle {
+        async fn acquire(&self) -> Result<AcquiredLink, EngineLinkError> {
+            self.acquire_with_eviction(None).await
+        }
+    }
 
     fn test_rt() -> tokio::runtime::Runtime {
         goodfetch_runtime::current_thread()
@@ -1457,7 +1456,7 @@ mod tests {
                 false,
                 Some(Arc::new(move || {
                     events_for_loss.lock().push("loss_start");
-                    loss_entered_cb.notify_waiters();
+                    loss_entered_cb.notify_one();
                     if let Some(rx) = release_loss_cb.lock().take() {
                         let _ = rx.recv();
                     }

@@ -88,9 +88,9 @@ fn resolved_with_layer(
 }
 
 /// Per-entry effective-layer egress classification:
-/// - OperatorPolicy, UserConfiguration, GroupMember, and local
-///   ProjectConfiguration obey `egress.no_private_endpoints`;
-/// - Run-layer entries and ProjectConfiguration entries on an Exposed Daemon
+/// - `OperatorPolicy`, `UserConfiguration`, `GroupMember`, and local
+///   `ProjectConfiguration` obey `egress.no_private_endpoints`;
+/// - Run-layer entries and `ProjectConfiguration` entries on an Exposed Daemon
 ///   always enforce `EndpointPolicy::new(true)` even when
 ///   `egress.no_private_endpoints` is `false`.
 #[rstest]
@@ -157,7 +157,7 @@ fn effective_policy_handles_all_settings_layers(
 }
 
 /// Two entries in the same `Resolved` snapshot are classified independently:
-/// a UserConfiguration entry obeys `egress.no_private_endpoints` (`false`),
+/// a `UserConfiguration` entry obeys `egress.no_private_endpoints` (`false`),
 /// while a Run-layer entry unconditionally refuses private addresses.
 #[test]
 fn per_entry_classification_isolates_user_and_run_code_sources() {
@@ -181,6 +181,29 @@ fn per_entry_classification_isolates_user_and_run_code_sources() {
 
     assert!(!corp.policy().no_private_endpoints());
     assert!(ephemeral.policy().no_private_endpoints());
+}
+
+async fn assert_run_ep_refuses(run_ep: &CodeSourceEndpoint, target: &str) {
+    let err = run_ep
+        .send(
+            CodeSourceHttpRequest {
+                method: HttpMethod::Get,
+                url: target,
+                headers: &[],
+                body: None,
+            },
+            64 * 1024,
+        )
+        .await
+        .expect_err("run-layer code source must refuse private/metadata/zone-ID target");
+    assert!(
+        matches!(
+            err,
+            WholeFailure::Refused(ref r)
+                if matches!(r.rule, EgressRule::PrivateAddress | EgressRule::DomainPolicy)
+        ),
+        "expected WholeFailure::Refused for {target}, got {err:?}"
+    );
 }
 
 /// A Run-layer code source refuses loopback, cloud-metadata, and zone-ID URLs
@@ -249,32 +272,9 @@ fn run_layer_refuses_private_and_zone_id_while_config_layer_ignores_page_domain_
             blocking.clone(),
             None,
         );
-        for target in [
-            format!("http://{addr}/codes"),
-            "http://169.254.169.254/latest/meta-data/".to_owned(),
-            "http://[fe80::1%25lo0]/codes".to_owned(),
-        ] {
-            let err = run_ep
-                .send(
-                    CodeSourceHttpRequest {
-                        method: HttpMethod::Get,
-                        url: &target,
-                        headers: &[],
-                        body: None,
-                    },
-                    64 * 1024,
-                )
-                .await
-                .expect_err("run-layer code source must refuse private/metadata/zone-ID target");
-            assert!(
-                matches!(
-                    err,
-                    WholeFailure::Refused(ref r)
-                        if matches!(r.rule, EgressRule::PrivateAddress | EgressRule::DomainPolicy)
-                ),
-                "expected WholeFailure::Refused for {target}, got {err:?}"
-            );
-        }
+        assert_run_ep_refuses(&run_ep, &format!("http://{addr}/codes")).await;
+        assert_run_ep_refuses(&run_ep, "http://169.254.169.254/latest/meta-data/").await;
+        assert_run_ep_refuses(&run_ep, "http://[fe80::1%25lo0]/codes").await;
 
         // Run-layer open_tcp also refuses loopback.
         let tcp_err = run_ep

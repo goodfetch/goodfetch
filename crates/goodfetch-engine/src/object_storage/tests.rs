@@ -590,7 +590,7 @@ fn gcs_service_account_signs_rs256_jwt_exchanges_and_caches_token() {
     // Verify RS256 signature cryptographically first.
     let parsed_sa = ServiceAccountAuth::parse(&sa_json).unwrap();
     let jwt = parsed_sa
-        .sign_assertion(SystemTime::UNIX_EPOCH + Duration::from_secs(1_764_000_000))
+        .sign_assertion(SystemTime::UNIX_EPOCH + Duration::from_hours(490_000))
         .unwrap();
     let parts: Vec<&str> = jwt.expose_secret().split('.').collect();
     assert_eq!(parts.len(), 3);

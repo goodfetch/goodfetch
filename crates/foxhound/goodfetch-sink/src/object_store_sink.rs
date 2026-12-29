@@ -425,12 +425,13 @@ fn map_store_error(error: StoreError) -> Failure {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fmt::Write as _;
     use std::io::Write as _;
-    use std::net::{Ipv4Addr, TcpListener};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     use goodfetch_engine::clock::Clock;
+    use goodfetch_sync::{AtomicBool, Ordering};
 
     use super::*;
     use crate::sync::Mutex;
@@ -461,7 +462,7 @@ mod tests {
             reason = "unit test runs a loopback S3 HTTP stub on a background thread"
         )]
         fn start(reject_conditional_501: bool) -> Self {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
             let state = Arc::new(Mutex::new(LoopbackState {
@@ -652,17 +653,17 @@ mod tests {
                     )
                 } else if let Some(expected) = if_match {
                     let current = guard.objects.get(&key).map(|(_, e)| e.as_str());
-                    if current != Some(expected) {
+                    if current == Some(expected) {
+                        guard.next_etag += 1;
+                        let etag = format!("\"v{}\"", guard.next_etag);
+                        guard.objects.insert(key, (body, etag.clone()));
+                        (200, format!("ETag: {etag}\r\n"), Vec::new())
+                    } else {
                         (
                             412,
                             "Content-Type: application/xml\r\n".to_owned(),
                             b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
                         )
-                    } else {
-                        guard.next_etag += 1;
-                        let etag = format!("\"v{}\"", guard.next_etag);
-                        guard.objects.insert(key, (body, etag.clone()));
-                        (200, format!("ETag: {etag}\r\n"), Vec::new())
                     }
                 } else {
                     guard.next_etag += 1;
@@ -902,7 +903,7 @@ mod tests {
             pem.push_str(std::str::from_utf8(line).unwrap());
             pem.push('\n');
         }
-        pem.push_str(&format!("-----END {label}-----\n"));
+        let _ = writeln!(pem, "-----END {label}-----");
         pem
     }
 
@@ -989,7 +990,7 @@ mod tests {
         fn start() -> Self {
             let identity = build_https_s3_identity();
             let server_config = Arc::clone(&identity.server_config);
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
             let state = Arc::new(Mutex::new(LoopbackState::default()));
@@ -1237,7 +1238,7 @@ mod tests {
             assert_eq!(recovered.delivered, BTreeMap::from([("a".to_owned(), 2)]));
         }
         let with_mtls = server.observed_clients.lock().clone();
-        assert!(!with_mtls.is_empty());
+        assert_ne!(with_mtls, Vec::new());
         assert!(
             with_mtls
                 .iter()

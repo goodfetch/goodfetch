@@ -3620,7 +3620,7 @@ fn tcp_connect_upstream_starts_second_address_after_attempt_delay_and_keeps_dns_
         let told = Told::default();
         let request = connect("public.ssrf.test:443");
         let started = clock.now();
-        let ((answer, served), _) =
+        let ((answer, served), ()) =
             tokio::join!(through(&request, GET, &relaying, &tcp, &told), async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = read_head(&mut stream).await;
@@ -3718,13 +3718,13 @@ fn tcp_connect_upstream_multiple_stalled_addresses_time_out_within_one_deadline_
         };
         let told = Told::default();
         let started = clock.now();
-        let (answer, served) = through(
+        let (answer, served) = Box::pin(through(
             &connect("public.ssrf.test:443"),
             GET,
             &relaying,
             &tcp,
             &told,
-        )
+        ))
         .await;
         let waited = clock.now().duration_since(started);
         let _ = goodfetch_test_support::HeldClock::run(local.lookup(
@@ -3803,13 +3803,13 @@ fn tcp_connect_upstream_all_refused_forgets_dns_cache() {
             )
         };
         let told = Told::default();
-        let (answer, served) = through(
+        let (answer, served) = Box::pin(through(
             &connect("public.ssrf.test:443"),
             GET,
             &relaying,
             &tcp,
             &told,
-        )
+        ))
         .await;
         let _ = goodfetch_test_support::HeldClock::run(local.lookup(
             "proxy.refused.test",
@@ -3884,13 +3884,13 @@ fn tcp_connect_upstream_https_proxy_handshake_shares_connect_deadline_and_keeps_
         };
         let told = Told::default();
         let started = clock.now();
-        let (answer, served) = through(
+        let (answer, served) = Box::pin(through(
             &connect("public.ssrf.test:443"),
             GET,
             &relaying,
             &tcp,
             &told,
-        )
+        ))
         .await;
         let waited = clock.now().duration_since(started);
         accept_stall.abort();

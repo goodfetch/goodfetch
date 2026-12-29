@@ -54,7 +54,7 @@ fn real_runtime() -> tokio::runtime::Runtime {
         .expect("invariant: the runtime starts")
 }
 
-fn write_user_config(env: &TestEnv, settings: Value) {
+fn write_user_config(env: &TestEnv, settings: &Value) {
     let config_dir = env.home().join("0.0");
     std::fs::create_dir_all(&config_dir).unwrap();
     let doc = json!({
@@ -63,6 +63,29 @@ fn write_user_config(env: &TestEnv, settings: Value) {
     });
     let text = toml::to_string(&doc).expect("serialize configuration.toml");
     std::fs::write(config_dir.join("configuration.toml"), text).unwrap();
+}
+
+async fn assert_run_layer_egress_refused(h: &mut Harness, page_id: &str, secret: &str) {
+    let reply = h
+        .call(
+            "locator.fill",
+            json!({
+                "locator": { "page_id": page_id, "selector": "#otp" },
+                "value": "",
+                "secret": secret
+            }),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("egress_refused"),
+        "Run-layer {secret} must surface egress_refused directly: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["rule"],
+        json!("private_address"),
+        "Run-layer {secret} must report private_address rule: {reply}"
+    );
 }
 
 struct Harness {
@@ -561,7 +584,10 @@ async fn run_one_time_code_scenario(
 ) {
     // Outbound loopback stand-in servers live in UserConfiguration so the
     // entry is classified as OperatorConfigured (ADR 0017, #5216).
-    write_user_config(env, json!({ "code_sources": { "inbox": code_source_cfg } }));
+    write_user_config(
+        env,
+        &json!({ "code_sources": { "inbox": code_source_cfg } }),
+    );
     let mut h = Harness::start(env, env_vars).await;
     let started = h
         .start_run(json!({
@@ -1072,7 +1098,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
@@ -1116,7 +1142,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
@@ -1209,7 +1235,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "code_sources": {
                         "inbox": {
                             "kind": { "type": "endpoint", "url": format!("{base}/codes") },
@@ -1318,7 +1344,7 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
             let env = TestEnv::new();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "code_sources": {
                         "tls_box": {
                             "kind": { "type": "endpoint", "url": url },
@@ -1364,7 +1390,7 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
             std::fs::write(&ca_path, &cert_pem).unwrap();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "tls": {
                         "trusted_cas": {
                             "localhost": [ca_path.display().to_string()]
@@ -1639,28 +1665,8 @@ fn run_layer_and_exposed_daemon_project_config_refuse_loopback_as_egress_refused
             assert!(started.get("result").is_some(), "run.start failed: {started}");
             let page_id = h.open_otp_page().await;
 
-            for secret in ["otp_http", "otp_imap"] {
-                let reply = h
-                    .call(
-                        "locator.fill",
-                        json!({
-                            "locator": { "page_id": page_id, "selector": "#otp" },
-                            "value": "",
-                            "secret": secret
-                        }),
-                    )
-                    .await;
-                assert_eq!(
-                    reply["error"]["data"]["code"],
-                    json!("egress_refused"),
-                    "Run-layer {secret} must surface egress_refused directly: {reply}"
-                );
-                assert_eq!(
-                    reply["error"]["data"]["rule"],
-                    json!("private_address"),
-                    "Run-layer {secret} must report private_address rule: {reply}"
-                );
-            }
+            assert_run_layer_egress_refused(&mut h, &page_id, "otp_http").await;
+            assert_run_layer_egress_refused(&mut h, &page_id, "otp_imap").await;
             h.finish().await;
         }
 
@@ -1870,7 +1876,7 @@ fn code_source_honors_resolve_mtls_and_ignores_page_domain_policy() {
             std::fs::write(&ca_path, &ca_pem).unwrap();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "tls": {
                         "trusted_cas": {
                             "mtls-codes.proving.test": [ca_path.display().to_string()]
@@ -1927,7 +1933,7 @@ fn code_source_honors_resolve_mtls_and_ignores_page_domain_policy() {
             std::fs::write(&client_cert_path, &client_cert_pem).unwrap();
             write_user_config(
                 &env,
-                json!({
+                &json!({
                     "tls": {
                         "trusted_cas": {
                             "mtls-codes.proving.test": [ca_path.display().to_string()]

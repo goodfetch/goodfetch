@@ -469,22 +469,26 @@ function hostIn<Id>(
     ): Subscription {
       ensureListenable(operation);
       let active: ActiveListener | undefined;
+      let ended = false;
       const subscribed = subscribe(
         (options) => reach.stream(operation, paramsOnWire(operation, params), options),
         listeningTo(operation, event, listener, opens),
         () => {
+          ended = true;
           if (active !== undefined) {
             run.listeners.delete(active);
           }
         },
       );
-      active = {
-        value,
-        stop: () => {
-          subscribed.stop();
-        },
-      };
-      run.listeners.add(active);
+      if (!ended) {
+        active = {
+          value,
+          stop: () => {
+            subscribed.stop();
+          },
+        };
+        run.listeners.add(active);
+      }
       return subscriptionOf(subscribed);
     },
     listenPublished<Name extends keyof CollieOperationTypes, Payload>(
@@ -496,6 +500,7 @@ function hostIn<Id>(
     ): Subscription {
       ensureListenable(operation);
       let active: ActiveListener | undefined;
+      let ended = false;
       const subscribed = subscribePublished(
         (options) => reach.stream(operation, paramsOnWire(operation, params), options),
         reach.published,
@@ -506,18 +511,21 @@ function hostIn<Id>(
           Reflect.get(data, param) === id,
         listeningTo(operation, event, listener),
         () => {
+          ended = true;
           if (active !== undefined) {
             run.listeners.delete(active);
           }
         },
       );
-      active = {
-        value,
-        stop: () => {
-          subscribed.stop();
-        },
-      };
-      run.listeners.add(active);
+      if (!ended) {
+        active = {
+          value,
+          stop: () => {
+            subscribed.stop();
+          },
+        };
+        run.listeners.add(active);
+      }
       return subscriptionOf(subscribed);
     },
   };

@@ -95,13 +95,20 @@ export class SharedSubscription {
   /** Gives each of `events`' credit back, then hands it to the readers that take it. */
   #received(current: Open, events: readonly StreamedEvent[]): void {
     for (const event of events) {
+      if (current.cancel.signal.aborted || this.#current !== current) {
+        return;
+      }
       if (event.event === RESYNC) {
         this.#fellBehind();
       }
       // First, as a reader that takes it may be the last to leave.
       current.settle();
-      for (const reader of this.#readers) {
-        if (reader.takes(event)) {
+      // oxlint-disable-next-line unicorn/no-useless-spread -- a copy: a Set's own iteration would also visit a reader one of them registers for this very event.
+      for (const reader of [...this.#readers]) {
+        if (current.cancel.signal.aborted || this.#current !== current) {
+          return;
+        }
+        if (this.#readers.has(reader) && reader.takes(event)) {
           reader.take(event);
         }
       }
@@ -122,13 +129,11 @@ export class SharedSubscription {
 
   /** The Subscription ended without its cancel: each reader hears it, and the next to join sends another. */
   #ended(current: Open, failure: { readonly error: unknown } | undefined): void {
-    if (current.cancel.signal.aborted) {
+    if (current.cancel.signal.aborted || this.#current !== current) {
       return;
     }
     current.cancel.abort();
-    if (this.#current === current) {
-      this.#current = undefined;
-    }
+    this.#current = undefined;
     const readers = this.#readers;
     this.#readers = new Set();
     for (const reader of readers) {

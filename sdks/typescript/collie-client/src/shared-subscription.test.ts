@@ -425,4 +425,40 @@ describe("a listener of published events", () => {
       details: { event: "session.page", lost: 2 },
     });
   });
+
+  test(
+    "aborts remaining events in a batch when the sole reader leaves synchronously mid-batch",
+    { tags: ["story:11-62"] },
+    async () => {
+      const { logger, warned } = warnings();
+      const connected = connection(logger);
+      const firstSeen: unknown[] = [];
+      const joinedLaterSeen: unknown[] = [];
+      let firstSub: { close(): void } | undefined;
+
+      firstSub = connected.listen("session-1", (page) => {
+        firstSeen.push(page);
+        firstSub?.close();
+        connected.listen("session-1", (nextPage) => {
+          joinedLaterSeen.push(nextPage);
+        });
+      });
+
+      const firstStream = connected.sent[0];
+      firstStream?.options.notified?.("$/events", {
+        id: 1,
+        events: [
+          opened("page-1", "session-1"),
+          { position: 900, event: "events.resync", data: {} },
+          opened("page-2", "session-1"),
+        ],
+      });
+      await settled();
+
+      expect(firstSeen).toEqual([{ page_id: "page-1", session_id: "session-1" }]);
+      expect(warned).toEqual([]);
+      expect(joinedLaterSeen).toEqual([]);
+      expect(connected.sent.filter((call) => call.method === "events.subscribe")).toHaveLength(2);
+    },
+  );
 });

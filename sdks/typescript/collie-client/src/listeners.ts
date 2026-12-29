@@ -185,38 +185,55 @@ export function subscribe<Payload>(
   const cancel = new AbortController();
   const delivery = new Delivery(listening, close);
   let stopped = false;
+  let callEnded = false;
+  let pending = 0;
   const finish = once(() => {
     onEnded?.();
   });
+  let grant: (() => void) | undefined;
+  const settled = (): void => {
+    pending -= 1;
+    if (!stopped && !callEnded) {
+      grant?.();
+    }
+    if (callEnded && pending === 0) {
+      finish();
+    }
+  };
   const call = open({
     signal: cancel.signal,
     notified: (method, params) => {
-      if (method !== "$/events" || cancel.signal.aborted || stopped) {
+      if (method !== "$/events" || cancel.signal.aborted || stopped || callEnded) {
         return;
       }
       for (const event of batchOf(params)) {
-        delivery.take(event, regrant);
+        if (stopped || cancel.signal.aborted || callEnded) {
+          break;
+        }
+        pending += 1;
+        delivery.take(event, settled);
       }
     },
   });
+  grant = regranting(call, cancel.signal);
   call.result.then(
     () => {
-      finish();
+      callEnded = true;
+      if (pending === 0) {
+        finish();
+      }
       return undefined;
     },
     (error: unknown) => {
-      finish();
+      callEnded = true;
+      if (pending === 0) {
+        finish();
+      }
       if (!cancel.signal.aborted && !stopped) {
         listening.ended(error);
       }
     },
   );
-  const grant = regranting(call, cancel.signal);
-  const regrant = (): void => {
-    if (!stopped) {
-      grant();
-    }
-  };
   call.grant(CREDITS);
 
   function stop(): void {
@@ -228,7 +245,7 @@ export function subscribe<Payload>(
   }
 
   function close(): void {
-    if (!cancel.signal.aborted) {
+    if (!callEnded && !cancel.signal.aborted) {
       cancel.abort();
     }
     stop();
@@ -268,8 +285,20 @@ export function subscribePublished<Payload>(
   let closed = false;
   /** Whether the Subscription or arming call ended while held events still drain. */
   let drainingEnd = false;
+  /** Whether the arming call (`open(...)`) has already settled. */
+  let armingEnded = false;
   /** Error to report once held events finish draining (superseded by `lost > 0`). */
   let endError: { readonly error: unknown } | undefined;
+
+  function maybeFinishDrain(): void {
+    if (held === 0) {
+      if (lost > 0) {
+        lostEvents();
+      } else if (drainingEnd) {
+        finishDrain();
+      }
+    }
+  }
 
   // First, so that the Subscription is in flight before the engine arms the listener.
   const leave = shared.join({
@@ -285,13 +314,7 @@ export function subscribePublished<Payload>(
       held += 1;
       delivery.take(event, () => {
         held -= 1;
-        if (held === 0) {
-          if (lost > 0) {
-            lostEvents();
-          } else if (drainingEnd) {
-            finishDrain();
-          }
-        }
+        maybeFinishDrain();
       });
     },
     ended: (failure) => {
@@ -301,36 +324,38 @@ export function subscribePublished<Payload>(
       drainingEnd = true;
       endError = failure;
       leave();
-      cancel.abort();
-      if (held === 0) {
-        if (lost > 0) {
-          lostEvents();
-        } else {
-          finishDrain();
-        }
+      if (!armingEnded && !cancel.signal.aborted) {
+        cancel.abort();
       }
+      maybeFinishDrain();
     },
   });
-  open({ signal: cancel.signal }).result.then(
+  let arming: Stream;
+  try {
+    arming = open({ signal: cancel.signal });
+  } catch (error) {
+    leave();
+    throw error;
+  }
+  arming.result.then(
     // An `on` that answered, as when its Session closed, arms nothing more;
     // what the listener already took still reaches it.
     () => {
-      leave();
-      finish();
+      armingEnded = true;
+      if (!closed && !drainingEnd) {
+        drainingEnd = true;
+        leave();
+        maybeFinishDrain();
+      }
       return undefined;
     },
     (error: unknown) => {
+      armingEnded = true;
       if (!closed && !drainingEnd && !cancel.signal.aborted) {
         drainingEnd = true;
         endError = { error };
         leave();
-        if (held === 0) {
-          if (lost > 0) {
-            lostEvents();
-          } else {
-            finishDrain();
-          }
-        }
+        maybeFinishDrain();
       }
     },
   );
@@ -346,7 +371,7 @@ export function subscribePublished<Payload>(
   }
 
   function close(): void {
-    if (!cancel.signal.aborted) {
+    if (!armingEnded && !cancel.signal.aborted) {
       cancel.abort();
     }
     stop();

@@ -739,7 +739,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 192] = [
+    const COLLIE: [&str; 196] = [
         "document.convert",
         "connection.set_log_level",
         "daemon.status",
@@ -841,6 +841,7 @@ mod tests {
         "locator.wait_for_count",
         "page.pause",
         "page.pause_answer",
+        "human_pause.answer",
         "needs_you.answer_approval",
         "session.save_identity",
         "session.cookies",
@@ -865,6 +866,9 @@ mod tests {
         "identity.export_storage_state",
         "signing_key.create",
         "signing_key.directory",
+        "session.focus_window",
+        "session.grant_live_view",
+        "session.revoke_live_view",
         "run.start",
         "run.started_as",
         "run.finish",

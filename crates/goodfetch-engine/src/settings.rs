@@ -57,10 +57,11 @@ pub use scopes::{
     InheritedUnapplied, SplitSettings, beneath_connection, check_client_bounds, check_scope,
 };
 pub(crate) use scopes::{split_connection_for_run, split_connection_for_staging};
-pub(crate) use values::by_entry;
 pub use values::{
-    Values, check_session_source, check_session_source_for_key, is_valid_html_attribute,
+    SessionSourcePolicy, Values, check_session_source, check_session_source_for_key,
+    check_session_source_policy, is_valid_html_attribute,
 };
+pub(crate) use values::{WidenedSourceDomains, by_entry, widened_source_domains};
 
 use crate::tasks::TaskOwner;
 

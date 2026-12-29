@@ -65,6 +65,7 @@ use goodfetch_engine::{
 use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::live_view::SESSION_FOCUS_WINDOW;
 use goodfetch_protocol::page::dialog::{
     DIALOG_ACCEPT, DIALOG_DISMISS, DialogAcceptParams, DialogAnswered, DialogDismissParams,
     PAGE_ON_DIALOG, PageOnDialogParams,
@@ -372,6 +373,14 @@ pub fn contribution_with(
     handler_pages: impl HandlerPages + 'static,
     blocks: Arc<dyn BlockClassifier>,
 ) -> Contribution {
+    build_contribution_and_pages((pins, launcher), handler_pages, blocks).0
+}
+
+fn build_contribution_and_pages(
+    (pins, launcher): (Vec<PinnedArtifact>, Launcher),
+    handler_pages: impl HandlerPages + 'static,
+    blocks: Arc<dyn BlockClassifier>,
+) -> (Contribution, Pages) {
     let handler_pages: Arc<dyn HandlerPages> = Arc::new(handler_pages);
     let interception = Interception::with_blocks(Arc::clone(&blocks));
     let dialogs = Dialogs::default();
@@ -407,13 +416,15 @@ pub fn contribution_with(
         remote: Arc::clone(&remote),
         in_flight_gestures: InFlightGestures::default(),
     };
-    let contribution = with_page_handlers(
+    let watched = pages.sessions.watched();
+    watched.set_pause_answering(Arc::new(pages.pauses.clone()));
+    let contribution = register_handlers(
         Contribution::new("page")
             .with_run_of_call(Arc::new(PageRuns {
                 sessions: pages.sessions.clone(),
                 remote: Arc::clone(&remote),
             }))
-            .with_watched_sessions(Arc::new(pages.sessions.watched()))
+            .with_watched_sessions(Arc::new(watched))
             .with_trace_page_capturer(Arc::new(PageTraceCapturer {
                 sessions: pages.sessions.clone(),
             }))
@@ -431,30 +442,9 @@ pub fn contribution_with(
             .with_report_part(Arc::new(blocked::ReportPart))
             .with_report_part(Arc::new(pages.sessions.recovery_report_part())),
         &pages,
+        identity_pins,
+        &remote,
     );
-    let contribution = with_page_read_handlers(contribution, &pages);
-    let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, &pages);
-    let contribution =
-        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, &remote);
-    let contribution = with_save_identity_handler(contribution, &pages.sessions);
-    let contribution = storage::with_storage_handlers(contribution, &pages);
-    let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
-    let contribution = locator_actions::with_locator_handlers(contribution, &pages);
-    let contribution = input::with_input_handlers(contribution, &pages);
-    let contribution = with_event_handlers(contribution, &pages);
-    let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
-    let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
-    let contribution = with_function_handlers(contribution, &pages);
-    let contribution = waits::with_wait_handlers(contribution, &pages);
-    let contribution = pause::with_pause_handlers(contribution, &pages);
-    let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
-    let contribution = lend::with_lend_handlers(contribution, &pages);
-    let contribution = borrow::with_borrow_handlers(contribution, &pages);
-    let contribution = uploads::with_upload_handlers(contribution, &pages);
-    let contribution =
-        identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
-    let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
-    let contribution = with_request_handler(contribution, &pages);
     pages.product.opened(Arc::new(Opener {
         pages: pages.clone(),
     }));
@@ -469,11 +459,44 @@ pub fn contribution_with(
         product.call(&page_id, operation.name, read, context)
     });
     let contribution = contribution.guarded(&guard);
-    if pages.product.encloses_calls() {
+    let contribution = if pages.product.encloses_calls() {
         contribution.enclosed(&enclosing_handler(&pages))
     } else {
         contribution
-    }
+    };
+    (contribution, pages)
+}
+
+fn register_handlers(
+    contribution: Contribution,
+    pages: &Pages,
+    identity_pins: Vec<PinnedArtifact>,
+    remote: &Arc<RemoteSessions>,
+) -> Contribution {
+    let contribution = with_page_handlers(contribution, pages);
+    let contribution = with_page_read_handlers(contribution, pages);
+    let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, pages);
+    let contribution =
+        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, remote);
+    let contribution = with_save_identity_handler(contribution, &pages.sessions);
+    let contribution = storage::with_storage_handlers(contribution, pages);
+    let contribution = recovery_ladder::with_recovery_handlers(contribution, pages);
+    let contribution = locator_actions::with_locator_handlers(contribution, pages);
+    let contribution = input::with_input_handlers(contribution, pages);
+    let contribution = with_event_handlers(contribution, pages);
+    let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
+    let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
+    let contribution = with_function_handlers(contribution, pages);
+    let contribution = waits::with_wait_handlers(contribution, pages);
+    let contribution = pause::with_pause_handlers(contribution, pages);
+    let contribution = cdp_session::with_cdp_session_handlers(contribution, pages);
+    let contribution = lend::with_lend_handlers(contribution, pages);
+    let contribution = borrow::with_borrow_handlers(contribution, pages);
+    let contribution = uploads::with_upload_handlers(contribution, pages);
+    let contribution =
+        identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
+    let contribution = scroll_collect::with_scroll_collect_handler(contribution, pages);
+    with_request_handler(contribution, pages)
 }
 
 /// What ends a call on a handler's page at its handler's end (ADR 0080):
@@ -984,18 +1007,27 @@ fn with_session_handlers(
 
 fn with_save_identity_handler(contribution: Contribution, sessions: &Sessions) -> Contribution {
     let saving = sessions.clone();
-    contribution.with_handler(Handler::new(
-        &goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY,
-        move |params: goodfetch_protocol::page::session::SaveIdentityParams,
-              context: CallContext| {
-            let sessions = saving.clone();
-            async move {
-                sessions
-                    .save_identity(&params.session_id, &params.name, &context)
-                    .await
-            }
-        },
-    ))
+    let controlling = sessions.clone();
+    contribution
+        .with_handler(Handler::new(
+            &goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY,
+            move |params: goodfetch_protocol::page::session::SaveIdentityParams,
+                  context: CallContext| {
+                let sessions = saving.clone();
+                async move {
+                    sessions
+                        .save_identity(&params.session_id, &params.name, &context)
+                        .await
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &SESSION_FOCUS_WINDOW,
+            move |params: SessionParams, context: CallContext| {
+                let sessions = controlling.clone();
+                async move { sessions.focus_window(&params.session_id, &context).await }
+            },
+        ))
 }
 
 /// Adds the handlers of `page.route` and `session.route`, each arming its
@@ -3983,7 +4015,7 @@ impl Pages {
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
         if let Some((domain, wall)) = page.owner.take_consent_ask() {
             let before = crate::consent::snapshot_consent_state(&page.driver).await;
-            let paused = match Box::pin(self.pause_with_origin(
+            let paused = match Box::pin(self.pause_consent_wall(
                 goodfetch_protocol::page::pause::PagePauseParams {
                     page_id: page_id.clone(),
                     reason: Some(format!(
@@ -3993,9 +4025,7 @@ impl Pages {
                     timeout: None,
                 },
                 form,
-                goodfetch_protocol::run::PauseOrigin::Engine {
-                    step: goodfetch_protocol::run::EngineStep::Approval,
-                },
+                domain.clone(),
             ))
             .await
             {

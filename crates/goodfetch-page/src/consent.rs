@@ -51,6 +51,7 @@
 //! main-world snippets, sheet updates, wall verdicts, and C4 Provenance/Audit
 //! recording), kept whole because every binding action shares `Shared`.
 
+mod control;
 mod frames;
 pub(crate) mod gpc;
 mod messages;
@@ -81,8 +82,11 @@ use tokio::sync::{OnceCell, watch};
 
 use crate::sync::AsyncMutex as Mutex;
 
+use self::control::{BaselineStep, ControlState, PendingBaseline};
 use self::frames::{Frame, Frames, TopDocObstruction, evaluate_top_doc_rect};
-use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
+use self::messages::{
+    ANSWER, Action, BINDING, Message, Outcome, PersonConsentAnswer, RESTART, SET_CONTROL, START,
+};
 use crate::cdp::driver::{GUARD_MARKER, GUARD_WORLD, PageDriver};
 use crate::cdp::{
     CdpPage, ConsentEvent, ConsentEvents, ExecutionContextId, FrameId, FrameNavigated, FrameRect,
@@ -181,6 +185,9 @@ pub(crate) struct RunPowers {
     pub(crate) navigation_provenance: NavigationProvenance,
     pub(crate) run_walls: RunWalls,
     pub(crate) on_wall_cache_tag: Option<OnWallCacheTag>,
+    /// Live view control holder for this Session (`Some(person)` while a
+    /// person holds control, `None` otherwise; ADR 0048).
+    pub(crate) control_holder: watch::Receiver<Option<String>>,
 }
 
 /// Captures the page's current cookies and main-frame `localStorage` so a
@@ -191,6 +198,19 @@ pub(crate) async fn snapshot_consent_state(
 ) -> Option<crate::cdp::carried::Carried> {
     let mut storage = std::collections::BTreeMap::new();
     driver.capture_page_state(&mut storage).await.ok()
+}
+
+/// Captures the page's current cookies and main-frame `localStorage` bounded
+/// by [`SNAPSHOT_TIMEOUT`] so a stalled storage read never stalls
+/// `SET_CONTROL(true)` or holds [`StartedGuard`] for the full navigation
+/// timeout (ADR 0048).
+async fn bounded_snapshot_consent_state(
+    driver: &PageDriver,
+) -> Option<crate::cdp::carried::Carried> {
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(driver))
+        .await
+        .ok()
+        .flatten()
 }
 
 impl Consent {
@@ -283,6 +303,11 @@ impl Consent {
             lift_active: Arc::new(watch::Sender::new(false)),
             pending_accept_snapshot: Mutex::new(None),
             top_frame_walls: Mutex::new(BTreeMap::new()),
+            control_state: Mutex::owned(
+                ControlState::new(run.control_holder.clone()),
+                state_owner.clone(),
+            ),
+            control_holder: run.control_holder,
             guard_world_script: Arc::clone(guard_world_script),
             frames: Mutex::owned(
                 Frames::new(session.clone(), driver.main_frame().clone()),
@@ -344,8 +369,9 @@ struct Shared {
     run_index: RunIndex,
     /// Audit log recording each accepted consent wall (ADR 0048; #2380).
     audit: AuditLog,
-    /// Owning Session ID, recorded on `CONSENT_WALL_ACCEPTED` Audit entries so
-    /// restart verification stays scoped per Session (#4785).
+    /// Owning Session ID, recorded on `CONSENT_WALL_ACCEPTED` Audit entries and
+    /// person consent answers so restart verification stays scoped per Session
+    /// (ADR 0048; #4785).
     session_id: SessionId,
     /// Consent-set cookies and `localStorage` entries recorded per registrable
     /// domain in this Session (#2380).
@@ -380,6 +406,14 @@ struct Shared {
     /// Verified top-document consent-wall context for child frames that passed
     /// top-document obstruction or visible-payment checks (#4925).
     top_frame_walls: Mutex<BTreeMap<(TargetSession, FrameId, ExecutionContextId), TopFrameWall>>,
+    /// Unified per-page Live view control state machine (monotonic command
+    /// sequence, watch-synchronized ABA epoch, and bounded per-navigation
+    /// immutable baseline history), always locked strictly before `frames`
+    /// (`control_state -> frames`; ADR 0048).
+    control_state: Mutex<ControlState>,
+    /// Current Live view control holder for this Session (`Some(person)` while
+    /// held, `None` otherwise; ADR 0048).
+    control_holder: watch::Receiver<Option<String>>,
     clock: Clock,
     guard_world_script: Arc<str>,
     frames: Mutex<Frames>,
@@ -472,6 +506,22 @@ async fn listen(
 ) {
     let _attached = attached;
     let owner = shared.identity.owner().clone();
+    let is_main = shared.driver.is_main_session(&session);
+    if is_main {
+        let control_shared = Arc::clone(&shared);
+        let control_owner = owner.clone();
+        shared.identity.clone().spawn(async move {
+            drive_control_watch(
+                control_shared.control_holder.clone(),
+                control_owner.cancelled(),
+                |held| {
+                    let shared = Arc::clone(&control_shared);
+                    async move { apply_control_change(&shared, held).await }
+                },
+            )
+            .await;
+        });
+    }
     loop {
         let event = tokio::select! {
             () = owner.cancelled() => return,
@@ -486,6 +536,251 @@ async fn listen(
             () = react(&shared, &session, event) => {}
         }
     }
+}
+
+/// Applies Live view control transitions sequentially on one task per page,
+/// coalescing intermediate flaps through `watch::Receiver` so a quick
+/// take-then-release can never race and leave the Consent prompt runner paused
+/// (ADR 0048; F-07).
+async fn drive_control_watch<F, Fut>(
+    mut rx: watch::Receiver<Option<String>>,
+    cancelled: impl std::future::Future<Output = ()>,
+    mut apply: F,
+) where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(cancelled);
+    if rx.borrow_and_update().is_some() {
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return,
+            () = apply(true) => {}
+        }
+    }
+    loop {
+        tokio::select! {
+            () = &mut cancelled => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        let held = rx.borrow_and_update().is_some();
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return,
+            () = apply(held) => {}
+        }
+    }
+}
+
+/// Mode of one `SET_CONTROL` broadcast across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlDispatch {
+    /// Committed takeover (`mark_armed` before send so a concurrent
+    /// force-takeover treats an in-flight frame as armed).
+    Takeover,
+    /// Pending handoff advancing previously-armed frames off an older holder's
+    /// `controlSeq` (`mark_armed` only after `call_in` succeeds on
+    /// `planned_epoch`, so concurrent callers never skip unsent frames).
+    PendingHandoff,
+    /// Release (`mark_disarmed` on completion or `WorldGone`).
+    Release,
+}
+
+/// One planned `SET_CONTROL` broadcast pinned to the `release_epoch` that
+/// planned it so any subsequent holder/epoch change aborts remaining frames.
+struct PlannedControl {
+    mode: ControlDispatch,
+    seq: u64,
+    epoch: u64,
+    contexts: Vec<(TargetSession, ExecutionContextId)>,
+}
+
+/// Dispatches `SET_CONTROL(held, seq)` across `contexts`, pinning each frame to
+/// `planned_epoch` and `mode` so a force-takeover or release-retake immediately
+/// aborts sending a stale sequence to remaining frames (ADR 0048). Returns
+/// `true` if all frames completed without an epoch/holder change.
+async fn dispatch_control_command(
+    shared: &Shared,
+    mode: ControlDispatch,
+    seq: u64,
+    planned_epoch: u64,
+    contexts: Vec<(TargetSession, ExecutionContextId)>,
+) -> bool {
+    let target_held = !matches!(mode, ControlDispatch::Release);
+    for (target_session, context) in contexts {
+        let proceed = {
+            let mut control = shared.control_state.lock().await;
+            let current = control.observe_holder();
+            let ok = current.is_some() == target_held && control.epoch_matches(planned_epoch);
+            if ok && mode == ControlDispatch::Takeover {
+                control.mark_armed(target_session.clone(), context, planned_epoch);
+            }
+            ok
+        };
+        if !proceed {
+            return false;
+        }
+        let result = shared
+            .driver
+            .call_in(
+                &target_session,
+                context,
+                SET_CONTROL,
+                json!({ "held": target_held, "seq": seq }),
+            )
+            .await;
+        match mode {
+            ControlDispatch::Takeover => {
+                if matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
+            ControlDispatch::PendingHandoff => {
+                if result.is_ok() {
+                    let mut control = shared.control_state.lock().await;
+                    if control.epoch_matches(planned_epoch) {
+                        control.mark_armed(target_session.clone(), context, planned_epoch);
+                    }
+                } else if matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
+            ControlDispatch::Release => {
+                if result.is_ok() || matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Plans a `SET_CONTROL(held: true, seq)` command across all frames of the
+/// current main-frame navigation, advancing any previously-armed frames off a
+/// prior holder's `controlSeq` before capturing and committing a fresh
+/// immutable baseline (ADR 0048).
+async fn plan_takeover_command(shared: &Shared) -> Option<PlannedControl> {
+    let mut pending: Option<PendingBaseline> = None;
+    let mut attempts = 0usize;
+    loop {
+        let (capture_nav, capture_epoch, pending_handoff) = {
+            let mut control = shared.control_state.lock().await;
+            let frames = shared.frames.lock().await;
+            let holder = control.observe_holder()?;
+            let main_nav = frames.main_navigation().cloned()?;
+            let contexts = frames.contexts_for_navigation(&main_nav);
+            drop(frames);
+            if contexts.is_empty() {
+                return None;
+            }
+            if let Some(seq) = control.active_seq_for(&main_nav) {
+                return Some(PlannedControl {
+                    mode: ControlDispatch::Takeover,
+                    seq,
+                    epoch: control.release_epoch(),
+                    contexts,
+                });
+            }
+            let taken = pending.take();
+            if taken
+                .as_ref()
+                .is_some_and(|candidate| candidate.navigation != main_nav)
+            {
+                return None;
+            }
+            match control.advance_baseline(main_nav.clone(), holder.clone(), taken, attempts) {
+                BaselineStep::Ready(seq) => {
+                    return Some(PlannedControl {
+                        mode: ControlDispatch::Takeover,
+                        seq,
+                        epoch: control.release_epoch(),
+                        contexts,
+                    });
+                }
+                BaselineStep::Capture { capture_epoch } => {
+                    attempts += 1;
+                    let stale_armed = control.stale_armed_contexts(&contexts, capture_epoch);
+                    let handoff = (!stale_armed.is_empty()).then(|| {
+                        let pending_seq = control.commit_pending_handoff(main_nav.clone(), holder);
+                        (pending_seq, stale_armed)
+                    });
+                    (main_nav, capture_epoch, handoff)
+                }
+            }
+        };
+        if let Some((pending_seq, stale_armed)) = pending_handoff
+            && !dispatch_control_command(
+                shared,
+                ControlDispatch::PendingHandoff,
+                pending_seq,
+                capture_epoch,
+                stale_armed,
+            )
+            .await
+        {
+            continue;
+        }
+        let before = bounded_snapshot_consent_state(&shared.driver).await;
+        pending = Some(PendingBaseline {
+            navigation: capture_nav,
+            capture_epoch,
+            state: before,
+        });
+    }
+}
+
+/// Plans a `SET_CONTROL(held: false, seq)` command across all tracked frames,
+/// skipping emission without disturbing an already-committed new holder when
+/// control has already been retaken (ADR 0048).
+async fn plan_release_command(shared: &Shared) -> Option<PlannedControl> {
+    let mut control = shared.control_state.lock().await;
+    let current_holder = control.observe_holder();
+    if current_holder.is_some() {
+        return None;
+    }
+    control.mark_released();
+    let epoch = control.release_epoch();
+    let frames = shared.frames.lock().await;
+    let contexts = frames.all_contexts();
+    drop(frames);
+    let seq = control.next_seq();
+    Some(PlannedControl {
+        mode: ControlDispatch::Release,
+        seq,
+        epoch,
+        contexts,
+    })
+}
+
+/// Applies a Live view control takeover (`held == true`) or release
+/// (`held == false`) to every frame of this page without polling (ADR 0048).
+///
+/// Never sends `SET_CONTROL(held: true, seq)` for a new baseline before it is
+/// committed, and aborts dispatch immediately on any holder or epoch change.
+async fn apply_control_change(shared: &Shared, held: bool) {
+    let planned = if held {
+        plan_takeover_command(shared).await
+    } else {
+        plan_release_command(shared).await
+    };
+    let Some(planned) = planned else {
+        return;
+    };
+    let _ = dispatch_control_command(
+        shared,
+        planned.mode,
+        planned.seq,
+        planned.epoch,
+        planned.contexts,
+    )
+    .await;
 }
 
 /// What `event` of `session` asks of the runner.
@@ -531,6 +826,11 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
     let current_page_id = shared.page_id.borrow().clone();
     let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
     let (is_new_load, flushed_failed) = {
+        let mut control = if is_main {
+            Some(shared.control_state.lock().await)
+        } else {
+            None
+        };
         let mut frames = shared.frames.lock().await;
         frames.set_parent(session, &navigated.frame, navigated.parent.as_deref());
         let prev_nav = frames.navigation_of(session, &navigated.frame);
@@ -540,6 +840,12 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
             &navigated.loader,
             &current_page_id,
         );
+        if is_new && let Some(control) = control.as_mut() {
+            control.reset_for_navigation(NavigationKey::new(
+                current_page_id.clone(),
+                &navigated.loader,
+            ));
+        }
         let flushed = if !is_new {
             None
         } else if is_main {
@@ -803,6 +1109,45 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
             recorded(shared, &frame, &outcome, top_wall.as_ref()).await;
         }
+        Message::PersonAnswer {
+            url,
+            answer,
+            rule,
+            control_seq,
+        } => {
+            // The person answered the prompt directly: clear any pending
+            // consent wall on this document inline before a subsequent
+            // `Navigated` event can commit a wall for the next document, and
+            // resolve `(person, before)` inline before navigation or control
+            // release can drop them (ADR 0048).
+            let _ = shared.walls.take();
+            let _ = shared.walls.take_ask();
+            let resolved = {
+                let control = shared.control_state.lock().await;
+                control.resolve_person_answer(
+                    &frame.navigation,
+                    control_seq,
+                    shared.control_holder.borrow().clone(),
+                    answer == PersonConsentAnswer::Accepted,
+                )
+            };
+            let shared = Arc::clone(shared);
+            let stopping = shared.identity.owner().child_token();
+            shared.identity.clone().spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = record_person_consent_answer(
+                        &shared,
+                        &url,
+                        answer,
+                        &rule,
+                        resolved.person,
+                        resolved.before,
+                    ) => {}
+                }
+            });
+        }
         message => {
             let is_sheet = matches!(message, Message::Sheet { .. });
             let (guard, sheet_order) = begin_in_flight(shared, &frame, is_sheet);
@@ -846,6 +1191,84 @@ async fn attach(
     }
 }
 
+/// Ensures an active baseline is committed for `frame`'s owning main-frame
+/// load before [`begin`] sends `START(control_held: true, control_seq)` on any
+/// frame (main or child). Returns `None` when the frame's document was
+/// superseded while awaiting capture, or `Some((control_held, control_seq))`
+/// to pass to `START` (ADR 0048).
+async fn prepare_begin_control(
+    shared: &Shared,
+    session: &TargetSession,
+    frame: &str,
+    context: ExecutionContextId,
+    loader: &str,
+) -> Option<(bool, u64)> {
+    let mut pending: Option<PendingBaseline> = None;
+    let mut attempts = 0usize;
+    loop {
+        let (capture_nav, capture_epoch, pending_handoff) = {
+            let mut control = shared.control_state.lock().await;
+            let frames = shared.frames.lock().await;
+            if !frames.is_current(session, frame, context, loader) {
+                return None;
+            }
+            let nav = frames.navigation_of(session, frame)?;
+            let main_nav = frames.main_navigation().cloned();
+            let same_main = main_nav.as_ref() == Some(&nav);
+            let live_contexts = if same_main {
+                frames.contexts_for_navigation(&nav)
+            } else {
+                Vec::new()
+            };
+            drop(frames);
+            if !same_main && main_nav.is_some() {
+                return None;
+            }
+            let current_holder = control.observe_holder();
+            let Some(holder) = current_holder else {
+                return Some((false, control.next_seq()));
+            };
+            if !same_main {
+                return None;
+            }
+            match control.advance_baseline(nav.clone(), holder.clone(), pending.take(), attempts) {
+                BaselineStep::Ready(seq) => {
+                    let epoch = control.release_epoch();
+                    control.mark_armed(session.clone(), context, epoch);
+                    return Some((true, seq));
+                }
+                BaselineStep::Capture { capture_epoch } => {
+                    attempts += 1;
+                    let stale_armed = control.stale_armed_contexts(&live_contexts, capture_epoch);
+                    let handoff = (!stale_armed.is_empty()).then(|| {
+                        let pending_seq = control.commit_pending_handoff(nav.clone(), holder);
+                        (pending_seq, stale_armed)
+                    });
+                    (nav, capture_epoch, handoff)
+                }
+            }
+        };
+        if let Some((pending_seq, stale_armed)) = pending_handoff
+            && !dispatch_control_command(
+                shared,
+                ControlDispatch::PendingHandoff,
+                pending_seq,
+                capture_epoch,
+                stale_armed,
+            )
+            .await
+        {
+            continue;
+        }
+        let before = bounded_snapshot_consent_state(&shared.driver).await;
+        pending = Some(PendingBaseline {
+            navigation: capture_nav,
+            capture_epoch,
+            state: before,
+        });
+    }
+}
+
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
 async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &str) {
@@ -867,15 +1290,17 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
     {
         return;
     }
-    if !shared
-        .frames
-        .lock()
-        .await
-        .is_current(session, frame, context, loader)
-    {
+    let Some((control_held, control_seq)) =
+        prepare_begin_control(shared, session, frame, context, loader).await
+    else {
         return;
-    }
-    let options = json!({ "binding": BINDING, "answering": shared.answering });
+    };
+    let options = json!({
+        "binding": BINDING,
+        "answering": shared.answering,
+        "control_held": control_held,
+        "control_seq": control_seq,
+    });
     // The runner's start detects in the document from its first script on,
     // apart from the read that judges it once its navigation ended (ADR
     // 0140, open question 3).
@@ -907,82 +1332,66 @@ async fn answer(
     in_flight: InFlightGuard,
 ) {
     let (id, value) = match message {
-        Message::Click { id, handle } => {
-            let landed = shared.answering && click(shared, frame, handle).await;
-            if landed {
-                shared.navigation_provenance.record_witness(
-                    &frame.navigation,
-                    RunnerInterventionWitness::DeliveredInput {
-                        frame_id: frame.id.clone(),
-                    },
-                );
-            }
-            (id, json!(landed))
-        }
+        Message::Click { id, handle } => (id, answer_click(shared, frame, handle).await),
         Message::Eval { id, snippet, code } => {
-            let ran = shared.answering
-                && bundle::world(&snippet) == Some(World::Main)
-                && main_world(shared, frame, &code).await.unwrap_or(false);
-            if ran && is_vendor_state_changing_snippet(&snippet) {
-                shared.navigation_provenance.record_witness(
-                    &frame.navigation,
-                    RunnerInterventionWitness::VendorStateChange {
-                        frame_id: frame.id.clone(),
-                        detail: snippet,
-                    },
-                );
-            }
-            (id, json!(ran))
+            (id, answer_eval(shared, frame, snippet, code).await)
         }
         Message::Sheet { id, text } => {
             // A sheet for a document that went is never written into the
-            // frame's next one.
-            if current(shared, frame).await {
-                match shared
-                    .sheets
-                    .set_consent((&frame.session, &frame.id), text, sheet_order)
-                    .await
-                {
-                    Ok(ConsentSheetOutcome::Stale) => {}
-                    Ok(
-                        ConsentSheetOutcome::Written(effective_consent)
-                        | ConsentSheetOutcome::Unchanged(effective_consent),
-                    ) => {
-                        let is_final = shared.answering && is_final_hide_sheet(&effective_consent);
-                        shared.navigation_provenance.apply_final_hide_witness(
-                            &frame.navigation,
-                            &frame.id,
-                            sheet_order,
-                            is_final,
-                        );
-                    }
-                    Ok(ConsentSheetOutcome::DeferredWhileLifted(effective_consent)) => {
-                        // Defer recording `EffectiveFinalHide` until `restore()` actually
-                        // writes the stylesheet over CDP; if the deferred update cleared
-                        // the sheet to non-hiding, revoke any prior witness now since
-                        // the lifted sheet is already empty and will stay empty. When
-                        // the deferred update IS a final-hide sheet, hold `in_flight`
-                        // and defer `ANSWER(true)` until the active lift's `restore()`
-                        // completes and applies `EffectiveFinalHide`, so JS cannot emit
-                        // `Outcome(Hidden)` before the witness exists.
-                        if !shared.answering || !is_final_hide_sheet(&effective_consent) {
+            // frame's next one; while a person holds Live view control, only
+            // empty unprehide clears are permitted (ADR 0048).
+            let is_clear = text.trim().is_empty();
+            let mut allowed = is_clear || shared.control_holder.borrow().is_none();
+            if allowed && current(shared, frame).await {
+                allowed = is_clear || shared.control_holder.borrow().is_none();
+                if allowed {
+                    match shared
+                        .sheets
+                        .set_consent((&frame.session, &frame.id), text, sheet_order)
+                        .await
+                    {
+                        Ok(ConsentSheetOutcome::Stale) => {}
+                        Ok(
+                            ConsentSheetOutcome::Written(effective_consent)
+                            | ConsentSheetOutcome::Unchanged(effective_consent),
+                        ) => {
+                            let is_final =
+                                shared.answering && is_final_hide_sheet(&effective_consent);
                             shared.navigation_provenance.apply_final_hide_witness(
                                 &frame.navigation,
                                 &frame.id,
                                 sheet_order,
-                                false,
+                                is_final,
                             );
-                        } else {
-                            let mut lift_rx = shared.lift_active.subscribe();
-                            let _ = lift_rx.wait_for(|&active| !active).await;
                         }
-                    }
-                    Err(failure) => {
-                        tracing::debug!(%failure, "the Consent prompt runner's hiding sheet was not set");
+                        Ok(ConsentSheetOutcome::DeferredWhileLifted(effective_consent)) => {
+                            // Defer recording `EffectiveFinalHide` until `restore()` actually
+                            // writes the stylesheet over CDP; if the deferred update cleared
+                            // the sheet to non-hiding, revoke any prior witness now since
+                            // the lifted sheet is already empty and will stay empty. When
+                            // the deferred update IS a final-hide sheet, hold `in_flight`
+                            // and defer `ANSWER(true)` until the active lift's `restore()`
+                            // completes and applies `EffectiveFinalHide`, so JS cannot emit
+                            // `Outcome(Hidden)` before the witness exists.
+                            if !shared.answering || !is_final_hide_sheet(&effective_consent) {
+                                shared.navigation_provenance.apply_final_hide_witness(
+                                    &frame.navigation,
+                                    &frame.id,
+                                    sheet_order,
+                                    false,
+                                );
+                            } else {
+                                let mut lift_rx = shared.lift_active.subscribe();
+                                let _ = lift_rx.wait_for(|&active| !active).await;
+                            }
+                        }
+                        Err(failure) => {
+                            tracing::debug!(%failure, "the Consent prompt runner's hiding sheet was not set");
+                        }
                     }
                 }
             }
-            (id, json!(true))
+            (id, json!(allowed))
         }
         Message::Wall { id, selector, .. } => {
             let reply = wall_answer(shared, frame, selector.as_deref()).await;
@@ -992,7 +1401,10 @@ async fn answer(
             let reply = frame_prompt_answer(shared, frame, pays).await;
             (id, json!(reply))
         }
-        Message::Outcome(_) | Message::Detected | Message::Settled => return,
+        Message::Outcome(_)
+        | Message::PersonAnswer { .. }
+        | Message::Detected
+        | Message::Settled => return,
     };
     // Witness recording for this message is complete; release the barrier
     // before sending the JS reply so a queued `Message::Outcome` proceeds
@@ -1009,11 +1421,61 @@ async fn answer(
         .await;
 }
 
+/// The engine's answer to a runner click request in `frame`.
+async fn answer_click(shared: &Shared, frame: &Frame, handle: u64) -> Value {
+    if !shared.answering {
+        return json!(false);
+    }
+    match click(shared, frame, handle).await {
+        ClickOutcome::Landed => {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::DeliveredInput {
+                    frame_id: frame.id.clone(),
+                },
+            );
+            json!(true)
+        }
+        ClickOutcome::Failed => json!(false),
+        ClickOutcome::Paused => json!("paused"),
+    }
+}
+
+/// The engine's answer to a runner main-world eval request in `frame`.
+async fn answer_eval(shared: &Shared, frame: &Frame, snippet: String, code: String) -> Value {
+    if !shared.answering || bundle::world(&snippet) != Some(World::Main) {
+        return json!(false);
+    }
+    if shared.control_holder.borrow().is_some() {
+        return json!("paused");
+    }
+    let ran = main_world(shared, frame, &code).await.unwrap_or(false);
+    if ran {
+        if is_vendor_state_changing_snippet(&snippet) {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::VendorStateChange {
+                    frame_id: frame.id.clone(),
+                    detail: snippet,
+                },
+            );
+        }
+        json!(true)
+    } else if shared.control_holder.borrow().is_some() {
+        json!("paused")
+    } else {
+        json!(false)
+    }
+}
+
 /// The engine's answer to a top-frame consent wall in `frame`'s document:
 /// tries authorized reading (`wall.domains`) first when content is served,
 /// accepts only while answering is enabled and `consent.domains` approves,
 /// and returns `block` otherwise (ADRs 0048 & 0052; #4925).
 async fn wall_answer(shared: &Shared, frame: &Frame, selector: Option<&str>) -> &'static str {
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
     let needs_url = shared
         .wall_policy
         .as_ref()
@@ -1022,7 +1484,11 @@ async fn wall_answer(shared: &Shared, frame: &Frame, selector: Option<&str>) -> 
     if !needs_url {
         return "block";
     }
-    let Some(url) = document_url_in(shared, &frame.session, frame.context).await else {
+    let url = document_url_in(shared, &frame.session, frame.context).await;
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
+    let Some(url) = url else {
         return "block";
     };
     eval_wall_decision(
@@ -1046,6 +1512,118 @@ struct TopDocument<'a> {
     context: ExecutionContextId,
 }
 
+/// Result of checking whether `wall.domains` allows reading past a top-frame
+/// Consent wall (ADR 0052; #4925).
+enum WallAllowanceOutcome {
+    /// Content was served and the overlay was handled under `wall.domains`.
+    Read,
+    /// Live view control was taken while checking the served document.
+    Paused,
+    /// `wall.domains` did not resolve the wall; fall through to approval/block.
+    FallThrough,
+}
+
+/// Records Provenance and per-run Audit entries for an authorized `wall.domains`
+/// Consent wall read (ADR 0052; #4925).
+async fn record_wall_allowance(shared: &Shared, top_url: &str, domain: &str, actions: &[&str]) {
+    let marker = WallMarker {
+        kind: WallKind::ConsentWall,
+        vendor: None,
+    };
+    let page_id = shared.page_id.borrow().clone();
+    provenance_with(&shared.trace, || {
+        json!({
+            "action": "wall_allowance",
+            "page_id": page_id,
+            "session_id": shared.session_id,
+            "url": top_url,
+            "domain": domain,
+            "wall": marker,
+            "actions": actions,
+        })
+    })
+    .await;
+    if shared.run_walls.mark_audited(domain) {
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: shared.wall_domains_layer,
+            run_id: Some(shared.identity.id().clone()),
+        };
+        let now =
+            Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+        if let Err(error) = shared
+            .audit
+            .record(
+                &origin,
+                &WALL_ALLOWANCE_USED,
+                json!({
+                    "domain": domain,
+                    "kind": WallKind::ConsentWall,
+                    "actions": actions,
+                }),
+                now,
+            )
+            .await
+        {
+            tracing::warn!(%error, "could not record consent wall allowance in Audit log");
+        }
+    }
+}
+
+/// Applies `wall.domains` authorized reading for `top_url` when allowed and
+/// the served document does not withhold content (ADRs 0048 & 0052; #4925).
+async fn try_wall_allowance(
+    shared: &Shared,
+    top: TopDocument<'_>,
+    top_url: &str,
+    overlay_selector: Option<&str>,
+) -> WallAllowanceOutcome {
+    let (Some(policy), Some(domain)) = (&shared.wall_policy, domain_key(top_url)) else {
+        return WallAllowanceOutcome::FallThrough;
+    };
+    if !policy.is_allowed(&domain) {
+        return WallAllowanceOutcome::FallThrough;
+    }
+    let served = read_served_content(shared, top.session, top.context, overlay_selector).await;
+    if shared.control_holder.borrow().is_some() {
+        return WallAllowanceOutcome::Paused;
+    }
+    let Some(served) = served else {
+        return WallAllowanceOutcome::FallThrough;
+    };
+    if goodfetch_clean_up_rules::walls::withholds_content(
+        true,
+        served.paid_section_empty,
+        served.main_words,
+    ) {
+        return WallAllowanceOutcome::FallThrough;
+    }
+    let mut actions = vec!["read_served"];
+    if let Some(sel) = overlay_selector.filter(|s| !s.trim().is_empty()) {
+        let css = format!(
+            "{sel} {{ display: none !important; z-index: -1 !important; pointer-events: none !important; }}"
+        );
+        if shared
+            .sheets
+            .append_consent((top.session, top.frame), css)
+            .await
+            .is_ok()
+        {
+            actions.push("hidden");
+        }
+    }
+    let _ = shared
+        .driver
+        .call_in(top.session, top.context, UNLOCK_WALL, Value::Null)
+        .await;
+    if let Some(tag) = &shared.on_wall_cache_tag {
+        tag(&domain);
+    }
+    record_wall_allowance(shared, top_url, &domain, &actions).await;
+    WallAllowanceOutcome::Read
+}
+
 /// Evaluates ADR 0048 & ADR 0052's precedence for a top-document Consent wall:
 /// 1. If `wall.domains` allows the domain (and `wall.denied_domains` does not)
 ///    and the served top document does NOT withhold content, hides the overlay
@@ -1062,81 +1640,16 @@ async fn eval_wall_decision(
     top_url: &str,
     overlay_selector: Option<&str>,
 ) -> &'static str {
-    if let (Some(policy), Some(domain)) = (&shared.wall_policy, domain_key(top_url))
-        && policy.is_allowed(&domain)
-        && let Some(served) =
-            read_served_content(shared, top.session, top.context, overlay_selector).await
-        && !goodfetch_clean_up_rules::walls::withholds_content(
-            true,
-            served.paid_section_empty,
-            served.main_words,
-        )
-    {
-        let mut actions = vec!["read_served"];
-        if let Some(sel) = overlay_selector.filter(|s| !s.trim().is_empty()) {
-            let css = format!(
-                "{sel} {{ display: none !important; z-index: -1 !important; pointer-events: none !important; }}"
-            );
-            if shared
-                .sheets
-                .append_consent((top.session, top.frame), css)
-                .await
-                .is_ok()
-            {
-                actions.push("hidden");
-            }
-        }
-        let _ = shared
-            .driver
-            .call_in(top.session, top.context, UNLOCK_WALL, Value::Null)
-            .await;
-        if let Some(tag) = &shared.on_wall_cache_tag {
-            tag(&domain);
-        }
-        let marker = WallMarker {
-            kind: WallKind::ConsentWall,
-            vendor: None,
-        };
-        let page_id = shared.page_id.borrow().clone();
-        provenance_with(&shared.trace, || {
-            json!({
-                "action": "wall_allowance",
-                "page_id": page_id,
-                "session_id": shared.session_id,
-                "url": top_url,
-                "domain": domain,
-                "wall": marker,
-                "actions": actions,
-            })
-        })
-        .await;
-        if shared.run_walls.mark_audited(&domain) {
-            let origin = Origin {
-                actor: Actor::Engine,
-                surface: None,
-                layer: shared.wall_domains_layer,
-                run_id: Some(shared.identity.id().clone()),
-            };
-            let now = Timestamp::try_from(shared.identity.point_in_time())
-                .unwrap_or(Timestamp::UNIX_EPOCH);
-            if let Err(error) = shared
-                .audit
-                .record(
-                    &origin,
-                    &WALL_ALLOWANCE_USED,
-                    json!({
-                        "domain": domain,
-                        "kind": WallKind::ConsentWall,
-                        "actions": actions,
-                    }),
-                    now,
-                )
-                .await
-            {
-                tracing::warn!(%error, "could not record consent wall allowance in Audit log");
-            }
-        }
-        return "read";
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
+    match try_wall_allowance(shared, top, top_url, overlay_selector).await {
+        WallAllowanceOutcome::Read => return "read",
+        WallAllowanceOutcome::Paused => return "paused",
+        WallAllowanceOutcome::FallThrough => {}
+    }
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
     }
     let approved = shared.answering
         && shared
@@ -1145,6 +1658,9 @@ async fn eval_wall_decision(
             .is_some_and(|approval| approval.covers(top_url).is_some());
     if approved {
         let before = snapshot_consent_state(&shared.driver).await;
+        if shared.control_holder.borrow().is_some() {
+            return "paused";
+        }
         *shared.pending_accept_snapshot.lock().await = before;
         "accept"
     } else {
@@ -1176,7 +1692,14 @@ async fn read_served_content(
 /// - obstructing or visible paying child frame -> top-document `wall_policy` ->
 ///   `approval` -> `"block"` flow pinned to the top document's loader & domain.
 async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'static str {
-    let Some(obstruction) = measure_frame_obstruction(shared, frame).await else {
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
+    let obstruction = measure_frame_obstruction(shared, frame).await;
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
+    let Some(obstruction) = obstruction else {
         return "left";
     };
     let is_wall = obstruction.obstructs || (pays && obstruction.visible);
@@ -1188,6 +1711,9 @@ async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'st
         };
     }
     let main_doc = shared.frames.lock().await.main_frame_document();
+    if shared.control_holder.borrow().is_some() {
+        return "paused";
+    }
     let (top_url, top_domain, main_loader, reply) = match main_doc {
         Some((main_session, main_frame, main_ctx, main_loader)) => {
             let main_context = match main_ctx {
@@ -1198,10 +1724,16 @@ async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'st
                     .await
                     .ok(),
             };
+            if shared.control_holder.borrow().is_some() {
+                return "paused";
+            }
             let top_url = match main_context {
                 Some(ctx) => document_url_in(shared, &main_session, ctx).await,
                 None => None,
             };
+            if shared.control_holder.borrow().is_some() {
+                return "paused";
+            }
             let top_domain = top_url.as_deref().and_then(domain_key);
             let reply = match (main_context, top_url.as_deref()) {
                 (Some(ctx), Some(url)) => {
@@ -1223,7 +1755,13 @@ async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'st
         }
         None => (None, None, shared.walls.current_loader(), "block"),
     };
-    if reply != "read"
+    if reply != "read" && shared.control_holder.borrow().is_some() {
+        if reply == "accept" {
+            *shared.pending_accept_snapshot.lock().await = None;
+        }
+        return "paused";
+    }
+    if !matches!(reply, "read" | "paused")
         && let Some(loader) = main_loader
     {
         shared.top_frame_walls.lock().await.insert(
@@ -1543,14 +2081,18 @@ async fn recorded(
     .await;
 }
 
-/// Captures a bounded post-acceptance snapshot and records any consent-set
-/// cookies or `localStorage` entries for `domain`, returning `true` when at
-/// least one consent item changed (a `VendorStateChange` witness). Marks
-/// `domain`'s consent scope unconfirmed when the pre-acceptance snapshot is
-/// missing or the post-acceptance snapshot fails or times out so unsafe saves
-/// are withheld without stalling `Message::Settled` (ADR 0048; #4785).
-async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
-    let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
+/// Captures a bounded post-acceptance snapshot against `before` and records any
+/// consent-set cookies or `localStorage` entries for `domain`, returning `true`
+/// when at least one consent item changed (a `VendorStateChange` witness).
+/// Marks `domain`'s consent scope unconfirmed when `before` is missing or the
+/// post-acceptance snapshot fails or times out so unsafe saves are withheld
+/// without stalling `Message::Settled` (ADR 0048; #4785).
+async fn record_consent_diff_from(
+    shared: &Shared,
+    domain: &str,
+    before: Option<crate::cdp::carried::Carried>,
+) -> bool {
+    let Some(before) = before else {
         shared
             .accepted_consent
             .lock()
@@ -1594,6 +2136,14 @@ async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
             false
         }
     }
+}
+
+/// Captures a bounded post-acceptance snapshot for an automated consent-wall
+/// acceptance (`pending_accept_snapshot`) and records any consent-set cookies
+/// or `localStorage` entries for `domain` (ADR 0048; #4785).
+async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
+    let before = shared.pending_accept_snapshot.lock().await.take();
+    record_consent_diff_from(shared, domain, before).await
 }
 
 /// Whether `frame` is the page's main frame.
@@ -1703,9 +2253,259 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
     }
 }
 
+/// Records a person's own consent answer made while holding Live view control
+/// in Provenance and the Audit log, scoped strictly to this Session without
+/// widening `consent.domains` (ADR 0048).
+async fn record_person_consent_answer(
+    shared: &Shared,
+    url: &str,
+    answer: PersonConsentAnswer,
+    rule: &str,
+    person: Option<String>,
+    before: Option<crate::cdp::carried::Carried>,
+) {
+    let grant_id = person
+        .as_deref()
+        .and_then(|who| who.strip_prefix("grant:"))
+        .map(ToOwned::to_owned);
+    let domain = domain_key(url);
+    let answer_str = match answer {
+        PersonConsentAnswer::Accepted => "accepted_by_person",
+        PersonConsentAnswer::Refused => "refused_by_person",
+    };
+    if answer == PersonConsentAnswer::Accepted
+        && let Some(domain_name) = domain.as_deref()
+    {
+        record_consent_diff_from(shared, domain_name, before).await;
+        if let Some(persist) = &shared.on_source_changed {
+            persist().await;
+        }
+    }
+    let mut entry = json!({
+        "action": "consent",
+        "page_id": shared.page_id.borrow().clone(),
+        "session_id": shared.session_id,
+        "url": url,
+        "answer": answer_str,
+        "rule": rule,
+        "scope": "session",
+    });
+    if let Some(domain_name) = &domain {
+        entry["domain"] = json!(domain_name);
+    }
+    if let Some(who) = &person {
+        entry["person"] = json!(who);
+    }
+    if let Some(grant) = &grant_id {
+        entry["grant_id"] = json!(grant);
+    }
+    shared
+        .identity
+        .metrics()
+        .counted_work()
+        .count(Row::NavigationProvenanceEntries);
+    provenance_with(&shared.trace, || entry).await;
+
+    let origin = Origin {
+        actor: person.map_or(Actor::Engine, |name| Actor::Person { name }),
+        surface: None,
+        layer: None,
+        run_id: Some(shared.identity.id().clone()),
+    };
+    let mut audit_details = json!({
+        "domain": domain,
+        "session_id": shared.session_id,
+        "url": url,
+        "answer": answer_str,
+        "scope": "session",
+    });
+    if let Some(grant) = &grant_id {
+        audit_details["grant_id"] = json!(grant);
+    }
+    let now = Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+    if let Err(error) = shared
+        .audit
+        .record(&origin, &CONSENT_WALL_ACCEPTED, audit_details, now)
+        .await
+    {
+        tracing::warn!(%error, "could not record person's consent answer in Audit log");
+    }
+}
+
+/// Disarms the guard listener armed by `guard::check_element` on an aborted
+/// click path while `frame`'s document is still tracked (avoiding a `GRACE`
+/// timeout stall on an already-detached or navigated-away frame/OOPIF).
+async fn disarm_if_current(shared: &Shared, frame: &Frame, element: &Element<'_>) {
+    if current(shared, frame).await {
+        let _ = tokio::time::timeout(GRACE, guard::landed_on(&shared.driver, element)).await;
+    }
+}
+
+/// Restores hiding sheets lifted for a child-frame click and records
+/// `EffectiveFinalHide` witnesses for any restored final-hide consent sheet
+/// whose document loader is still current.
+async fn restore_lifted_sheets(shared: &Shared) {
+    let restored = shared.sheets.restore().await;
+    if !shared.answering || restored.is_empty() {
+        return;
+    }
+    let frames = shared.frames.lock().await;
+    for entry in restored {
+        if is_final_hide_sheet(&entry.effective_consent)
+            && entry.loader.as_deref().is_none_or(|loader| {
+                frames.loader(&entry.session, &entry.frame_id).as_deref() == Some(loader)
+            })
+            && let Some(navigation) = frames.navigation_of(&entry.session, &entry.frame_id)
+        {
+            shared.navigation_provenance.apply_final_hide_witness(
+                &navigation,
+                &entry.frame_id,
+                entry.order,
+                true,
+            );
+        }
+    }
+}
+
+/// Outcome of attempting one guard-backed trusted click for the Consent prompt
+/// runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickOutcome {
+    Landed,
+    Failed,
+    Paused,
+}
+
+/// Outcome of delivering one pointer click to a `Readiness::Ready` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyClickOutcome {
+    Landed,
+    Suppressed,
+    Uncertain,
+    Paused,
+}
+
+/// Outcome of moving the pointer until it reaches a child-frame click target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReachOutcome {
+    Reached,
+    NotReached,
+    Paused,
+}
+
+/// Outcome of computing a child frame's viewport offset relative to the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OffsetOutcome {
+    Origin(f64, f64),
+    Unavailable,
+    Paused,
+}
+
+/// Delivers one pointer click to a `Readiness::Ready` element at `(x, y)` in
+/// `frame`, lifting hiding sheets while reaching and pressing, disarming the
+/// guard listener on every abort path while `frame` remains current (ADR 0048),
+/// and restoring lifted sheets before returning.
+async fn deliver_ready_click(
+    shared: &Shared,
+    frame: &Frame,
+    element: &Element<'_>,
+    (x, y): (f64, f64),
+    end: tokio::time::Instant,
+) -> ReadyClickOutcome {
+    if shared.control_holder.borrow().is_some() {
+        disarm_if_current(shared, frame, element).await;
+        return ReadyClickOutcome::Paused;
+    }
+    let Some(chain) = shared.frames.lock().await.owner_chain(frame) else {
+        let paused = shared.control_holder.borrow().is_some();
+        disarm_if_current(shared, frame, element).await;
+        return if paused {
+            ReadyClickOutcome::Paused
+        } else {
+            ReadyClickOutcome::Uncertain
+        };
+    };
+    let (dx, dy) = match offset(shared, &chain).await {
+        OffsetOutcome::Origin(dx, dy) => (dx, dy),
+        OffsetOutcome::Paused => {
+            disarm_if_current(shared, frame, element).await;
+            return ReadyClickOutcome::Paused;
+        }
+        OffsetOutcome::Unavailable => {
+            let paused = shared.control_holder.borrow().is_some();
+            disarm_if_current(shared, frame, element).await;
+            return if paused {
+                ReadyClickOutcome::Paused
+            } else {
+                ReadyClickOutcome::Uncertain
+            };
+        }
+    };
+    if shared.control_holder.borrow().is_some() {
+        disarm_if_current(shared, frame, element).await;
+        return ReadyClickOutcome::Paused;
+    }
+    let lift_guard = (!main(shared, frame)).then(|| begin_lift(shared));
+    shared.sheets.lift(&frame.session, &frame.id).await;
+    let reach_outcome = if shared.control_holder.borrow().is_some() {
+        ReachOutcome::Paused
+    } else if chain.is_empty() {
+        ReachOutcome::Reached
+    } else {
+        reach(shared, element, (x + dx, y + dy), end).await
+    };
+    let paused_before_press =
+        reach_outcome == ReachOutcome::Paused || shared.control_holder.borrow().is_some();
+    let pressed = if reach_outcome == ReachOutcome::Reached && !paused_before_press {
+        shared.cdp.pointer_press(x + dx, y + dy).await
+    } else {
+        Ok(())
+    };
+    // Disarm the armed guard listener on every exit path after
+    // `Readiness::Ready` (`paused_before_press`, `!reached`,
+    // `pressed.is_err()`) while the document is still tracked so
+    // `world[ARM]` never lingers for 10 s and swallows a person's
+    // Live view clicks (ADR 0048), without stalling for `GRACE` on
+    // an already-detached frame. A frame gone with a delivered
+    // click never answers the disarm: the click landed, as when its
+    // document went away.
+    let outcome = if paused_before_press {
+        disarm_if_current(shared, frame, element).await;
+        ReadyClickOutcome::Paused
+    } else if reach_outcome != ReachOutcome::Reached {
+        disarm_if_current(shared, frame, element).await;
+        ReadyClickOutcome::Suppressed
+    } else if pressed.is_err() {
+        let paused = shared.control_holder.borrow().is_some();
+        disarm_if_current(shared, frame, element).await;
+        if paused {
+            ReadyClickOutcome::Paused
+        } else {
+            ReadyClickOutcome::Uncertain
+        }
+    } else {
+        match tokio::time::timeout(GRACE, guard::landed_on(&shared.driver, element))
+            .await
+            .unwrap_or(guard::ElementLanded::Landed)
+        {
+            guard::ElementLanded::Landed => ReadyClickOutcome::Landed,
+            guard::ElementLanded::Suppressed => ReadyClickOutcome::Suppressed,
+            guard::ElementLanded::Uncertain => ReadyClickOutcome::Uncertain,
+        }
+    };
+    restore_lifted_sheets(shared).await;
+    drop(lift_guard);
+    outcome
+}
+
 /// Clicks the element `handle` of `frame`'s guard world through the guard,
-/// within [`CLICK_WINDOW`]; whether it landed on it.
-async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
+/// within [`CLICK_WINDOW`]; whether it landed, failed, or paused for Live
+/// view control. Never clicks while a person holds Live view control of the
+/// Session (ADR 0048).
+async fn click(shared: &Shared, frame: &Frame, handle: u64) -> ClickOutcome {
+    if shared.control_holder.borrow().is_some() {
+        return ClickOutcome::Paused;
+    }
     let driver = &shared.driver;
     let element = Element {
         session: &frame.session,
@@ -1715,13 +2515,23 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
     };
     let end = shared.clock.now() + CLICK_WINDOW;
     loop {
+        if shared.control_holder.borrow().is_some() {
+            return ClickOutcome::Paused;
+        }
         let remaining = end.saturating_duration_since(shared.clock.now());
         if remaining.is_zero() {
-            return false;
+            return ClickOutcome::Failed;
         }
         let Some(pointer) = shared.pointer.lent().await else {
-            return false;
+            return if shared.control_holder.borrow().is_some() {
+                ClickOutcome::Paused
+            } else {
+                ClickOutcome::Failed
+            };
         };
+        if shared.control_holder.borrow().is_some() {
+            return ClickOutcome::Paused;
+        }
         let slice = remaining.min(SLICE);
         // A frame that goes away with its document may never answer: the
         // pointer is not held past the check's own slice and some grace.
@@ -1731,77 +2541,46 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                 .unwrap_or(Readiness::Gone);
         match checked {
             Readiness::Ready { x, y } => {
-                let Some(chain) = shared.frames.lock().await.owner_chain(frame) else {
-                    return false;
-                };
-                let Ok((dx, dy)) = offset(shared, &chain).await else {
-                    return false;
-                };
-                let lift_guard = (!main(shared, frame)).then(|| begin_lift(shared));
-                shared.sheets.lift(&frame.session, &frame.id).await;
-                let reached =
-                    chain.is_empty() || reach(shared, &element, (x + dx, y + dy), end).await;
-                let pressed = if reached {
-                    shared.cdp.pointer_press(x + dx, y + dy).await
-                } else {
-                    Ok(())
-                };
-                // A frame gone with the click never answers the disarm: the
-                // click landed, as when its document went away.
-                let outcome = if !reached {
-                    guard::ElementLanded::Suppressed
-                } else if pressed.is_err() {
-                    guard::ElementLanded::Uncertain
-                } else {
-                    tokio::time::timeout(GRACE, guard::landed_on(driver, &element))
-                        .await
-                        .unwrap_or(guard::ElementLanded::Landed)
-                };
-                let restored = shared.sheets.restore().await;
-                if shared.answering && !restored.is_empty() {
-                    let frames = shared.frames.lock().await;
-                    for entry in restored {
-                        if is_final_hide_sheet(&entry.effective_consent)
-                            && entry.loader.as_deref().is_none_or(|loader| {
-                                frames.loader(&entry.session, &entry.frame_id).as_deref()
-                                    == Some(loader)
-                            })
-                            && let Some(navigation) =
-                                frames.navigation_of(&entry.session, &entry.frame_id)
-                        {
-                            shared.navigation_provenance.apply_final_hide_witness(
-                                &navigation,
-                                &entry.frame_id,
-                                entry.order,
-                                true,
-                            );
-                        }
-                    }
-                }
-                drop(lift_guard);
+                let outcome = deliver_ready_click(shared, frame, &element, (x, y), end).await;
                 drop(pointer);
                 match outcome {
-                    guard::ElementLanded::Landed => return true,
-                    guard::ElementLanded::Suppressed => {}
-                    guard::ElementLanded::Uncertain => return false,
+                    ReadyClickOutcome::Landed => return ClickOutcome::Landed,
+                    ReadyClickOutcome::Paused => return ClickOutcome::Paused,
+                    ReadyClickOutcome::Suppressed => {}
+                    ReadyClickOutcome::Uncertain => {
+                        return if shared.control_holder.borrow().is_some() {
+                            ClickOutcome::Paused
+                        } else {
+                            ClickOutcome::Failed
+                        };
+                    }
                 }
             }
             Readiness::Waiting => {}
-            Readiness::Gone => return false,
+            Readiness::Gone => {
+                return if shared.control_holder.borrow().is_some() {
+                    ClickOutcome::Paused
+                } else {
+                    ClickOutcome::Failed
+                };
+            }
         }
     }
 }
 
 /// Moves the pointer to (`x`, `y`) of the page's viewport until a move reaches
-/// `element` in its frame, within `end`; whether one did. The browser routes
-/// each move as it would route a press, so a press that follows one goes
-/// where it went.
+/// `element` in its frame, within `end`; whether it reached, missed, or paused
+/// for Live view control. The browser routes each move as it would route a
+/// press, so a press that follows one goes where it went.
 async fn reach(
     shared: &Shared,
     element: &Element<'_>,
     (x, y): (f64, f64),
     end: tokio::time::Instant,
-) -> bool {
+) -> ReachOutcome {
+    if shared.control_holder.borrow().is_some() {
+        return ReachOutcome::Paused;
+    }
     let driver = &shared.driver;
     let watch = |wait: Duration| {
         let argument = json!({
@@ -1814,35 +2593,65 @@ async fn reach(
         )
     };
     if !matches!(watch(Duration::ZERO).await, Ok(Ok(Value::String(seen))) if seen != "gone") {
-        return false;
+        return if shared.control_holder.borrow().is_some() {
+            ReachOutcome::Paused
+        } else {
+            ReachOutcome::NotReached
+        };
     }
     loop {
+        if shared.control_holder.borrow().is_some() {
+            return ReachOutcome::Paused;
+        }
         let remaining = end.saturating_duration_since(shared.clock.now());
-        if remaining.is_zero() || shared.cdp.pointer_move(x, y).await.is_err() {
-            return false;
+        if remaining.is_zero() {
+            return ReachOutcome::NotReached;
+        }
+        if shared.cdp.pointer_move(x, y).await.is_err() {
+            return if shared.control_holder.borrow().is_some() {
+                ReachOutcome::Paused
+            } else {
+                ReachOutcome::NotReached
+            };
+        }
+        if shared.control_holder.borrow().is_some() {
+            return ReachOutcome::Paused;
         }
         match watch(remaining.min(MOVE_WAIT)).await {
-            Ok(Ok(Value::String(seen))) if seen == "over" => return true,
+            Ok(Ok(Value::String(seen))) if seen == "over" => return ReachOutcome::Reached,
             Ok(Ok(Value::String(seen))) if seen != "gone" => {}
-            _ => return false,
+            _ => {
+                return if shared.control_holder.borrow().is_some() {
+                    ReachOutcome::Paused
+                } else {
+                    ReachOutcome::NotReached
+                };
+            }
         }
     }
 }
 
 /// The distance of `frame`'s viewport from the page's: the content box of
 /// each owner element on the way up, `chain`, read on its parent's target,
-/// each owner scrolled into its parent's view first.
-async fn offset(
-    shared: &Shared,
-    chain: &[(TargetSession, String)],
-) -> Result<(f64, f64), NotTaken> {
+/// each owner scrolled into its parent's view first. Returns `Paused` when
+/// Live view control is taken before or during scrolling.
+async fn offset(shared: &Shared, chain: &[(TargetSession, String)]) -> OffsetOutcome {
     let (mut x, mut y) = (0.0, 0.0);
     for (session, frame) in chain {
-        let (dx, dy) = shared.cdp.frame_owner_origin((session, frame)).await?;
+        if shared.control_holder.borrow().is_some() {
+            return OffsetOutcome::Paused;
+        }
+        let Ok((dx, dy)) = shared.cdp.frame_owner_origin((session, frame)).await else {
+            return if shared.control_holder.borrow().is_some() {
+                OffsetOutcome::Paused
+            } else {
+                OffsetOutcome::Unavailable
+            };
+        };
         x += dx;
         y += dy;
     }
-    Ok((x, y))
+    OffsetOutcome::Origin(x, y)
 }
 
 /// Runs `code` in `frame`'s main world with `Runtime` off: the guard's

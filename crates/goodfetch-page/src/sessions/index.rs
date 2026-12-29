@@ -13,10 +13,15 @@
 //! all locks.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::{RunSettings, value_as};
+use goodfetch_protocol::live_view::{
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT,
+};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId};
 use tokio::sync::OnceCell;
@@ -24,6 +29,7 @@ use tokio::sync::OnceCell;
 use super::{
     BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key, session_id,
 };
+use crate::access_mode::SessionSettings;
 use crate::cdp::live_view::WatchedTabs;
 use crate::errors::page_closed;
 use crate::human_input;
@@ -208,6 +214,35 @@ impl Index {
     }
 
     // ── Run & Session table queries ─────────────────────────────────────────
+
+    /// Notifies [`WatchedTabs`] that `session` opened, attaching its Run ID,
+    /// control-lock timings, and control-ownership observer strictly outside
+    /// all membership locks.
+    fn notify_session_opened(&self, session: &SessionId, open: &Arc<Session>) {
+        let run_id = open.run.identity.id().clone();
+        let settings = SessionSettings::new(
+            &open.settings,
+            open.run.identity.settings().map(RunSettings::resolved),
+        );
+        let timings = ControlTimings {
+            idle_warning: value_as(
+                &CONTROL_IDLE_WARNING,
+                settings.scoped(&CONTROL_IDLE_WARNING).0,
+            ),
+            idle_release: value_as(
+                &CONTROL_IDLE_RELEASE,
+                settings.scoped(&CONTROL_IDLE_RELEASE).0,
+            ),
+            request_timeout: value_as(
+                &CONTROL_REQUEST_TIMEOUT,
+                settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
+            ),
+        };
+        let observer: Arc<dyn LiveViewControlObserver> =
+            Arc::new(SessionControlObserver(Arc::downgrade(open)));
+        self.watched
+            .session_opened_with(session, Some(run_id), Some(timings), Some(observer));
+    }
 
     /// Whether `run_id` has already been reached in this membership table.
     pub(super) fn has_run(&self, run_id: &RunId) -> bool {
@@ -394,7 +429,7 @@ impl Index {
             entries.sessions.insert(session.clone(), Arc::clone(&open));
             (open, extra)
         };
-        self.watched.session_opened(session);
+        self.notify_session_opened(session, &result.0);
         Ok(result)
     }
 
@@ -431,8 +466,8 @@ impl Index {
             entries.sessions.insert(session.clone(), Arc::clone(&open));
             RelayedOpen::Opened(session, open)
         };
-        if let RelayedOpen::Opened(session, _) = &outcome {
-            self.watched.session_opened(session);
+        if let RelayedOpen::Opened(session, open) = &outcome {
+            self.notify_session_opened(session, open);
         }
         Ok(outcome)
     }
@@ -486,8 +521,8 @@ impl Index {
             entries.runs.insert(run_id.clone(), runs);
             registered
         };
-        for (session, _, _) in &registered {
-            self.watched.session_opened(session);
+        for (session, open, _) in &registered {
+            self.notify_session_opened(session, open);
         }
         Some(registered)
     }
@@ -521,8 +556,9 @@ impl Index {
 
     /// The Session `open`, named `session`, ends: records it closed in its
     /// Run when `record_closed`, releases `borrowed_key` if held, and removes
-    /// it and its pages from the membership table. Notifies [`WatchedTabs`]
-    /// and drops removed `Arc<Session>` handles strictly outside the lock.
+    /// it and its pages from the membership table. Releases Live view control,
+    /// notifies [`WatchedTabs`], and drops removed `Arc<Session>` handles
+    /// strictly outside the lock.
     pub(super) fn session_ended(
         &self,
         session: &SessionId,
@@ -530,6 +566,7 @@ impl Index {
         borrowed_key: Option<String>,
         record_closed: bool,
     ) {
+        open.live_view_control.release();
         let (removed_session, removed_holders) = {
             let mut entries = self.entries();
             if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
@@ -621,7 +658,8 @@ impl Index {
                 removed_panicked,
             )
         };
-        for (session, _) in &ended {
+        for (session, open) in &ended {
+            open.live_view_control.release();
             self.watched.session_closed(session);
         }
         let had_uploads = removed_uploads.is_some();
@@ -740,6 +778,7 @@ impl Index {
     pub(super) fn remove_page(&self, page: &PageId) -> Option<OpenPage> {
         let holder = self.entries().pages.remove(page)?;
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
@@ -771,6 +810,7 @@ impl Index {
         };
         let holder = holder?;
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
@@ -798,11 +838,30 @@ impl Index {
             holder
         };
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
         drop(holder);
         removed
+    }
+}
+
+/// Forwards Live view control ownership changes to a Session's
+/// [`SessionLiveViewControl`] without extending the Session's lifetime.
+struct SessionControlObserver(Weak<Session>);
+
+impl LiveViewControlObserver for SessionControlObserver {
+    fn control_taken(&self, holder: &str) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.take(holder, &session.pages);
+        }
+    }
+
+    fn control_released(&self) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.release();
+        }
     }
 }
 
@@ -817,6 +876,8 @@ pub(super) struct HeldPages {
 #[derive(Default)]
 struct Held {
     pages: BTreeMap<PageId, OpenPage>,
+    /// Open page IDs in insertion order (oldest first, newest last).
+    order: Vec<PageId>,
     /// Set once the Session ended: it takes in no page after.
     ended: bool,
 }
@@ -872,13 +933,24 @@ impl HeldPages {
             drop(opened);
             return false;
         }
-        held.pages.insert(page, opened);
+        if held.pages.insert(page.clone(), opened).is_none() {
+            held.order.push(page);
+        }
         true
     }
 
     /// The page `page`.
     pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
         self.held().pages.get(page).cloned()
+    }
+
+    /// The most recently opened page still held, in insertion order.
+    pub(super) fn newest(&self) -> Option<(PageId, OpenPage)> {
+        let held = self.held();
+        held.order
+            .iter()
+            .rev()
+            .find_map(|id| held.pages.get(id).map(|page| (id.clone(), page.clone())))
     }
 
     /// Every page, by ID.
@@ -906,7 +978,9 @@ impl HeldPages {
 
     /// The page `page` goes.
     pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.remove(page)
+        let mut held = self.held();
+        held.order.retain(|id| id != page);
+        held.pages.remove(page)
     }
 
     /// The Session ends: it takes in no page after, and every page it held
@@ -916,6 +990,7 @@ impl HeldPages {
         let pages = {
             let mut held = self.held();
             held.ended = true;
+            held.order.clear();
             std::mem::take(&mut held.pages)
         };
         pages.into_iter().collect()

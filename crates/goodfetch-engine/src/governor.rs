@@ -235,6 +235,14 @@ impl Governor {
         }
     }
 
+    /// Subscribes to the monotonic counter incremented whenever any browser
+    /// leaves `PageHold::Person` so deferred memory/storage stops act promptly
+    /// once control is released (ADRs 0040, 0122), adding no work per governor
+    /// sample.
+    pub(crate) fn person_hold_released(&self) -> watch::Receiver<u64> {
+        self.shares.subscribe_person_holds()
+    }
+
     /// Registers a running process Plugin's OS process ID with the governor's
     /// sampler (ADRs 0033 and 0040, issue 867): at each `governor.sample_interval`
     /// the sampler measures its footprint once alongside the browsers and

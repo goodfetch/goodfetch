@@ -193,16 +193,18 @@ pub(crate) fn state_file_paths_from_params(method: &str, params: &Value) -> Vec<
     if START_METHODS.contains(&method) || method == RUN_RESUME.name {
         for extracted in extract_start_sources(params) {
             if let ExtractedSource::Value { value, .. } = extracted
-                && let Ok(SessionSource::StateFile { path, .. }) =
-                    serde_json::from_value::<SessionSource>(value.clone())
+                && let Ok(SessionSource::StateFile {
+                    path: Some(path), ..
+                }) = serde_json::from_value::<SessionSource>(value.clone())
             {
                 paths.push(path);
             }
         }
     } else if (method == RUN_NEW_SESSION.name || method == IDENTITY_IMPORT.name)
         && let Some(raw_source) = params.get("source")
-        && let Ok(SessionSource::StateFile { path, .. }) =
-            serde_json::from_value::<SessionSource>(raw_source.clone())
+        && let Ok(SessionSource::StateFile {
+            path: Some(path), ..
+        }) = serde_json::from_value::<SessionSource>(raw_source.clone())
     {
         paths.push(path);
     }

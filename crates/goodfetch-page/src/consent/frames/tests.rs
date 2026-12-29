@@ -253,3 +253,51 @@ fn owner_chain_with_host_tracks_nested_same_process_and_oopif_owners() {
         ])
     );
 }
+
+/// `contexts_for_navigation` returns only live contexts whose owning main-frame
+/// navigation matches the target `NavigationKey`, excluding stale subframes
+/// from earlier loads or prior `PageId`s.
+#[test]
+fn contexts_for_navigation_filters_to_owning_navigation_only() {
+    let mut frames = page();
+    let main_session = session("page");
+    let child_session = session("child");
+    let page_1 = page_id("page-1");
+    let page_2 = page_id("page-2");
+
+    assert!(frames.navigated(&main_session, "main", "loader-1", &page_1));
+    assert!(frames.document(&main_session, "main", 10, "loader-1"));
+    assert!(frames.navigated(&main_session, "inner", "loader-inner-1", &page_1));
+    assert!(frames.document(&main_session, "inner", 11, "loader-inner-1"));
+    assert!(frames.navigated(&child_session, "child-main", "loader-oopif-1", &page_1));
+    assert!(frames.document(&child_session, "child-main", 12, "loader-oopif-1"));
+
+    let nav_1 = NavigationKey::new(page_1.clone(), "loader-1");
+    let mut first_contexts = frames.contexts_for_navigation(&nav_1);
+    first_contexts.sort_by_key(|(_, ctx)| *ctx);
+    assert_eq!(
+        first_contexts,
+        vec![
+            (main_session.clone(), 10),
+            (main_session.clone(), 11),
+            (child_session.clone(), 12),
+        ]
+    );
+
+    // Main frame navigates to `loader-2`: stale child frames from `loader-1`
+    // must NOT be returned for `loader-2` (or for a reused `page-2`).
+    assert!(frames.navigated(&main_session, "main", "loader-2", &page_1));
+    let nav_2 = NavigationKey::new(page_1.clone(), "loader-2");
+    assert_eq!(frames.contexts_for_navigation(&nav_2), Vec::new());
+
+    assert!(frames.navigated(&main_session, "inner", "loader-inner-2", &page_1));
+    assert!(frames.document(&main_session, "inner", 21, "loader-inner-2"));
+    assert_eq!(
+        frames.contexts_for_navigation(&nav_2),
+        vec![(main_session.clone(), 21)]
+    );
+
+    assert!(frames.navigated(&main_session, "main", "loader-1", &page_2));
+    let nav_reused = NavigationKey::new(page_2, "loader-1");
+    assert_eq!(frames.contexts_for_navigation(&nav_reused), Vec::new());
+}

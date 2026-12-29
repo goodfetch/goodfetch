@@ -1818,6 +1818,9 @@ enum Command {
     StorageFailed(PathBuf),
     RunStorage(RunId, RunStorageAction),
     LastResort(LastResort),
+    /// A browser left `PageHold::Person` (ADR 0040): re-check active memory
+    /// last-resort.
+    PersonHoldReleased,
     /// The disk work beside the registry of the Run it names, or of none,
     /// ended (`beside`).
     Done(Option<RunId>),
@@ -2009,6 +2012,7 @@ impl Command {
             | Self::Storage(_)
             | Self::StorageFailed(_)
             | Self::LastResort(_)
+            | Self::PersonHoldReleased
             | Self::Done(_)
             | Self::Decide(_) => Reach::Never,
         }
@@ -2669,6 +2673,7 @@ impl Runs {
             unrecorded: BTreeMap::new(),
             unrecorded_redone: BTreeMap::new(),
             memory_stop: MemoryStop::Idle,
+            last_resort_latest: LastResort::default(),
         };
         runs.registry
             .spawn(registry.run(mailbox, startup, startup_done_tx));
@@ -5443,6 +5448,9 @@ struct Registry {
     unrecorded_redone: BTreeMap<RunId, goodfetch_protocol::run::RedoneReport>,
     /// Where the governor's last resort stands: it stops one Run at a time.
     memory_stop: MemoryStop,
+    /// Most recent `LastResort` sample received, re-checked immediately when a
+    /// person releases Live view control (ADR 0040).
+    last_resort_latest: LastResort,
     /// The Runs being discarded, beside the registry: no start, resume or
     /// read of one is taken until its discard ends.
     discarding: std::collections::BTreeSet<RunId>,
@@ -5708,6 +5716,7 @@ impl Registry {
             Command::StorageFailed(folder) => self.storage_failed(&folder),
             Command::RunStorage(id, action) => self.run_storage(&id, action),
             Command::LastResort(last_resort) => self.last_resort(last_resort),
+            Command::PersonHoldReleased => self.person_hold_released(),
             // The loop takes it before any command waits.
             Command::Done(_) => {}
             Command::Decide(decision) => self.decide(*decision),
@@ -5850,6 +5859,31 @@ impl Registry {
     fn follow_governor(&mut self) {
         self.sample_storage();
         self.follow_last_resort();
+        self.follow_person_release();
+    }
+
+    /// Wakes the registry whenever any browser leaves `PageHold::Person` so
+    /// active memory last-resort acts immediately once a person hands back or
+    /// leaves (ADR 0040).
+    fn follow_person_release(&self) {
+        let mut released = self.setup.governor.person_hold_released();
+        let registry = self.runs.clone();
+        let token = self.owner.token().clone();
+        self.owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    changed = released.changed() => if changed.is_err() { return },
+                }
+                let _ = *released.borrow_and_update();
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                if registry.send(Command::PersonHoldReleased).await.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Hands each of the governor's samples, whether it found it at its
@@ -5885,6 +5919,7 @@ impl Registry {
     /// `resource: "memory"`; while it stops, and until a sample read wholly
     /// after its end, no other Run is stopped.
     fn last_resort(&mut self, last_resort: LastResort) {
+        self.last_resort_latest = last_resort;
         match self.memory_stop {
             MemoryStop::Stopping(_) => return,
             MemoryStop::After(after) if last_resort.sample <= after => return,
@@ -5915,6 +5950,15 @@ impl Registry {
             },
         );
         self.memory_stop = MemoryStop::Stopping(run_id);
+    }
+
+    /// Re-checks active memory last-resort once a person releases Live view
+    /// control (ADR 0040); critical-storage handback waits live in
+    /// `wait_for_handback_or_essential_failure`.
+    fn person_hold_released(&mut self) {
+        if self.last_resort_latest.reached {
+            self.last_resort(self.last_resort_latest);
+        }
     }
 
     /// Records the storage metrics for the engine's own folders plus any
@@ -5999,6 +6043,11 @@ impl Registry {
                 .flatten()
                 .find(|folder| sample.of(folder).is_some_and(Filesystem::is_critical))
             {
+                // ADR 0122: block new admissions immediately and request the
+                // safe-point stop; `watch_safe_points` keeps the handback rule
+                // while a person holds a page in the Live view and stops once
+                // the person hands back or leaves (or an essential write fails).
+                run.shared.governor.share().set_admissions_blocked(true);
                 stop_at_safe_point(
                     run,
                     StopReason::Resources {
@@ -6044,6 +6093,7 @@ impl Registry {
                 resource: goodfetch_protocol::run::Resource::Storage,
                 folder: Some(folder.display().to_string()),
             };
+            run.shared.governor.share().set_admissions_blocked(true);
             record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
             stop_at_safe_point(run, reason);
         }
@@ -6100,6 +6150,7 @@ impl Registry {
                 })
                 .await;
             if critical {
+                run.shared.governor.share().set_admissions_blocked(true);
                 stop_at_safe_point(
                     &run,
                     StopReason::Resources {
@@ -6123,6 +6174,7 @@ impl Registry {
             resource: goodfetch_protocol::run::Resource::Storage,
             folder: Some(folder.display().to_string()),
         };
+        run.shared.governor.share().set_admissions_blocked(true);
         record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
         stop_at_safe_point(run, reason);
     }

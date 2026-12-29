@@ -787,6 +787,25 @@ impl Error {
         .caused_by(source)
     }
 
+    /// A response's body could not be streamed or verified whole:
+    /// `body_unavailable`, preserving `message` and an optional cause
+    /// (ADR 0024).
+    pub(crate) fn body_unavailable(message: String, source: Option<BoxError>) -> Self {
+        let error = Self::of(&BODY_UNAVAILABLE, message);
+        match source {
+            Some(cause) => error.caused_by(cause),
+            None => error,
+        }
+    }
+
+    /// Normalizes a `page.body` failure (such as `body_not_found`) into
+    /// `body_unavailable`, preserving its message and attaching the original
+    /// error as `source()` (ADR 0024).
+    pub(crate) fn body_unavailable_from(source: Self) -> Self {
+        let message = source.message().to_owned();
+        Self::body_unavailable(message, Some(Box::new(source)))
+    }
+
     /// A response's body is not JSON, or not the JSON the program reads it
     /// as: `response_not_json` (ADR 0085), with serde's error as its cause.
     pub(crate) fn response_not_json(url: String, source: serde_json::Error) -> Self {

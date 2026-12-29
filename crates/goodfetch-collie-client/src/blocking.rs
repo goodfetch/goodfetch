@@ -812,6 +812,10 @@ impl Response {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
+    /// Reads a page body by its handle, for a Client that cannot read the
+    /// handle's file: sends the body in `$/chunk` notifications of at most 64
+    /// KiB, one per credit granted with `$/credit`, then answers its size.
+    ///
     /// Its body's bytes, as [`crate::Response::body`] reads them, blocking
     /// the calling thread until they are read.
     ///

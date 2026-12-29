@@ -4,6 +4,7 @@
 
 #[cfg(unix)]
 mod attached;
+mod body;
 mod browser_setup;
 mod call_cancelled;
 mod caller_secret_resolution;

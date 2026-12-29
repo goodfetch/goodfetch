@@ -9,6 +9,7 @@
 //! Daemon's Connection reaches its engine again by itself once the link
 //! drops, within `timeout.connect` (spec 606; see `relink`).
 
+mod body;
 mod opening;
 mod runtime;
 mod save;
@@ -18,7 +19,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{EngineInstance, HelloParams, HelloResult};
@@ -115,6 +116,9 @@ struct Inner {
     /// Whether this Connection reaches an Exposed (remote) Daemon rather than
     /// a local engine (`Endpoint::Exposed`).
     is_exposed: bool,
+    /// Effective `timeout.wait` bound resolved from `hello.timeouts`, used to
+    /// bound remote `page.body` streaming calls (ADR 0024).
+    wait_timeout: OnceLock<Option<Duration>>,
     /// Whether a close has returned, after which closing again does
     /// nothing, even when that close timed out with a task still running.
     closed: AtomicBool,
@@ -619,6 +623,16 @@ impl Core {
 
     pub(crate) fn is_exposed(&self) -> bool {
         self.0.is_exposed
+    }
+
+    /// Effective `timeout.wait` bound from `hello.timeouts`, or the catalog
+    /// default (30 s) when `hello.timeouts` omitted it; `None` when unbounded.
+    pub(crate) fn wait_timeout(&self) -> Option<Duration> {
+        self.0
+            .wait_timeout
+            .get()
+            .copied()
+            .unwrap_or_else(|| Some(body::default_wait_timeout()))
     }
 
     pub(crate) fn default_empty_replay(&self) -> bool {

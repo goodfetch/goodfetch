@@ -469,9 +469,23 @@ fn run_stdio(
     let served = rt.block_on(async {
         if let Some(discovered) = daemon {
             match open_verified_daemon_link(discovered, &daemon_context, &Handle::current()).await {
-                Ok((link, _resolved)) => {
-                    let server = McpServer::new(server_options, link);
-                    return match transports::serve_stdio(server).await {
+                Ok((link, resolved)) => {
+                    let (daemon_connector, initial_link) = DaemonConnector::new(
+                        resolved,
+                        choice,
+                        daemon_context,
+                        Handle::current(),
+                        Some(link),
+                    );
+                    let server = McpServer::with_connector(
+                        server_options,
+                        SharedEngineConnector::new(daemon_connector),
+                    );
+                    let outcome = transports::serve_stdio(server).await;
+                    if let Some(unused) = initial_link.lock().take() {
+                        unused.close().await;
+                    }
+                    return match outcome {
                         Ok(()) => McpServeOutcome::Ok,
                         Err(err) => McpServeOutcome::Error(err.to_string()),
                     };
@@ -619,6 +633,7 @@ async fn serve_http_probed_engine(
     match probe_daemon_for_http(choice, daemon, &daemon_context).await {
         Err(failure) => McpServeOutcome::Failure(failure),
         Ok(Some((verified_link, resolved_daemon))) => match serve_http_on_daemon(
+            choice,
             bind,
             auth,
             tls,
@@ -763,6 +778,7 @@ fn run_http(
     reason = "binds and serves the Streamable HTTP MCP server backed by a hello-verified Daemon"
 )]
 async fn serve_http_on_daemon(
+    choice: Choice,
     bind: SocketAddr,
     auth: HttpAuth,
     tls: HttpTls,
@@ -776,6 +792,7 @@ async fn serve_http_on_daemon(
 ) -> Result<(), String> {
     let (daemon_connector, initial_link) = DaemonConnector::new(
         resolved_daemon,
+        choice,
         daemon_context,
         Handle::current(),
         Some(verified_link),

@@ -2527,3 +2527,568 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
         tasks.wait().await;
     });
 }
+
+enum ReconnectStep {
+    DropOnFirstCall { drop_gate: CancellationToken },
+    AnswerImmediately { tag: &'static str },
+    Fail(EngineLinkError),
+}
+
+struct ReconnectContinuationConnector {
+    tasks: TaskTracker,
+    steps: Mutex<std::collections::VecDeque<ReconnectStep>>,
+    connects: Arc<AtomicUsize>,
+    calls_per_connect: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl EngineConnector for ReconnectContinuationConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        let tasks = self.tasks.clone();
+        let step = self
+            .steps
+            .lock()
+            .pop_front()
+            .expect("scripted continuation reconnect step");
+        let connects = Arc::clone(&self.connects);
+        let calls_per_connect = Arc::clone(&self.calls_per_connect);
+        Box::pin(async move {
+            let conn_idx = connects.fetch_add(1, Ordering::SeqCst);
+            if let ReconnectStep::Fail(err) = step {
+                return Err(err);
+            }
+            let call_slot = {
+                let mut calls = calls_per_connect.lock();
+                let slot = calls.len();
+                calls.push(Vec::new());
+                slot
+            };
+            let _ = conn_idx;
+            let (mcp_side, engine_side) = tokio::io::duplex(64 * 1024);
+            tasks.spawn(async move {
+                let (r, mut w) = tokio::io::split(engine_side);
+                let mut lines = BufReader::new(r).lines();
+                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
+                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
+                }
+                match step {
+                    ReconnectStep::DropOnFirstCall { drop_gate } => {
+                        if let Some(req) = read_next_tool_request(&mut lines).await {
+                            let url = req
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("url"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&req.method)
+                                .to_owned();
+                            calls_per_connect.lock()[call_slot].push(url);
+                            drop_gate.cancelled().await;
+                        }
+                        // Drop `w` and `lines` without answering to simulate link loss.
+                    }
+                    ReconnectStep::AnswerImmediately { tag } => {
+                        while let Some(req) = read_next_tool_request(&mut lines).await {
+                            let url = req
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("url"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&req.method)
+                                .to_owned();
+                            calls_per_connect.lock()[call_slot].push(url.clone());
+                            // Emit an untargeted warning to verify shared_across_callers persists on stateless HTTP.
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/log",
+                                    "params": {
+                                        "level": "warn",
+                                        "message": format!("untargeted-{tag}")
+                                    }
+                                }),
+                            )
+                            .await;
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": { "url": url, "status": 200, "tag": tag }
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    ReconnectStep::Fail(_) => unreachable!(),
+                }
+            });
+            let config = EngineLinkConfig {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.1.0").unwrap(),
+                token: None,
+                live_view_base_url: None,
+                redirect_dialer: None,
+                connect_timeout: None,
+            };
+            let (link, _) = EngineLink::connect(mcp_side, config).await?;
+            Ok(link)
+        })
+    }
+}
+
+async fn poll_until_continuation_lost<F, Fut>(mut read_once: F) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Value>,
+{
+    for _ in 0..80 {
+        let page = read_once().await;
+        if page["status"] == "lost" {
+            return page;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("continuation did not transition to lost after link drop");
+}
+
+#[test]
+fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across_transports() {
+    let rt = test_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let profile =
+            ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
+
+        // --- 1. Stdio (McpServer::with_connector) ---
+        let (stdio_now, stdio_clock) = step_clock(1_700_000_000_000);
+        let stdio_drop = CancellationToken::new();
+        let stdio_connects = Arc::new(AtomicUsize::new(0));
+        let stdio_calls = Arc::new(Mutex::new(Vec::new()));
+        let stdio_connector = SharedEngineConnector::new(ReconnectContinuationConnector {
+            tasks: tasks.clone(),
+            steps: Mutex::new(std::collections::VecDeque::from([
+                ReconnectStep::DropOnFirstCall {
+                    drop_gate: stdio_drop.clone(),
+                },
+                ReconnectStep::AnswerImmediately { tag: "stdio-gen2" },
+            ])),
+            connects: Arc::clone(&stdio_connects),
+            calls_per_connect: Arc::clone(&stdio_calls),
+        });
+        let stdio_server = McpServer::with_connector(
+            ServerOptions {
+                product: Product::Collie,
+                version: "0.1.0".to_owned(),
+                profile: profile.clone(),
+                resources: ResourceStore::default(),
+                continuation: Some(ContinuationConfig {
+                    limits: default_limits(),
+                    clock: stdio_clock,
+                }),
+            },
+            stdio_connector,
+        );
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(s_io);
+        tasks.spawn(async move {
+            let _ = transports::serve_io(stdio_server, sr, sw).await;
+        });
+        let (cr, cw) = tokio::io::split(c_io);
+        let stdio_client = ().serve((cr, cw)).await.expect("stdio client init");
+
+        let started = stdio_client
+            .call_tool(CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
+                "page_id": "p1",
+                "url": "https://stdio-drop.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 0 }
+            }))))
+            .await
+            .expect("stdio cont start");
+        let cont_id = structured(&started)["continuation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let initial_expires_at = structured(&started)["expires_at"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let initial_exec_deadline = structured(&started)["execution_deadline"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(structured(&started)["status"], "running");
+
+        stdio_drop.cancel();
+        let lost_page = poll_until_continuation_lost(|| {
+            let peer = stdio_client.peer().clone();
+            let id = cont_id.clone();
+            async move {
+                let res = peer
+                    .call_tool(
+                        CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(
+                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 })),
+                        ),
+                    )
+                    .await
+                    .expect("stdio read");
+                structured(&res).clone()
+            }
+        })
+        .await;
+        assert_eq!(lost_page["error"]["code"], "continuation_owner_lost");
+        assert_eq!(
+            lost_page["expires_at"].as_str().unwrap(),
+            initial_expires_at,
+            "link loss must not extend continuation retention expiry"
+        );
+        assert_eq!(
+            lost_page["execution_deadline"].as_str().unwrap(),
+            initial_exec_deadline,
+            "link loss must not extend continuation execution deadline"
+        );
+        assert_eq!(stdio_connects.load(Ordering::SeqCst), 1);
+
+        // Next call reconnects to gen 2 with ZERO replay of `https://stdio-drop.test`.
+        let next_stdio = stdio_client
+            .call_tool(CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
+                "page_id": "p1",
+                "url": "https://stdio-after.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 2_000 }
+            }))))
+            .await
+            .expect("stdio reconnect call");
+        assert_ne!(next_stdio.is_error, Some(true));
+        assert_eq!(structured(&next_stdio)["tag"], "stdio-gen2");
+        assert_eq!(stdio_connects.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            stdio_calls.lock()[1],
+            vec!["https://stdio-after.test".to_owned()]
+        );
+
+        // Advancing step clock past original 60_000 ms retention expires the lost entry (no extension).
+        *stdio_now.lock() = 1_700_000_060_001;
+        let expired = stdio_client
+            .call_tool(
+                CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME)
+                    .with_arguments(obj(json!({ "continuation_id": cont_id, "cursor": 0 }))),
+            )
+            .await
+            .expect("expired read");
+        assert_eq!(expired.is_error, Some(true));
+        assert_eq!(structured(&expired)["code"], "continuation_expired");
+        let _ = stdio_client.cancel().await;
+
+        // --- 2. Stateful Streamable HTTP ---
+        let cancellation = CancellationToken::new();
+        let (_, http_clock) = step_clock(1_700_000_000_000);
+        let http_drop = CancellationToken::new();
+        let http_connects = Arc::new(AtomicUsize::new(0));
+        let http_calls = Arc::new(Mutex::new(Vec::new()));
+        let launch_token = "stateful-cont-reconnect-token".to_owned();
+        let bound_stateful = transports::BoundHttpServer::bind(
+            transports::HttpServerConfig {
+                bind: transports::DEFAULT_HTTP_BIND.parse().unwrap(),
+                auth: transports::HttpAuth::LaunchToken(SecretString::from(launch_token.clone())),
+                tls: transports::HttpTls::Plain,
+                refusals: None,
+                cancellation: cancellation.clone(),
+            },
+            ServerOptions {
+                product: Product::Collie,
+                version: "0.1.0".to_owned(),
+                profile: profile.clone(),
+                resources: ResourceStore::default(),
+                continuation: Some(ContinuationConfig {
+                    limits: default_limits(),
+                    clock: http_clock.clone(),
+                }),
+            },
+            SharedEngineConnector::new(ReconnectContinuationConnector {
+                tasks: tasks.clone(),
+                steps: Mutex::new(std::collections::VecDeque::from([
+                    ReconnectStep::DropOnFirstCall {
+                        drop_gate: http_drop.clone(),
+                    },
+                    ReconnectStep::AnswerImmediately {
+                        tag: "stateful-gen2",
+                    },
+                ])),
+                connects: Arc::clone(&http_connects),
+                calls_per_connect: Arc::clone(&http_calls),
+            }),
+        )
+        .await
+        .expect("bind stateful HTTP");
+        let stateful_url = bound_stateful.url().to_owned();
+        tasks.spawn(async move {
+            let _ = bound_stateful.serve().await;
+        });
+
+        let _ = crate::oauth::ring_provider().install_default();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "in-process HTTP continuation reconnect test uses reqwest against loopback BoundHttpServer"
+        )]
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let http_client = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                http.clone(),
+                StreamableHttpClientTransportConfig::with_uri(stateful_url)
+                    .auth_header(launch_token),
+            ))
+            .await
+            .expect("stateful HTTP init");
+
+        let s_start = http_client
+            .call_tool(CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
+                "page_id": "p1",
+                "url": "https://http-drop.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 0 }
+            }))))
+            .await
+            .expect("stateful start");
+        let stateful_cont_id = structured(&s_start)["continuation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        http_drop.cancel();
+        let stateful_lost = poll_until_continuation_lost(|| {
+            let peer = http_client.peer().clone();
+            let id = stateful_cont_id.clone();
+            async move {
+                let res = peer
+                    .call_tool(
+                        CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(
+                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 })),
+                        ),
+                    )
+                    .await
+                    .expect("stateful read");
+                structured(&res).clone()
+            }
+        })
+        .await;
+        assert_eq!(stateful_lost["error"]["code"], "continuation_owner_lost");
+
+        let s_after = http_client
+            .call_tool(CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
+                "page_id": "p1",
+                "url": "https://http-after.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 2_000 }
+            }))))
+            .await
+            .expect("stateful after reconnect");
+        assert_ne!(s_after.is_error, Some(true));
+        assert_eq!(structured(&s_after)["tag"], "stateful-gen2");
+        assert_eq!(
+            http_calls.lock()[1],
+            vec!["https://http-after.test".to_owned()]
+        );
+        let _ = http_client.cancel().await;
+
+        // --- 3. Stateless 2026-07-28 OAuth HTTP (preserves shared_across_callers + typed admission errors) ---
+        let issuer = "https://cont-reconnect.issuer.test";
+        let audience = "https://cont-reconnect.local/mcp";
+        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let kid = "ed25519-k2";
+        let oauth = Arc::new(OAuthResourceServer::new(
+            OAuthConfig::new(issuer, audience).unwrap(),
+            SharedOAuthMetadataFetcher::new(StaticJwksFetcher {
+                issuer: issuer.to_owned(),
+                jwks: json!({
+                    "keys": [{
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "kid": kid,
+                        "x": BASE64URL_NOPAD.encode(key.verifying_key().as_bytes()),
+                    }]
+                }),
+            }),
+            EpochSecondsClock::new(|| 1_700_000_000),
+        ));
+        let token_alice = sign_ed25519_jwt(
+            &key,
+            kid,
+            &json!({ "iss": issuer, "aud": audience, "exp": 1_700_000_600, "sub": "alice", "jti": "jti-a" }),
+        );
+        let stateless_drop = CancellationToken::new();
+        let stateless_connects = Arc::new(AtomicUsize::new(0));
+        let stateless_calls = Arc::new(Mutex::new(Vec::new()));
+        let refused_err = ErrorObject {
+            code: -32000,
+            message: "stateless daemon refused hello".to_owned(),
+            data: goodfetch_protocol::jsonrpc::ErrorData {
+                code: "protocol_version_unsupported".to_owned(),
+                retryable: false,
+                details: Map::new(),
+            },
+        };
+        let bound_stateless = transports::BoundHttpServer::bind(
+            transports::HttpServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                auth: transports::HttpAuth::OAuth(oauth),
+                tls: transports::HttpTls::Plain,
+                refusals: None,
+                cancellation: cancellation.clone(),
+            },
+            ServerOptions {
+                product: Product::Collie,
+                version: "0.1.0".to_owned(),
+                profile,
+                resources: ResourceStore::default(),
+                continuation: Some(ContinuationConfig {
+                    limits: default_limits(),
+                    clock: http_clock,
+                }),
+            },
+            SharedEngineConnector::new(ReconnectContinuationConnector {
+                tasks: tasks.clone(),
+                steps: Mutex::new(std::collections::VecDeque::from([
+                    ReconnectStep::DropOnFirstCall {
+                        drop_gate: stateless_drop.clone(),
+                    },
+                    ReconnectStep::Fail(EngineLinkError::Transport(
+                        "stateless reconnect failed".to_owned(),
+                    )),
+                    ReconnectStep::Fail(EngineLinkError::Refused(refused_err)),
+                    ReconnectStep::AnswerImmediately {
+                        tag: "stateless-gen2",
+                    },
+                ])),
+                connects: Arc::clone(&stateless_connects),
+                calls_per_connect: Arc::clone(&stateless_calls),
+            }),
+        )
+        .await
+        .expect("bind stateless OAuth HTTP");
+        let stateless_url = bound_stateless.url().to_owned();
+        tasks.spawn(async move {
+            let _ = bound_stateless.serve().await;
+        });
+
+        let (st1, body1) = post_stateless_tool_call(
+            &http,
+            &stateless_url,
+            &token_alice,
+            "page_goto",
+            json!({
+                "page_id": "p1",
+                "url": "https://stateless-drop.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 0 }
+            }),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        let st_id = body1["result"]["structuredContent"]["continuation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        stateless_drop.cancel();
+        let stateless_lost = poll_until_continuation_lost(|| {
+            let http = http.clone();
+            let url = stateless_url.clone();
+            let tok = token_alice.clone();
+            let id = st_id.clone();
+            async move {
+                let (_, body) = post_stateless_tool_call(
+                    &http,
+                    &url,
+                    &tok,
+                    CONTINUATION_READ_TOOL_NAME,
+                    json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 }),
+                )
+                .await;
+                body["result"]["structuredContent"].clone()
+            }
+        })
+        .await;
+        assert_eq!(stateless_lost["error"]["code"], "continuation_owner_lost");
+
+        // Continuation admission Transport error -> typed `connection_lost` (retryable: true).
+        let (st_t, body_t) = post_stateless_tool_call(
+            &http,
+            &stateless_url,
+            &token_alice,
+            "page_goto",
+            json!({
+                "page_id": "p1",
+                "url": "https://stateless-transport-fail.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 0 }
+            }),
+        )
+        .await;
+        assert_eq!(st_t, 200);
+        assert_eq!(body_t["result"]["isError"], true);
+        assert_eq!(
+            body_t["result"]["structuredContent"]["code"],
+            "connection_lost"
+        );
+        assert_eq!(body_t["result"]["structuredContent"]["retryable"], true);
+
+        // Continuation admission Refused error -> exact engine ErrorObject projected as CallToolResult.
+        let (st_r, body_r) = post_stateless_tool_call(
+            &http,
+            &stateless_url,
+            &token_alice,
+            "page_goto",
+            json!({
+                "page_id": "p1",
+                "url": "https://stateless-refused-fail.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 0 }
+            }),
+        )
+        .await;
+        assert_eq!(st_r, 200);
+        assert_eq!(body_r["result"]["isError"], true);
+        assert_eq!(
+            body_r["result"]["structuredContent"]["code"],
+            "protocol_version_unsupported"
+        );
+
+        // Next call reconnects stateless shared link cleanly and omits untargeted shared warnings!
+        let (st_ok, body_ok) = post_stateless_tool_call(
+            &http,
+            &stateless_url,
+            &token_alice,
+            "page_goto",
+            json!({
+                "page_id": "p1",
+                "url": "https://stateless-after.test",
+                "timeout": 10_000,
+                "continuation": { "wait_ms": 2_000 }
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        assert_ne!(body_ok["result"]["isError"], json!(true), "{body_ok}");
+        assert_eq!(
+            body_ok["result"]["structuredContent"]["tag"],
+            "stateless-gen2"
+        );
+        // Verify untargeted warning did NOT leak onto the reconnected shared stateless link.
+        let body_str = serde_json::to_string(&body_ok).unwrap();
+        assert!(!body_str.contains("untargeted-stateless-gen2"));
+        assert_eq!(
+            stateless_calls.lock().last().unwrap(),
+            &vec!["https://stateless-after.test".to_owned()]
+        );
+
+        cancellation.cancel();
+        tasks.close();
+        tasks.wait().await;
+    });
+}

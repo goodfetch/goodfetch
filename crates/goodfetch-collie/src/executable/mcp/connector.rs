@@ -17,6 +17,7 @@ use goodfetch_collie_client::{ConnectTimeout, Error, ErrorCode};
 use goodfetch_engine::Identity;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
+use goodfetch_engine::settings::{Resolved, SettingsError};
 use goodfetch_engine::sync::Mutex;
 use goodfetch_engine::transport::InMemoryDialer;
 use goodfetch_mcp::engine::{
@@ -176,6 +177,7 @@ pub(super) struct McpDaemonContext {
     pub(super) environment: BTreeMap<OsString, OsString>,
     pub(super) clock: Clock,
     pub(super) majors_pick: MajorsPick,
+    pub(super) settings: Result<Resolved, SettingsError>,
     pub(super) connect_timeout: ConnectTimeout,
 }
 
@@ -188,7 +190,19 @@ impl McpDaemonContext {
             environment: machine.environment.clone(),
             clock: machine.clock,
             majors_pick: machine.majors_pick(),
+            settings: machine.settings.clone(),
             connect_timeout,
+        }
+    }
+
+    fn machine(&self) -> Machine<'_> {
+        Machine {
+            identity: &self.identity,
+            home: &self.home,
+            environment: &self.environment,
+            executable: self.executable.clone(),
+            clock: self.clock,
+            settings: &self.settings,
         }
     }
 
@@ -482,25 +496,49 @@ pub(super) async fn handle_mcp_daemon_open_error(
     }
 }
 
+enum DaemonDiscoveryMode {
+    /// Remote Daemon (`GOODFETCH_URL`): retains its configured target and token
+    /// across reconnects without reading local `daemon.json`.
+    Remote(DiscoveredMcpDaemon),
+    /// Local Daemon: re-reads `daemon.json` via [`Machine::daemon_for_mcp`] on
+    /// every reconnect so restarted Daemons' fresh 32-byte tokens and endpoints
+    /// are picked up (`start_if_stopped` is true only for `--daemon`;
+    /// `Choice::Auto` never switches silently to an in-process Attached engine).
+    Local { start_if_stopped: bool },
+}
+
+impl DaemonDiscoveryMode {
+    fn from_discovered(resolved: DiscoveredMcpDaemon, choice: Choice) -> Self {
+        if resolved.remote {
+            Self::Remote(resolved)
+        } else {
+            Self::Local {
+                start_if_stopped: choice == Choice::Daemon,
+            }
+        }
+    }
+}
+
 pub(super) struct DaemonConnector {
-    current: Mutex<DiscoveredMcpDaemon>,
+    mode: DaemonDiscoveryMode,
     initial_link: Arc<Mutex<Option<EngineLink>>>,
-    context: McpDaemonContext,
+    context: Arc<McpDaemonContext>,
     handle: Handle,
 }
 
 impl DaemonConnector {
     pub(super) fn new(
         daemon: DiscoveredMcpDaemon,
+        choice: Choice,
         context: McpDaemonContext,
         handle: Handle,
         initial_link: Option<EngineLink>,
     ) -> (Self, Arc<Mutex<Option<EngineLink>>>) {
         let initial_link = Arc::new(Mutex::new(initial_link));
         let connector = Self {
-            current: Mutex::new(daemon),
+            mode: DaemonDiscoveryMode::from_discovered(daemon, choice),
             initial_link: Arc::clone(&initial_link),
-            context,
+            context: Arc::new(context),
             handle,
         };
         (connector, initial_link)
@@ -517,11 +555,42 @@ impl EngineConnector for DaemonConnector {
             {
                 return Ok(link);
             }
-            let initial = self.current.lock().clone();
-            let (link, resolved) = open_verified_daemon_link(initial, &self.context, &self.handle)
+            let initial = match &self.mode {
+                DaemonDiscoveryMode::Remote(daemon) => daemon.clone(),
+                DaemonDiscoveryMode::Local { start_if_stopped } => {
+                    let ctx = Arc::clone(&self.context);
+                    let start = *start_if_stopped;
+                    let tasks = TaskTracker::new();
+                    let discovered = tasks
+                        .spawn_blocking_on(
+                            move || ctx.machine().daemon_for_mcp(start),
+                            &self.handle,
+                        )
+                        .await
+                        .map_err(|err| {
+                            EngineLinkError::Transport(format!(
+                                "local Daemon discovery failed: {err}"
+                            ))
+                        })?;
+                    match discovered {
+                        Ok(Some(found)) => DiscoveredMcpDaemon::from(found),
+                        Ok(None) => {
+                            return Err(EngineLinkError::Transport(
+                                "the local Daemon is not running".to_owned(),
+                            ));
+                        }
+                        Err(Failure::Unavailable(message)) => {
+                            return Err(EngineLinkError::Transport(message));
+                        }
+                        Err(other) => {
+                            return Err(EngineLinkError::Refused(other.into_error()));
+                        }
+                    }
+                }
+            };
+            let (link, _resolved) = open_verified_daemon_link(initial, &self.context, &self.handle)
                 .await
                 .map_err(McpDaemonOpenError::into_engine_link_error)?;
-            *self.current.lock() = resolved;
             Ok(link)
         })
     }
@@ -975,6 +1044,7 @@ mod tests {
             let ctx = test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
             let (connector, _unused) = DaemonConnector::new(
                 DiscoveredMcpDaemon::from_runtime_file(old_file),
+                Choice::Auto,
                 ctx,
                 Handle::current(),
                 None,
@@ -1076,6 +1146,333 @@ mod tests {
             link.close().await;
             tasks.close();
             tasks.wait().await;
+        });
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "unit test helper binds a loopback TCP listener acting as one scripted Daemon generation"
+    )]
+    async fn spawn_one_shot_hello_daemon(
+        tasks: &TaskTracker,
+        expected_token: &'static str,
+        instance: &'static str,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tasks.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            let Message::Request(hello) = serde_json::from_str(&hello_line).unwrap() else {
+                panic!("expected hello");
+            };
+            assert_eq!(hello.params.unwrap()["token"], expected_token);
+            send_json_reply(&mut write, &hello_ok_json(&hello.id, instance)).await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(Message::Request(req)) = serde_json::from_str(&line) {
+                    send_json_reply(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": { "instance": instance }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn local_daemon_connector_rediscovers_daemon_json_fresh_token_and_port_on_reconnect() {
+        let rt = runtime::multi_thread(Threads::of(None));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::new(dir.path().to_owned());
+            let version = ProductVersion::parse("0.1.0").unwrap();
+            let files = DaemonFiles::of(&home, &version);
+            let tasks = TaskTracker::new();
+
+            // Generation 1 local Daemon with 32-byte hex token and port 1.
+            let token1 = "1111111111111111111111111111111111111111111111111111111111111111";
+            let addr1 = spawn_one_shot_hello_daemon(&tasks, token1, "local-gen-1").await;
+            let lock1 = files.serving_lock().unwrap();
+            let gen1_runtime = DaemonRuntimeFile {
+                version: version.clone(),
+                pid: 31_001,
+                endpoint: DaemonEndpoint::Tcp(addr1),
+                token: DaemonToken::new(token1),
+            };
+            files.publish(&gen1_runtime).unwrap();
+
+            let ctx = test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
+            let (initial_link, resolved1) = open_verified_daemon_link(
+                DiscoveredMcpDaemon::from_runtime_file(gen1_runtime),
+                &ctx,
+                &Handle::current(),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("initial open failed: {:?}", err.into_engine_link_error())
+            });
+
+            let (connector, _) = DaemonConnector::new(
+                resolved1,
+                Choice::Auto,
+                ctx,
+                Handle::current(),
+                Some(initial_link),
+            );
+
+            // First connect() reuses the already-open initial link.
+            let link1 = connector.connect().await.expect("reuse initial link");
+            let r1 = link1
+                .call(
+                    "run.report",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("call on gen 1");
+            assert_eq!(r1["instance"], "local-gen-1");
+            link1.close().await;
+            drop(lock1);
+
+            // Simulate local Daemon restart: new serving lock, brand-new 32-byte token & new port.
+            let token2 = "2222222222222222222222222222222222222222222222222222222222222222";
+            let addr2 = spawn_one_shot_hello_daemon(&tasks, token2, "local-gen-2").await;
+            let _lock2 = files.serving_lock().unwrap();
+            files
+                .publish(&DaemonRuntimeFile {
+                    version: version.clone(),
+                    pid: 31_002,
+                    endpoint: DaemonEndpoint::Tcp(addr2),
+                    token: DaemonToken::new(token2),
+                })
+                .unwrap();
+
+            // Reconnect MUST re-read daemon.json to pick up token2 and addr2.
+            let link2 = connector
+                .connect()
+                .await
+                .expect("rediscover restarted local Daemon");
+            let r2 = link2
+                .call(
+                    "run.report",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("call on gen 2");
+            assert_eq!(r2["instance"], "local-gen-2");
+
+            link2.close().await;
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn choice_auto_fails_closed_when_local_daemon_stopped_and_choice_daemon_attempts_start() {
+        let rt = runtime::multi_thread(Threads::of(None));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::new(dir.path().to_owned());
+            let version = ProductVersion::parse("0.1.0").unwrap();
+            let files = DaemonFiles::of(&home, &version);
+            let tasks = TaskTracker::new();
+
+            let stale_discovered = DiscoveredMcpDaemon {
+                target: DaemonTarget::Plain(DaemonEndpoint::Tcp(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    9,
+                ))),
+                token: DaemonToken::new("stale-tok"),
+                remote: false,
+                service: false,
+                pid: Some(40_001),
+            };
+
+            // 1. Choice::Auto when no local Daemon is running -> fails closed with Transport
+            //    (NEVER silently switches to an in-process Attached engine).
+            let ctx_auto =
+                test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
+            let (auto_connector, _) = DaemonConnector::new(
+                stale_discovered.clone(),
+                Choice::Auto,
+                ctx_auto,
+                Handle::current(),
+                None,
+            );
+            let stopped_err = auto_connector
+                .connect()
+                .await
+                .expect_err("Auto connector must fail closed when local Daemon is stopped");
+            assert!(
+                matches!(stopped_err, EngineLinkError::Transport(ref msg) if msg.contains("not running")),
+                "unexpected Auto stopped error: {stopped_err:?}"
+            );
+
+            // 2. Choice::Daemon when no local Daemon is running invokes `daemon_for_mcp(true)`
+            //    (which checks machine settings before starting); an unreadable settings error
+            //    surfaces as EngineLinkError::Refused proving the start path ran.
+            let mut ctx_daemon =
+                test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
+            ctx_daemon.settings = Err(SettingsError::Invalid {
+                key: "daemon.idle_timeout".to_owned(),
+                layer: None,
+                reason: "forced invalid machine setting for start-path check".to_owned(),
+            });
+            let (daemon_connector, _) = DaemonConnector::new(
+                stale_discovered,
+                Choice::Daemon,
+                ctx_daemon,
+                Handle::current(),
+                None,
+            );
+            let start_err = daemon_connector
+                .connect()
+                .await
+                .expect_err("Daemon connector must attempt start path and surface Refused");
+            assert!(
+                matches!(start_err, EngineLinkError::Refused(ref obj) if obj.data.code == "setting_invalid"),
+                "expected setting_invalid Refused from start path, got: {start_err:?}"
+            );
+
+            // 3. Once a local Daemon starts and publishes daemon.json, Choice::Auto reconnects.
+            let live_token = "3333333333333333333333333333333333333333333333333333333333333333";
+            let live_addr = spawn_one_shot_hello_daemon(&tasks, live_token, "local-restarted").await;
+            let _serving_lock = files.serving_lock().unwrap();
+            files
+                .publish(&DaemonRuntimeFile {
+                    version,
+                    pid: 40_002,
+                    endpoint: DaemonEndpoint::Tcp(live_addr),
+                    token: DaemonToken::new(live_token),
+                })
+                .unwrap();
+
+            let link = auto_connector
+                .connect()
+                .await
+                .expect("Auto connector reconnects once local Daemon is running again");
+            let reply = link
+                .call(
+                    "run.report",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("call succeeds after local Daemon returns");
+            assert_eq!(reply["instance"], "local-restarted");
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn remote_daemon_connector_retains_configured_url_and_token_ignoring_local_daemon_json() {
+        let rt = runtime::multi_thread(Threads::of(None));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::new(dir.path().to_owned());
+            let version = ProductVersion::parse("0.1.0").unwrap();
+            let files = DaemonFiles::of(&home, &version);
+            let tasks = TaskTracker::new();
+
+            // Publish an unrelated local daemon.json pointing to a dead port with a different token.
+            let _local_lock = files.serving_lock().unwrap();
+            files
+                .publish(&DaemonRuntimeFile {
+                    version,
+                    pid: 55_555,
+                    endpoint: DaemonEndpoint::Tcp(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        9,
+                    )),
+                    token: DaemonToken::new("local-should-be-ignored"),
+                })
+                .unwrap();
+
+            let remote_addr =
+                spawn_one_shot_hello_daemon(&tasks, "remote-configured-tok", "remote-daemon").await;
+            let remote = DiscoveredMcpDaemon {
+                target: DaemonTarget::Plain(DaemonEndpoint::Tcp(remote_addr)),
+                token: DaemonToken::new("remote-configured-tok"),
+                remote: true,
+                service: false,
+                pid: None,
+            };
+            let ctx = test_daemon_context(&home, ConnectTimeout::after(Duration::from_secs(3)));
+            let (connector, _) =
+                DaemonConnector::new(remote, Choice::Auto, ctx, Handle::current(), None);
+
+            let link = connector
+                .connect()
+                .await
+                .expect("remote connector must use configured target and token");
+            let reply = link
+                .call(
+                    "run.report",
+                    Map::new(),
+                    TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("remote call ok");
+            assert_eq!(reply["instance"], "remote-daemon");
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn in_memory_connector_fails_closed_when_attached_engine_stops_without_restarting() {
+        let rt = runtime::multi_thread(Threads::of(None));
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let (listener, _) = Network::InMemory(network)
+                .listen_at(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            // Simulate the in-process Attached engine exiting (dropping its listener).
+            drop(listener);
+
+            let connector = InMemoryConnector {
+                dialer,
+                config: in_memory_link_config(
+                    Product::Collie,
+                    ProductVersion::parse("0.1.0").unwrap(),
+                    None,
+                ),
+            };
+            let err = connector
+                .connect()
+                .await
+                .expect_err("dead in-process Attached engine must never restart in place (ADR 0148)");
+            assert!(
+                matches!(err, EngineLinkError::Transport(ref msg) if msg.contains("in-process engine")),
+                "unexpected InMemoryConnector error: {err:?}"
+            );
         });
     }
 }

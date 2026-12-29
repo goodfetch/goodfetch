@@ -588,3 +588,796 @@ fn fire_gate(gate: Option<Arc<LinkLossGate>>) {
         gate.fire_once();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, Message, Request, TraceContext};
+    use serde_json::{Map, Value, json};
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
+    };
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    use super::*;
+    use crate::engine::{EngineConnector, EngineLinkConfig};
+    use crate::sync::{AtomicUsize, Ordering};
+
+    fn test_rt() -> tokio::runtime::Runtime {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime builds")
+    }
+
+    struct HandleFakeEngine {
+        lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+        write: WriteHalf<DuplexStream>,
+    }
+
+    impl HandleFakeEngine {
+        fn new(stream: DuplexStream) -> Self {
+            let (read, write) = tokio::io::split(stream);
+            Self {
+                lines: BufReader::new(read).lines(),
+                write,
+            }
+        }
+
+        async fn read_request(&mut self) -> Request {
+            loop {
+                let line = self
+                    .lines
+                    .next_line()
+                    .await
+                    .expect("read line")
+                    .expect("stream still open");
+                if let Message::Request(req) = serde_json::from_str(&line).expect("json-rpc") {
+                    return req;
+                }
+            }
+        }
+
+        async fn write_json(&mut self, value: &Value) {
+            let mut bytes = serde_json::to_vec(value).expect("serialize");
+            bytes.push(b'\n');
+            self.write.write_all(&bytes).await.expect("write");
+            self.write.flush().await.expect("flush");
+        }
+
+        async fn reply_hello(&mut self, max_calls_in_flight: Option<u64>) {
+            let req = self.read_request().await;
+            assert_eq!(req.method, "hello");
+            let mut res = Map::new();
+            res.insert("protocol_version".to_owned(), json!("0.1"));
+            res.insert("product".to_owned(), json!("collie"));
+            res.insert("product_version".to_owned(), json!("0.1.0"));
+            res.insert(
+                "engine_instance".to_owned(),
+                json!("01handletestengine000000"),
+            );
+            if let Some(cap) = max_calls_in_flight {
+                res.insert("max_calls_in_flight".to_owned(), json!(cap));
+            }
+            self.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "result": Value::Object(res),
+            }))
+            .await;
+        }
+    }
+
+    async fn open_live_pair(
+        tasks: &TaskTracker,
+        max_calls_in_flight: Option<u64>,
+    ) -> (EngineLink, HandleFakeEngine) {
+        let (mcp_io, eng_io) = tokio::io::duplex(64 * 1024);
+        let mut engine = HandleFakeEngine::new(eng_io);
+        let config = EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
+        };
+        let connect_task = tasks.spawn(EngineLink::connect(mcp_io, config));
+        engine.reply_hello(max_calls_in_flight).await;
+        let (link, _) = connect_task
+            .await
+            .expect("connect task ok")
+            .expect("hello ok");
+        (link, engine)
+    }
+
+    enum ConnectStep {
+        Ok {
+            cap: Option<u64>,
+            gate: Option<(Arc<Notify>, Arc<Notify>)>,
+            pre_close: bool,
+        },
+        Err {
+            error: EngineLinkError,
+            gate: Option<(Arc<Notify>, Arc<Notify>)>,
+        },
+    }
+
+    struct QueueConnector {
+        steps: Mutex<VecDeque<ConnectStep>>,
+        engines: Mutex<Vec<HandleFakeEngine>>,
+        attempts: AtomicUsize,
+        tasks: TaskTracker,
+    }
+
+    impl QueueConnector {
+        fn new(tasks: TaskTracker, steps: Vec<ConnectStep>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(VecDeque::from(steps)),
+                engines: Mutex::new(Vec::new()),
+                attempts: AtomicUsize::new(0),
+                tasks,
+            })
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+
+        fn take_engine(&self) -> HandleFakeEngine {
+            self.engines.lock().remove(0)
+        }
+    }
+
+    struct ArcQueueConnector(Arc<QueueConnector>);
+
+    impl EngineConnector for ArcQueueConnector {
+        fn connect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>>
+        {
+            let inner = Arc::clone(&self.0);
+            Box::pin(async move {
+                inner.attempts.fetch_add(1, Ordering::SeqCst);
+                let step = inner
+                    .steps
+                    .lock()
+                    .pop_front()
+                    .expect("scripted connect step present");
+                match step {
+                    ConnectStep::Ok {
+                        cap,
+                        gate,
+                        pre_close,
+                    } => {
+                        if let Some((entered, release)) = gate {
+                            entered.notify_waiters();
+                            release.notified().await;
+                        }
+                        let (link, engine) = open_live_pair(&inner.tasks, cap).await;
+                        if pre_close {
+                            link.close().await;
+                        }
+                        inner.engines.lock().push(engine);
+                        Ok(link)
+                    }
+                    ConnectStep::Err { error, gate } => {
+                        if let Some((entered, release)) = gate {
+                            entered.notify_waiters();
+                            release.notified().await;
+                        }
+                        Err(error)
+                    }
+                }
+            })
+        }
+    }
+
+    fn refused_error(code: &str, message: &str) -> ErrorObject {
+        ErrorObject {
+            code: -32000,
+            message: message.to_owned(),
+            data: ErrorData {
+                code: code.to_owned(),
+                retryable: false,
+                details: Map::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn single_flight_coalesces_concurrent_connect_success_and_failure() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let entered_ok = Arc::new(Notify::new());
+            let release_ok = Arc::new(Notify::new());
+            let entered_err = Arc::new(Notify::new());
+            let release_err = Arc::new(Notify::new());
+
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: Some((Arc::clone(&entered_ok), Arc::clone(&release_ok))),
+                        pre_close: false,
+                    },
+                    ConnectStep::Err {
+                        error: EngineLinkError::Transport("daemon restarting".to_owned()),
+                        gate: Some((Arc::clone(&entered_err), Arc::clone(&release_err))),
+                    },
+                    ConnectStep::Err {
+                        error: EngineLinkError::Refused(refused_error(
+                            "protocol_version_unsupported",
+                            "version mismatch",
+                        )),
+                        gate: None,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                ],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                false,
+                None,
+            ));
+
+            // 1. Four concurrent callers coalesce onto ONE initial connect.
+            let mut waiters = Vec::new();
+            for _ in 0..4 {
+                let h = Arc::clone(&handle);
+                waiters.push(tasks.spawn(async move { h.acquire().await }));
+            }
+            entered_ok.notified().await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(connector.attempts(), 1);
+            release_ok.notify_waiters();
+
+            let mut first_gen = None;
+            for w in waiters {
+                let acq = w.await.unwrap().expect("coalesced connect ok");
+                assert_eq!(acq.generation, 1);
+                assert!(!acq.reconnected);
+                first_gen = Some(acq.link);
+            }
+            assert_eq!(connector.attempts(), 1);
+
+            // 2. Close gen 1 -> 4 concurrent reconnect callers coalesce onto ONE failed attempt.
+            first_gen.unwrap().close().await;
+            let _eng1 = connector.take_engine();
+
+            let mut err_waiters = Vec::new();
+            for _ in 0..4 {
+                let h = Arc::clone(&handle);
+                err_waiters.push(tasks.spawn(async move { h.acquire().await }));
+            }
+            entered_err.notified().await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(connector.attempts(), 2);
+            release_err.notify_waiters();
+
+            for w in err_waiters {
+                let err = w.await.unwrap().err().expect("coalesced error");
+                assert!(
+                    matches!(err, EngineLinkError::Transport(ref m) if m == "daemon restarting"),
+                    "unexpected coalesced err: {err:?}"
+                );
+            }
+            assert_eq!(connector.attempts(), 2);
+
+            // 3. Subsequent caller gets Refused untouched, then next call reconnects to gen 2.
+            let refused = handle
+                .acquire()
+                .await
+                .err()
+                .expect("refused error surfaced");
+            assert!(matches!(
+                refused,
+                EngineLinkError::Refused(ref obj) if obj.data.code == "protocol_version_unsupported"
+            ));
+            assert_eq!(connector.attempts(), 3);
+
+            let reconnected = handle.acquire().await.expect("gen 2 reconnect ok");
+            assert_eq!(reconnected.generation, 2);
+            assert!(reconnected.reconnected);
+            assert_eq!(connector.attempts(), 4);
+
+            handle.close().await;
+            let _eng2 = connector.take_engine();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn leader_cancel_handover_promotes_waiting_caller() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let entered = Arc::new(Notify::new());
+            let never_release = Arc::new(Notify::new());
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: Some((Arc::clone(&entered), Arc::clone(&never_release))),
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                ],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                false,
+                None,
+            ));
+
+            let leader_cancel = CancellationToken::new();
+            let h_leader = Arc::clone(&handle);
+            let lc = leader_cancel.clone();
+            let leader = tasks.spawn(async move {
+                h_leader
+                    .call(
+                        "run.report",
+                        &Map::new(),
+                        &TraceContext::default(),
+                        None,
+                        CallMeta::default(),
+                        lc,
+                    )
+                    .await
+            });
+            entered.notified().await;
+
+            let h_waiter = Arc::clone(&handle);
+            let waiter = tasks.spawn(async move { h_waiter.acquire().await });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(connector.attempts(), 1);
+
+            // Cancel leader: FlightGuard abandons flight 1 and promotes waiter to flight 2.
+            leader_cancel.cancel();
+            let leader_err = leader
+                .await
+                .unwrap()
+                .expect_err("cancelled leader returns call_cancelled");
+            assert_eq!(leader_err.into_error_object().data.code, "call_cancelled");
+
+            let promoted = waiter
+                .await
+                .unwrap()
+                .expect("waiter must promote to leader and connect");
+            assert_eq!(promoted.generation, 1);
+            assert_eq!(connector.attempts(), 2);
+
+            handle.close().await;
+            let _eng = connector.take_engine();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn presend_closed_triggers_at_most_one_transparent_reconnect_and_flapping_fails_closed() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let loss_count = Arc::new(AtomicUsize::new(0));
+            let loss_cb_count = Arc::clone(&loss_count);
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: true,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: true,
+                    },
+                ],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                false,
+                Some(Arc::new(move || {
+                    loss_cb_count.fetch_add(1, Ordering::SeqCst);
+                })),
+            ));
+
+            // Warm up gen 1 so subsequent call sees `reconnected == false`.
+            let gen1 = handle.acquire().await.expect("gen 1 open");
+            assert_eq!(gen1.generation, 1);
+            let _eng1 = connector.take_engine();
+
+            // Part A: race where gen 1 closes right after acquire, BEFORE Admission::reserve_slot.
+            // Expect at most one transparent reconnect to gen 2, preserving `progress` sender.
+            let (prog_tx, _prog_rx) = mpsc::channel(4);
+            let h_call = Arc::clone(&handle);
+            let call_task = tasks.spawn(async move {
+                let mut attempt = 0_usize;
+                let cancel = CancellationToken::new();
+                h_call
+                    .run_with_presend_reconnect(&cancel, Some(prog_tx), |link, prog| {
+                        attempt += 1;
+                        let cancel = cancel.clone();
+                        async move {
+                            assert!(
+                                prog.is_some(),
+                                "progress sender must survive pre-send reconnect (attempt {attempt})"
+                            );
+                            if attempt == 1 {
+                                link.close().await;
+                            }
+                            link.call_typed(
+                                "run.report",
+                                &Map::new(),
+                                &TraceContext::default(),
+                                prog,
+                                CallMeta::default(),
+                                cancel,
+                            )
+                            .await
+                        }
+                    })
+                    .await
+            });
+
+            // Wait for gen 2 to open and answer `run.report`.
+            let mut eng2 = loop {
+                if !connector.engines.lock().is_empty() {
+                    break connector.take_engine();
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut req = eng2.read_request().await;
+            if req.method == "events.subscribe" {
+                req = eng2.read_request().await;
+            }
+            assert_eq!(req.method, "run.report");
+            eng2.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "result": { "ok": true }
+            }))
+            .await;
+
+            let value = call_task
+                .await
+                .unwrap()
+                .expect("transparent pre-send reconnect succeeds");
+            assert_eq!(value["ok"], true);
+            assert_eq!(connector.attempts(), 2);
+            assert_eq!(loss_count.load(Ordering::SeqCst), 1);
+
+            // Part B: flapping gen 2 closes pre-send AND replacement gen 3 is ALSO closed ->
+            // fails closed after ONE reconnect (never loops to attempt 4).
+            let cancel = CancellationToken::new();
+            let mut flap_attempt = 0_usize;
+            let flap_err = handle
+                .run_with_presend_reconnect(&cancel, None, |link, prog| {
+                    flap_attempt += 1;
+                    let cancel = cancel.clone();
+                    async move {
+                        if flap_attempt == 1 {
+                            link.close().await;
+                        }
+                        link.call_typed(
+                            "run.report",
+                            &Map::new(),
+                            &TraceContext::default(),
+                            prog,
+                            CallMeta::default(),
+                            cancel,
+                        )
+                        .await
+                    }
+                })
+                .await
+                .expect_err("second ClosedPreSend must fail closed");
+            assert_eq!(flap_attempt, 2);
+            assert_eq!(connector.attempts(), 3);
+            let flap_obj = flap_err.into_error_object();
+            assert_eq!(flap_obj.data.code, "connection_lost");
+            assert!(flap_obj.data.retryable);
+
+            // Part C: gen 3 already closed -> acquire() itself reconnects (`reconnected = true`)
+            // to pre-closed gen 4 -> fails closed with ZERO second reconnect!
+            let post_evict_err = handle
+                .call(
+                    "run.report",
+                    &Map::new(),
+                    &TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("flapping post-evict link must fail closed");
+            assert_eq!(connector.attempts(), 4);
+            let post_evict_obj = post_evict_err.into_error_object();
+            assert_eq!(post_evict_obj.data.code, "connection_lost");
+            assert!(post_evict_obj.data.retryable);
+
+            handle.close().await;
+            drop(eng2);
+            connector.engines.lock().clear();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn queued_and_in_flight_calls_fail_without_replay_while_next_call_reconnects() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let loss_count = Arc::new(AtomicUsize::new(0));
+            let loss_cb = Arc::clone(&loss_count);
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(1),
+                        gate: None,
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(2),
+                        gate: None,
+                        pre_close: false,
+                    },
+                ],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                false,
+                Some(Arc::new(move || {
+                    loss_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+            ));
+
+            let h1 = Arc::clone(&handle);
+            let in_flight = tasks.spawn(async move {
+                h1.call(
+                    "run.start",
+                    &Map::new(),
+                    &TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            });
+            let mut eng1 = loop {
+                if !connector.engines.lock().is_empty() {
+                    break connector.take_engine();
+                }
+                tokio::task::yield_now().await;
+            };
+            let start_req = eng1.read_request().await;
+            assert_eq!(start_req.method, "run.start");
+
+            // Queue a second call behind the cap-1 in-flight call.
+            let h2 = Arc::clone(&handle);
+            let queued = tasks.spawn(async move {
+                h2.call(
+                    "page.goto",
+                    &Map::new(),
+                    &TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // Drop engine 1: both calls fail with `connection_lost` (`retryable: true`) and ZERO replay.
+            drop(eng1);
+            let err1 = in_flight
+                .await
+                .unwrap()
+                .expect_err("in-flight Effect fails")
+                .into_error_object();
+            let err2 = queued
+                .await
+                .unwrap()
+                .expect_err("queued call fails")
+                .into_error_object();
+            assert_eq!(err1.data.code, "connection_lost");
+            assert!(err1.data.retryable);
+            assert_eq!(err2.data.code, "connection_lost");
+            assert!(err2.data.retryable);
+            assert_eq!(connector.attempts(), 1);
+            assert_eq!(loss_count.load(Ordering::SeqCst), 1);
+
+            // Next call reconnects to gen 2; engine 2 sees ONLY `run.report`.
+            let h3 = Arc::clone(&handle);
+            let next = tasks.spawn(async move {
+                h3.call(
+                    "run.report",
+                    &Map::new(),
+                    &TraceContext::default(),
+                    None,
+                    CallMeta::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            });
+            let mut eng2 = loop {
+                if !connector.engines.lock().is_empty() {
+                    break connector.take_engine();
+                }
+                tokio::task::yield_now().await;
+            };
+            let req2 = eng2.read_request().await;
+            assert_eq!(req2.method, "run.report");
+            eng2.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req2.id,
+                "result": { "reconnected": true }
+            }))
+            .await;
+            assert_eq!(next.await.unwrap().expect("next ok")["reconnected"], true);
+            assert_eq!(connector.attempts(), 2);
+
+            handle.close().await;
+            drop(eng2);
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn shutdown_racing_connect_closes_orphan_link_and_fails_waiters() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![ConnectStep::Ok {
+                    cap: Some(4),
+                    gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+                    pre_close: false,
+                }],
+            );
+            let handle = Arc::new(EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                false,
+                None,
+            ));
+
+            let h1 = Arc::clone(&handle);
+            let leader = tasks.spawn(async move { h1.acquire().await });
+            entered.notified().await;
+            let h2 = Arc::clone(&handle);
+            let waiter = tasks.spawn(async move { h2.acquire().await });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // Shut down handle while connect() is still blocked.
+            handle.close().await;
+            release.notify_waiters();
+
+            assert!(matches!(
+                leader.await.unwrap(),
+                Err(EngineLinkError::Transport(_))
+            ));
+            assert!(matches!(
+                waiter.await.unwrap(),
+                Err(EngineLinkError::Transport(_))
+            ));
+            // Subsequent acquire fails closed without invoking connect again.
+            assert!(matches!(
+                handle.acquire().await,
+                Err(EngineLinkError::Transport(_))
+            ));
+            assert_eq!(connector.attempts(), 1);
+
+            let _eng = connector.take_engine();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+
+    #[test]
+    fn connected_handle_fails_closed_and_shared_flag_persists_across_reconnects() {
+        test_rt().block_on(async {
+            let tasks = TaskTracker::new();
+            let (link, engine) = open_live_pair(&tasks, Some(2)).await;
+            let losses = Arc::new(AtomicUsize::new(0));
+            let losses_cb = Arc::clone(&losses);
+            let single = EngineLinkHandle::connected(
+                link.clone(),
+                Some(Arc::new(move || {
+                    losses_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+            );
+            assert!(!single.is_reconnectable());
+            assert_eq!(single.acquire().await.expect("open").generation, 1);
+
+            drop(engine);
+            while !link.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(losses.load(Ordering::SeqCst), 1);
+            let err = single
+                .acquire()
+                .await
+                .err()
+                .expect("connector-less handle must fail closed");
+            assert_eq!(err.into_error_object().data.code, "connection_lost");
+            assert_eq!(losses.load(Ordering::SeqCst), 1);
+
+            // Shared flag persists on every reconnected link generation.
+            let connector = QueueConnector::new(
+                tasks.clone(),
+                vec![
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                    ConnectStep::Ok {
+                        cap: Some(4),
+                        gate: None,
+                        pre_close: false,
+                    },
+                ],
+            );
+            let shared = EngineLinkHandle::reconnectable(
+                SharedEngineConnector::new(ArcQueueConnector(Arc::clone(&connector))),
+                true,
+                None,
+            );
+            let first = shared.acquire().await.expect("shared gen 1");
+            assert!(first.link.admission.is_shared_across_callers());
+            first.link.close().await;
+            let _e1 = connector.take_engine();
+
+            let second = shared.acquire().await.expect("shared gen 2");
+            assert_eq!(second.generation, 2);
+            assert!(second.link.admission.is_shared_across_callers());
+
+            shared.close().await;
+            let _e2 = connector.take_engine();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
+}

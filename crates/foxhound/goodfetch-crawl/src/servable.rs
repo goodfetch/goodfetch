@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use goodfetch_engine::run::{StrictHttpConflict, source_requires_browser};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
-use goodfetch_fetch_tier::{FetchTiers, KeptResponsesConfig, LabelSettings, RunTier, SetTier};
+use goodfetch_fetch_tier::{FetchTiers, LabelSettings, RunTier, SetTier};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::fetch::{
     FETCH_KEPT_RESPONSES_URLS, FETCH_STRICT_HTTP, FETCH_TIER, FetchTier, KeptResponseUrl,
@@ -36,15 +36,40 @@ struct Served<'a> {
     keeps_responses: bool,
 }
 
+/// How [`check_with`] treats `fetch.kept_responses.urls` on non-strict forced
+/// `http` or `browser_fetch` scopes (ADR 0110).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptResponsesPreflight {
+    /// Reject every forced `http`/`browser_fetch` scope carrying
+    /// `fetch.kept_responses.urls` with `setting_not_applicable` (`crawl.start`).
+    Enforce,
+    /// Still enforce `fetch.strict_http` conflicts and compile all Run/Label
+    /// `fetch.kept_responses.urls` patterns, while deferring non-strict forced
+    /// `http`/`browser_fetch` scopes so in-attempt reads report
+    /// `browser_required` (`crawl.run_handler` / `crawl.run_hook`, ADR 0110).
+    DeferForcedNonStrict,
+}
+
 /// Refuses the crawl whose Run resolved `settings` and whose Labels set
 /// `labels` when a scope's settings can never be served.
 ///
 /// # Errors
 ///
 /// `setting_not_applicable` naming `fetch.kept_responses.urls` or
-/// `crawl.keep_url_fragment`, or `pattern_unsupported` when a Run-level
-/// `fetch.kept_responses.urls` entry does not compile.
+/// `crawl.keep_url_fragment`, or `pattern_unsupported` when a Run-level or
+/// Label-level `fetch.kept_responses.urls` entry does not compile.
 pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
+    check_with(settings, labels, KeptResponsesPreflight::Enforce)
+}
+
+/// Refuses unservable Run/Label scope settings under `kept_responses` policy
+/// and compiles all Run-level and Label-level `fetch.kept_responses.urls`
+/// patterns.
+pub(crate) fn check_with(
+    settings: &Resolved,
+    labels: &LabelSettings,
+    kept_responses: KeptResponsesPreflight,
+) -> Result<(), CallError> {
     let run_tier = FetchTiers::run_tier(settings);
     let set = |setting: &Setting, keeps: fn(&Value) -> bool| {
         settings
@@ -87,7 +112,10 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
             RunTier::StrictHttp => (&FetchTier::Http, true),
             RunTier::Auto => continue,
         };
-        if scope.keeps_responses && matches!(tier, FetchTier::Http | FetchTier::BrowserFetch) {
+        if scope.keeps_responses
+            && matches!(tier, FetchTier::Http | FetchTier::BrowserFetch)
+            && (strict_http || kept_responses == KeptResponsesPreflight::Enforce)
+        {
             return Err(never_served(
                 scope,
                 tier,
@@ -111,16 +139,17 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
             ));
         }
     }
-    if let Some(effective) = settings.effective(&FETCH_KEPT_RESPONSES_URLS)
-        && let Some(items) = effective.value.as_array()
-        && !items.is_empty()
-    {
-        let patterns: Vec<KeptResponseUrl> = items
-            .iter()
-            .filter_map(|item| serde_json::from_value(item.clone()).ok())
-            .collect();
-        let _ = KeptResponsesConfig::compile(&patterns, 0)?;
-    }
+    let run_patterns: Vec<KeptResponseUrl> = settings
+        .effective(&FETCH_KEPT_RESPONSES_URLS)
+        .and_then(|effective| effective.value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = labels.compile_kept_responses(&run_patterns, 0)?;
     Ok(())
 }
 

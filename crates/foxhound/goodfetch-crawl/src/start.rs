@@ -47,7 +47,6 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
-use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
     checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
@@ -106,6 +105,7 @@ use crate::partition::{
     MembershipWriter, PartitionRouter, PartitionStartOptions, StartResumeAttach,
 };
 use crate::policy::crawl_domain_policy;
+use crate::preflight::{self, PreflightMode, ValidatedPreflight};
 use crate::push;
 use crate::redeclare::{BoundDelivery, Redeclared};
 use crate::retry;
@@ -1316,7 +1316,7 @@ impl UnpackedPartitionOptions {
 }
 
 struct ValidatedCrawlConfig {
-    fragments: labels::Fragments,
+    invariants: Invariants,
     avoid_trap_links: labels::TrapLinksAvoidance,
     labels: labels::Declared,
     datasets: Datasets,
@@ -1325,8 +1325,7 @@ struct ValidatedCrawlConfig {
 }
 
 /// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
-/// a crawl Run, returning the resolved Label fragments, trap-link policy,
-/// declared Labels, Dataset declarations, and per-label resolved settings.
+/// a crawl Run, delegating shared Crawl preflight to [`preflight::validate`].
 async fn validate_crawl_config(
     params: &CrawlStartParams,
     settings: &RunSettings,
@@ -1336,30 +1335,28 @@ async fn validate_crawl_config(
     context: &CallContext,
 ) -> Result<ValidatedCrawlConfig, CallError> {
     delivery::check_websub_listener(settings.resolved())?;
-    check_analysis_budget(settings.resolved())?;
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
-    let (label_names, label_resolved) =
-        labels::check_label_session_settings(settings, &label_settings, &label_pools, context)?;
+    let ValidatedPreflight {
+        label_settings,
+        label_names,
+        label_resolved,
+        avoid_trap_links,
+        labels,
+        datasets,
+        invariants,
+    } = preflight::validate(
+        settings,
+        &params.labels,
+        &params.datasets,
+        PreflightMode::CrawlStart {
+            hooks: &params.hooks,
+            pages,
+        },
+        context,
+    )?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
-    servable::check(settings.resolved(), &label_settings)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
-    labels.sends_from_login_pools(settings.resolved())?;
-    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    labels.validate_feed_datasets(&datasets)?;
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
-    hooks::validate(
-        &params.hooks,
-        &params.labels,
-        &datasets,
-        &label_settings,
-        settings.resolved(),
-    )?;
     check_fetch_tiers(settings.resolved(), &label_settings, context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()
@@ -1379,7 +1376,7 @@ async fn validate_crawl_config(
         &registered_sinks,
     )?;
     Ok(ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1421,7 +1418,7 @@ async fn build_start_setup(
     context: &CallContext,
 ) -> Result<StartSetup, CallError> {
     let ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1437,13 +1434,7 @@ async fn build_start_setup(
     )
     .await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
-    let invariants = Invariants::of_settings(
-        prep.budget.settings.resolved(),
-        &params.labels,
-        fragments,
-        avoid_trap_links.clone(),
-    )?
-    .with_partition_router(unpacked.router.clone());
+    let invariants = invariants.with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
         context,
         prep.run_id.as_ref(),
@@ -2301,14 +2292,14 @@ async fn record_label_trap_links_off(
     }
 }
 
-/// Validates `fetch.*` settings and any proved capabilities required by
-/// `fetch.backend_capabilities` (ADRs 0020 and 0033; issue 1124).
+/// Validates any proved capabilities required by `fetch.backend_capabilities`
+/// after [`preflight::validate`] checked `fetch.*` settings (ADRs 0020 and
+/// 0033; issue 1124).
 async fn check_fetch_tiers(
     settings: &Resolved,
-    labels: &goodfetch_fetch_tier::LabelSettings,
+    _labels: &goodfetch_fetch_tier::LabelSettings,
     context: &CallContext,
 ) -> Result<(), CallError> {
-    FetchTiers::check(settings, labels, context)?;
     FetchTiers::check_backend_capabilities(
         settings,
         context.engine().home(),

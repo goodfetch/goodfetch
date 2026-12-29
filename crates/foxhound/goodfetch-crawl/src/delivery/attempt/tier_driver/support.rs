@@ -295,18 +295,18 @@ pub(in super::super) async fn judged(
     page_id: &PageId,
 ) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
-    judged_with(tiering, page_id, check.as_ref()).await
+    judged_with(&tiering.tiers, page_id, check.as_ref()).await
 }
 
 /// How the served page `page_id` fares against the already-resolved Page check
 /// `check` of its request's Label, else the Run's (ADR 0093).
-pub(super) async fn judged_with(
-    tiering: &Tiering,
+pub(in super::super) async fn judged_with(
+    tiers: &FetchTiers,
     page_id: &PageId,
     check: Option<&PageCheck>,
 ) -> Option<Judged> {
     match check {
-        Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
+        Some(check) if !check.off => tiers.judge(page_id, check).await,
         _ => Some(Judged::Passed),
     }
 }

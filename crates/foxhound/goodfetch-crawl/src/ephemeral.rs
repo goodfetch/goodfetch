@@ -19,26 +19,22 @@ use goodfetch_engine::runs::{EndedBy, Ending, RunParts, RunSendWindow, Start, St
 use goodfetch_engine::settings::{Opening, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, EngineContext};
-use goodfetch_fetch_tier::{
-    AttemptBytes, BrowserChain, BrowserStop, Choosing, ContentTypes, FetchAdmission, FetchTiers,
-    HandOver, LabelSettings, ReservedSend, RunTier, TierChoice, UntouchedDemand, UntouchedReaders,
-};
+use goodfetch_fetch_tier::{Choosing, FetchTiers, HandOver, LabelSettings, RunTier, TierChoice};
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::{Scope, Url};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::effect::EffectAttempt;
-use goodfetch_protocol::foxhound::crawl::{ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, Seed};
-use goodfetch_protocol::foxhound::fetch::{
-    FETCH_ENCODING, FETCH_STRICT_HTTP, FETCH_TIER, FetchTier,
-};
+use goodfetch_protocol::foxhound::crawl::{ATTEMPT_ENDED, Seed};
+use goodfetch_protocol::foxhound::fetch::{FETCH_STRICT_HTTP, FETCH_TIER, FetchTier};
 use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, PAYLOAD_INVALID, PayloadInvalidDetails,
 };
 use goodfetch_protocol::foxhound::run_handler::{
-    AttemptEndError, PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedSeed,
+    PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedSeed,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::point_in_time::to_rfc3339;
 use goodfetch_protocol::run::{CrawlRequestRef, RecordingMode, RunId, RunKind, Tags};
 use goodfetch_protocol::settings::{
@@ -56,28 +52,7 @@ use crate::policy::crawl_domain_policy;
 use crate::run_state::admission::{self, Enqueue, Link};
 use crate::run_state::{Ask, LendPhase, Message, Question};
 use crate::serving::{Crawls, Opened};
-use crate::staging::Staging;
 use crate::sync::{Ordering, StaticAtomicU64};
-
-pub(crate) fn attempt_end_error(error: &CallError) -> AttemptEndError {
-    AttemptEndError {
-        code: error.code().to_owned(),
-        message: error.message().to_owned(),
-        retryable: error.retryable(),
-        details: error.details().cloned().unwrap_or_default(),
-    }
-}
-
-impl From<delivery::AttemptFailure> for AttemptEndError {
-    fn from(failure: delivery::AttemptFailure) -> Self {
-        Self {
-            code: failure.code,
-            message: failure.message,
-            retryable: failure.retryable,
-            details: failure.details,
-        }
-    }
-}
 
 /// Each operation has its own sequence for calls without a Client correlation ID.
 pub(crate) struct RequestIds {
@@ -192,6 +167,7 @@ pub(crate) struct EphemeralSetup {
     pub(crate) parsed_url: Url,
     pub(crate) settings: RunSettings,
     pub(crate) label_settings: LabelSettings,
+    pub(crate) declared_labels: labels::Declared,
     pub(crate) datasets: Datasets,
     pub(crate) invariants: Invariants,
     pub(crate) effective_tier: FetchTier,
@@ -207,6 +183,7 @@ pub(crate) async fn prepare_ephemeral_setup(
     url: &str,
     labels: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
     datasets_map: &BTreeMap<String, goodfetch_protocol::foxhound::dataset::DatasetDeclaration>,
+    hooks: Option<&[goodfetch_protocol::foxhound::hook::CrawlHookDeclaration]>,
     label: &str,
     label_decl: &goodfetch_protocol::foxhound::crawl::LabelDeclaration,
     payload: Option<&Value>,
@@ -249,25 +226,22 @@ pub(crate) async fn prepare_ephemeral_setup(
         .await
         .map_err(|error| settings_error(&error, context))?;
 
-    let work = context.runs().counted_work();
-    let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings.resolved())?;
-    let label_settings = LabelSettings::of(labels)?;
-    let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
-    let _ =
-        labels::check_label_session_settings(&settings, &label_settings, &label_pools, context)?;
-    if settings.resolved().is_strict_http() {
-        crate::servable::check(settings.resolved(), &label_settings)?;
-        crate::servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
-    }
-    FetchTiers::check(settings.resolved(), &label_settings, context)?;
     let dataset_list: Vec<_> = datasets_map.values().cloned().collect();
-    let datasets = Datasets::declare(&dataset_list)?;
-    feed_staging.validate_datasets(&datasets)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let invariants =
-        Invariants::of_settings(settings.resolved(), labels, fragments, avoid_trap_links)?;
+    let crate::preflight::ValidatedPreflight {
+        label_settings,
+        labels: declared_labels,
+        datasets,
+        invariants,
+        ..
+    } = crate::preflight::validate(
+        &settings,
+        labels,
+        &dataset_list,
+        crate::preflight::PreflightMode::SingleAttempt { hooks },
+        context,
+    )?;
 
+    let work = context.runs().counted_work();
     let checked_payload = payload.map(|value| Payload::of(value.clone(), &work));
     invariants
         .payloads()
@@ -280,6 +254,7 @@ pub(crate) async fn prepare_ephemeral_setup(
         parsed_url,
         settings,
         label_settings,
+        declared_labels,
         datasets,
         invariants,
         effective_tier,
@@ -472,7 +447,7 @@ pub(crate) struct EphemeralHandOver {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared HTTP tier and HandOver builder for crawl.run_handler and crawl.run_hook"
+    reason = "shared HTTP tier and canonical HandOver builder for crawl.run_handler and crawl.run_hook"
 )]
 pub(crate) async fn build_ephemeral_hand_over(
     run: &Arc<CrawlRun>,
@@ -480,10 +455,11 @@ pub(crate) async fn build_ephemeral_hand_over(
     tiers: &FetchTiers,
     opened: &Opened,
     settings: &RunSettings,
-    label_settings: &LabelSettings,
+    declared_labels: &labels::Declared,
     label: &str,
     request_id: &str,
     parsed_url: &Url,
+    secret_headers: BTreeMap<String, SecretHeader>,
     operation: &str,
 ) -> Result<EphemeralHandOver, CallError> {
     let run_id = run.identity().id().clone();
@@ -504,10 +480,6 @@ pub(crate) async fn build_ephemeral_hand_over(
         Arc::new(opened.asking.clone()),
     )
     .await;
-    let run_encoding = settings.resolved().get::<Option<&str>>(&FETCH_ENCODING);
-    let run_content_types =
-        ContentTypes::of(settings.resolved().value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
-    let handle_statuses = label_settings.handle_statuses(label, &of_run.following.handled);
     let second_copies = run
         .admission(settings.resolved())
         .await
@@ -531,35 +503,20 @@ pub(crate) async fn build_ephemeral_hand_over(
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         run_id,
     });
-    let work = run.identity().metrics().counted_work();
-    let hand_over = Arc::new(HandOver {
-        of_run: Arc::clone(&of_run),
-        crawl_request: request_id.to_owned(),
-        lease_epoch: SYNTHETIC_LEASE_EPOCH,
-        domain_key: parsed_url.host_str().unwrap_or_default().to_owned(),
-        second_copies,
-        lease: lease_check,
-        fetch_admission: FetchAdmission::default(),
-        reserved_send: ReservedSend::default(),
-        page_check: label_settings.page_check(label).cloned(),
-        extractor: label_settings.extractor(label),
-        encoding: label_settings.encoding(label, run_encoding),
-        content_types: label_settings.content_types(label, &run_content_types),
-        handle_statuses: handle_statuses.clone(),
-        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
-        capture: None,
-        kept_config: None,
-        kept_responses: None,
-        site_files: None,
-        conditional_revisit: None,
-        label_settings: label_settings.session_values(label),
-        secret_headers: BTreeMap::new(),
-        browser_stop: BrowserStop::default(),
-        browser_chain: BrowserChain::default(),
-        attempt_bytes: AttemptBytes::default(),
-        navigation_cancelled: None,
-        warc: None,
-    });
+    let (hand_over, handle_statuses) =
+        delivery::single_attempt_hand_over(delivery::SingleAttemptHandOverArgs {
+            run,
+            of_run,
+            settings: settings.resolved(),
+            labels: declared_labels,
+            label,
+            request_id,
+            lease_epoch: SYNTHETIC_LEASE_EPOCH,
+            url: parsed_url.as_str(),
+            second_copies,
+            lease: lease_check,
+            secret_headers,
+        });
     Ok(EphemeralHandOver {
         scope,
         http_tier,
@@ -642,62 +599,40 @@ impl Drop for EphemeralRunGuard {
     }
 }
 
-/// Cancel-safe and error-safe guard for the opened served or browser page of
-/// a single handler or Hook call.
-pub(crate) struct PageGuard {
-    pub(crate) tiers: FetchTiers,
-    pub(crate) staging: Staging,
-    pub(crate) request_id: String,
-    pub(crate) lease_epoch: u64,
-    pub(crate) run_id: RunId,
-    pub(crate) session_id: SessionId,
-    pub(crate) page_id: PageId,
-    pub(crate) is_browser: bool,
-    pub(crate) context: CallContext,
-    pub(crate) disarmed: bool,
+/// [`delivery::SingleAskDrain`] adapter backed by an ephemeral Run's
+/// `opened.asked` stream, recording staged enqueues and seeds (ADR 0105).
+pub(crate) struct EphemeralAskDrain<'a> {
+    pub(crate) run: &'a Arc<CrawlRun>,
+    pub(crate) opened: &'a mut Opened,
+    pub(crate) request_id: &'a str,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) enqueued: &'a mut Vec<StagedEnqueue>,
+    pub(crate) seeds: &'a mut Vec<StagedSeed>,
 }
 
-impl PageGuard {
-    pub(crate) async fn close(mut self) {
-        self.disarmed = true;
-        self.staging
-            .clear_active_page(&self.request_id, self.lease_epoch);
-        if self.is_browser {
-            let _ = self
-                .tiers
-                .retire_browser(&self.run_id, &self.session_id, &self.context)
-                .await;
-        } else {
-            let _ = self.tiers.close(&self.page_id);
-        }
-    }
-}
-
-impl Drop for PageGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        self.staging
-            .clear_active_page(&self.request_id, self.lease_epoch);
-        if self.is_browser {
-            let tiers = self.tiers.clone();
-            let run_id = self.run_id.clone();
-            let session_id = self.session_id.clone();
-            let context = self.context.clone();
-            self.context.engine().task_starter().spawn(async move {
-                let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
-            });
-        } else {
-            let _ = self.tiers.close(&self.page_id);
-        }
+impl delivery::SingleAskDrain for EphemeralAskDrain<'_> {
+    async fn drive<F>(&mut self, future: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        drive_with_asks(
+            self.run,
+            self.opened,
+            self.request_id,
+            self.session_id,
+            future,
+            self.enqueued,
+            self.seeds,
+        )
+        .await
     }
 }
 
 /// Polls `future` to completion while draining `opened.asked` through
 /// [`handle_ask`] so `ctx.run.addSeed`/`addSeeds` and `Ask::Hop` during replay
 /// or browser navigation never deadlock.
-pub(crate) async fn drive_with_asks<T>(
+async fn drive_with_asks<T>(
     run: &Arc<CrawlRun>,
     opened: &mut Opened,
     request_id: &str,
@@ -719,29 +654,6 @@ pub(crate) async fn drive_with_asks<T>(
             }
         }
     }
-}
-
-/// Convenience wrapper around [`drive_with_asks`] for callers that discard the
-/// staged enqueue and seed logs.
-pub(crate) async fn drive_ignoring_asks<T>(
-    run: &Arc<CrawlRun>,
-    opened: &mut Opened,
-    request_id: &str,
-    session_id: &SessionId,
-    future: impl std::future::Future<Output = T>,
-) -> T {
-    let mut enqueued_log = Vec::new();
-    let mut seeds_log = Vec::new();
-    drive_with_asks(
-        run,
-        opened,
-        request_id,
-        session_id,
-        future,
-        &mut enqueued_log,
-        &mut seeds_log,
-    )
-    .await
 }
 
 #[expect(

@@ -105,6 +105,29 @@ impl RouteCache {
     pub(super) fn invalidate_session(&self, session: &SessionId) {
         self.sessions.lock().remove(session);
     }
+
+    pub(super) fn update_member_advertise_url(&self, member: &str, advertise_url: Option<&str>) {
+        let mut runs = self.runs.lock();
+        for route in runs.values_mut() {
+            if route.member == member {
+                route.advertise_url = advertise_url.map(str::to_owned);
+            }
+        }
+        drop(runs);
+        let mut sessions = self.sessions.lock();
+        for route in sessions.values_mut() {
+            if route.member == member {
+                route.advertise_url = advertise_url.map(str::to_owned);
+            }
+        }
+    }
+
+    pub(super) fn invalidate_member(&self, member: &str) {
+        self.runs.lock().retain(|_, route| route.member != member);
+        self.sessions
+            .lock()
+            .retain(|_, route| route.member != member);
+    }
 }
 
 /// Lead Daemon's live view of every Group member's headroom, capabilities,
@@ -338,12 +361,15 @@ impl Peering {
 
             if headroom_changed_noticeably(last_pushed.as_ref(), &current) {
                 if kept.is_lead() {
+                    let advertise_url = current.1.advertise_url.clone();
                     self.directory.upsert(MemberRecord {
                         name: kept.name.clone(),
                         peer_address: kept.peer_address.clone(),
                         headroom: current.0,
                         capabilities: current.1.clone(),
                     });
+                    self.route_cache
+                        .update_member_advertise_url(&kept.name, advertise_url.as_deref());
                     last_pushed = Some(current);
                 } else {
                     let params = PeerHeadroomReportParams {
@@ -444,12 +470,15 @@ impl Peering {
             .find(|m| m.name == name.as_str())
             .map(|m| m.peer_address)
             .unwrap_or_default();
+        let advertise_url = params.capabilities.advertise_url.clone();
         self.directory.upsert(MemberRecord {
             name: name.as_str().to_owned(),
             peer_address,
             headroom: params.headroom,
             capabilities: params.capabilities,
         });
+        self.route_cache
+            .update_member_advertise_url(name.as_str(), advertise_url.as_deref());
         Ok(PeerHeadroomReportResult {
             protocol_version: settled,
             lead_epoch,
@@ -1520,11 +1549,19 @@ impl Peering {
         {
             return Ok(EventsRoute::Local);
         }
-        let Some(route) = self.lookup_run_owner(run_id, false).await? else {
+        let Some(mut route) = self.lookup_run_owner(run_id, false).await? else {
             return Ok(EventsRoute::Local);
         };
         if route.member == self.name {
             return Ok(EventsRoute::Local);
+        }
+        if route.advertise_url.is_none()
+            && let Ok(Some(refreshed)) = self.lookup_run_owner(run_id, true).await
+        {
+            route = refreshed;
+            if route.member == self.name {
+                return Ok(EventsRoute::Local);
+            }
         }
         if let Some(url) = route.advertise_url {
             Ok(EventsRoute::Redirect {

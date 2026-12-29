@@ -3,6 +3,10 @@
 //! redirect played against the Scripted engine in WebSocket mode, and
 //! paused-clock in-memory integration tests for first-dispatched timeout
 //! preservation, Client-kept wall budgets, and Run-scoped `StreamRedirect`.
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration test harness outside the engine (ADR 0060)"
+)]
 
 use std::collections::VecDeque;
 use std::future::{Future, IntoFuture as _};
@@ -241,7 +245,7 @@ struct MultiDial {
 }
 
 impl MultiDial {
-    fn new(steps: Vec<DialStep>) -> (Network, Arc<AtomicUsize>) {
+    fn network(steps: Vec<DialStep>) -> (Network, Arc<AtomicUsize>) {
         let dials = Arc::new(AtomicUsize::new(0));
         let dial = Self {
             dials: Arc::clone(&dials),
@@ -386,7 +390,7 @@ fn explicit_engine_timeout_preserved_clamped_and_default_refreshed_on_run_moved(
         let (p_tx, p_rx) = oneshot::channel();
         let (t1_tx, t1_rx) = oneshot::channel();
         let (t2_tx, t2_rx) = oneshot::channel();
-        let (network, dials) = MultiDial::new(vec![
+        let (network, dials) = MultiDial::network(vec![
             DialStep::Accept(p_tx),
             DialStep::Accept(t1_tx),
             DialStep::Accept(t2_tx),
@@ -506,9 +510,9 @@ fn explicit_engine_timeout_preserved_clamped_and_default_refreshed_on_run_moved(
                 .wire_timeout("timeout.navigation")
                 .timeout(Duration::from_millis(5_000))
                 .into_future();
-            let (r_b1, r_g1) = tokio::join!(blocker1, explicit_goto);
-            r_b1.unwrap();
-            assert_eq!(r_g1.unwrap()["ok"], "explicit");
+            let (blocker_res, explicit_res) = tokio::join!(blocker1, explicit_goto);
+            blocker_res.unwrap();
+            assert_eq!(explicit_res.unwrap()["ok"], "explicit");
 
             let blocker2 = conn
                 .call::<Value>(ENGINE_INFO.name, &json!({}))
@@ -520,9 +524,9 @@ fn explicit_engine_timeout_preserved_clamped_and_default_refreshed_on_run_moved(
                 )
                 .wire_timeout("timeout.navigation")
                 .into_future();
-            let (r_b2, r_g2) = tokio::join!(blocker2, default_goto);
-            r_b2.unwrap();
-            assert_eq!(r_g2.unwrap()["ok"], "default");
+            let (second_blocker_res, default_res) = tokio::join!(blocker2, default_goto);
+            second_blocker_res.unwrap();
+            assert_eq!(default_res.unwrap()["ok"], "default");
 
             conn.close().await.unwrap();
         };
@@ -535,7 +539,7 @@ fn explicit_engine_timeout_preserved_clamped_and_default_refreshed_on_run_moved(
     goodfetch_test_support::runtime().block_on(async {
         let (p_tx, p_rx) = oneshot::channel();
         let hang_started = Arc::new(Notify::new());
-        let (network, dials) = MultiDial::new(vec![
+        let (network, dials) = MultiDial::network(vec![
             DialStep::Accept(p_tx),
             DialStep::Hang(Arc::clone(&hang_started)),
         ]);
@@ -577,6 +581,10 @@ fn explicit_engine_timeout_preserved_clamped_and_default_refreshed_on_run_moved(
             .await
             .unwrap();
 
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "paused-clock integration test measures Tokio virtual time elapsed"
+            )]
             let start = tokio::time::Instant::now();
             let blocker = conn
                 .call::<Value>(ENGINE_INFO.name, &json!({}))
@@ -623,7 +631,7 @@ fn client_kept_deadline_carries_remaining_wall_budget_and_fails_closed_when_expi
         let (t_call_late_tx, t_call_late_rx) = oneshot::channel();
         let (t_save_ok_tx, t_save_ok_rx) = oneshot::channel();
         let (t_save_late_tx, t_save_late_rx) = oneshot::channel();
-        let (network, dials) = MultiDial::new(vec![
+        let (network, dials) = MultiDial::network(vec![
             DialStep::Accept(p_tx),
             DialStep::Accept(t_call_ok_tx),
             DialStep::Accept(t_call_late_tx),
@@ -890,7 +898,7 @@ fn published_and_explicit_event_stream_follow_stream_redirect_carry_after_fail_o
         let (p_tx, p_rx) = oneshot::channel();
         let (t1_tx, t1_rx) = oneshot::channel();
         let (t2_tx, t2_rx) = oneshot::channel();
-        let (network, dials) = MultiDial::new(vec![
+        let (network, dials) = MultiDial::network(vec![
             DialStep::Accept(p_tx),
             DialStep::Accept(t1_tx),
             DialStep::Accept(t2_tx),
@@ -1141,7 +1149,7 @@ fn published_and_explicit_event_stream_follow_stream_redirect_carry_after_fail_o
         let (p_tx, p_rx) = oneshot::channel();
         let (t1_tx, t1_rx) = oneshot::channel();
         let (t2_tx, t2_rx) = oneshot::channel();
-        let (network, dials) = MultiDial::new(vec![
+        let (network, dials) = MultiDial::network(vec![
             DialStep::Accept(p_tx),
             DialStep::Accept(t1_tx),
             DialStep::Accept(t2_tx),

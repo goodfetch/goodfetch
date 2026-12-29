@@ -1553,7 +1553,7 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
                     .await
                 }
             });
-            let blocker2_req = primary.expect_tool_request().await;
+            let second_blocker_req = primary.expect_tool_request().await;
             let default_goto = tasks.spawn({
                 let link = link.clone();
                 async move {
@@ -1574,7 +1574,7 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             yield_turns(20).await;
             tokio::time::advance(Duration::from_millis(1_000)).await;
             primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": blocker2_req.id, "result": {} }))
+                .send_json(&json!({ "jsonrpc": "2.0", "id": second_blocker_req.id, "result": {} }))
                 .await;
             blocker2.await.unwrap().expect("blocker2 ok");
 

@@ -1244,6 +1244,7 @@ impl Peering {
     pub(super) fn on_member_removed(&self, member: &str) {
         self.close_links_for_member(member);
         self.directory.remove(member);
+        self.route_cache.invalidate_member(member);
         self.leadership.lock().on_member_removed(member);
         self.notify_control_state();
         if self.services.group_membership_hooks().is_empty() {

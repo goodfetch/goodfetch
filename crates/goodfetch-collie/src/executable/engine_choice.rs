@@ -1074,15 +1074,16 @@ async fn run_redirected_call(
 
     let timed_handshake = async {
         match budget {
-            Some(dur) => match tokio::time::timeout(dur, handshake).await {
-                Ok(res) => res,
-                Err(_) => {
+            Some(dur) => {
+                if let Ok(res) = tokio::time::timeout(dur, handshake).await {
+                    res
+                } else {
                     let exceeded = effective_timeout
                         .exceeded()
                         .expect("invariant: bounded ConnectTimeout produces deadline_exceeded");
                     Err(exceeded.to_error_object())
                 }
-            },
+            }
             None => handshake.await,
         }
     };

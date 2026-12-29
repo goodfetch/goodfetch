@@ -86,7 +86,7 @@ pub struct EventStream<T> {
 /// What a stream reads, and what it builds of each item.
 enum Reads<T> {
     /// The events of its own call or of the Subscription.
-    Flow(Flow, Build<T>),
+    Flow(Box<Flow>, Build<T>),
     /// The values its call's events open.
     Opening(Opening, BuildOpened<T>),
     /// One opened value's own events, which another stream's call carries.
@@ -98,6 +98,20 @@ enum Reads<T> {
 
 /// The items of a stream a Product's crate reads itself.
 type Items<T> = Pin<Box<dyn futures_core::Stream<Item = Result<T, Error>> + Send + Sync>>;
+
+/// Redirect and resume cursor state held only by explicit `events.subscribe`
+/// streams (ADR 0055).
+struct EventsSubscribeState {
+    /// Active link's `EngineInstance` for `after: LastRead` tracking.
+    active_instance: Option<EngineInstance>,
+    /// Last received event position for `events.subscribe` redirect/re-issue.
+    last_read: Option<LastRead>,
+    /// Whether at least one event arrived on the current redirected link.
+    received_on_redirect: bool,
+    /// Prevents looping if a redirected `events.subscribe` repeatedly drops
+    /// with zero events.
+    reissued_without_event: bool,
+}
 
 /// What a stream reads, whatever it builds of it.
 struct Flow {
@@ -130,18 +144,9 @@ struct Flow {
     /// Whether `sender` is a temporary redirected sender that this stream owns
     /// and must close when it ends or drops.
     owns_sender: bool,
-    /// Whether this stream is an explicit `events.subscribe` call supporting
+    /// State present only for explicit `events.subscribe` calls supporting
     /// `StreamRedirect`, `after` carry-over, and mid-stream re-issue on primary.
-    is_events_subscribe: bool,
-    /// Active link's `EngineInstance` for `after: LastRead` tracking.
-    active_instance: Option<EngineInstance>,
-    /// Last received event position for `events.subscribe` redirect/re-issue.
-    last_read: Option<LastRead>,
-    /// Whether at least one event arrived on the current redirected link.
-    received_on_redirect: bool,
-    /// Prevents looping if a redirected `events.subscribe` repeatedly drops
-    /// with zero events.
-    reissued_without_event: bool,
+    events_subscribe: Option<EventsSubscribeState>,
 }
 
 /// The batches a stream's own call streams.
@@ -199,7 +204,7 @@ impl<T> EventStream<T> {
         let source = Source::Own(Batches::default());
         let flow = Flow::open(sender, redirect_slot, method, params, event, source);
         Self {
-            reads: Reads::Flow(flow, build),
+            reads: Reads::Flow(Box::new(flow), build),
         }
     }
 
@@ -255,7 +260,7 @@ impl<T> EventStream<T> {
             source,
         );
         Self {
-            reads: Reads::Flow(flow, build),
+            reads: Reads::Flow(Box::new(flow), build),
         }
     }
 
@@ -402,9 +407,12 @@ impl Flow {
             }
             Err(error) => (CallId::default(), Some(error)),
         };
-        let active_instance = is_events_subscribe
-            .then(|| redirect_slot.primary_engine_instance())
-            .flatten();
+        let events_subscribe = is_events_subscribe.then(|| EventsSubscribeState {
+            active_instance: redirect_slot.primary_engine_instance(),
+            last_read: None,
+            received_on_redirect: false,
+            reissued_without_event: false,
+        });
         let primary_sender = sender.clone();
         Self {
             event,
@@ -420,11 +428,7 @@ impl Flow {
             redirect,
             redirecting: None,
             owns_sender: false,
-            is_events_subscribe,
-            active_instance,
-            last_read: None,
-            received_on_redirect: false,
-            reissued_without_event: false,
+            events_subscribe,
         }
     }
 
@@ -526,8 +530,10 @@ impl Flow {
                         self.heard = redirected.heard;
                         self.reply = Some(redirected.reply);
                         self.owns_sender = true;
-                        self.received_on_redirect = false;
-                        self.active_instance = Some(redirected.engine_instance);
+                        if let Some(sub) = self.events_subscribe.as_mut() {
+                            sub.received_on_redirect = false;
+                            sub.active_instance = Some(redirected.engine_instance);
+                        }
                         continue;
                     }
                     Poll::Ready(Ok(Err(error))) => {
@@ -554,42 +560,12 @@ impl Flow {
                     self.sender.credit(id, CREDITS);
                 }
                 Poll::Ready(Some(Heard::Notified { method, params })) if method == EVENTS => {
-                    if !self.is_events_subscribe {
-                        self.redirect = None;
-                    } else if !self.owns_sender {
-                        self.active_instance = self.redirect_slot.primary_engine_instance();
-                    }
-                    if let Source::Own(batches) = &mut self.source {
-                        match serde_json::from_value::<EventBatch>(params) {
-                            Ok(batch) => {
-                                if self.is_events_subscribe && !batch.events.is_empty() {
-                                    if self.owns_sender {
-                                        self.received_on_redirect = true;
-                                        self.reissued_without_event = false;
-                                    }
-                                    if let (Some(last), Some(instance)) =
-                                        (batch.events.last(), self.active_instance.as_ref())
-                                    {
-                                        self.last_read = Some(LastRead {
-                                            engine_instance: instance.clone(),
-                                            position: last.position,
-                                        });
-                                    }
-                                }
-                                batches.waiting.extend(batch.events);
-                            }
-                            Err(error) => tracing::debug!(
-                                target: logging::CLIENT,
-                                %error,
-                                "a batch of events that is no batch"
-                            ),
-                        }
-                    }
+                    self.handle_events_batch(params);
                 }
                 // A sequence's item, one in each notification of its own
                 // name, as `run.records`'s `$/record`.
                 Poll::Ready(Some(Heard::Notified { method, params })) if method == self.event => {
-                    if !self.is_events_subscribe {
+                    if self.events_subscribe.is_none() {
                         self.redirect = None;
                     }
                     if let Source::Own(batches) = &mut self.source {
@@ -602,7 +578,7 @@ impl Flow {
                     }
                 }
                 Poll::Ready(Some(Heard::Notified { .. })) => {
-                    if !self.is_events_subscribe {
+                    if self.events_subscribe.is_none() {
                         self.redirect = None;
                     }
                 }
@@ -616,6 +592,46 @@ impl Flow {
                     }
                 },
                 Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// Ingests one `$/events` notification batch and updates `events.subscribe`
+    /// resume cursor tracking when applicable.
+    fn handle_events_batch(&mut self, params: Value) {
+        match self.events_subscribe.as_mut() {
+            None => self.redirect = None,
+            Some(sub) if !self.owns_sender => {
+                sub.active_instance = self.redirect_slot.primary_engine_instance();
+            }
+            Some(_) => {}
+        }
+        if let Source::Own(batches) = &mut self.source {
+            match serde_json::from_value::<EventBatch>(params) {
+                Ok(batch) => {
+                    if let Some(sub) = self.events_subscribe.as_mut()
+                        && !batch.events.is_empty()
+                    {
+                        if self.owns_sender {
+                            sub.received_on_redirect = true;
+                            sub.reissued_without_event = false;
+                        }
+                        if let (Some(last), Some(instance)) =
+                            (batch.events.last(), sub.active_instance.as_ref())
+                        {
+                            sub.last_read = Some(LastRead {
+                                engine_instance: instance.clone(),
+                                position: last.position,
+                            });
+                        }
+                    }
+                    batches.waiting.extend(batch.events);
+                }
+                Err(error) => tracing::debug!(
+                    target: logging::CLIENT,
+                    %error,
+                    "a batch of events that is no batch"
+                ),
             }
         }
     }
@@ -681,134 +697,134 @@ impl Flow {
         }
     }
 
+    /// Marks the stream ended and closes any owned temporary redirected sender.
+    fn finish_ended(&mut self, error: Option<Error>) -> EndOrRedirect {
+        self.ended = true;
+        if self.owns_sender {
+            self.sender.close();
+        }
+        EndOrRedirect::Ended(error)
+    }
+
     /// Ends the stream with its call's reply, or starts a single-hop
     /// `run_moved` / `StreamRedirect` redirect (or re-issues a dropped
     /// redirected `events.subscribe` on the primary Connection).
     fn poll_end_or_redirect(&mut self, context: &mut Context<'_>) -> Poll<EndOrRedirect> {
         let Some(reply) = self.reply.as_mut() else {
-            self.ended = true;
-            if self.owns_sender {
-                self.sender.close();
-            }
-            return Poll::Ready(EndOrRedirect::Ended(None));
+            return Poll::Ready(self.finish_ended(None));
         };
         let replied = match Pin::new(reply).poll(context) {
             Poll::Ready(replied) => replied,
             Poll::Pending => return Poll::Pending,
         };
         self.reply = None;
-        match replied {
-            Ok(Ok(value)) => {
-                if self.is_events_subscribe
-                    && let Ok(SubscriptionEnded {
-                        redirect: Some(StreamRedirect { url, owner }),
-                    }) = serde_json::from_value::<SubscriptionEnded>(value)
-                {
-                    let run_id = self
-                        .redirect
-                        .as_ref()
-                        .and_then(|(_, params)| params.get("run_id").and_then(Value::as_str));
-                    let redirect_err = Error::answered(stream_redirect_error_object(
-                        run_id,
-                        &owner,
-                        &url,
-                        format!("the event Subscription redirected to Group member `{owner}`"),
-                    ));
-                    if !self.owns_sender
-                        && let Some((method, params)) = self.redirect.clone()
-                    {
-                        let patched = self.patch_events_after(params);
-                        match self.redirect_slot.spawn_stream_redirect(
-                            url,
-                            method,
-                            patched,
-                            CREDITS as usize + 1,
-                            redirect_err,
-                        ) {
-                            Ok(rx) => {
-                                self.redirecting = Some(rx);
-                                return Poll::Ready(EndOrRedirect::Redirected);
-                            }
-                            Err(error) => {
-                                self.ended = true;
-                                return Poll::Ready(EndOrRedirect::Ended(Some(error)));
-                            }
-                        }
-                    }
-                    self.ended = true;
-                    if self.owns_sender {
-                        self.sender.close();
-                    }
-                    return Poll::Ready(EndOrRedirect::Ended(Some(redirect_err)));
-                }
-                self.ended = true;
-                if self.owns_sender {
-                    self.sender.close();
-                }
-                Poll::Ready(EndOrRedirect::Ended(None))
-            }
-            Ok(Err(failure)) => {
-                let error = failure.error;
+        let outcome = match replied {
+            Ok(Ok(value)) => self.handle_ok_reply(value),
+            Ok(Err(failure)) => self.handle_error_reply(failure.error),
+            Err(_) => {
                 if self.owns_sender
-                    && self.is_events_subscribe
-                    && !error.is_answer()
-                    && matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
+                    && self.events_subscribe.is_some()
                     && self.reissue_events_on_primary()
                 {
-                    return Poll::Ready(EndOrRedirect::Redirected);
-                }
-                let error = if !self.owns_sender
-                    && error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) =
-                        error.detail_text("advertise_url").map(str::to_owned)
-                    && let Some((method, params)) = if self.is_events_subscribe {
-                        self.redirect.clone()
-                    } else {
-                        self.redirect.take()
-                    } {
-                    let params = if self.is_events_subscribe {
-                        self.patch_events_after(params)
-                    } else {
-                        params
-                    };
-                    match self.redirect_slot.spawn_stream_redirect(
-                        advertise_url,
-                        method,
-                        params,
-                        CREDITS as usize + 1,
-                        error,
-                    ) {
-                        Ok(rx) => {
-                            self.redirecting = Some(rx);
-                            return Poll::Ready(EndOrRedirect::Redirected);
-                        }
-                        Err(error) => error,
-                    }
+                    EndOrRedirect::Redirected
                 } else {
-                    error
+                    self.finish_ended(Some(Error::closed()))
+                }
+            }
+        };
+        Poll::Ready(outcome)
+    }
+
+    fn handle_ok_reply(&mut self, value: Value) -> EndOrRedirect {
+        if self.events_subscribe.is_some()
+            && let Ok(SubscriptionEnded {
+                redirect: Some(StreamRedirect { url, owner }),
+            }) = serde_json::from_value::<SubscriptionEnded>(value)
+        {
+            let run_id = self
+                .redirect
+                .as_ref()
+                .and_then(|(_, params)| params.get("run_id").and_then(Value::as_str));
+            let redirect_err = Error::answered(stream_redirect_error_object(
+                run_id,
+                &owner,
+                &url,
+                format!("the event Subscription redirected to Group member `{owner}`"),
+            ));
+            if !self.owns_sender
+                && let Some((method, params)) = self.redirect.clone()
+            {
+                let patched = self.patch_events_after(params);
+                return match self.redirect_slot.spawn_stream_redirect(
+                    url,
+                    method,
+                    patched,
+                    CREDITS as usize + 1,
+                    redirect_err,
+                ) {
+                    Ok(rx) => {
+                        self.redirecting = Some(rx);
+                        EndOrRedirect::Redirected
+                    }
+                    Err(error) => {
+                        self.ended = true;
+                        EndOrRedirect::Ended(Some(error))
+                    }
                 };
-                self.ended = true;
-                if self.owns_sender {
-                    self.sender.close();
-                }
-                Poll::Ready(EndOrRedirect::Ended(Some(error)))
             }
-            Err(_) => {
-                if self.owns_sender && self.is_events_subscribe && self.reissue_events_on_primary()
-                {
-                    return Poll::Ready(EndOrRedirect::Redirected);
-                }
-                self.ended = true;
-                if self.owns_sender {
-                    self.sender.close();
-                }
-                Poll::Ready(EndOrRedirect::Ended(Some(Error::closed())))
-            }
+            return self.finish_ended(Some(redirect_err));
         }
+        self.finish_ended(None)
+    }
+
+    fn handle_error_reply(&mut self, error: Error) -> EndOrRedirect {
+        let is_events = self.events_subscribe.is_some();
+        if self.owns_sender
+            && is_events
+            && !error.is_answer()
+            && matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
+            && self.reissue_events_on_primary()
+        {
+            return EndOrRedirect::Redirected;
+        }
+        let error = if !self.owns_sender
+            && error.code() == ErrorCode::RUN_MOVED
+            && let Some(advertise_url) = error.detail_text("advertise_url").map(str::to_owned)
+            && let Some((method, params)) = if is_events {
+                self.redirect.clone()
+            } else {
+                self.redirect.take()
+            } {
+            let params = if is_events {
+                self.patch_events_after(params)
+            } else {
+                params
+            };
+            match self.redirect_slot.spawn_stream_redirect(
+                advertise_url,
+                method,
+                params,
+                CREDITS as usize + 1,
+                error,
+            ) {
+                Ok(rx) => {
+                    self.redirecting = Some(rx);
+                    return EndOrRedirect::Redirected;
+                }
+                Err(error) => error,
+            }
+        } else {
+            error
+        };
+        self.finish_ended(Some(error))
     }
 
     fn patch_events_after(&self, params: Arc<Value>) -> Arc<Value> {
-        let Some(last_read) = &self.last_read else {
+        let Some(last_read) = self
+            .events_subscribe
+            .as_ref()
+            .and_then(|sub| sub.last_read.as_ref())
+        else {
             return params;
         };
         let mut value = (*params).clone();
@@ -819,21 +835,24 @@ impl Flow {
     }
 
     fn reissue_events_on_primary(&mut self) -> bool {
+        let Some(sub) = self.events_subscribe.as_mut() else {
+            return false;
+        };
         if self.primary_sender.is_closed()
-            || (!self.received_on_redirect && self.reissued_without_event)
+            || (!sub.received_on_redirect && sub.reissued_without_event)
         {
             return false;
         }
         let Some((method, params)) = self.redirect.clone() else {
             return false;
         };
+        sub.reissued_without_event = !sub.received_on_redirect;
+        sub.received_on_redirect = false;
+        sub.active_instance = self.redirect_slot.primary_engine_instance();
         let patched = self.patch_events_after(params);
         self.sender.close();
-        self.reissued_without_event = !self.received_on_redirect;
-        self.received_on_redirect = false;
         self.owns_sender = false;
         self.sender = self.primary_sender.clone();
-        self.active_instance = self.redirect_slot.primary_engine_instance();
         let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
         let (reply, replied) = oneshot::channel();
         self.id = self.sender.stream(Outgoing {

@@ -1268,3 +1268,1701 @@ fn unreachable_group_member_rpc_forward_emits_group_member_unreachable() {
         "expected message containing `{expected_prose}`, got `{message}` ({reply})"
     );
 }
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test harness outside the engine (ADR 0060)"
+)]
+mod two_daemon_e2e {
+    use std::io::{self, BufRead as _, BufReader};
+    use std::pin::Pin;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use goodfetch_collie::{
+        Collie, ConnectOptions, EngineChoice, ErrorCode, Recording, RemoteDaemon, RunId, events,
+    };
+    use goodfetch_collie_client::transport::{
+        AdvertiseDialError, Dial, Endpoint, ExposedDaemon, Link, Network, open_advertise_websocket,
+    };
+    use goodfetch_collie_client::{CheckpointSaved, ClientConnection, ConnectionRuntime};
+    use goodfetch_mcp::engine::{
+        CallMeta, DialFuture, EngineLink, EngineLinkConfig, RedirectDialError, RedirectDialer,
+        SharedRedirectDialer,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::checkpoint::{CHECKPOINT_SAVE_AS, CheckpointSaveAsParams};
+    use goodfetch_protocol::connection::{Form, HelloParams, ProductVersion, Surface};
+    use goodfetch_protocol::home::DaemonFile;
+    use goodfetch_protocol::jsonrpc::TraceContext;
+    use goodfetch_protocol::page::PageBodyParams;
+    use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
+    use goodfetch_test_support::{
+        BROWSERS_PATH_VARIABLE, DaemonEndpoint, Foreground, ProvingGround, TestEnv, browser_cache,
+        cli, real_time_runtime,
+    };
+    use rmcp::model::{
+        CallToolRequest, CallToolRequestParams, ClientRequest, ProgressNotificationParam,
+        ServerResult,
+    };
+    use rmcp::service::{NotificationContext, PeerRequestOptions};
+    use rmcp::transport::TokioChildProcess;
+    use rmcp::{ClientHandler, RoleClient, ServiceExt as _};
+    use serde_json::{Map, Value, json};
+    use tokio::io::AsyncWrite;
+    use tokio::runtime::Handle;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{COLLIE, LOCAL_PEER, VERSION, run_index_owner};
+    use crate::daemon_run::ANY_PORT;
+
+    /// Shared bearer token pre-written (mode `0600`) to both Lead and Group
+    /// member Daemon homes so Clients redirected from Lead to Group member
+    /// reuse the same token cleanly.
+    const SHARED_TOKEN: &str = "goodfetch-two-daemon-e2e-shared-token-5221";
+
+    fn write_shared_token(env: &TestEnv) {
+        let layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(layout.per_major()).unwrap();
+        let token_path = layout.daemon_file(DaemonFile::Token);
+        std::fs::write(&token_path, SHARED_TOKEN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn ws_url(endpoint: &DaemonEndpoint) -> String {
+        match endpoint {
+            DaemonEndpoint::Tcp(addr) => format!("ws://{addr}"),
+            other @ DaemonEndpoint::Unix(_) => {
+                panic!("expected TCP DaemonEndpoint for foreground Daemon, got {other:?}")
+            }
+        }
+    }
+
+    /// Two live foreground Collie Daemons (`lead` and `worker`) joined over
+    /// real mutual-TLS peering on ephemeral ports, cleaned up reliably on Drop.
+    struct TwoDaemonGroup {
+        proving_ground: Option<ProvingGround>,
+        lead_daemon: Option<Foreground>,
+        worker_daemon: Option<Foreground>,
+        lead: TestEnv,
+        _worker: TestEnv,
+        lead_endpoint: DaemonEndpoint,
+        worker_endpoint: DaemonEndpoint,
+        lead_url: String,
+        worker_url: String,
+        lead_instance: String,
+        token: String,
+    }
+
+    impl Drop for TwoDaemonGroup {
+        fn drop(&mut self) {
+            if let Some(mut daemon) = self.worker_daemon.take()
+                && daemon.process.child().try_wait().ok().flatten().is_none()
+            {
+                let _ = daemon.terminate();
+            }
+            if let Some(mut daemon) = self.lead_daemon.take()
+                && daemon.process.child().try_wait().ok().flatten().is_none()
+            {
+                let _ = daemon.terminate();
+            }
+            drop(self.proving_ground.take());
+        }
+    }
+
+    impl TwoDaemonGroup {
+        fn start(
+            advertised: bool,
+            with_browsers: bool,
+            proving_ground_seed: Option<u64>,
+            extra_env: &[(&str, &str)],
+        ) -> (Self, Option<String>) {
+            let lead = TestEnv::new();
+            let worker = TestEnv::new();
+            write_shared_token(&lead);
+            write_shared_token(&worker);
+
+            let browsers = if with_browsers {
+                Some(
+                    browser_cache(&lead)
+                        .expect("Playwright's Chrome for Testing is installed")
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+
+            let (proving_ground, pg_url, extra_config) = match proving_ground_seed {
+                Some(seed) => {
+                    let pg = ProvingGround::start(&lead, seed).unwrap();
+                    let url = pg.start_url("catalog/1").unwrap();
+                    let reaching = pg.description().reaching();
+                    (Some(pg), Some(url), reaching)
+                }
+                None => (None, None, String::new()),
+            };
+
+            let base_config = format!(
+                "daemon.address = \"{ANY_PORT}\"\ngovernor.sample_interval = 100\n{extra_config}"
+            );
+            lead.user_configuration(&base_config);
+            worker.user_configuration(&base_config);
+
+            let mut env_vars: Vec<(&str, &str)> = Vec::new();
+            if let Some(cache) = browsers.as_deref() {
+                env_vars.push((BROWSERS_PATH_VARIABLE, cache));
+            }
+            let has_drain_grace = extra_env
+                .iter()
+                .any(|(k, _)| *k == "GOODFETCH_DAEMON_DRAIN_GRACE");
+            if !has_drain_grace {
+                env_vars.push(("GOODFETCH_DAEMON_DRAIN_GRACE", "2000"));
+            }
+            env_vars.extend_from_slice(extra_env);
+
+            let mut worker_daemon = Foreground::start(&worker, COLLIE, &env_vars);
+            let worker_endpoint = worker_daemon.serving();
+            let worker_url = ws_url(&worker_endpoint);
+
+            let lead_layout = HomeLayout::of(lead.home());
+            std::fs::create_dir_all(lead_layout.per_major()).unwrap();
+            let policy = if advertised {
+                format!(
+                    "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[group_member.worker.daemon]\nadvertise_url = \"{worker_url}\"\n"
+                )
+            } else {
+                "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n".to_owned()
+            };
+            std::fs::write(lead_layout.operator_policy(), policy).unwrap();
+
+            let mut lead_daemon = Foreground::start(&lead, COLLIE, &env_vars);
+            let lead_endpoint = lead_daemon.serving();
+            let lead_url = ws_url(&lead_endpoint);
+
+            let mut worker_client = DaemonClient::connect(&worker_endpoint);
+            let worker_hello = worker_client.open(
+                &Hello::needing(Product::Collie)
+                    .id("hello")
+                    .surface(Surface::Cli)
+                    .token(SHARED_TOKEN),
+            );
+            assert!(
+                worker_hello.get("result").is_some(),
+                "worker hello: {worker_hello}"
+            );
+            let worker_instance = worker_hello["result"]["engine_instance"]
+                .as_str()
+                .expect("worker engine_instance")
+                .to_owned();
+
+            let mut lead_client = DaemonClient::connect(&lead_endpoint);
+            let lead_hello = lead_client.open(
+                &Hello::needing(Product::Collie)
+                    .id("hello")
+                    .surface(Surface::Cli)
+                    .token(SHARED_TOKEN),
+            );
+            assert!(
+                lead_hello.get("result").is_some(),
+                "lead hello: {lead_hello}"
+            );
+            let lead_instance = lead_hello["result"]["engine_instance"]
+                .as_str()
+                .expect("lead engine_instance")
+                .to_owned();
+            assert_ne!(
+                lead_instance, worker_instance,
+                "Lead and Group member must have distinct EngineInstance IDs"
+            );
+
+            let formed = lead_client.call(
+                1,
+                "group.init",
+                &json!({ "name": "lead", "peer_address": LOCAL_PEER }),
+            );
+            assert!(formed.get("result").is_some(), "group.init: {formed}");
+            let minted = lead_client.call(2, "group.token", &json!({}));
+            assert!(minted.get("result").is_some(), "group.token: {minted}");
+
+            let joined = worker_client.call(
+                2,
+                "group.join",
+                &json!({
+                    "lead": formed["result"]["peer_address"],
+                    "token": minted["result"]["token"],
+                    "authority_key": minted["result"]["authority_key"],
+                    "name": "worker",
+                    "peer_address": LOCAL_PEER,
+                }),
+            );
+            assert!(joined.get("result").is_some(), "group.join: {joined}");
+
+            let group = Self {
+                proving_ground,
+                lead_daemon: Some(lead_daemon),
+                worker_daemon: Some(worker_daemon),
+                lead,
+                _worker: worker,
+                lead_endpoint,
+                worker_endpoint,
+                lead_url,
+                worker_url,
+                lead_instance,
+                token: SHARED_TOKEN.to_owned(),
+            };
+            (group, pg_url)
+        }
+
+        fn open_client(&self, endpoint: &DaemonEndpoint, surface: Surface) -> DaemonClient {
+            let mut client = DaemonClient::connect(endpoint);
+            let hello = client.open(
+                &Hello::needing(Product::Collie)
+                    .id("hello")
+                    .surface(surface)
+                    .token(&self.token),
+            );
+            assert!(hello.get("result").is_some(), "daemon hello: {hello}");
+            client
+        }
+
+        fn lead_sdk_client(&self) -> DaemonClient {
+            self.open_client(&self.lead_endpoint, Surface::SdkTypescript)
+        }
+
+        fn worker_sdk_client(&self) -> DaemonClient {
+            self.open_client(&self.worker_endpoint, Surface::SdkTypescript)
+        }
+
+        fn worker_cli_client(&self) -> DaemonClient {
+            self.open_client(&self.worker_endpoint, Surface::Cli)
+        }
+
+        fn remote_collie_options(&self) -> ConnectOptions {
+            ConnectOptions::default()
+                .environment(self.lead.env_os())
+                .engine(EngineChoice::Remote(RemoteDaemon::new(
+                    &self.lead_url,
+                    &self.token,
+                )))
+        }
+
+        /// Waits until `lead`'s Run index records `worker` as `run_id`'s owner
+        /// and `lead`'s live streaming ownership guard returns `run_moved` with
+        /// `expected_advertise_url`.
+        fn wait_route_ready(&self, run_id: &str, expected_advertise_url: Option<&str>) -> Value {
+            let expected_owner = Some(Some(json!({ "group_member": "worker" })));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if run_index_owner(&self.lead, run_id).map(|(o, _)| o) == expected_owner {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                run_index_owner(&self.lead, run_id).map(|(o, _)| o),
+                expected_owner,
+                "Lead Run index did not assign `{run_id}` to `worker`"
+            );
+
+            let mut lead_client = self.lead_sdk_client();
+            let mut call_id = 100_i64;
+            let mut last = Value::Null;
+            while Instant::now() < deadline {
+                call_id += 1;
+                let reply = lead_client.call(
+                    call_id,
+                    "key_value_store.keys",
+                    &json!({ "run_id": run_id }),
+                );
+                let data = &reply["error"]["data"];
+                if data["code"] == json!("run_moved")
+                    && data["owner"] == json!("worker")
+                    && data["advertise_url"].as_str() == expected_advertise_url
+                {
+                    return reply;
+                }
+                last = reply;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!(
+                "Lead did not emit run_moved(advertise_url={expected_advertise_url:?}) for `{run_id}` in time; last={last}"
+            );
+        }
+
+        fn sdk_hello(&self) -> HelloParams {
+            HelloParams {
+                needs: Some(Product::Collie),
+                token: Some(self.token.clone()),
+                form: Some(Form::Rust),
+                ..HelloParams::new(Surface::Rust, ProductVersion::parse(VERSION).unwrap())
+            }
+        }
+    }
+
+    /// Pass-through async writer teeing newline-delimited JSON-RPC frames
+    /// written on the wire without modifying any byte.
+    struct TeeWriter<W> {
+        inner: W,
+        pending: Vec<u8>,
+        frames: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for TeeWriter<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &result {
+                self.pending.extend_from_slice(&buf[..*n]);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                        self.frames.lock().unwrap().push(value);
+                    }
+                }
+            }
+            result
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    type DialFrames = Arc<Mutex<Vec<Value>>>;
+
+    /// Transparent OS WebSocket dialer recording every outbound JSON-RPC frame
+    /// per dial (dial #0 reaches `lead_url`, subsequent redirect dials reach
+    /// `worker_url`) over real `open_advertise_websocket`.
+    #[derive(Clone)]
+    struct RecordingOsDialer {
+        lead_url: String,
+        worker_url: String,
+        dial_count: Arc<AtomicUsize>,
+        frames_per_dial: Arc<Mutex<Vec<DialFrames>>>,
+    }
+
+    impl RecordingOsDialer {
+        fn new(lead_url: &str, worker_url: &str) -> Self {
+            Self {
+                lead_url: lead_url.to_owned(),
+                worker_url: worker_url.to_owned(),
+                dial_count: Arc::new(AtomicUsize::new(0)),
+                frames_per_dial: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn dials(&self) -> usize {
+            self.dial_count.load(Ordering::SeqCst)
+        }
+
+        fn frames_on_dial(&self, idx: usize) -> Vec<Value> {
+            let guard = self.frames_per_dial.lock().unwrap();
+            guard
+                .get(idx)
+                .map(|dial_frames| dial_frames.lock().unwrap().clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Dial for RecordingOsDialer {
+        fn dial(&self) -> Pin<Box<dyn std::future::Future<Output = io::Result<Link>> + Send + '_>> {
+            let idx = self.dial_count.fetch_add(1, Ordering::SeqCst);
+            let url = if idx == 0 {
+                self.lead_url.clone()
+            } else {
+                self.worker_url.clone()
+            };
+            let frames_per_dial = Arc::clone(&self.frames_per_dial);
+            Box::pin(async move {
+                let (reader, writer) = open_advertise_websocket(&url, None)
+                    .await
+                    .map_err(|err| io::Error::other(format!("advertise dial {url}: {err:?}")))?;
+                let frames = Arc::new(Mutex::new(Vec::new()));
+                frames_per_dial.lock().unwrap().push(Arc::clone(&frames));
+                let tee = TeeWriter {
+                    inner: writer,
+                    pending: Vec::new(),
+                    frames,
+                };
+                Ok(Link::new(reader, tee))
+            })
+        }
+    }
+
+    /// Live WebSocket `RedirectDialer` for `goodfetch_mcp::engine::EngineLink`
+    /// that records every redirected `advertise_url` dialed.
+    #[derive(Clone, Default)]
+    struct TrackingMcpRedirectDialer {
+        dialed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RedirectDialer for TrackingMcpRedirectDialer {
+        fn dial<'a>(&'a self, advertise_url: &'a str) -> DialFuture<'a> {
+            let url = advertise_url.to_owned();
+            let dialed = Arc::clone(&self.dialed);
+            Box::pin(async move {
+                dialed.lock().unwrap().push(url.clone());
+                open_advertise_websocket(&url, None)
+                    .await
+                    .map_err(|err| match err {
+                        AdvertiseDialError::InvalidUrl => RedirectDialError::InvalidUrl,
+                        AdvertiseDialError::Io(io_err) => {
+                            RedirectDialError::Transport(io_err.to_string())
+                        }
+                    })
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingMcpClient {
+        progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
+    }
+
+    impl ClientHandler for RecordingMcpClient {
+        async fn on_progress(
+            &self,
+            params: ProgressNotificationParam,
+            _context: NotificationContext<RoleClient>,
+        ) {
+            self.progress.lock().unwrap().push(params);
+        }
+    }
+
+    fn assert_lead_emits_run_moved(
+        lead_client: &mut DaemonClient,
+        id: i64,
+        method: &str,
+        params: &Value,
+        expected_run_id: &str,
+        expected_advertise_url: Option<&str>,
+    ) {
+        let reply = lead_client.call(id, method, params);
+        let error = reply
+            .get("error")
+            .unwrap_or_else(|| panic!("expected run_moved from lead for `{method}`, got {reply}"));
+        let data = &error["data"];
+        assert_eq!(
+            data["code"],
+            json!("run_moved"),
+            "`{method}` must emit run_moved (never run_not_found): {reply}"
+        );
+        assert_eq!(
+            data["run_id"],
+            json!(expected_run_id),
+            "`{method}` run_moved.run_id mismatch: {reply}"
+        );
+        assert_eq!(
+            data["owner"],
+            json!("worker"),
+            "`{method}` run_moved.owner mismatch: {reply}"
+        );
+        assert_eq!(
+            data["advertise_url"].as_str(),
+            expected_advertise_url,
+            "`{method}` run_moved.advertise_url mismatch: {reply}"
+        );
+    }
+
+    fn assert_all_seven_streaming_ops_emit_run_moved(
+        lead_client: &mut DaemonClient,
+        base_id: i64,
+        run_id: &str,
+        body_id: &str,
+        cp_location: &str,
+        trace_location: &str,
+        expected_advertise_url: Option<&str>,
+    ) {
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id,
+            "page.body",
+            &json!({ "run_id": run_id, "body": body_id }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 1,
+            "checkpoint.stream",
+            &json!({ "run_id": run_id, "location": cp_location }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 2,
+            "checkpoint.save_as",
+            &json!({ "run_id": run_id, "location": cp_location }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 3,
+            "trace.stream",
+            &json!({ "run_id": run_id, "location": trace_location }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 4,
+            "trace.save_as",
+            &json!({ "run_id": run_id, "location": trace_location }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 5,
+            "key_value_store.keys",
+            &json!({ "run_id": run_id }),
+            run_id,
+            expected_advertise_url,
+        );
+        assert_lead_emits_run_moved(
+            lead_client,
+            base_id + 6,
+            "recording.save_as",
+            &json!({ "run_id": run_id }),
+            run_id,
+            expected_advertise_url,
+        );
+    }
+
+    /// Real two-Daemon E2E test proving live `run_moved.advertise_url`
+    /// redirection across Rust SDK, `goodfetch-collie` CLI, and `goodfetch-mcp`
+    /// (`rmcp` stdio + `EngineLink`), plus first-dispatched wire timeout
+    /// preservation across a queued `max_calls_in_flight` wait and queued
+    /// `KeptBy::Client` `checkpoint.save_as` redirection (ADR 0055, #5221).
+    ///
+    /// Covers: `story:3-106`, `error:run_moved`, `operation:key_value_store.keys`, `operation:checkpoint.save_as`
+    #[test]
+    fn two_daemon_real_run_moved_redirect_sdk_mcp_cli_and_timeout_preservation() {
+        let (group, _) = TwoDaemonGroup::start(true, false, None, &[]);
+        let work = tempfile::tempdir().unwrap();
+
+        let run_id_str = "two-daemon-run-moved-1";
+        let empty_run_str = "two-daemon-run-moved-empty-1";
+        let local_run_str = "two-daemon-lead-local-1";
+
+        let mut worker_sdk = group.worker_sdk_client();
+        let started = worker_sdk.call(
+            1,
+            "run.start",
+            &json!({ "run_id": run_id_str, "group_member": "worker" }),
+        );
+        assert!(started.get("result").is_some(), "{started}");
+        let set_a = worker_sdk.call(
+            2,
+            "key_value_store.set",
+            &json!({ "run_id": run_id_str, "key": "alpha", "value": 1 }),
+        );
+        assert!(set_a.get("result").is_some(), "{set_a}");
+        let set_b = worker_sdk.call(
+            3,
+            "key_value_store.set",
+            &json!({ "run_id": run_id_str, "key": "beta", "value": 2 }),
+        );
+        assert!(set_b.get("result").is_some(), "{set_b}");
+        let cp_reply = worker_sdk.call(4, "run.checkpoint", &json!({ "run_id": run_id_str }));
+        assert!(cp_reply.get("result").is_some(), "{cp_reply}");
+        let cp_location = cp_reply["result"]["location"]
+            .as_str()
+            .expect("checkpoint location")
+            .to_owned();
+
+        let started_empty = worker_sdk.call(
+            5,
+            "run.start",
+            &json!({ "run_id": empty_run_str, "group_member": "worker" }),
+        );
+        assert!(started_empty.get("result").is_some(), "{started_empty}");
+        drop(worker_sdk);
+
+        let _ = group.wait_route_ready(run_id_str, Some(&group.worker_url));
+        let _ = group.wait_route_ready(empty_run_str, Some(&group.worker_url));
+
+        // Start a local Run on Lead to hold all 256 `max_calls_in_flight` slots.
+        let mut lead_sdk = group.lead_sdk_client();
+        let local_started = lead_sdk.call(
+            1,
+            "run.start",
+            &json!({ "run_id": local_run_str, "group_member": "lead" }),
+        );
+        assert!(local_started.get("result").is_some(), "{local_started}");
+        let local_prog = lead_sdk.call(2, "run.progress", &json!({ "run_id": local_run_str }));
+        let initial_pos = local_prog["result"]["position"]
+            .as_u64()
+            .expect("local run progress position");
+
+        // 1. CLI `key-value-store keys --run-id <R> --follow --daemon --json`
+        //    against Lead follows real `run_moved` to Worker.
+        let cli_out = cli(&group.lead, COLLIE)
+            .env("GOODFETCH_URL", &group.lead_url)
+            .env("GOODFETCH_TOKEN", &group.token)
+            .args([
+                "key-value-store",
+                "keys",
+                "--run-id",
+                run_id_str,
+                "--follow",
+                "--daemon",
+                "--json",
+            ])
+            .run()
+            .unwrap();
+        assert_eq!(cli_out.exit, Some(0), "{cli_out}");
+        let mut cli_keys: Vec<String> = cli_out
+            .stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["key"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        cli_keys.sort();
+        assert_eq!(cli_keys, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        let run_id = RunId::parse(run_id_str).unwrap();
+        let queued_cp_dest = work.path().join("queued-checkpoint.sqlite");
+
+        real_time_runtime().block_on(async {
+            // 2. Rust SDK `Collie::connect(EngineChoice::Remote(lead_url))`
+            //    follows real `run_moved` on `key_value_store.keys`.
+            let collie = Collie::connect(group.remote_collie_options())
+                .await
+                .unwrap();
+            let mut keys_stream = collie
+                .open_run(&run_id)
+                .unwrap()
+                .key_value_store()
+                .keys(None);
+            let mut sdk_keys = Vec::new();
+            while let Some(item) = keys_stream.next().await {
+                sdk_keys.push(item.unwrap());
+            }
+            sdk_keys.sort();
+            assert_eq!(sdk_keys, vec!["alpha".to_owned(), "beta".to_owned()]);
+            collie.close().await.unwrap();
+
+            // 3a. Real `goodfetch-collie mcp --profile full --daemon` over stdio
+            //     pointed at Lead via `rmcp` `TokioChildProcess` (NO `--attached`).
+            let mut mcp_cmd = tokio::process::Command::new(COLLIE);
+            mcp_cmd
+                .env_clear()
+                .envs(group.lead.env_os())
+                .env("GOODFETCH_URL", &group.lead_url)
+                .env("GOODFETCH_TOKEN", &group.token)
+                .args(["mcp", "--profile", "full", "--daemon"]);
+            let transport = TokioChildProcess::new(mcp_cmd).expect("spawn goodfetch-collie mcp");
+            let mcp_client = ().serve(transport).await.expect("rmcp initialized");
+            let mut get_args = Map::new();
+            get_args.insert("run_id".to_owned(), json!(run_id_str));
+            get_args.insert("key".to_owned(), json!("alpha"));
+            let get_res = mcp_client
+                .call_tool(
+                    CallToolRequestParams::new("key_value_store_get").with_arguments(get_args),
+                )
+                .await
+                .expect("MCP key_value_store_get succeeded");
+            assert_ne!(get_res.is_error, Some(true), "{get_res:?}");
+            assert_eq!(
+                get_res.structured_content.as_ref().unwrap()["value"],
+                json!(1)
+            );
+            let _ = mcp_client.cancel().await;
+
+            // 3b. Real `goodfetch_mcp::engine::EngineLink::connect_split` to Lead
+            //     with live WebSocket `RedirectDialer` hits real `run_moved` on
+            //     0-key `key_value_store.keys` and redirects to Worker.
+            let (lead_r, lead_w) = open_advertise_websocket(&group.lead_url, None)
+                .await
+                .unwrap();
+            let mcp_dialer = TrackingMcpRedirectDialer::default();
+            let (mcp_link, _mcp_hello) = EngineLink::connect_split(
+                lead_r,
+                lead_w,
+                EngineLinkConfig {
+                    product: Product::Collie,
+                    product_version: ProductVersion::parse(VERSION).unwrap(),
+                    token: Some(group.token.clone()),
+                    live_view_base_url: None,
+                    redirect_dialer: Some(SharedRedirectDialer::new(mcp_dialer.clone())),
+                    connect_timeout: Some(Duration::from_secs(10)),
+                },
+            )
+            .await
+            .unwrap();
+            let mut keys_args = Map::new();
+            keys_args.insert("run_id".to_owned(), json!(empty_run_str));
+            let mcp_keys = mcp_link
+                .call(
+                    "key_value_store.keys",
+                    keys_args,
+                    TraceContext::default(),
+                    None,
+                    CallMeta {
+                        cancellable: true,
+                        timeout_setting: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("MCP EngineLink redirected key_value_store.keys succeeded");
+            assert_eq!(mcp_keys["count"], json!(0), "{mcp_keys}");
+            assert_eq!(
+                mcp_dialer.dialed.lock().unwrap().as_slice(),
+                std::slice::from_ref(&group.worker_url),
+                "MCP EngineLink must follow real run_moved to worker_url"
+            );
+            mcp_link.close().await;
+
+            // 4. First-dispatched wire timeout preservation across real `run_moved`
+            //    + queued `KeptBy::Client` `checkpoint.save_as` redirection.
+            let dialer = RecordingOsDialer::new(&group.lead_url, &group.worker_url);
+            let exposed = ExposedDaemon::parse_remote_url(&group.lead_url, None).unwrap();
+            let (conn, hello_result) = ClientConnection::open(
+                ConnectionRuntime::driven(Handle::current()),
+                &Network::in_memory(dialer.clone()),
+                &Endpoint::Exposed(exposed),
+                group.sdk_hello(),
+            )
+            .await
+            .unwrap();
+            let max_in_flight =
+                usize::try_from(hello_result.max_calls_in_flight.unwrap().get()).unwrap();
+            assert_eq!(max_in_flight, 256);
+
+            let mut blockers = Vec::with_capacity(max_in_flight);
+            for _ in 0..max_in_flight {
+                let c = conn.clone();
+                let run_name = local_run_str.to_owned();
+                blockers.push(tokio::spawn(async move {
+                    c.call::<Value>(
+                        "run.progress",
+                        &json!({ "run_id": run_name, "after": initial_pos }),
+                    )
+                    .no_timeout()
+                    .await
+                }));
+            }
+
+            // Wait deterministically until all 256 blocker requests are on the wire.
+            let wire_deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < wire_deadline {
+                let sent_blockers = dialer
+                    .frames_on_dial(0)
+                    .iter()
+                    .filter(|f| f["method"] == json!("run.progress"))
+                    .count();
+                if sent_blockers >= max_in_flight {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let sent_blockers = dialer
+                .frames_on_dial(0)
+                .iter()
+                .filter(|f| f["method"] == json!("run.progress"))
+                .count();
+            assert_eq!(sent_blockers, max_in_flight);
+
+            // Queue 257th call (`key_value_store.keys` with explicit wire timeout
+            // of 5_000ms) and 258th call (`checkpoint.save_as` with 5s client deadline).
+            let c_keys = conn.clone();
+            let queued_keys = tokio::spawn(async move {
+                c_keys
+                    .call::<Value>("key_value_store.keys", &json!({ "run_id": run_id_str }))
+                    .wire_timeout("timeout.wait")
+                    .timeout(Duration::from_millis(5_000))
+                    .await
+            });
+            let c_cp = conn.clone();
+            let cp_params = CheckpointSaveAsParams {
+                run_id: run_id.clone(),
+                location: cp_location.clone(),
+                path: None,
+            };
+            let dest_clone = queued_cp_dest.clone();
+            let queued_cp = tokio::spawn(async move {
+                c_cp.save_file::<CheckpointSaved>(
+                    CHECKPOINT_SAVE_AS.name,
+                    &cp_params,
+                    &dest_clone,
+                    "save_as",
+                )
+                .timeout(Duration::from_secs(5))
+                .await
+            });
+
+            // Hold both queued behind `max_calls_in_flight` for 450ms.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            assert!(
+                dialer
+                    .frames_on_dial(0)
+                    .iter()
+                    .all(|f| f["method"] != json!("key_value_store.keys")),
+                "257th call must stay queued while all 256 slots are occupied"
+            );
+
+            // Unblock all 256 `run.progress` calls on Lead.
+            let unblocked = lead_sdk.call(
+                3,
+                "run.set_progress_message",
+                &json!({ "run_id": local_run_str, "message": "release-256-slots" }),
+            );
+            assert!(unblocked.get("result").is_some(), "{unblocked}");
+
+            for blocker in blockers {
+                let res = blocker.await.unwrap();
+                assert!(res.is_ok(), "blocker run.progress failed: {res:?}");
+            }
+
+            // 257th call dispatched to Lead with reduced T1 -> real `run_moved` ->
+            // re-dispatched to Worker with T2 == T1 (`KeyValueStoreKeysParams` has
+            // `deny_unknown_fields`, so Worker rejects `timeout` with `invalid_params`
+            // proving it actually reached Worker with the preserved wire `timeout`).
+            let keys_res = queued_keys.await.unwrap();
+            let keys_err = keys_res.expect_err("Worker rejects unknown `timeout` field");
+            assert_eq!(
+                keys_err.code(),
+                ErrorCode::new("invalid_params").unwrap(),
+                "{keys_err:?}"
+            );
+
+            // 258th call (`KeptBy::Client` `checkpoint.save_as`) redirected cleanly
+            // after queuing and wrote the checkpoint file whole.
+            let saved_cp = queued_cp
+                .await
+                .unwrap()
+                .expect("queued checkpoint.save_as must redirect and succeed");
+            assert!(saved_cp.size > 0);
+            assert_eq!(
+                std::fs::metadata(&queued_cp_dest).unwrap().len(),
+                saved_cp.size
+            );
+
+            assert!(
+                dialer.dials() >= 2,
+                "expected primary + redirected dials, got {}",
+                dialer.dials()
+            );
+            let t1 = dialer
+                .frames_on_dial(0)
+                .iter()
+                .find(|f| f["method"] == json!("key_value_store.keys"))
+                .and_then(|f| f["params"]["timeout"].as_u64())
+                .expect("wire timeout T1 sent to Lead");
+            let mut t2 = None;
+            for dial_idx in 1..dialer.dials() {
+                if let Some(found) = dialer
+                    .frames_on_dial(dial_idx)
+                    .iter()
+                    .find(|f| f["method"] == json!("key_value_store.keys"))
+                    .and_then(|f| f["params"]["timeout"].as_u64())
+                {
+                    t2 = Some(found);
+                    break;
+                }
+            }
+            let t2 = t2.expect("wire timeout T2 sent to Worker after real run_moved");
+            assert!(
+                (1..=4_650).contains(&t1),
+                "queued wait must reduce T1 below 5000ms (<=4650ms), got T1={t1}"
+            );
+            assert_eq!(
+                t2, t1,
+                "redirected wire timeout T2 must equal first-dispatched T1 (T1={t1}, T2={t2})"
+            );
+
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// Real two-Daemon E2E test proving live `events.subscribe { run_id }`
+    /// `SubscriptionEnded.redirect` (`StreamRedirect`), real `session.page` and
+    /// `run.progress` delivery across SDK (`session.events(events::Page)` +
+    /// explicit `events.subscribe`), `goodfetch-mcp` (`_meta.progressToken`),
+    /// and CLI (`events subscribe --run-id --follow --daemon --json`), plus
+    /// `after` carry-over across distinct `EngineInstance` triggering real
+    /// `events.resync` (ADR 0055, #5221).
+    ///
+    /// Covers: `story:3-106`, `operation:events.subscribe`, `event:session.page`, `event:events.resync`
+    #[test]
+    fn two_daemon_real_events_subscribe_stream_redirect_session_page_mcp_cli_and_resync() {
+        let (group, _) = TwoDaemonGroup::start(true, true, None, &[]);
+        let run_id_str = "two-daemon-stream-redirect-1";
+        let run_id = RunId::parse(run_id_str).unwrap();
+
+        real_time_runtime().block_on(async {
+            let collie = Collie::connect(group.remote_collie_options()).await.unwrap();
+            let run = collie
+                .start()
+                .run_id(&run_id)
+                .group_member("worker")
+                .await
+                .unwrap();
+            let _ = group.wait_route_ready(run_id_str, Some(&group.worker_url));
+            let session = run.new_session().await.unwrap();
+
+            // 1. Raw Lead answers real `SubscriptionEnded.redirect` naming `worker_url`.
+            let mut raw_lead = group.lead_sdk_client();
+            let raw_sub = raw_lead.call(1, "events.subscribe", &json!({ "run_id": run_id_str }));
+            assert_eq!(
+                raw_sub["result"]["redirect"]["url"],
+                json!(group.worker_url),
+                "Lead must emit real SubscriptionEnded.redirect: {raw_sub}"
+            );
+            assert_eq!(
+                raw_sub["result"]["redirect"]["owner"],
+                json!("worker"),
+                "{raw_sub}"
+            );
+            drop(raw_lead);
+
+            // 2. SDK `session.events(events::Page)` follows real `StreamRedirect`
+            //    and receives real `session.page` from Worker.
+            let mut page_events = session.events(events::Page);
+            // Poll briefly so `Published` sends `events.subscribe`, follows the
+            // real `StreamRedirect` to Worker, and establishes the redirected stream.
+            let _ = tokio::time::timeout(Duration::from_millis(300), page_events.next()).await;
+            let mut saw_sdk_page = false;
+            for _ in 0..5 {
+                let opened = session.new_page().await.unwrap();
+                if let Ok(Some(Ok(delivered))) =
+                    tokio::time::timeout(Duration::from_secs(3), page_events.next()).await
+                {
+                    assert_eq!(delivered.id(), opened.id());
+                    saw_sdk_page = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_sdk_page,
+                "SDK session.events(events::Page) must deliver real session.page after StreamRedirect"
+            );
+
+            // 3. Explicit `ClientConnection::stream("events.subscribe", ...)` with
+            //    `after` carrying Lead's `EngineInstance` yields real `events.resync`,
+            //    and delivers live `run.progress` after real `StreamRedirect`.
+            let exposed = ExposedDaemon::parse_remote_url(&group.lead_url, None).unwrap();
+            let (conn, _) = ClientConnection::open(
+                ConnectionRuntime::driven(Handle::current()),
+                &Network::Os,
+                &Endpoint::Exposed(exposed),
+                group.sdk_hello(),
+            )
+            .await
+            .unwrap();
+            let mut resync_stream = conn.stream::<Value>(
+                "events.subscribe",
+                &json!({
+                    "run_id": run_id_str,
+                    "after": {
+                        "engine_instance": group.lead_instance,
+                        "position": 1
+                    }
+                }),
+                "events.resync",
+            );
+            let resync_payload = tokio::time::timeout(Duration::from_secs(10), resync_stream.next())
+                .await
+                .expect("resync arrived in time")
+                .expect("resync item present")
+                .expect("resync succeeded");
+            assert!(
+                resync_payload["runs"]
+                    .as_array()
+                    .is_some_and(|runs| runs.iter().any(|r| r["run_id"] == json!(run_id_str))),
+                "explicit events.subscribe with Lead EngineInstance must emit real events.resync naming {run_id_str}: {resync_payload}"
+            );
+            drop(resync_stream);
+
+            let mut progress_stream = conn.stream::<Value>(
+                "events.subscribe",
+                &json!({ "run_id": run_id_str }),
+                "run.progress",
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(300), progress_stream.next()).await;
+            let mut worker_sdk = group.worker_sdk_client();
+            let mut msg_seq = 10_i64;
+            let mut saw_sdk_progress = false;
+            for attempt in 0..5 {
+                msg_seq += 1;
+                let text = format!("sdk-redirect-progress-{attempt}");
+                let set_msg = worker_sdk.call(
+                    msg_seq,
+                    "run.set_progress_message",
+                    &json!({ "run_id": run_id_str, "message": text }),
+                );
+                assert!(set_msg.get("result").is_some(), "{set_msg}");
+                if let Ok(Some(Ok(prog))) =
+                    tokio::time::timeout(Duration::from_secs(3), progress_stream.next()).await
+                    && prog["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("sdk-redirect-progress-"))
+                {
+                    saw_sdk_progress = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_sdk_progress,
+                "explicit events.subscribe must deliver real run.progress after StreamRedirect"
+            );
+            drop(progress_stream);
+            conn.close().await.unwrap();
+
+            // 4. CLI `events subscribe --run-id <R> --after <lead_instance> --follow --daemon --json`
+            //    follows real `StreamRedirect`, emits real `events.resync`, then prints
+            //    real `session.page` and `run.progress`.
+            let after_arg =
+                format!(r#"{{"engine_instance":"{}","position":1}}"#, group.lead_instance);
+            let mut cli_cmd = group.lead.process_command(COLLIE);
+            cli_cmd
+                .env("GOODFETCH_URL", &group.lead_url)
+                .env("GOODFETCH_TOKEN", &group.token)
+                .args([
+                    "events",
+                    "subscribe",
+                    "--run-id",
+                    run_id_str,
+                    "--after",
+                    &after_arg,
+                    "--follow",
+                    "--daemon",
+                    "--json",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let cli_proc = group.lead.spawn(&mut cli_cmd).unwrap();
+            let cli_stdout = cli_proc.child().stdout.take().unwrap();
+            let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            std::thread::spawn(move || {
+                for line in BufReader::new(cli_stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(val) = serde_json::from_str::<Value>(&line)
+                        && line_tx.send(val).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            // First event is `events.resync` (synchronizes that CLI's redirected
+            // subscription is live on Worker!).
+            let cli_resync = tokio::time::timeout(Duration::from_secs(10), line_rx.recv())
+                .await
+                .expect("CLI events.resync arrived")
+                .expect("CLI stdout open");
+            assert_eq!(
+                cli_resync["event"],
+                json!("events.resync"),
+                "CLI must emit real events.resync across distinct EngineInstance: {cli_resync}"
+            );
+
+            // Trigger real `session.page` (while `page_events` keeps `session.on` armed)
+            // and real `run.progress` on Worker.
+            let _cli_page = session.new_page().await.unwrap();
+            msg_seq += 1;
+            let set_cli_msg = worker_sdk.call(
+                msg_seq,
+                "run.set_progress_message",
+                &json!({ "run_id": run_id_str, "message": "cli-redirect-progress" }),
+            );
+            assert!(set_cli_msg.get("result").is_some(), "{set_cli_msg}");
+
+            let mut cli_saw_page = false;
+            let mut cli_saw_progress = false;
+            let cli_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !(cli_saw_page && cli_saw_progress) {
+                let event = tokio::time::timeout_at(cli_deadline, line_rx.recv())
+                    .await
+                    .expect("CLI received session.page and run.progress in time")
+                    .expect("CLI stdout stayed open");
+                if event["event"] == json!("session.page") {
+                    cli_saw_page = true;
+                }
+                if event["event"] == json!("run.progress")
+                    && event["data"]["message"] == json!("cli-redirect-progress")
+                {
+                    cli_saw_progress = true;
+                }
+            }
+            let _ = cli_proc.child().kill();
+            let _ = cli_proc.child().wait();
+            drop(page_events);
+
+            // 5. MCP stdio `rmcp` call with `_meta.progressToken` follows real
+            //    `StreamRedirect` on per-Run `events.subscribe` and receives real
+            //    `notifications/progress` from Worker.
+            let mut mcp_cmd = tokio::process::Command::new(COLLIE);
+            mcp_cmd
+                .env_clear()
+                .envs(group.lead.env_os())
+                .env("GOODFETCH_URL", &group.lead_url)
+                .env("GOODFETCH_TOKEN", &group.token)
+                .args(["mcp", "--profile", "full", "--daemon"]);
+            let transport = TokioChildProcess::new(mcp_cmd).expect("spawn goodfetch-collie mcp");
+            let recorder = RecordingMcpClient::default();
+            let mcp_client = recorder
+                .clone()
+                .serve(transport)
+                .await
+                .expect("rmcp initialized");
+
+            let mut report_args = Map::new();
+            report_args.insert("run_id".to_owned(), json!(run_id_str));
+            let req = CallToolRequest::new(
+                CallToolRequestParams::new("run_report").with_arguments(report_args),
+            );
+            let handle = mcp_client
+                .send_cancellable_request(
+                    ClientRequest::CallToolRequest(req),
+                    PeerRequestOptions::no_options(),
+                )
+                .await
+                .expect("sent MCP run_report with progressToken");
+            let expected_token = handle.progress_token.clone();
+
+            let mut saw_mcp_progress = false;
+            for attempt in 0..40 {
+                msg_seq += 1;
+                let text = format!("mcp-redirect-progress-{attempt}");
+                let set_msg = worker_sdk.call(
+                    msg_seq,
+                    "run.set_progress_message",
+                    &json!({ "run_id": run_id_str, "message": text }),
+                );
+                assert!(set_msg.get("result").is_some(), "{set_msg}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let updates = recorder.progress.lock().unwrap();
+                if updates.iter().any(|u| {
+                    u.progress_token == expected_token
+                        && u.message
+                            .as_deref()
+                            .is_some_and(|m| m.contains("mcp-redirect-progress-"))
+                }) {
+                    saw_mcp_progress = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_mcp_progress,
+                "MCP stdio client with _meta.progressToken must receive real notifications/progress across StreamRedirect"
+            );
+
+            // Finish the Run so `run_report` completes cleanly.
+            let _ = run.finish().await.unwrap();
+            let report_resp = tokio::time::timeout(Duration::from_secs(10), handle.await_response())
+                .await
+                .expect("MCP run_report completed")
+                .expect("MCP run_report valid response");
+            assert!(
+                matches!(report_resp, ServerResult::CallToolResult(_)),
+                "{report_resp:?}"
+            );
+            let _ = mcp_client.cancel().await;
+            collie.close().await.unwrap();
+        });
+    }
+
+    /// Real two-Daemon E2E test proving all 7 Run-scoped streaming ownership
+    /// guards (`page.body`, `checkpoint.stream`, `checkpoint.save_as`,
+    /// `trace.stream`, `trace.save_as`, `key_value_store.keys`,
+    /// `recording.save_as`) emit real `run_moved { advertise_url: Some(...) }`
+    /// and succeed via SDK/CLI redirects when advertised, and emit typed
+    /// `run_moved { advertise_url: None }` (never `run_not_found`) when
+    /// `daemon.advertise_url` is unset or the owning Group member leaves
+    /// (ADR 0055, #5221).
+    ///
+    /// Covers: `story:3-106`, `error:run_moved`, `operation:page.body`, `operation:checkpoint.stream`, `operation:checkpoint.save_as`, `operation:trace.stream`, `operation:trace.save_as`, `operation:key_value_store.keys`, `operation:recording.save_as`
+    #[test]
+    fn two_daemon_real_run_scoped_streaming_guards_advertised_unadvertised_and_left() {
+        // Part A: Advertised Group member — all 7 streaming ops emit real
+        // `run_moved { advertise_url: Some(worker_url) }` on Lead and succeed
+        // end-to-end via SDK and CLI redirects.
+        let (group_adv, pg_url) = TwoDaemonGroup::start(true, true, Some(5221), &[]);
+        let pg_url = pg_url.expect("ProvingGround URL");
+        let work = tempfile::tempdir().unwrap();
+        let warc_path = work.path().join("recorded.warc");
+        let run_id_str = "two-daemon-streaming-adv-1";
+        let run_id = RunId::parse(run_id_str).unwrap();
+
+        let (body_id, expected_body_bytes, cp_location, trace_location) = real_time_runtime()
+            .block_on(async {
+                let collie = Collie::connect(group_adv.remote_collie_options())
+                    .await
+                    .unwrap();
+                let run = collie
+                    .start()
+                    .run_id(&run_id)
+                    .group_member("worker")
+                    .recording(Recording::record(warc_path.to_string_lossy()))
+                    .await
+                    .unwrap();
+                let _ = group_adv.wait_route_ready(run_id_str, Some(&group_adv.worker_url));
+
+                run.key_value_store().set("k1", &json!("v1")).await.unwrap();
+
+                // Navigate to the live ProvingGround page on Worker (the Run's owner)
+                // so Worker stores both the response body and the WARC recording.
+                let mut worker_sdk = group_adv.worker_sdk_client();
+                let opened_session =
+                    worker_sdk.call(1, "run.new_session", &json!({ "run_id": run_id_str }));
+                assert!(opened_session.get("result").is_some(), "{opened_session}");
+                let session_id = opened_session["result"]["session_id"]
+                    .as_str()
+                    .expect("session_id")
+                    .to_owned();
+                let opened_page =
+                    worker_sdk.call(2, "session.new_page", &json!({ "session_id": session_id }));
+                assert!(opened_page.get("result").is_some(), "{opened_page}");
+                let page_id = opened_page["result"]["page_id"]
+                    .as_str()
+                    .expect("page_id")
+                    .to_owned();
+                let navigated = worker_sdk.call(
+                    3,
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": pg_url }),
+                );
+                assert_eq!(
+                    navigated["result"]["response"]["status"],
+                    json!(200),
+                    "ProvingGround page.goto: {navigated}"
+                );
+                let request_id = navigated["result"]["response"]["request_id"]
+                    .as_str()
+                    .expect("request_id")
+                    .to_owned();
+                let handle_reply = worker_sdk.call(
+                    4,
+                    "response.body",
+                    &json!({ "page_id": page_id, "request_id": request_id }),
+                );
+                assert!(handle_reply.get("result").is_some(), "{handle_reply}");
+                let body_id = handle_reply["result"]["body"]
+                    .as_str()
+                    .expect("body handle ID")
+                    .to_owned();
+                let expected_size = handle_reply["result"]["size"].as_u64().expect("body size");
+                assert!(expected_size > 0, "ProvingGround page body non-empty");
+                drop(worker_sdk);
+
+                let cp = run.checkpoint().await.unwrap();
+                let trace = run.trace().await.unwrap().expect("run trace present");
+                let cp_location = cp.location().to_owned();
+                let trace_location = trace.location().to_owned();
+
+                // Finish Run so recording is committed while Worker keeps ownership.
+                let _ = run.finish().await.unwrap();
+
+                // Verify all 7 raw streaming calls against Lead emit real
+                // `run_moved { run_id, owner: "worker", advertise_url: Some(worker_url) }`.
+                let mut lead_sdk = group_adv.lead_sdk_client();
+                assert_all_seven_streaming_ops_emit_run_moved(
+                    &mut lead_sdk,
+                    10,
+                    run_id_str,
+                    &body_id,
+                    &cp_location,
+                    &trace_location,
+                    Some(&group_adv.worker_url),
+                );
+                drop(lead_sdk);
+
+                // Verify SDK redirects succeed on all 7 streaming ops via Lead!
+                // 1. `key_value_store.keys`
+                let view = collie.open_run(&run_id).unwrap();
+                let mut kvs_stream = view.key_value_store().keys(None);
+                let mut keys = Vec::new();
+                while let Some(item) = kvs_stream.next().await {
+                    keys.push(item.unwrap());
+                }
+                assert_eq!(keys, vec!["k1".to_owned()]);
+
+                // 2. `checkpoint.stream`
+                let mut cp_stream = cp.stream();
+                let mut cp_bytes = 0_u64;
+                while let Some(chunk) = cp_stream.next().await {
+                    cp_bytes += u64::try_from(chunk.unwrap().len()).unwrap();
+                }
+                assert_eq!(cp_bytes, cp.size());
+
+                // 3. `checkpoint.save_as`
+                let cp_dest = work.path().join("redirected-cp.sqlite");
+                let cp_saved = cp.save_as(&cp_dest).await.unwrap();
+                assert_eq!(cp_saved.digest, cp.digest());
+                assert_eq!(std::fs::metadata(&cp_dest).unwrap().len(), cp.size());
+
+                // 4. `trace.stream`
+                let mut trace_stream = trace.stream();
+                let mut trace_bytes = 0_u64;
+                while let Some(chunk) = trace_stream.next().await {
+                    trace_bytes += u64::try_from(chunk.unwrap().len()).unwrap();
+                }
+                assert_eq!(trace_bytes, trace.size());
+
+                // 5. `trace.save_as`
+                let trace_dest = work.path().join("redirected-trace.zip");
+                let trace_saved = trace.save_as(&trace_dest).await.unwrap();
+                assert_eq!(trace_saved.digest, trace.digest());
+                assert_eq!(std::fs::metadata(&trace_dest).unwrap().len(), trace.size());
+
+                // 6. `recording.save_as`
+                let rec_dest = work.path().join("redirected-recording.warc");
+                let rec_saved = view.save_recording(&rec_dest).await.unwrap();
+                assert!(rec_saved.size > 0);
+                assert_eq!(std::fs::metadata(&rec_dest).unwrap().len(), rec_saved.size);
+
+                // 7. `page.body` (direct `ClientConnection::stream_chunks` via Lead)
+                let exposed = ExposedDaemon::parse_remote_url(&group_adv.lead_url, None).unwrap();
+                let (conn, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(Handle::current()),
+                    &Network::Os,
+                    &Endpoint::Exposed(exposed),
+                    group_adv.sdk_hello(),
+                )
+                .await
+                .unwrap();
+                let mut body_stream = conn.stream_chunks(
+                    "page.body",
+                    &PageBodyParams {
+                        run_id: run_id.clone(),
+                        body: body_id.clone(),
+                    },
+                );
+                let mut streamed_body = Vec::new();
+                while let Some(chunk) = body_stream.next().await {
+                    streamed_body.extend_from_slice(&chunk.unwrap());
+                }
+                assert_eq!(u64::try_from(streamed_body.len()).unwrap(), expected_size);
+                conn.close().await.unwrap();
+                collie.close().await.unwrap();
+
+                (body_id, streamed_body, cp_location, trace_location)
+            });
+
+        // CLI `page body --run-id <R> --body <B> --follow --daemon --json` via Lead.
+        let cli_body = cli(&group_adv.lead, COLLIE)
+            .env("GOODFETCH_URL", &group_adv.lead_url)
+            .env("GOODFETCH_TOKEN", &group_adv.token)
+            .args([
+                "page", "body", "--run-id", run_id_str, "--body", &body_id, "--follow", "--daemon",
+                "--json",
+            ])
+            .run()
+            .unwrap();
+        assert_eq!(cli_body.exit, Some(0), "{cli_body}");
+        let mut cli_decoded = Vec::new();
+        for line in cli_body.stdout.lines().filter(|l| !l.trim().is_empty()) {
+            let doc: Value = serde_json::from_str(line).unwrap();
+            let b64 = doc["data"].as_str().unwrap();
+            cli_decoded.extend_from_slice(&data_encoding::BASE64.decode(b64.as_bytes()).unwrap());
+        }
+        assert_eq!(cli_decoded, expected_body_bytes);
+
+        // CLI `key-value-store keys --run-id <R> --follow --daemon --json` via Lead.
+        let cli_kvs = cli(&group_adv.lead, COLLIE)
+            .env("GOODFETCH_URL", &group_adv.lead_url)
+            .env("GOODFETCH_TOKEN", &group_adv.token)
+            .args([
+                "key-value-store",
+                "keys",
+                "--run-id",
+                run_id_str,
+                "--follow",
+                "--daemon",
+                "--json",
+            ])
+            .run()
+            .unwrap();
+        assert_eq!(cli_kvs.exit, Some(0), "{cli_kvs}");
+        assert!(cli_kvs.stdout.contains("\"k1\""), "{cli_kvs}");
+
+        drop(group_adv);
+
+        // Part B (Unadvertised) + Part C (Departed owner via `group.leave`):
+        // all 7 streaming ops emit typed `run_moved { advertise_url: None }`
+        // rather than `run_not_found`.
+        let (group_unadv, _) =
+            TwoDaemonGroup::start(false, false, None, &[("GOODFETCH_DAEMON_DRAIN_GRACE", "1")]);
+        let unadv_run_str = "two-daemon-streaming-unadv-1";
+        let unadv_run_id = RunId::parse(unadv_run_str).unwrap();
+
+        let mut worker_sdk = group_unadv.worker_sdk_client();
+        let started = worker_sdk.call(
+            1,
+            "run.start",
+            &json!({ "run_id": unadv_run_str, "group_member": "worker" }),
+        );
+        assert!(started.get("result").is_some(), "{started}");
+        let set_u = worker_sdk.call(
+            2,
+            "key_value_store.set",
+            &json!({ "run_id": unadv_run_str, "key": "u", "value": 1 }),
+        );
+        assert!(set_u.get("result").is_some(), "{set_u}");
+        let finished = worker_sdk.call(3, "run.finish", &json!({ "run_id": unadv_run_str }));
+        assert!(finished.get("result").is_some(), "{finished}");
+        drop(worker_sdk);
+
+        let _ = group_unadv.wait_route_ready(unadv_run_str, None);
+
+        // Part B: Unadvertised owner -> all 7 streaming ops emit typed `run_moved`
+        // with `advertise_url: None` (never `run_not_found`).
+        let mut lead_sdk = group_unadv.lead_sdk_client();
+        assert_all_seven_streaming_ops_emit_run_moved(
+            &mut lead_sdk,
+            100,
+            unadv_run_str,
+            &body_id,
+            &cp_location,
+            &trace_location,
+            None,
+        );
+
+        // SDK also surfaces typed `ErrorCode::RUN_MOVED` (never `run_not_found`).
+        real_time_runtime().block_on(async {
+            let collie = Collie::connect(group_unadv.remote_collie_options())
+                .await
+                .unwrap();
+            let mut kvs = collie
+                .open_run(&unadv_run_id)
+                .unwrap()
+                .key_value_store()
+                .keys(None);
+            let err = kvs.next().await.unwrap().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::RUN_MOVED, "{err:?}");
+            collie.close().await.unwrap();
+        });
+
+        // Part C: Owning Group member leaves (`group.leave`) -> Lead STILL emits
+        // typed `run_moved` with `advertise_url: None` (never `run_not_found`).
+        let mut worker_cli = group_unadv.worker_cli_client();
+        let left = worker_cli.call(1, "group.leave", &json!({}));
+        assert_eq!(left["result"]["name"], json!("worker"), "{left}");
+        drop(worker_cli);
+
+        assert_all_seven_streaming_ops_emit_run_moved(
+            &mut lead_sdk,
+            200,
+            unadv_run_str,
+            &body_id,
+            &cp_location,
+            &trace_location,
+            None,
+        );
+        drop(lead_sdk);
+
+        real_time_runtime().block_on(async {
+            let collie = Collie::connect(group_unadv.remote_collie_options())
+                .await
+                .unwrap();
+            let mut kvs = collie
+                .open_run(&unadv_run_id)
+                .unwrap()
+                .key_value_store()
+                .keys(None);
+            let err = kvs.next().await.unwrap().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::RUN_MOVED, "{err:?}");
+            collie.close().await.unwrap();
+        });
+    }
+
+    /// Real two-Daemon E2E test proving that with `daemon.advertise_url` unset
+    /// on the owning Group member, `events.subscribe { run_id }` against the
+    /// Lead Daemon transparently forwards live `session.page` and `run.progress`
+    /// events over the real authenticated mTLS `group.events.subscribe` peer
+    /// link with zero `StreamRedirect` (ADR 0055, #5221).
+    ///
+    /// Covers: `story:3-106`, `operation:events.subscribe`, `event:session.page`, `event:run.progress`
+    #[test]
+    fn two_daemon_real_peer_link_event_forwarding_without_advertise_url() {
+        let (group, _) = TwoDaemonGroup::start(false, true, None, &[]);
+        let run_id_str = "two-daemon-peer-fwd-1";
+        let run_id = RunId::parse(run_id_str).unwrap();
+
+        real_time_runtime().block_on(async {
+            let collie = Collie::connect(group.remote_collie_options()).await.unwrap();
+            let run = collie
+                .start()
+                .run_id(&run_id)
+                .group_member("worker")
+                .await
+                .unwrap();
+            let _ = group.wait_route_ready(run_id_str, None);
+            let session = run.new_session().await.unwrap();
+
+            // 1. Explicit `events.subscribe { run_id }` via `RecordingOsDialer`
+            //    receives live `run.progress` forwarded over mTLS peer link with
+            //    ZERO redirect dials (dial count remains 1).
+            let dialer = RecordingOsDialer::new(&group.lead_url, &group.worker_url);
+            let exposed = ExposedDaemon::parse_remote_url(&group.lead_url, None).unwrap();
+            let (conn, _) = ClientConnection::open(
+                ConnectionRuntime::driven(Handle::current()),
+                &Network::in_memory(dialer.clone()),
+                &Endpoint::Exposed(exposed),
+                group.sdk_hello(),
+            )
+            .await
+            .unwrap();
+            let mut progress_stream = conn.stream::<Value>(
+                "events.subscribe",
+                &json!({ "run_id": run_id_str }),
+                "run.progress",
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(300), progress_stream.next()).await;
+
+            let mut worker_sdk = group.worker_sdk_client();
+            let mut msg_seq = 1_i64;
+            let mut saw_forwarded_progress = false;
+            for attempt in 0..5 {
+                msg_seq += 1;
+                let text = format!("peer-fwd-progress-{attempt}");
+                let set_msg = worker_sdk.call(
+                    msg_seq,
+                    "run.set_progress_message",
+                    &json!({ "run_id": run_id_str, "message": text }),
+                );
+                assert!(set_msg.get("result").is_some(), "{set_msg}");
+                if let Ok(Some(Ok(prog))) =
+                    tokio::time::timeout(Duration::from_secs(3), progress_stream.next()).await
+                    && prog["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("peer-fwd-progress-"))
+                {
+                    saw_forwarded_progress = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_forwarded_progress,
+                "Lead must forward live run.progress over mTLS peer link without advertise_url"
+            );
+            assert_eq!(
+                dialer.dials(),
+                1,
+                "peer-link forwarding must emit zero StreamRedirect dials"
+            );
+            drop(progress_stream);
+            conn.close().await.unwrap();
+
+            // 2. SDK `session.events(events::Page)` against Lead receives real
+            //    `session.page` forwarded over mTLS peer link without advertise_url.
+            let mut page_events = session.events(events::Page);
+            let _ = tokio::time::timeout(Duration::from_millis(300), page_events.next()).await;
+            let mut saw_sdk_page = false;
+            for _ in 0..5 {
+                let opened = session.new_page().await.unwrap();
+                if let Ok(Some(Ok(delivered))) =
+                    tokio::time::timeout(Duration::from_secs(3), page_events.next()).await
+                {
+                    assert_eq!(delivered.id(), opened.id());
+                    saw_sdk_page = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_sdk_page,
+                "SDK session.events(events::Page) must deliver real session.page over mTLS peer link"
+            );
+
+            // 3. CLI `events subscribe --run-id <R> --follow --daemon --json`
+            //    against Lead receives live `session.page` and `run.progress`
+            //    forwarded over mTLS peer link.
+            let after_arg = r#"{"engine_instance":"sync-barrier-instance","position":1}"#;
+            let mut cli_cmd = group.lead.process_command(COLLIE);
+            cli_cmd
+                .env("GOODFETCH_URL", &group.lead_url)
+                .env("GOODFETCH_TOKEN", &group.token)
+                .args([
+                    "events",
+                    "subscribe",
+                    "--run-id",
+                    run_id_str,
+                    "--after",
+                    after_arg,
+                    "--follow",
+                    "--daemon",
+                    "--json",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let cli_proc = group.lead.spawn(&mut cli_cmd).unwrap();
+            let cli_stdout = cli_proc.child().stdout.take().unwrap();
+            let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            std::thread::spawn(move || {
+                for line in BufReader::new(cli_stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(val) = serde_json::from_str::<Value>(&line)
+                        && line_tx.send(val).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            // Wait for `events.resync` barrier confirming peer-forwarded stream is live.
+            let barrier = tokio::time::timeout(Duration::from_secs(10), line_rx.recv())
+                .await
+                .expect("CLI peer-forwarded resync arrived")
+                .expect("CLI stdout open");
+            assert_eq!(barrier["event"], json!("events.resync"), "{barrier}");
+
+            let _cli_page = session.new_page().await.unwrap();
+            msg_seq += 1;
+            let set_cli = worker_sdk.call(
+                msg_seq,
+                "run.set_progress_message",
+                &json!({ "run_id": run_id_str, "message": "cli-peer-fwd-progress" }),
+            );
+            assert!(set_cli.get("result").is_some(), "{set_cli}");
+
+            let mut cli_saw_page = false;
+            let mut cli_saw_progress = false;
+            let cli_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !(cli_saw_page && cli_saw_progress) {
+                let event = tokio::time::timeout_at(cli_deadline, line_rx.recv())
+                    .await
+                    .expect("CLI received forwarded session.page and run.progress in time")
+                    .expect("CLI stdout open");
+                if event["event"] == json!("session.page") {
+                    cli_saw_page = true;
+                }
+                if event["event"] == json!("run.progress")
+                    && event["data"]["message"] == json!("cli-peer-fwd-progress")
+                {
+                    cli_saw_progress = true;
+                }
+            }
+            let _ = cli_proc.child().kill();
+            let _ = cli_proc.child().wait();
+            drop(page_events);
+
+            let _ = run.finish().await.unwrap();
+            collie.close().await.unwrap();
+        });
+    }
+}

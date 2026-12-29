@@ -206,7 +206,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
             .subscribe_for_run(None, Some(run_a.clone()), false, true)
             .await
             .unwrap();
-        let mut run_b_program = events
+        let mut other_run_program = events
             .subscribe_for_run(None, Some(run_b.clone()), false, false)
             .await
             .unwrap();
@@ -289,7 +289,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
         assert!(model_dl2[0].data.json().contains("public.pdf"));
         assert!(!model_dl2[0].data.json().contains("secret.pdf"));
 
-        // Publish a marker for `run_b` to prove `run_b_program` received none of `run_a`'s events.
+        // Publish a marker for `run_b` to prove `other_run_program` received none of `run_a`'s events.
         events
             .publish(
                 &PAGE_DOWNLOAD,
@@ -297,7 +297,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
                 &serde_json::json!({ "run": "b" }),
             )
             .await;
-        let b_evs = run_b_program.next(4).await.unwrap();
+        let b_evs = other_run_program.next(4).await.unwrap();
         assert_eq!(b_evs.len(), 1);
         assert!(b_evs[0].data.json().contains("\"run\":\"b\""));
 
@@ -368,7 +368,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
 
         // 5. With only model subscribers and a held scope, telemetry via
         // `publish_for_run` performs zero `Row::MessageEncodes`.
-        drop((run_a_program, run_b_program, replay_prog, replay_b));
+        drop((run_a_program, other_run_program, replay_prog, replay_b));
         let _ = events
             .non_model_subscribed
             .clone()

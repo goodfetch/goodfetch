@@ -1611,3 +1611,72 @@ fn verify_streaming_run_ownership_answers_run_moved_for_remote_runs_and_fast_pat
         member_a_owner.stop().await;
     });
 }
+
+/// Reporting headroom with a new or changed `daemon.advertise_url` refreshes
+/// already-cached `RouteCache` entries so `route_events_for` switches from
+/// `Forward` to `Redirect`, and `on_member_removed` invalidates cached Run and
+/// Session routes for that member (ADR 0055).
+///
+/// Covers: `story:3-106`, `story:3-109`
+#[test]
+fn headroom_report_refreshes_cached_advertise_url_and_member_removal_invalidates_route_cache() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+        let member_b =
+            spawn_member(&lead, "member-b", clock, LoopbackPeerServices::default()).await;
+
+        let run_id = RunId::parse("run-stale-adv-cache").unwrap();
+        let session_id = SessionId(format!("{run_id}.session-1"));
+        lead_index
+            .write(index_row(run_id.as_str(), "member-b"))
+            .await
+            .unwrap();
+
+        // Simulate a Run placed on `member-b` before its first headroom report
+        // delivered `daemon.advertise_url`.
+        let pre_heartbeat = goodfetch_protocol::group::MemberRoute {
+            member: "member-b".to_owned(),
+            peer_address: member_b.peer_address.clone(),
+            advertise_url: None,
+        };
+        lead.peering
+            .route_cache
+            .insert_run(run_id.clone(), pre_heartbeat.clone());
+        lead.peering
+            .route_cache
+            .insert_session(session_id.clone(), pre_heartbeat);
+
+        assert!(
+            matches!(
+                lead.peering.route_events_for(&run_id).await.unwrap(),
+                EventsRoute::Forward { ref owner, .. } if owner == "member-b"
+            ),
+            "before headroom report, unadvertised owner forwards over peer link"
+        );
+
+        report_member_headroom(&member_b, "member-b", Some("ws://127.0.0.1:9455"), clock).await;
+
+        assert!(
+            matches!(
+                lead.peering.route_events_for(&run_id).await.unwrap(),
+                EventsRoute::Redirect { ref url, ref owner }
+                    if url == "ws://127.0.0.1:9455" && owner == "member-b"
+            ),
+            "headroom report must refresh cached advertise_url so route_events_for redirects"
+        );
+
+        lead.peering.on_member_removed("member-b");
+        assert!(
+            lead.peering.route_cache.get_run(&run_id).is_none(),
+            "on_member_removed must invalidate cached Run routes for the removed member"
+        );
+        assert!(
+            lead.peering.route_cache.get_session(&session_id).is_none(),
+            "on_member_removed must invalidate cached Session routes for the removed member"
+        );
+
+        drop((lead, member_b));
+        lead_owner.stop().await;
+    });
+}

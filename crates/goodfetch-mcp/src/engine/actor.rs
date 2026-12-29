@@ -63,13 +63,36 @@ const REDIRECTED_SUB_CHANNEL_CAPACITY: usize = 64;
 /// WebSocket (`id = 1` is consumed by `hello`).
 const REDIRECTED_SUB_ID: i64 = 2;
 
+/// Scope key for a reference-counted `events.subscribe` Subscription.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SubscriptionKey {
+    Global,
+    Run(String),
+}
+
+impl SubscriptionKey {
+    fn from_run_id(run_id: Option<String>) -> Self {
+        match run_id {
+            Some(id) => Self::Run(id),
+            None => Self::Global,
+        }
+    }
+
+    fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Global => None,
+            Self::Run(id) => Some(id.as_str()),
+        }
+    }
+}
+
 struct ActiveCall {
     reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
     /// Key in `Actor.subscriptions` whose refcount this active call holds, if
     /// it acquired one on dispatch.
-    subscribed_key: Option<Option<String>>,
+    subscribed_key: Option<SubscriptionKey>,
     /// Reduced explicit wire timeout written on first dispatch, if any
     /// (ADR 0038, 2026-12-28).
     first_dispatched_timeout_ms: Option<u64>,
@@ -95,12 +118,12 @@ enum SubscriptionState {
 
 enum RedirectedSubEvent {
     Events {
-        key: Option<String>,
+        key: SubscriptionKey,
         events: Vec<EventEnvelope>,
         last_read: Option<LastRead>,
     },
     Ended {
-        key: Option<String>,
+        key: SubscriptionKey,
         last_read: Option<LastRead>,
     },
 }
@@ -141,8 +164,8 @@ pub(super) struct Actor {
     queued_by_id: BTreeMap<i64, QueueTicket>,
     deadlines: Deadlines<QueueTicket>,
     active: BTreeMap<i64, ActiveCall>,
-    subscriptions: BTreeMap<Option<String>, ManagedSubscription>,
-    subscription_by_id: BTreeMap<i64, Option<String>>,
+    subscriptions: BTreeMap<SubscriptionKey, ManagedSubscription>,
+    subscription_by_id: BTreeMap<i64, SubscriptionKey>,
     sub_events_tx: mpsc::Sender<RedirectedSubEvent>,
     sub_events_rx: mpsc::Receiver<RedirectedSubEvent>,
     initial_subscription_id: Option<i64>,
@@ -495,15 +518,15 @@ impl Actor {
             }
         }
         let subscribed_key = if call.progress.is_some() {
-            match self.acquire_subscription(call.run_id.clone(), writes) {
-                Ok(key) => key,
-                Err(()) => {
-                    call.fail(connection_closed_error(
-                        "The engine connection closed before opening events.subscribe.",
-                    ));
-                    return false;
-                }
-            }
+            let Ok(key) = self
+                .acquire_subscription(SubscriptionKey::from_run_id(call.run_id.clone()), writes)
+            else {
+                call.fail(connection_closed_error(
+                    "The engine connection closed before opening events.subscribe.",
+                ));
+                return false;
+            };
+            key
         } else {
             None
         };
@@ -543,16 +566,17 @@ impl Actor {
     }
 
     /// Acquires a reference-counted `events.subscribe` Subscription for `key`
-    /// (`Some(run_id)` for Run-scoped calls, `None` for local non-Run calls).
+    /// (`SubscriptionKey::Run(run_id)` for Run-scoped calls,
+    /// `SubscriptionKey::Global` for local non-Run calls).
     ///
     /// Preserves the `max_calls_in_flight == 1` local guard and requires at
     /// least two free slots before opening a new local `events.subscribe` so
     /// the subscription never starves the call currently dispatching.
     fn acquire_subscription(
         &mut self,
-        key: Option<String>,
+        key: SubscriptionKey,
         writes: &WriteQueue,
-    ) -> Result<Option<Option<String>>, ()> {
+    ) -> Result<Option<SubscriptionKey>, ()> {
         if let Some(existing) = self.subscriptions.get_mut(&key) {
             existing.refs += 1;
             return Ok(Some(key));
@@ -567,7 +591,7 @@ impl Actor {
             );
             return Ok(None);
         }
-        let sub_id = self.open_subscription(key.as_deref(), writes)?;
+        let sub_id = self.open_subscription(key.run_id(), writes)?;
         let Some(sub_id) = sub_id else {
             return Ok(None);
         };
@@ -583,15 +607,15 @@ impl Actor {
         Ok(Some(key))
     }
 
-    fn release_subscription(&mut self, key: &Option<String>, writes: &WriteQueue) {
+    fn release_subscription(&mut self, key: &SubscriptionKey, writes: &WriteQueue) {
         let should_remove = match self.subscriptions.get_mut(key) {
             Some(entry) => {
                 entry.refs = entry.refs.saturating_sub(1);
-                // Keep the local global (`None`) Subscription persistent for
+                // Keep the local global (`Global`) Subscription persistent for
                 // non-Run progress calls without open/cancel churn; tear down
                 // per-Run Subscriptions immediately once their last active
                 // progress call completes (ADR 0055).
-                key.is_some() && entry.refs == 0
+                matches!(key, SubscriptionKey::Run(_)) && entry.refs == 0
             }
             None => false,
         };
@@ -653,7 +677,7 @@ impl Actor {
                     sub.last_read = last_read;
                 }
                 for envelope in events {
-                    self.dispatch_event(key.as_deref(), &envelope.event, &envelope.data);
+                    self.dispatch_event(key.run_id(), &envelope.event, &envelope.data);
                 }
             }
             RedirectedSubEvent::Ended { key, last_read } => {
@@ -783,7 +807,7 @@ impl Actor {
         true
     }
 
-    fn handle_subscription_response(&mut self, key: Option<String>, id: i64, result: Value) {
+    fn handle_subscription_response(&mut self, key: SubscriptionKey, id: i64, result: Value) {
         let Some(sub) = self.subscriptions.get_mut(&key) else {
             return;
         };
@@ -793,7 +817,7 @@ impl Actor {
         if let Ok(SubscriptionEnded {
             redirect: Some(StreamRedirect { url, owner }),
         }) = serde_json::from_value::<SubscriptionEnded>(result)
-            && let Some(run_id) = key.as_deref().and_then(|r| RunId::parse(r).ok())
+            && let Some(run_id) = key.run_id().and_then(|r| RunId::parse(r).ok())
             && let Some(redirect_ctx) = self.redirect.as_ref()
             && sub.refs > 0
         {
@@ -853,7 +877,7 @@ impl Actor {
                             position: last.position,
                         });
                     }
-                    scope_run_id = key;
+                    scope_run_id = key.run_id().map(str::to_owned);
                 }
                 for envelope in batch.events {
                     self.dispatch_event(scope_run_id.as_deref(), &envelope.event, &envelope.data);
@@ -988,7 +1012,7 @@ impl Actor {
 )]
 async fn run_redirected_subscription(
     context: Arc<RedirectContext>,
-    key: Option<String>,
+    key: SubscriptionKey,
     run_id: RunId,
     url: String,
     owner: String,

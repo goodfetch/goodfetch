@@ -3258,20 +3258,20 @@ async fn route_or_run_locally(
     {
         forwarded.params_raw = Some(inject_trace_meta(forwarded.params_raw.as_deref(), fallback));
     }
-    let routed = router
+    let call_future = router
         .route_unary(forwarded, run_id, placement)
         .instrument(client_span)
         .instrument(server_span);
     let outcome = if operation.cancellable {
         tokio::select! {
             biased;
-            outcome = routed => outcome,
+            outcome = call_future => outcome,
             () = token.cancelled() => Err(closing
                 .and_then(Closing::error)
                 .unwrap_or_else(cancelled_by_client)),
         }
     } else {
-        routed.await
+        call_future.await
     };
     match outcome {
         Ok(RoutedCall::Forwarded(bytes)) => {
@@ -4837,6 +4837,10 @@ mod tests {
                 Box::pin(async {})
             }
 
+            #[expect(
+                clippy::unnecessary_literal_bound,
+                reason = "GroupRouter::member_name trait signature returns &str"
+            )]
             fn member_name(&self) -> &str {
                 "lead-a"
             }
@@ -4951,5 +4955,52 @@ mod tests {
             drop((client, runs, events, engine_ctx, lines, writer));
             engine_owner.wait().await;
         });
+    }
+
+    #[test]
+    fn extract_run_id_or_session_fast_resolves_run_id_and_falls_back_to_session_id() {
+        use std::pin::Pin;
+
+        use goodfetch_protocol::run::RunId;
+
+        use super::{RunOfCall, extract_run_id_or_session_fast};
+
+        struct StubSessionLookup;
+        impl RunOfCall for StubSessionLookup {
+            fn page_run<'a>(
+                &'a self,
+                _page_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
+                Box::pin(std::future::ready(None))
+            }
+
+            fn session_run(&self, session_id: &str) -> Option<RunId> {
+                session_id
+                    .split_once('.')
+                    .and_then(|(run, _)| RunId::parse(run).ok())
+            }
+        }
+
+        let resolvers: Vec<Arc<dyn RunOfCall>> = vec![Arc::new(StubSessionLookup)];
+
+        assert_eq!(
+            extract_run_id_or_session_fast(
+                Some(r#"{"run_id":"run-direct-1","session_id":"run-other.session-1"}"#),
+                &resolvers,
+            ),
+            Some(RunId::parse("run-direct-1").unwrap()),
+        );
+        assert_eq!(
+            extract_run_id_or_session_fast(
+                Some(r#"{"session_id":"run-from-session-2.session-7","events":["page"]}"#),
+                &resolvers,
+            ),
+            Some(RunId::parse("run-from-session-2").unwrap()),
+        );
+        assert_eq!(
+            extract_run_id_or_session_fast(Some(r#"{"page_id":"page-1"}"#), &resolvers),
+            None,
+        );
+        assert_eq!(extract_run_id_or_session_fast(None, &resolvers), None);
     }
 }

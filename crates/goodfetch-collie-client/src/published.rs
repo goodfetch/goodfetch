@@ -246,7 +246,7 @@ impl Published {
     }
 
     /// Stops every active Subscription (including closing any temporary
-    /// redirected WebSockets) when the Connection closes or drops.
+    /// redirected `WebSockets`) when the Connection closes or drops.
     pub(crate) fn close(&self) {
         let Some(mut current) = self.0.current.lock_on_drop() else {
             return;
@@ -408,7 +408,7 @@ async fn read(
             }
             Some(heard_item) = heard.recv() => {
                 if !on_redirected_link {
-                    active_instance = lock(&core.engine_instance).clone();
+                    active_instance.clone_from(&lock(&core.engine_instance));
                 }
                 if let Some(pos) = subscription.hear(heard_item) {
                     if on_redirected_link {
@@ -428,7 +428,7 @@ async fn read(
                 // Their calls' answers came after these on the Connection.
                 while let Ok(heard_item) = heard.try_recv() {
                     if !on_redirected_link {
-                        active_instance = lock(&core.engine_instance).clone();
+                        active_instance.clone_from(&lock(&core.engine_instance));
                     }
                     if let Some(pos) = subscription.hear(heard_item) {
                         if on_redirected_link {
@@ -451,7 +451,7 @@ async fn read(
                 // Drain any event notifications buffered ahead of the final reply.
                 while let Ok(heard_item) = heard.try_recv() {
                     if !on_redirected_link {
-                        active_instance = lock(&core.engine_instance).clone();
+                        active_instance.clone_from(&lock(&core.engine_instance));
                     }
                     if let Some(pos) = subscription.hear(heard_item) {
                         if on_redirected_link {
@@ -547,7 +547,7 @@ async fn read(
                             reissued_without_event = !received_on_redirect;
                             on_redirected_link = false;
                             received_on_redirect = false;
-                            active_instance = lock(&core.engine_instance).clone();
+                            active_instance.clone_from(&lock(&core.engine_instance));
                             let (new_call, new_heard, new_replied) = open_subscribe_call(
                                 &core.sender,
                                 run_id.clone(),
@@ -575,7 +575,7 @@ async fn read(
                             reissued_without_event = !received_on_redirect;
                             on_redirected_link = false;
                             received_on_redirect = false;
-                            active_instance = lock(&core.engine_instance).clone();
+                            active_instance.clone_from(&lock(&core.engine_instance));
                             let (new_call, new_heard, new_replied) = open_subscribe_call(
                                 &core.sender,
                                 run_id.clone(),

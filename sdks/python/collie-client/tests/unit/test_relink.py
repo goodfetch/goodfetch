@@ -68,6 +68,35 @@ def test_resubscribes_after_the_last_event_read_with_the_credits_it_still_had() 
 
 
 @pytest.mark.covers("story:11-6")
+def test_resumed_events_preserves_run_id_and_initial_after_across_relink() -> None:
+    """Preserves `run_id` and other params alongside `after` before and after events."""
+    initial: dict[str, object] = {"engine_instance": "eng-0", "position": 1}
+    resumed = ResumedEvents(
+        None,
+        lambda: "eng-1",
+        base_params={
+            "run_id": "run-42",
+            "after": {"engine_instance": "stale", "position": 0},
+        },
+        initial_after=initial,
+    )
+    resumed.granted(16)
+
+    # Before any new event, falls back to `initial_after` and keeps `run_id`.
+    assert resumed.resumed() == (
+        {"run_id": "run-42", "after": {"engine_instance": "eng-0", "position": 1}},
+        16,
+    )
+
+    # Once an event arrives, advances `after` to the active instance and keeps `run_id`.
+    resumed.notified(EVENTS, _batch(5, 6))
+    assert resumed.resumed() == (
+        {"run_id": "run-42", "after": {"engine_instance": "eng-1", "position": 6}},
+        14,
+    )
+
+
+@pytest.mark.covers("story:11-6")
 def test_resumed_stream_tracks_records_across_pre_and_post_item_drops() -> None:
     """Keeps `fresh` before any Record; drops `fresh` and sets `after` afterwards."""
     initial: dict[str, object] = {

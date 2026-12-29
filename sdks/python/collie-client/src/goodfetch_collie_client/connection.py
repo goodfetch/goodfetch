@@ -65,7 +65,11 @@ from goodfetch_collie_client.generated.operations import (
     AsyncCollieOperations,
 )
 from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
-from goodfetch_collie_client.goodfetch_error import GoodfetchError, runtime_message
+from goodfetch_collie_client.goodfetch_error import (
+    BaseGoodfetchError,
+    GoodfetchError,
+    runtime_message,
+)
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.handlerless import target_on_wire
 from goodfetch_collie_client.host_logging import (
@@ -921,6 +925,7 @@ class ClientConnection:
             nonlocal orig_id
             sent_event = anyio.Event()
             call_id_holder: list[int] = []
+            initial_outstanding: list[int] = []
 
             def on_call_sent(call_id: int) -> None:
                 nonlocal orig_id
@@ -931,16 +936,17 @@ class ClientConnection:
                     if sent is not None:
                         sent(call_id)
                 elif orig_id is not None:
+                    total_granted = self._events_stream_credits.get(orig_id, 0)
+                    initial_outstanding.append(max(0, total_granted - received))
                     self._redirected_streams[orig_id] = (channel, call_id)
                     self._redirecting_streams.pop(orig_id, None)
                 sent_event.set()
 
             async def grant_outstanding() -> None:
                 await sent_event.wait()
-                if orig_id is None or not call_id_holder:
+                if not call_id_holder or not initial_outstanding:
                     return
-                total_granted = self._events_stream_credits.get(orig_id, 0)
-                outstanding = max(0, total_granted - received)
+                outstanding = initial_outstanding[0]
                 if outstanding > 0:
                     await channel.notify(
                         "$/credit", {"id": call_id_holder[0], "credits": outstanding}
@@ -968,7 +974,7 @@ class ClientConnection:
                         resume=resumed,
                     )
                 result: object = None
-                err: BaseException | None = None
+                err: Exception | BaseGoodfetchError | None = None
                 async with anyio.create_task_group() as group:
                     group.start_soon(grant_outstanding)
                     try:
@@ -979,7 +985,7 @@ class ClientConnection:
                             sent=on_call_sent,
                             resume=resumed,
                         )
-                    except BaseException as exc:
+                    except (Exception, BaseGoodfetchError) as exc:
                         err = exc
                     group.cancel_scope.cancel()
                 if err is not None:
@@ -1005,7 +1011,7 @@ class ClientConnection:
                                 handle_notified,
                                 sent=on_call_sent,
                             )
-                        except BaseException as exc:
+                        except (Exception, BaseGoodfetchError) as exc:
                             err = exc
                         group.cancel_scope.cancel()
                 finally:
@@ -1149,7 +1155,7 @@ class ClientConnection:
                     )
 
             result: object = None
-            stream_error: Exception | None = None
+            stream_error: Exception | BaseGoodfetchError | None = None
             with anyio.CancelScope() as redirect_scope:
                 self._active_redirect_scopes.add(redirect_scope)
                 try:
@@ -1159,7 +1165,7 @@ class ClientConnection:
                             result = await channel.stream(
                                 method, params, notified, sent=on_redir_sent
                             )
-                        except Exception as error:
+                        except (Exception, BaseGoodfetchError) as error:
                             stream_error = error
                         group.cancel_scope.cancel()
                 finally:

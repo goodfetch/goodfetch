@@ -53,10 +53,10 @@ fn running(product: Product, run: &str, kind: &str, recipe: Option<&str>) -> Sta
 /// `run` stops, and its progress gives `stop_reason` as why.
 fn stopped(state: &mut State, run: &str, stop_reason: &serde_json::Value) {
     state.apply(Input::Events(vec![axes(run, "stopped")]));
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         run,
         json!({"lifecycle": "stopped", "last": true, "stop_reason": stop_reason}),
-    )));
+    ))));
 }
 
 fn limit() -> serde_json::Value {

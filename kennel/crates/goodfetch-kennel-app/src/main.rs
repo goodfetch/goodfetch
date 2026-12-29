@@ -72,7 +72,7 @@ pub(crate) enum UserEvent {
     /// An input for the State, from a task.
     Input(Input),
     /// What the Client reports.
-    Client(Report),
+    Client(Box<Report>),
     /// The person chose a menu item.
     #[cfg(not(target_os = "linux"))]
     Menu(MenuId),
@@ -215,7 +215,7 @@ fn start_tasks(
             wanted,
             calls,
         },
-        move |client: Report| report(UserEvent::Client(client)),
+        move |client: Report| report(UserEvent::Client(Box::new(client))),
     ));
     let report = to_ui(proxy);
     tasks.spawn(settings::follow(
@@ -549,26 +549,23 @@ impl ApplicationHandler<UserEvent> for Kennel {
                 }
                 self.state.apply(input)
             }
-            UserEvent::Client(Report::Connection(change)) => {
-                self.state.apply(Input::Connection(change))
-            }
-            UserEvent::Client(Report::Events(batch)) => {
-                // Dropping `applied` once the events are applied gives
-                // their credits back to the subscription.
-                let (events, applied) = batch.into_parts();
-                let effects = self.state.apply(Input::Events(events));
-                drop(applied);
-                effects
-            }
-            UserEvent::Client(Report::LiveRuns(rows)) => self.state.apply(Input::LiveRuns(rows)),
-            UserEvent::Client(Report::ReconciledRuns { requested, rows }) => {
-                self.state.apply(Input::ReconciledRuns { requested, rows })
-            }
-            UserEvent::Client(Report::Progress(progress)) => {
-                self.state.apply(Input::Progress(progress))
-            }
-            // The details window's reads, which the Tray never asks for.
-            UserEvent::Client(
+            UserEvent::Client(report) => match *report {
+                Report::Connection(change) => self.state.apply(Input::Connection(change)),
+                Report::Events(batch) => {
+                    // Dropping `applied` once the events are applied gives
+                    // their credits back to the subscription.
+                    let (events, applied) = batch.into_parts();
+                    let effects = self.state.apply(Input::Events(events));
+                    drop(applied);
+                    effects
+                }
+                Report::LiveRuns(rows) => self.state.apply(Input::LiveRuns(rows)),
+                Report::ReconciledRuns { requested, rows } => {
+                    self.state.apply(Input::ReconciledRuns { requested, rows })
+                }
+                Report::Progress(progress) => self.state.apply(Input::Progress(progress)),
+                Report::Answered(call, answer) => self.state.apply(Input::Answered(call, answer)),
+                // The details window's reads, which the Tray never asks for.
                 Report::Listed { .. }
                 | Report::ChosenRow { .. }
                 | Report::RunReport { .. }
@@ -576,8 +573,8 @@ impl ApplicationHandler<UserEvent> for Kennel {
                 | Report::Queried { .. }
                 | Report::Explained { .. }
                 | Report::SystemInfo(_)
-                | Report::SeedsAdded { .. },
-            ) => Vec::new(),
+                | Report::SeedsAdded { .. } => Vec::new(),
+            },
             UserEvent::DetailsOpened(pid) => {
                 self.details = Some(pid);
                 Vec::new()
@@ -586,9 +583,6 @@ impl ApplicationHandler<UserEvent> for Kennel {
                 Some(check) => self.state.apply(Input::IconChecked(check)),
                 None => Vec::new(),
             },
-            UserEvent::Client(Report::Answered(call, answer)) => {
-                self.state.apply(Input::Answered(call, answer))
-            }
             #[cfg(not(target_os = "linux"))]
             UserEvent::MenuOpened => self.state.apply(Input::Menu(MenuChange::Opened(now()))),
             #[cfg(target_os = "macos")]

@@ -375,8 +375,14 @@ impl RedirectClient {
 const MAX_REDIRECT_REPLY_BYTES: u64 = 1024 * 1024;
 
 fn map_refused(code: &str, message: String) -> Refusal {
-    if code == "lead_unreachable" || code == "group_lead_unreachable" || code == "lead_unconfirmed"
-    {
+    if matches!(
+        code,
+        "lead_unreachable"
+            | "group_lead_unreachable"
+            | "lead_unconfirmed"
+            | "group_re_reporting"
+            | "lead_epoch_stale"
+    ) {
         Refusal::LeadUnreachable(message)
     } else {
         Refusal::Ledger(LedgerError::Sqlite {
@@ -648,5 +654,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ledger.usage(Product::Collie, t_stale).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn map_refused_treats_group_re_reporting_and_lead_epoch_stale_as_lead_unreachable() {
+        for code in [
+            "lead_unreachable",
+            "group_lead_unreachable",
+            "lead_unconfirmed",
+            "group_re_reporting",
+            "lead_epoch_stale",
+        ] {
+            let refusal = map_refused(code, format!("reason for {code}"));
+            assert!(
+                matches!(refusal, Refusal::LeadUnreachable(ref msg) if msg.contains(code)),
+                "code `{code}` must map to Refusal::LeadUnreachable, got {refusal:?}"
+            );
+        }
+
+        let other = map_refused("internal_error", "sqlite failed".to_owned());
+        assert!(
+            matches!(other, Refusal::Ledger(LedgerError::Sqlite { .. })),
+            "non-availability code should map to Refusal::Ledger, got {other:?}"
+        );
     }
 }

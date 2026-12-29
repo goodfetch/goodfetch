@@ -97,7 +97,7 @@ fn progress(run: &str, parts: &Value) -> RunProgress {
 }
 
 fn stopped_by_a_limit(run: &str) -> Input {
-    Input::Progress(progress(
+    Input::Progress(Box::new(progress(
         run,
         &json!({
             "lifecycle": "stopped",
@@ -108,7 +108,7 @@ fn stopped_by_a_limit(run: &str) -> Input {
                 "usage_kind": "requests",
             },
         }),
-    ))
+    )))
 }
 
 fn limit_item(run: &str) -> Value {
@@ -395,10 +395,10 @@ fn a_run_that_ended_while_the_queue_was_full_is_a_real_change() {
     let mut state = watching(&["crawl"]);
 
     state.apply(Input::Events(vec![resync(&[], &[])]));
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "crawl",
         &json!({"lifecycle": "failed", "last": true}),
-    )));
+    ))));
 
     assert_eq!(sent(&mut state, origin()), [notice("Run failed", "crawl")]);
 }
@@ -652,14 +652,14 @@ fn a_run_paused_or_stopped_for_another_reason_sends_nothing() {
         axes("paused-crawl", "stopped"),
         axes("aborted-crawl", "stopped"),
     ]));
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "paused-crawl",
         &json!({"lifecycle": "stopped", "last": true, "stop_reason": {"kind": "pause"}}),
-    )));
-    state.apply(Input::Progress(progress(
+    ))));
+    state.apply(Input::Progress(Box::new(progress(
         "aborted-crawl",
         &json!({"lifecycle": "stopped", "last": true, "stop_reason": {"kind": "abort", "by": "client"}}),
-    )));
+    ))));
 
     assert_eq!(sent(&mut state, origin()), []);
 }

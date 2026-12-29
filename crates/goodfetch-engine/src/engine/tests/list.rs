@@ -217,3 +217,234 @@ fn run_list_filters_the_run_index_in_the_engine(#[case] params: Value, #[case] e
 fn run_list_sorts_the_run_index_in_the_engine(#[case] params: Value, #[case] expected: &[&str]) {
     assert_eq!(listed(params), expected);
 }
+
+/// `run.list` with `include_report: true` rejects empty or `> 256` `run_ids`
+/// with `invalid_params` (ADR 0102).
+///
+/// Covers: `operation:run.list`
+#[test]
+fn run_list_include_report_rejects_empty_and_over_256_run_ids() {
+    let env = TestEnv::new();
+    let over_limit: Vec<String> = (0..257).map(|index| format!("run-{index:04}")).collect();
+    let (empty_reply, over_reply) =
+        attached_on(&engine(Product::Collie), &env, |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await.unwrap();
+            let empty_reply = call(
+                &mut client,
+                1,
+                "run.list",
+                json!({ "include_report": true }),
+            )
+            .await;
+            let over_reply = call(
+                &mut client,
+                2,
+                "run.list",
+                json!({ "run_ids": over_limit, "include_report": true }),
+            )
+            .await;
+            (empty_reply, over_reply)
+        });
+
+    for (label, reply) in [("empty", empty_reply), ("over-256", over_reply)] {
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32602),
+            "{label} must fail with JSON-RPC invalid_params: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("invalid_params"),
+            "{label} must report invalid_params: {reply}"
+        );
+    }
+}
+
+/// `run.list` with `include_report: true` deduplicates `run_ids`, returns
+/// stored reports for ended Runs, omits running and absent Runs without
+/// blocking, isolates per-Run report read failures into `unavailable`, and
+/// performs zero Run-file opens when `include_report` is `false` (ADR 0102).
+///
+/// Covers: `operation:run.list`
+#[test]
+fn run_list_include_report_batches_ended_omits_running_and_isolates_corrupt_files() {
+    let env = TestEnv::new();
+    let corrupt_dir = env.home().join("1").join("runs").join("run-corrupt");
+    attached_on(&engine(Product::Collie), &env, |mut client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await.unwrap();
+
+        let started_ended = call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "run-ended" }),
+        )
+        .await;
+        assert!(started_ended.get("result").is_some(), "{started_ended}");
+        let finished_ended = call(
+            &mut client,
+            2,
+            "run.finish",
+            json!({ "run_id": "run-ended" }),
+        )
+        .await;
+        assert!(finished_ended.get("result").is_some(), "{finished_ended}");
+
+        let started_corrupt = call(
+            &mut client,
+            3,
+            "run.start",
+            json!({ "run_id": "run-corrupt" }),
+        )
+        .await;
+        assert!(started_corrupt.get("result").is_some(), "{started_corrupt}");
+        let finished_corrupt = call(
+            &mut client,
+            4,
+            "run.finish",
+            json!({ "run_id": "run-corrupt" }),
+        )
+        .await;
+        assert!(
+            finished_corrupt.get("result").is_some(),
+            "{finished_corrupt}"
+        );
+    });
+
+    // Corrupt the ended run's SQLite file on disk after the first engine closed.
+    let run_file = corrupt_dir.join("run.sqlite");
+    assert!(
+        run_file.exists(),
+        "expected run file at {}",
+        run_file.display()
+    );
+    std::fs::write(&run_file, b"not-a-valid-sqlite-database").unwrap();
+    let _ = std::fs::remove_file(corrupt_dir.join("run.sqlite-wal"));
+    let _ = std::fs::remove_file(corrupt_dir.join("run.sqlite-shm"));
+
+    let (with_reports, without_reports) =
+        attached_on(&engine(Product::Collie), &env, |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await.unwrap();
+
+            // Start a live Run and leave it running to prove non-blocking omission.
+            let started_live =
+                call(&mut client, 5, "run.start", json!({ "run_id": "run-live" })).await;
+            assert!(started_live.get("result").is_some(), "{started_live}");
+
+            let with_reports = call(
+                &mut client,
+                6,
+                "run.list",
+                json!({
+                    "run_ids": ["run-ended", "run-ended", "run-live", "run-corrupt", "run-absent"],
+                    "include_report": true,
+                }),
+            )
+            .await;
+            let without_reports = call(
+                &mut client,
+                7,
+                "run.list",
+                json!({
+                    "run_ids": ["run-ended", "run-corrupt"],
+                    "include_report": false,
+                }),
+            )
+            .await;
+
+            let _ = call(
+                &mut client,
+                8,
+                "run.finish",
+                json!({ "run_id": "run-live" }),
+            )
+            .await;
+            (with_reports, without_reports)
+        });
+
+    let rows = with_reports["result"]["runs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected runs array: {with_reports}"));
+    let mut row_ids: Vec<&str> = rows
+        .iter()
+        .map(|row| row["run_id"].as_str().unwrap())
+        .collect();
+    row_ids.sort_unstable();
+    assert_eq!(row_ids, vec!["run-corrupt", "run-ended", "run-live"]);
+
+    let reports = with_reports["result"]["reports"]
+        .as_object()
+        .unwrap_or_else(|| panic!("expected reports object: {with_reports}"));
+    assert_eq!(
+        reports.len(),
+        2,
+        "expected only ended runs in reports: {reports:?}"
+    );
+    assert!(
+        !reports.contains_key("run-live"),
+        "running run must be omitted from reports without blocking"
+    );
+    assert!(
+        !reports.contains_key("run-absent"),
+        "absent run must be omitted from reports"
+    );
+    assert_eq!(reports["run-ended"]["status"], json!("available"));
+    assert_eq!(reports["run-ended"]["report"]["run_id"], json!("run-ended"));
+    assert_eq!(
+        reports["run-ended"]["report"]["lifecycle"],
+        json!("finished")
+    );
+    assert_eq!(reports["run-corrupt"]["status"], json!("unavailable"));
+    assert_eq!(
+        reports["run-corrupt"]["error"]["data"]["code"],
+        json!("run_state_unavailable"),
+        "corrupt run file must isolate into run_state_unavailable: {}",
+        reports["run-corrupt"]
+    );
+
+    assert!(
+        without_reports["result"].get("reports").is_none(),
+        "include_report=false must omit reports and skip run-file opens: {without_reports}"
+    );
+    assert_eq!(
+        without_reports["result"]["runs"]
+            .as_array()
+            .expect("runs array")
+            .len(),
+        2
+    );
+}
+
+/// `Principal::check_operation(&RUN_REPORT)` (invoked by
+/// `CallContext::check_operation_authority(&RUN_REPORT)` in `run.list` when
+/// `include_report` is true) refuses revoked Named tokens in memory with
+/// `TokenRefusalReason::Revoked` and zero store reads (ADR 0102).
+///
+/// Covers: `operation:run.list`, `error:token_not_authorized`
+#[test]
+fn run_list_include_report_authority_check_refuses_revoked_named_token_in_memory() {
+    use std::sync::Arc;
+
+    use goodfetch_protocol::accounts::TokenRefusalReason;
+    use goodfetch_protocol::run::RUN_REPORT;
+
+    use crate::accounts::{NamedTokenGrant, Principal, RevocationSet, TokenScope};
+
+    let revocations = Arc::new(RevocationSet::default());
+    let principal = Principal::named_token(NamedTokenGrant {
+        name: Arc::from("revoked-reader"),
+        scope: TokenScope::ReadOnly,
+        revocations: Arc::clone(&revocations),
+    });
+
+    assert_eq!(principal.check_operation(&RUN_REPORT), Ok(()));
+
+    revocations.mark_revoked("revoked-reader");
+    assert_eq!(
+        principal.check_operation(&RUN_REPORT),
+        Err(TokenRefusalReason::Revoked)
+    );
+}

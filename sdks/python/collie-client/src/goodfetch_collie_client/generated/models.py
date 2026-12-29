@@ -2548,6 +2548,27 @@ class ErrorData(BaseModel):
     """Whether the same call may succeed when made again."""
 
 
+class ErrorObject(BaseModel):
+    """
+    A failure on the wire (ADR 0038).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: int
+    """
+    One of JSON-RPC's predefined codes for a protocol failure; otherwise
+    the numeric class of the Error code's group, from −32000 to −32099.
+    """
+    data: ErrorData
+    """The Error code and its details."""
+    message: str
+    """What went wrong, for people; never matched on."""
+
+
 class Evaluated(BaseModel):
     """
     What `page.evaluate` answers: the function's result, awaited when it is
@@ -7402,6 +7423,21 @@ class RunLimit(BaseModel):
     """
     usage_kind: str
     """The Usage kind it caps."""
+
+
+class RunListReport2(BaseModel):
+    """
+    Reading the ended Run's stored report failed; isolated to this Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    error: ErrorObject
+    """The engine error describing why the report could not be read."""
+    status: Literal["unavailable"]
 
 
 class RunMigrateParams(BaseModel):
@@ -15512,6 +15548,11 @@ class RunListParams(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    include_report: bool | None = None
+    """
+    Include each ended Run's stored report in `reports` (ADR 0102);
+    requires 1..=256 `run_ids`.
+    """
     lifecycle: Lifecycle | None = None
     """
     Their Lifecycle.
@@ -17856,23 +17897,6 @@ class RunIndexRow(BaseModel):
     """
 
 
-class RunList(BaseModel):
-    """
-    What `run.list` answers: the rows of its filter, in its order.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    runs: list[RunIndexRow]
-    """
-    The rows, every presence kept: a Run whose state is gone is listed
-    `missing`, one discarded on purpose `erased` (ADR 0031).
-    """
-
-
 class RunProgress(BaseModel):
     """
     A Run's progress as it is now (ADR 0102): what `run.progress` answers
@@ -18468,6 +18492,51 @@ class RunReport(BaseModel):
     """What the areas warn of, each with a code and a message."""
     weakened: list[WeakenedSetting] | None = None
     """Every setting that weakened a safeguard for it (ADR 0028)."""
+
+
+class RunListReport1(BaseModel):
+    """
+    The ended Run's stored report was read cleanly.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    report: RunReport
+    """The ended Run's stored report."""
+    status: Literal["available"]
+
+
+class RunListReport(RootModel[RunListReport1 | RunListReport2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: RunListReport1 | RunListReport2
+    """
+    One ended Run's report outcome inside [`RunList::reports`] (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class RunList(BaseModel):
+    """
+    What `run.list` answers: the rows of its filter, in its order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reports: dict[str, RunListReport] | None = None
+    """Stored reports for ended Runs when `include_report` is true (ADR 0102)."""
+    runs: list[RunIndexRow]
+    """
+    The rows, every presence kept: a Run whose state is gone is listed
+    `missing`, one discarded on purpose `erased` (ADR 0031).
+    """
 
 
 class ClickParams(BaseModel):

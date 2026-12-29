@@ -479,6 +479,19 @@ impl CallContext {
         self.connection.check_authority(self.operation)
     }
 
+    /// Checks in memory whether the call's Connection is authorized for
+    /// `operation` (`E1.store_reads = 0`).
+    ///
+    /// # Errors
+    ///
+    /// `token_not_authorized` when revoked or read-only on a mutating operation.
+    pub fn check_operation_authority(
+        &self,
+        operation: &'static Operation,
+    ) -> Result<(), CallError> {
+        self.connection.check_authority(operation)
+    }
+
     /// The form the Connection's Client writes names in, which the engine
     /// spells an operation's name in at the head of its errors (ADRs 0079
     /// and 0099).

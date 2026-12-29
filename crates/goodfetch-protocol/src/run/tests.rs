@@ -343,3 +343,66 @@ fn a_verdict_filter_this_reader_does_not_know_is_refused() {
         Some(super::Verdict::Verified)
     );
 }
+
+#[test]
+fn run_list_include_report_and_reports_wire_format() {
+    let default_params = super::RunListParams::default();
+    assert!(!default_params.include_report);
+    let default_json = serde_json::to_value(&default_params).unwrap();
+    assert!(
+        default_json.get("include_report").is_none(),
+        "false include_report must be omitted on the wire"
+    );
+
+    let with_reports = super::RunListParams {
+        include_report: true,
+        ..super::RunListParams::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&with_reports).unwrap(),
+        serde_json::json!({ "include_report": true })
+    );
+
+    let empty_list = super::RunList {
+        runs: Vec::new(),
+        reports: std::collections::BTreeMap::new(),
+    };
+    let empty_json = serde_json::to_value(&empty_list).unwrap();
+    assert!(
+        empty_json.get("reports").is_none(),
+        "empty reports map must be omitted on the wire"
+    );
+
+    let run_id = super::RunId::parse("run-unavailable").unwrap();
+    let error = crate::jsonrpc::ErrorObject {
+        code: -32040,
+        message: "corrupt run report".into(),
+        data: crate::jsonrpc::ErrorData {
+            code: "run_state_corrupt".into(),
+            retryable: false,
+            details: serde_json::Map::new(),
+        },
+    };
+    let mut reports = std::collections::BTreeMap::new();
+    reports.insert(
+        run_id.clone(),
+        super::RunListReport::Unavailable {
+            error: error.clone(),
+        },
+    );
+    let populated = super::RunList {
+        runs: Vec::new(),
+        reports,
+    };
+    let wire = serde_json::to_value(&populated).unwrap();
+    assert_eq!(
+        wire["reports"]["run-unavailable"]["status"],
+        serde_json::json!("unavailable")
+    );
+    assert_eq!(
+        wire["reports"]["run-unavailable"]["error"]["data"]["code"],
+        serde_json::json!("run_state_corrupt")
+    );
+    let decoded: super::RunList = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, populated);
+}

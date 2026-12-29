@@ -421,6 +421,39 @@ pub(super) fn read_found(file: &Path, vfs: Option<&str>) -> Result<Option<Found>
     read().map_err(|error| error.to_string())
 }
 
+/// Outcome of a non-blocking read of an ended Run's stored report from its
+/// run file.
+pub(super) enum StoredReportRead {
+    /// No run file or no `run` row exists.
+    Missing,
+    /// A `run` row exists, but `ended_at` is still `NULL`.
+    NotEnded,
+    /// The ended Run's stored report was read cleanly.
+    Report(Box<RunReport>),
+}
+
+/// Reads an ended Run's stored report from `file` without waiting or taking
+/// any writer lock.
+pub(super) fn read_stored_report_now(
+    file: &Path,
+    vfs: Option<&str>,
+) -> rusqlite::Result<StoredReportRead> {
+    let Some(connection) = open_reader(file, vfs)? else {
+        return Ok(StoredReportRead::Missing);
+    };
+    if let Some(report) = report(&connection)? {
+        return Ok(StoredReportRead::Report(Box::new(report)));
+    }
+    let recorded: i64 = connection
+        .prepare_cached("SELECT count(*) FROM run")?
+        .query_row([], |row| row.get(0))?;
+    if recorded > 0 {
+        Ok(StoredReportRead::NotEnded)
+    } else {
+        Ok(StoredReportRead::Missing)
+    }
+}
+
 pub(super) fn read_report(file: &Path, vfs: Option<&str>) -> rusqlite::Result<Option<RunReport>> {
     let Some(connection) = open_reader(file, vfs)? else {
         return Ok(None);

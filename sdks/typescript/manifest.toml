@@ -496,7 +496,7 @@ form = "round_trip"
 package = "@goodfetch/collie-client"
 receiver = "Response"
 member = "body"
-entry = "response.body"
+entry = ["response.body", "page.body"]
 words = ["body"]
 form = "round_trip"
 
@@ -729,10 +729,6 @@ reason = "Routes, dialogs and init scripts take a handler or script the program 
 [[unreached]]
 entries = ["download.save_as"]
 reason = "Issue 3288 adds `saveAs` to a download kept with the Run."
-
-[[unreached]]
-entries = ["page.body"]
-reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
 [[unreached]]
 entries = ["crawl_request.links"]

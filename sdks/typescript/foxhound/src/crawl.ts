@@ -222,7 +222,7 @@ export async function checkRecords(
       continue;
     }
     if (schema !== undefined) {
-      const parsed = await parse(schema, checked.value);
+      const parsed = await parse(schema, checked.value, { localValidation: true });
       if ("issues" in parsed) {
         refused.push({
           position,
@@ -1806,7 +1806,9 @@ export async function checkPayload(
   if (schema === undefined) return;
   // A declared schema reads a missing Payload as `null`, as the engine does.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `payloadOf` checked that a Payload is JSON.
-  const parsed = await parse(schema, (payload ?? null) as JSONObject | null);
+  const parsed = await parse(schema, (payload ?? null) as JSONObject | null, {
+    localValidation: true,
+  });
   if ("issues" in parsed) throw payloadRefused(label.name, parsed.issues);
 }
 

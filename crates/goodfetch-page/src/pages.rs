@@ -476,8 +476,7 @@ fn register_handlers(
     let contribution = with_page_handlers(contribution, pages);
     let contribution = with_page_read_handlers(contribution, pages);
     let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, pages);
-    let contribution =
-        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, remote);
+    let contribution = with_session_handlers(contribution, pages, remote);
     let contribution = with_save_identity_handler(contribution, &pages.sessions);
     let contribution = storage::with_storage_handlers(contribution, pages);
     let contribution = recovery_ladder::with_recovery_handlers(contribution, pages);
@@ -897,18 +896,39 @@ fn pattern_of(matcher: &UrlMatcher) -> Result<UrlPattern, CallError> {
     })
 }
 
+async fn close_page_and_lends(
+    sessions: &Sessions,
+    lends: &lend::ActiveLends,
+    params: PageCloseParams,
+) -> Result<PageClosed, CallError> {
+    let run_before_unload = params.run_before_unload.unwrap_or(false);
+    sessions
+        .close_page(&params.page_id, run_before_unload)
+        .await?;
+    if !run_before_unload {
+        lends
+            .close_for_page(
+                &params.page_id,
+                goodfetch_protocol::page::lend::AttachCutReason::PageClosed,
+            )
+            .await;
+    }
+    Ok(PageClosed {})
+}
+
 /// Adds the handlers of `run.new_session`, `session.new_page`,
 /// `session.close`, `session.pages`, `session.on` and `page.close`.
 fn with_session_handlers(
     contribution: Contribution,
-    sessions: &Sessions,
-    code_sources: &CodeSources,
+    pages: &Pages,
     remote: &Arc<RemoteSessions>,
 ) -> Contribution {
+    let sessions = &pages.sessions;
     let (opening, paging, closing) = (sessions.clone(), sessions.clone(), sessions.clone());
-    let paging_sources = code_sources.clone();
+    let paging_sources = pages.code_sources.clone();
     let opening_remote = Arc::clone(remote);
     let (listing, listening, closing_page) = (sessions.clone(), sessions.clone(), sessions.clone());
+    let closing_lends = pages.lends.clone();
     contribution
         .with_handler(Handler::new(
             &SESSION_PAGES,
@@ -937,12 +957,8 @@ fn with_session_handlers(
             &session_pages::PAGE_CLOSE,
             move |params: PageCloseParams, _context: CallContext| {
                 let sessions = closing_page.clone();
-                async move {
-                    sessions
-                        .close_page(&params.page_id, params.run_before_unload.unwrap_or(false))
-                        .await?;
-                    Ok::<PageClosed, CallError>(PageClosed {})
-                }
+                let lends = closing_lends.clone();
+                async move { close_page_and_lends(&sessions, &lends, params).await }
             },
         ))
         .with_handler(Handler::new(

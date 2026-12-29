@@ -43,7 +43,9 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
-use crate::cdp::driver::{LentTargetsGuard, PageDriver, RawCdpTarget};
+use crate::cdp::driver::{
+    LentTargetsGuard, PageDriver, PendingLentAttach, PendingLentCreate, RawCdpTarget,
+};
 use crate::errors::Call;
 use crate::sessions::{LendTeardownGuard, OpenPage};
 use crate::trace;
@@ -75,6 +77,12 @@ const TARGET_CLOSE_REISSUE_POLLS: usize = 10;
 /// Upper bound on waiting for closed loan targets to disappear from
 /// `Target.getTargets` during teardown.
 const TARGET_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on flushing teardown or lease-cut WebSocket frames (and close
+/// handshake) so a permanently stalled TCP reader can never hang
+/// `cdp_endpoint.close()`, `page.close()`, `run.finish()`, or lease cuts
+/// (ADR 0059, ADR 0089).
+const WS_TEARDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Standard CDP JSON-RPC server error code for refused commands.
 const CDP_REFUSED_CODE: i64 = -32000;
@@ -336,6 +344,12 @@ pub(crate) type DetachedCallback =
 pub(crate) type AsyncCallback =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Async callback invoked with closed library-created target IDs during step
+/// `(a)` teardown so their Session `Page`s are evicted immediately without
+/// waiting for `ending::QUIT_WINDOW` (ADR 0089).
+pub(crate) type TargetsClosedCallback =
+    Arc<dyn Fn(BTreeSet<String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Parameters for starting a lending endpoint.
 pub(crate) struct LendStart {
     pub(crate) endpoint_id: String,
@@ -359,6 +373,10 @@ pub(crate) struct LendStart {
     /// target itself via `Target.closeTarget` so the program's `Page` reports
     /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
     pub(crate) on_lent_target_closed: AsyncCallback,
+    /// Callback awaited at the end of step `(a)` teardown with every closed
+    /// library-created target ID so its Session `Page` is evicted synchronously
+    /// from `session.pages()` (ADR 0089).
+    pub(crate) on_created_targets_closed: TargetsClosedCallback,
 }
 
 /// Tracks a lease-bound attach's live termination signal and monotonic
@@ -529,6 +547,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     let on_detached = Arc::clone(&params.on_detached);
     let on_target_detached = Arc::clone(&params.on_target_detached);
     let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
+    let on_created_targets_closed = Arc::clone(&params.on_created_targets_closed);
     let mut lease_guard = LeaseGuard::new(
         page.clock,
         page.lease(),
@@ -661,15 +680,19 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     Arc::clone(&task_close_reason),
                     Arc::clone(&on_target_detached),
                     Arc::clone(&on_lent_target_closed),
+                    Arc::clone(&on_created_targets_closed),
                 )
                 .await,
             );
             break;
         }
         // Teardown ordering:
-        // (a) `serve_connection` already engaged `page.lend_teardown`, ran CDP
-        //     cleanup (`Runtime.disable`, `Target.detachFromTarget`,
-        //     `Target.closeTarget`), and dropped `lent_targets_guard`.
+        // (a) `serve_connection` already engaged `page.lend_teardown`, fenced
+        //     `lent_targets_guard`, reaped any in-flight create/attach RPCs,
+        //     awaited in-flight adoptions, ran CDP cleanup (`Runtime.disable`,
+        //     `Target.detachFromTarget`, `Target.closeTarget`), evicted closed
+        //     loan pages from `session.pages()`, and dropped
+        //     `lent_targets_guard`.
         // (b) Revoke the listener immediately so the per-attach token can never
         //     reconnect once the WebSocket closes.
         drop(listener);
@@ -684,26 +707,30 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             // (d) Now send any deferred `Browser.close` `{}` reply, deferred
             //     `attach_ended` error for an interrupted in-flight command,
             //     and deferred RFC 6455 `CloseFrame` for `Closed`/`PageClosed`/
-            //     `RunEnded`, then flush a clean WebSocket close and drop the
-            //     socket (ADR 0089; #4748/#921).
-            if let Some((id, session_id)) = ended.pending_close_reply.take() {
-                let _ =
-                    send_ws_result(&mut ended.ws_tx, &id, session_id.as_deref(), json!({})).await;
+            //     `RunEnded`, then flush a clean WebSocket close bounded by
+            //     `WS_TEARDOWN_WRITE_TIMEOUT` and drop the socket (ADR 0089;
+            //     #4748/#921).
+            if let Some(mut ws_tx) = ended.ws_tx.take() {
+                let pending_close_reply = ended.pending_close_reply.take();
+                let pending_attach_ended_error = ended.pending_attach_ended_error.take();
+                let pending_close_frame = ended.pending_close_frame.take();
+                tokio::select! {
+                    biased;
+                    () = page.clock.sleep(WS_TEARDOWN_WRITE_TIMEOUT) => {
+                        tracing::debug!(
+                            page_id = %page_id.0,
+                            "timed out draining lending WebSocket teardown frames; dropping stalled socket"
+                        );
+                    }
+                    () = finish_ws_teardown(
+                        &mut ws_tx,
+                        pending_close_reply,
+                        pending_attach_ended_error,
+                        pending_close_frame,
+                    ) => {}
+                }
+                drop(ws_tx);
             }
-            if let Some(err) = ended.pending_attach_ended_error.take() {
-                let _ = send_attach_ended_error(
-                    &mut ended.ws_tx,
-                    &err.id,
-                    err.session_id.as_deref(),
-                    &err.reason,
-                    err.work_item_id.as_deref(),
-                )
-                .await;
-            }
-            if let Some(close_reason) = ended.pending_close_frame.take() {
-                let _ = send_ws_close(&mut ended.ws_tx, &close_reason).await;
-            }
-            let _ = ended.ws_tx.close().await;
             drop(ended);
         } else {
             let _teardown_guard = page.lend_teardown.begin();
@@ -764,9 +791,55 @@ struct ConnectionEnded<S> {
     pending_close_reply: Option<(Value, Option<String>)>,
     pending_attach_ended_error: Option<Box<PendingAttachEndedError>>,
     pending_close_frame: Option<AttachEndReason>,
-    ws_tx: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
-    _ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    ws_tx: Option<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>>,
+    _ws_rx: Option<futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>>,
     teardown_guard: Option<LendTeardownGuard>,
+}
+
+/// Result of Phase 1 command execution, produced before any JSON-RPC reply
+/// frame for `id` enters `ws_tx`. Because command handlers cannot write a
+/// reply for `id`, interrupting Phase 1 provably leaves zero reply bytes for
+/// `id` in `ws_tx` so `attach_ended` is emitted at most once.
+enum CommandReply {
+    Result(Value),
+    Error(String),
+}
+
+impl CommandReply {
+    fn from_cdp(res: Result<Value, CallError>) -> Self {
+        match res {
+            Ok(value) => Self::Result(value),
+            Err(error) => Self::Error(error.to_string()),
+        }
+    }
+
+    fn refused(reason: &str) -> Self {
+        Self::Error(format!("cdp_command_refused: {reason}"))
+    }
+
+    fn is_result(&self) -> bool {
+        matches!(self, Self::Result(_))
+    }
+
+    fn into_json(self, id: &Value, session_id: Option<&str>) -> Value {
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), id.clone());
+        if let Some(sid) = session_id {
+            obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
+        }
+        match self {
+            Self::Result(result) => {
+                obj.insert("result".to_owned(), result);
+            }
+            Self::Error(message) => {
+                obj.insert(
+                    "error".to_owned(),
+                    json!({ "code": CDP_REFUSED_CODE, "message": message }),
+                );
+            }
+        }
+        Value::Object(obj)
+    }
 }
 
 /// Reads client WebSocket frames while allowing in-flight CDP command awaits
@@ -835,16 +908,20 @@ enum CommandInterrupt {
     ClientDisconnected,
 }
 
-/// Resolved outcome of an interrupted in-flight CDP command.
-struct InterruptedCommand {
+/// Resolved outcome of an interrupted command or WebSocket write.
+struct CutOutcome {
     reason: AttachCutReason,
     pending_error: Option<Box<PendingAttachEndedError>>,
     pending_close_frame: Option<AttachEndReason>,
+    /// True when the underlying WebSocket transport failed or timed out on a
+    /// bounded write, so teardown immediately drops the socket instead of
+    /// waiting another [`WS_TEARDOWN_WRITE_TIMEOUT`].
+    ws_aborted: bool,
 }
 
-/// Bundles all five attach-cut signals monitored while a CDP command is in
-/// flight (`shutdown`, `lease_guard`, `page.owner`, `page_ended`, and client
-/// WebSocket close).
+/// Bundles all five attach-cut signals monitored while a CDP command or
+/// WebSocket write is in flight (`shutdown`, `lease_guard`, `page.owner`,
+/// `page_ended`, and client WebSocket close).
 struct CommandCutWatch<'a, S, F> {
     shutdown: &'a CancellationToken,
     lease_guard: &'a mut LeaseGuard,
@@ -859,8 +936,16 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Future<Output = CallError>,
 {
+    fn clock(&self) -> Clock {
+        self.page.clock
+    }
+
     fn work_item_id(&self) -> Option<&str> {
         self.lease_guard.work_item_id.as_deref()
+    }
+
+    fn resolve_default_cut(&mut self, default: AttachCutReason) -> AttachCutReason {
+        resolve_cut_reason(self.lease_guard, self.page, self.close_reason, default)
     }
 
     async fn wait_for_interrupt(&mut self, watch_lifecycle: bool) -> CommandInterrupt {
@@ -922,6 +1007,7 @@ async fn serve_connection<S>(
     close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
     on_target_detached: AsyncCallback,
     on_lent_target_closed: AsyncCallback,
+    on_created_targets_closed: TargetsClosedCallback,
 ) -> ConnectionEnded<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -941,15 +1027,19 @@ where
     visible_targets.insert(lent_target_id.clone());
     let mut created_targets: BTreeSet<String> = BTreeSet::new();
     let mut created_ancestors: BTreeSet<String> = BTreeSet::new();
+    let mut destroyed_targets: BTreeSet<String> = BTreeSet::new();
     let mut announced_targets: BTreeSet<String> = BTreeSet::new();
     let mut visible_windows: BTreeSet<i64> = BTreeSet::new();
     let mut client_sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut runtime_enabled: BTreeSet<String> = BTreeSet::new();
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
+    let mut pending_create: Option<PendingLentCreate> = None;
+    let mut pending_attach: Option<PendingLentAttach> = None;
     let mut pending_close_reply: Option<(Value, Option<String>)> = None;
     let mut pending_attach_ended_error: Option<Box<PendingAttachEndedError>> = None;
     let mut pending_close_frame: Option<AttachEndReason> = None;
+    let mut ws_aborted = false;
 
     let mut browser_events = driver.subscribe_raw_cdp(RawCdpTarget::Browser);
     let (event_tx, mut event_rx) = mpsc::channel::<SessionEventMsg>(256);
@@ -962,10 +1052,19 @@ where
             biased;
             () = shutdown.cancelled() => {
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
-                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
+                break finish_idle_cut(
+                    &mut ws_tx,
+                    &page.clock,
+                    &mut pending_close_frame,
+                    &mut ws_aborted,
+                    reason,
+                )
+                .await;
             }
             reason = lease_guard.ended() => {
-                let _ = send_ws_close(&mut ws_tx, &reason).await;
+                ws_aborted = send_ws_close_bounded(&mut ws_tx, &reason, &page.clock)
+                    .await
+                    .is_err();
                 break AttachCutReason::from(reason);
             }
             () = page.owner.cancelled() => {
@@ -975,12 +1074,26 @@ where
                     &close_reason,
                     owner_cancel_cut_reason(page),
                 );
-                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
+                break finish_idle_cut(
+                    &mut ws_tx,
+                    &page.clock,
+                    &mut pending_close_frame,
+                    &mut ws_aborted,
+                    reason,
+                )
+                .await;
             }
             ended = &mut page_ended => {
                 let default = page_end_cut_reason(page, &ended);
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, default);
-                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
+                break finish_idle_cut(
+                    &mut ws_tx,
+                    &page.clock,
+                    &mut pending_close_frame,
+                    &mut ws_aborted,
+                    reason,
+                )
+                .await;
             }
             Some(msg) = event_rx.recv() => {
                 if !client_sessions.contains_key(&msg.session_id) {
@@ -1008,36 +1121,80 @@ where
                     "method": msg.method,
                     "params": msg.params,
                 });
-                if send_ws_json(&mut ws_tx, &frame).await.is_err() {
+                let Ok(text) = serde_json::to_string(&frame) else {
+                    ws_aborted = true;
                     break AttachCutReason::ClientDisconnected;
+                };
+                let mut cut_watch = CommandCutWatch {
+                    shutdown: &shutdown,
+                    lease_guard,
+                    page,
+                    close_reason: &close_reason,
+                    page_ended: page_ended.as_mut(),
+                    ws_inbox: &mut ws_inbox,
+                };
+                if let Err(cut) = send_non_reply_message_with_cut_watch(
+                    &mut ws_tx,
+                    &mut cut_watch,
+                    Message::Text(Utf8Bytes::from(text)),
+                )
+                .await
+                {
+                    pending_close_frame = cut.pending_close_frame;
+                    ws_aborted = cut.ws_aborted;
+                    break cut.reason;
                 }
             }
             next = browser_events.next() => {
                 let Some(event) = next else {
                     break AttachCutReason::BrowserClose;
                 };
-                if handle_browser_event(
-                    &event.method,
-                    &event.raw_params(),
-                    &ctx_id,
-                    &mut visible_targets,
-                    &mut created_targets,
-                    &mut created_ancestors,
-                    &mut announced_targets,
-                    &mut client_sessions,
-                    &mut runtime_enabled,
-                    discover_targets,
-                    auto_attach_browser,
-                    driver,
+                let mut cut_watch = CommandCutWatch {
+                    shutdown: &shutdown,
+                    lease_guard,
                     page,
-                    &event_tx,
-                    &connection_stop,
-                    &mut ws_tx,
-                )
-                .await
-                .is_err()
-                {
-                    break AttachCutReason::ClientDisconnected;
+                    close_reason: &close_reason,
+                    page_ended: page_ended.as_mut(),
+                    ws_inbox: &mut ws_inbox,
+                };
+                let raw_params = event.raw_params();
+                let outcome = tokio::select! {
+                    biased;
+                    interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
+                    res = handle_browser_event(
+                        &event.method,
+                        &raw_params,
+                        &ctx_id,
+                        &mut visible_targets,
+                        &mut created_targets,
+                        &mut created_ancestors,
+                        &mut destroyed_targets,
+                        &mut announced_targets,
+                        &mut client_sessions,
+                        &mut runtime_enabled,
+                        &mut pending_attach,
+                        discover_targets,
+                        auto_attach_browser,
+                        driver,
+                        page,
+                        &event_tx,
+                        &connection_stop,
+                        &mut ws_tx,
+                    ) => Ok(res),
+                };
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(())) => {
+                        ws_aborted = true;
+                        break AttachCutReason::ClientDisconnected;
+                    }
+                    Err(interrupt) => {
+                        let cut =
+                            finish_non_reply_interrupt(&mut ws_tx, &page.clock, interrupt).await;
+                        pending_close_frame = cut.pending_close_frame;
+                        ws_aborted = cut.ws_aborted;
+                        break cut.reason;
+                    }
                 }
             }
             incoming = ws_inbox.next_message() => {
@@ -1047,8 +1204,24 @@ where
                 match message {
                     Message::Close(_) => break AttachCutReason::ClientDisconnected,
                     Message::Ping(payload) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                            break AttachCutReason::ClientDisconnected;
+                        let mut cut_watch = CommandCutWatch {
+                            shutdown: &shutdown,
+                            lease_guard,
+                            page,
+                            close_reason: &close_reason,
+                            page_ended: page_ended.as_mut(),
+                            ws_inbox: &mut ws_inbox,
+                        };
+                        if let Err(cut) = send_non_reply_message_with_cut_watch(
+                            &mut ws_tx,
+                            &mut cut_watch,
+                            Message::Pong(payload),
+                        )
+                        .await
+                        {
+                            pending_close_frame = cut.pending_close_frame;
+                            ws_aborted = cut.ws_aborted;
+                            break cut.reason;
                         }
                     }
                     Message::Text(text) => {
@@ -1064,26 +1237,32 @@ where
 
                         // Check handler lease before every command (ADR 0003).
                         if let Some(reason) = lease_guard.check_now() {
-                            break cut_ws_on_lease_end(
+                            let cut = cut_ws_on_lease_end_bounded(
                                 &mut ws_tx,
+                                &page.clock,
                                 &id,
                                 session_id,
                                 reason,
                                 lease_guard.work_item_id.as_deref(),
                             )
                             .await;
+                            ws_aborted = cut.ws_aborted;
+                            break cut.reason;
                         }
                         if let Some(lease) = page.lease()
                             && let Err(ended) = lease.check()
                         {
-                            break cut_ws_on_lease_end(
+                            let cut = cut_ws_on_lease_end_bounded(
                                 &mut ws_tx,
+                                &page.clock,
                                 &id,
                                 session_id,
                                 ended.as_attach_reason(),
                                 lease_guard.work_item_id.as_deref(),
                             )
                             .await;
+                            ws_aborted = cut.ws_aborted;
+                            break cut.reason;
                         }
 
                         // Verify session_id belongs to this client's visible targets.
@@ -1091,16 +1270,28 @@ where
                             && !client_sessions.contains_key(sid)
                         {
                             record_refused(page, page_id, method, "unknown or out-of-scope sessionId").await;
-                            if send_ws_error(
+                            let mut cut_watch = CommandCutWatch {
+                                shutdown: &shutdown,
+                                lease_guard,
+                                page,
+                                close_reason: &close_reason,
+                                page_ended: page_ended.as_mut(),
+                                ws_inbox: &mut ws_inbox,
+                            };
+                            if let Err(cut) = send_reply_with_cut_watch(
                                 &mut ws_tx,
+                                &mut cut_watch,
                                 &id,
                                 session_id,
-                                "cdp_command_refused: unknown or out-of-scope sessionId",
+                                CommandReply::refused("unknown or out-of-scope sessionId"),
+                                true,
                             )
                             .await
-                            .is_err()
                             {
-                                break AttachCutReason::ClientDisconnected;
+                                pending_attach_ended_error = cut.pending_error;
+                                pending_close_frame = cut.pending_close_frame;
+                                ws_aborted = cut.ws_aborted;
+                                break cut.reason;
                             }
                             continue;
                         }
@@ -1117,22 +1308,54 @@ where
                                 break AttachCutReason::BrowserClose;
                             }
                             CommandDecision::NoOp => {
-                                if send_ws_result(&mut ws_tx, &id, session_id, json!({})).await.is_err() {
-                                    break AttachCutReason::ClientDisconnected;
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
+                                if let Err(cut) = send_reply_with_cut_watch(
+                                    &mut ws_tx,
+                                    &mut cut_watch,
+                                    &id,
+                                    session_id,
+                                    CommandReply::Result(json!({})),
+                                    true,
+                                )
+                                .await
+                                {
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    ws_aborted = cut.ws_aborted;
+                                    break cut.reason;
                                 }
                             }
                             CommandDecision::Refuse(reason) => {
                                 record_refused(page, page_id, method, reason).await;
-                                if send_ws_error(
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
+                                if let Err(cut) = send_reply_with_cut_watch(
                                     &mut ws_tx,
+                                    &mut cut_watch,
                                     &id,
                                     session_id,
-                                    &format!("cdp_command_refused: {reason}"),
+                                    CommandReply::refused(reason),
+                                    true,
                                 )
                                 .await
-                                .is_err()
                                 {
-                                    break AttachCutReason::ClientDisconnected;
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    ws_aborted = cut.ws_aborted;
+                                    break cut.reason;
                                 }
                             }
                             CommandDecision::RescopeContext => {
@@ -1163,6 +1386,7 @@ where
                                 {
                                     pending_attach_ended_error = cut.pending_error;
                                     pending_close_frame = cut.pending_close_frame;
+                                    ws_aborted = cut.ws_aborted;
                                     break cut.reason;
                                 }
                             }
@@ -1177,10 +1401,13 @@ where
                                     visible_targets: &mut visible_targets,
                                     created_targets: &mut created_targets,
                                     created_ancestors: &mut created_ancestors,
+                                    destroyed_targets: &mut destroyed_targets,
                                     announced_targets: &mut announced_targets,
                                     visible_windows: &mut visible_windows,
                                     client_sessions: &mut client_sessions,
                                     runtime_enabled: &mut runtime_enabled,
+                                    pending_create: &mut pending_create,
+                                    pending_attach: &mut pending_attach,
                                     discover_targets: &mut discover_targets,
                                     auto_attach_browser: &mut auto_attach_browser,
                                     event_tx: &event_tx,
@@ -1196,7 +1423,11 @@ where
                                     page_ended: page_ended.as_mut(),
                                     ws_inbox: &mut ws_inbox,
                                 };
-                                let outcome = tokio::select! {
+                                // Phase 1: `handle_target_command` has no `id`
+                                // parameter and returns `CommandReply`, so
+                                // interrupting it leaves zero reply bytes for
+                                // `id` in `ws_tx`.
+                                let phase1 = tokio::select! {
                                     biased;
                                     interrupt = cut_watch.wait_for_interrupt(!closing_lent_target) => {
                                         Err(interrupt)
@@ -1206,17 +1437,17 @@ where
                                         page,
                                         page_id,
                                         &mut ws_tx,
-                                        &id,
                                         session_id,
                                         method,
                                         params,
                                         &mut state,
                                     ) => Ok(res),
                                 };
-                                match outcome {
+                                let reply = match phase1 {
                                     Err(interrupt) => {
                                         let cut = finish_command_interrupt(
                                             &mut ws_tx,
+                                            &page.clock,
                                             &id,
                                             session_id,
                                             cut_watch.work_item_id(),
@@ -1225,10 +1456,30 @@ where
                                         .await;
                                         pending_attach_ended_error = cut.pending_error;
                                         pending_close_frame = cut.pending_close_frame;
+                                        ws_aborted = cut.ws_aborted;
                                         break cut.reason;
                                     }
-                                    Ok(Err(())) => break AttachCutReason::ClientDisconnected,
-                                    Ok(Ok(())) => {}
+                                    Ok(Err(())) => {
+                                        ws_aborted = true;
+                                        break AttachCutReason::ClientDisconnected;
+                                    }
+                                    Ok(Ok(reply)) => reply,
+                                };
+                                // Phase 2: two-phase `feed` + interruptible `flush`.
+                                if let Err(cut) = send_reply_with_cut_watch(
+                                    &mut ws_tx,
+                                    &mut cut_watch,
+                                    &id,
+                                    session_id,
+                                    reply,
+                                    !closing_lent_target,
+                                )
+                                .await
+                                {
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    ws_aborted = cut.ws_aborted;
+                                    break cut.reason;
                                 }
                             }
                             CommandDecision::CheckHistory => {
@@ -1260,6 +1511,7 @@ where
                                             Err(interrupt) => {
                                                 let cut = finish_command_interrupt(
                                                     &mut ws_tx,
+                                                    &page.clock,
                                                     &id,
                                                     session_id,
                                                     cut_watch.work_item_id(),
@@ -1268,6 +1520,7 @@ where
                                                 .await;
                                                 pending_attach_ended_error = cut.pending_error;
                                                 pending_close_frame = cut.pending_close_frame;
+                                                ws_aborted = cut.ws_aborted;
                                                 break cut.reason;
                                             }
                                             Ok(res) => res,
@@ -1279,16 +1532,20 @@ where
                                 };
                                 if let Err(reason) = history_check {
                                     record_refused(page, page_id, method, reason).await;
-                                    if send_ws_error(
+                                    if let Err(cut) = send_reply_with_cut_watch(
                                         &mut ws_tx,
+                                        &mut cut_watch,
                                         &id,
                                         session_id,
-                                        &format!("cdp_command_refused: {reason}"),
+                                        CommandReply::refused(reason),
+                                        true,
                                     )
                                     .await
-                                    .is_err()
                                     {
-                                        break AttachCutReason::ClientDisconnected;
+                                        pending_attach_ended_error = cut.pending_error;
+                                        pending_close_frame = cut.pending_close_frame;
+                                        ws_aborted = cut.ws_aborted;
+                                        break cut.reason;
                                     }
                                     continue;
                                 }
@@ -1305,16 +1562,15 @@ where
                                 {
                                     pending_attach_ended_error = cut.pending_error;
                                     pending_close_frame = cut.pending_close_frame;
+                                    ws_aborted = cut.ws_aborted;
                                     break cut.reason;
                                 }
                             }
                             CommandDecision::Pass => {
-                                if let Some(sid) = session_id {
-                                    if method == "Runtime.enable" {
-                                        runtime_enabled.insert(sid.to_owned());
-                                    } else if method == "Runtime.disable" {
-                                        runtime_enabled.remove(sid);
-                                    }
+                                if let Some(sid) = session_id
+                                    && method == "Runtime.enable"
+                                {
+                                    runtime_enabled.insert(sid.to_owned());
                                 }
                                 let mut cut_watch = CommandCutWatch {
                                     shutdown: &shutdown,
@@ -1324,7 +1580,7 @@ where
                                     page_ended: page_ended.as_mut(),
                                     ws_inbox: &mut ws_inbox,
                                 };
-                                if let Err(cut) = forward_raw_while_leased(
+                                match forward_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
                                     &mut cut_watch,
@@ -1335,9 +1591,20 @@ where
                                 )
                                 .await
                                 {
-                                    pending_attach_ended_error = cut.pending_error;
-                                    pending_close_frame = cut.pending_close_frame;
-                                    break cut.reason;
+                                    Ok(reply_ok) => {
+                                        if reply_ok
+                                            && method == "Runtime.disable"
+                                            && let Some(sid) = session_id
+                                        {
+                                            runtime_enabled.remove(sid);
+                                        }
+                                    }
+                                    Err(cut) => {
+                                        pending_attach_ended_error = cut.pending_error;
+                                        pending_close_frame = cut.pending_close_frame;
+                                        ws_aborted = cut.ws_aborted;
+                                        break cut.reason;
+                                    }
                                 }
                             }
                         }
@@ -1348,15 +1615,26 @@ where
         }
     };
 
-    // Stop all per-session forwarders and engage the page's teardown gate so
-    // any concurrent or subsequent engine action waits until detach cleanup,
-    // Identity profile re-apply, and Provenance finish (ADR 0089; #921).
-    let teardown_guard = page.lend_teardown.begin();
-    connection_stop.cancel();
+    // If the WebSocket transport already broke or timed out on a bounded lease
+    // write, drop both halves immediately to sever TCP and skip a second
+    // timeout in step (d).
+    let (kept_sink, kept_stream) = if ws_aborted {
+        drop(ws_tx);
+        drop(ws_inbox);
+        (None, None)
+    } else {
+        (Some(ws_tx), Some(ws_inbox.into_stream()))
+    };
 
-    // Drain any already-queued target lifecycle events so descendants opened
-    // from loan tabs right before teardown are tracked and already-destroyed
-    // targets are not closed twice.
+    // Step (a): engage the page's teardown gate so any concurrent or subsequent
+    // engine action waits until detach cleanup, Identity profile re-apply, and
+    // Provenance finish (ADR 0089; #921).
+    let teardown_guard = page.lend_teardown.begin();
+
+    // (a.1) Stop all per-session forwarders, drain queued session/browser
+    // events, and drop `event_rx` right after draining so any full-channel
+    // forwarder exits promptly.
+    connection_stop.cancel();
     while let Ok(msg) = event_rx.try_recv() {
         if client_sessions.contains_key(&msg.session_id) {
             let _ = track_session_event(
@@ -1369,6 +1647,7 @@ where
             );
         }
     }
+    drop(event_rx);
     while let Some(Some(event)) = browser_events.next().now_or_never() {
         track_browser_event_for_cleanup(
             &event.method,
@@ -1377,12 +1656,60 @@ where
             &mut visible_targets,
             &mut created_targets,
             &mut created_ancestors,
+            &mut destroyed_targets,
             &mut client_sessions,
             &mut runtime_enabled,
         );
     }
 
-    cleanup_lent_connection(
+    // (a.2) Fence this loan so unclaimed targets become `Reject` and any
+    // in-flight `handle_popup_attach` adoptions cancel.
+    lent_targets_guard.begin_teardown();
+
+    // (a.3) Reap any cancelled in-flight `Target.createTarget` RPC so its
+    // `targetId` enters `LentLoan.created_targets` (and `Reject`).
+    if let Some(pending) = pending_create.take() {
+        pending
+            .reap_for_teardown(&page.clock, TARGET_CLOSE_WAIT_TIMEOUT)
+            .await;
+    }
+
+    // (a.4) Reap any cancelled in-flight `Target.attachToTarget` RPC so its
+    // `sessionId` is detached in cleanup.
+    if let Some(pending) = pending_attach.take()
+        && let Some((sid, tid)) = pending
+            .reap_for_teardown(&page.clock, TARGET_CLOSE_WAIT_TIMEOUT)
+            .await
+    {
+        client_sessions.insert(sid, tid);
+    }
+
+    // (a.5) Wait until every in-flight `handle_popup_attach` adoption for this
+    // loan exits before closing created targets and evicting session pages.
+    lent_targets_guard
+        .wait_for_in_flight_adoptions(
+            &page.clock,
+            TARGET_CLOSE_WAIT_TIMEOUT,
+            driver.browser_closing(),
+        )
+        .await;
+
+    // (a.6) Merge monotonically recorded created `targetId`s into lineage and
+    // cleanup sets (respecting explicitly destroyed targets so the
+    // `live_infos == None` fallback stays clean).
+    let guard_created = lent_targets_guard.created_target_ids();
+    for tid in &guard_created {
+        if tid != &lent_target_id {
+            created_ancestors.insert(tid.clone());
+            if !destroyed_targets.contains(tid) {
+                created_targets.insert(tid.clone());
+            }
+        }
+    }
+
+    // (a.7) Disable `Runtime`, detach client CDP sessions, and close all live
+    // created targets + transitive descendants until Chromium confirms gone.
+    let mut closed_targets = cleanup_lent_connection(
         page,
         page_id,
         endpoint_id,
@@ -1396,15 +1723,28 @@ where
         },
     )
     .await;
+    for tid in guard_created {
+        if tid != lent_target_id {
+            closed_targets.insert(tid);
+        }
+    }
 
+    // (a.8) Evict closed library-created pages from `session.pages()`
+    // synchronously without waiting for `ending::QUIT_WINDOW`.
+    if !closed_targets.is_empty() {
+        (on_created_targets_closed)(closed_targets).await;
+    }
+
+    // (a.9) Drop `lent_targets_guard` strictly after `wait_for_targets_closed`
+    // so no late `Target.attachedToTarget` can `LetGo` a dying loan tab.
     drop(lent_targets_guard);
     ConnectionEnded {
         reason: end_reason,
         pending_close_reply,
         pending_attach_ended_error,
         pending_close_frame,
-        ws_tx,
-        _ws_rx: ws_inbox.into_stream(),
+        ws_tx: kept_sink,
+        _ws_rx: kept_stream,
         teardown_guard: Some(teardown_guard),
     }
 }
@@ -1427,7 +1767,7 @@ async fn cleanup_lent_connection(
     page_id: &PageId,
     endpoint_id: &str,
     state: CleanupState<'_>,
-) {
+) -> BTreeSet<String> {
     let cleanup_call = Call::Action {
         operation: "cdp_endpoint.close",
     };
@@ -1508,7 +1848,7 @@ async fn cleanup_lent_connection(
         live_infos,
         &cleanup_call,
     )
-    .await;
+    .await
 }
 
 async fn disable_runtime_sessions(
@@ -1598,7 +1938,7 @@ async fn close_created_targets(
     created_ancestors: &BTreeSet<String>,
     live_infos: Option<&[Value]>,
     cleanup_call: &Call,
-) {
+) -> BTreeSet<String> {
     let to_close = reconcile_targets_to_close(
         created_targets,
         created_ancestors,
@@ -1649,6 +1989,7 @@ async fn close_created_targets(
     if !closed_ok.is_empty() {
         wait_for_targets_closed(page, &closed_ok, cleanup_call).await;
     }
+    to_close
 }
 
 /// Polls `Target.getTargets` until every target in `closed_ids` has left
@@ -1969,6 +2310,7 @@ fn track_browser_event_for_cleanup(
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
     created_ancestors: &mut BTreeSet<String>,
+    destroyed_targets: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
 ) {
@@ -1985,11 +2327,12 @@ fn track_browser_event_for_cleanup(
             }
         }
         "Target.targetDestroyed" => {
-            if let Some(tid) = params.get("targetId").and_then(Value::as_str)
-                && visible_targets.remove(tid)
-            {
-                created_targets.remove(tid);
-                drop_target_sessions(tid, client_sessions, runtime_enabled);
+            if let Some(tid) = params.get("targetId").and_then(Value::as_str) {
+                destroyed_targets.insert(tid.to_owned());
+                if visible_targets.remove(tid) {
+                    created_targets.remove(tid);
+                    drop_target_sessions(tid, client_sessions, runtime_enabled);
+                }
             }
         }
         "Target.detachedFromTarget" => {
@@ -2010,10 +2353,13 @@ struct TargetHandlerState<'a> {
     visible_targets: &'a mut BTreeSet<String>,
     created_targets: &'a mut BTreeSet<String>,
     created_ancestors: &'a mut BTreeSet<String>,
+    destroyed_targets: &'a mut BTreeSet<String>,
     announced_targets: &'a mut BTreeSet<String>,
     visible_windows: &'a mut BTreeSet<i64>,
     client_sessions: &'a mut BTreeMap<String, String>,
     runtime_enabled: &'a mut BTreeSet<String>,
+    pending_create: &'a mut Option<PendingLentCreate>,
+    pending_attach: &'a mut Option<PendingLentAttach>,
     discover_targets: &'a mut bool,
     auto_attach_browser: &'a mut bool,
     event_tx: &'a mpsc::Sender<SessionEventMsg>,
@@ -2032,12 +2378,11 @@ async fn handle_target_command<S>(
     page: &OpenPage,
     page_id: &PageId,
     ws_tx: &mut S,
-    id: &Value,
     session_id: Option<&str>,
     method: &str,
     params: Value,
     state: &mut TargetHandlerState<'_>,
-) -> Result<(), ()>
+) -> Result<CommandReply, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -2051,13 +2396,9 @@ where
             } else {
                 vec![Value::String(state.ctx_id.to_owned())]
             };
-            send_ws_result(
-                ws_tx,
-                id,
-                session_id,
+            Ok(CommandReply::Result(
                 json!({ "browserContextIds": contexts }),
-            )
-            .await
+            ))
         }
         "Target.getTargets" => {
             match driver
@@ -2085,9 +2426,9 @@ where
                         Vec::new()
                     };
                     notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
-                    send_ws_result(ws_tx, id, session_id, answer).await
+                    Ok(CommandReply::Result(answer))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Target.getTargetInfo" => {
@@ -2097,13 +2438,7 @@ where
                         Some(tid)
                     } else {
                         record_refused(page, page_id, method, "targetId must be a string").await;
-                        return send_ws_error(
-                            ws_tx,
-                            id,
-                            session_id,
-                            "cdp_command_refused: targetId must be a string",
-                        )
-                        .await;
+                        return Ok(CommandReply::refused("targetId must be a string"));
                     }
                 }
                 None => None,
@@ -2117,13 +2452,9 @@ where
                         "target is outside the Lent page's scope",
                     )
                     .await;
-                    return send_ws_error(
-                        ws_tx,
-                        id,
-                        session_id,
-                        "cdp_command_refused: target is outside the Lent page's scope",
-                    )
-                    .await;
+                    return Ok(CommandReply::refused(
+                        "target is outside the Lent page's scope",
+                    ));
                 }
             } else if session_id.is_none() {
                 record_refused(
@@ -2133,15 +2464,11 @@ where
                     "Target.getTargetInfo at browser level requires a visible targetId",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: Target.getTargetInfo at browser level requires a visible targetId",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "Target.getTargetInfo at browser level requires a visible targetId",
+                ));
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            Ok(call_raw_cdp(driver, session_id, method, params).await)
         }
         "Target.createTarget" => {
             let mut create_params = params;
@@ -2159,13 +2486,30 @@ where
                     obj.insert("url".to_owned(), Value::String("about:blank".to_owned()));
                 }
             }
+            let pending = match driver
+                .start_lent_target_create(state.lent_targets, create_params, &call)
+                .await
+            {
+                Ok(pending) => pending,
+                Err(error) => return Ok(CommandReply::Error(error.to_string())),
+            };
+            *state.pending_create = Some(pending);
+            let rpc = state
+                .pending_create
+                .as_mut()
+                .expect("invariant: pending_create stored immediately before wait_rpc")
+                .wait_rpc()
+                .await;
+            let pending = state
+                .pending_create
+                .take()
+                .expect("invariant: pending_create remains stored until wait_rpc resolves");
+            let started = match pending.complete(rpc).await {
+                Ok(started) => started,
+                Err(error) => return Ok(CommandReply::Error(error.to_string())),
+            };
             match driver
-                .create_lent_target(
-                    state.lent_targets,
-                    create_params,
-                    requested_url.as_deref(),
-                    &call,
-                )
+                .finish_lent_target_create(started, requested_url.as_deref(), &call)
                 .await
             {
                 Ok(answer) => {
@@ -2178,6 +2522,7 @@ where
                                 driver,
                                 page,
                                 tid,
+                                state.pending_attach,
                                 state.client_sessions,
                                 state.event_tx,
                                 state.connection_stop,
@@ -2186,20 +2531,14 @@ where
                             .await?;
                         }
                     }
-                    send_ws_result(ws_tx, id, session_id, answer).await
+                    Ok(CommandReply::Result(answer))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Target.attachToTarget" => {
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: targetId required",
-                )
-                .await;
+                return Ok(CommandReply::refused("targetId required"));
             };
             if !state.visible_targets.contains(tid) {
                 record_refused(
@@ -2209,15 +2548,11 @@ where
                     "cannot attach to target outside Lent page",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: cannot attach to target outside Lent page",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "cannot attach to target outside Lent page",
+                ));
             }
-            match driver.attach_lent_target(tid, &call).await {
+            match attach_lent_target_tracked(driver, tid, &call, state.pending_attach).await {
                 Ok(sid) => {
                     state.client_sessions.insert(sid.clone(), tid.to_owned());
                     spawn_session_forwarder(
@@ -2227,9 +2562,9 @@ where
                         state.event_tx.clone(),
                         state.connection_stop.clone(),
                     );
-                    send_ws_result(ws_tx, id, session_id, json!({ "sessionId": sid })).await
+                    Ok(CommandReply::Result(json!({ "sessionId": sid })))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Target.detachFromTarget" => {
@@ -2241,25 +2576,21 @@ where
                     "Target.detachFromTarget by targetId is refused; pass a lent sessionId",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: Target.detachFromTarget by targetId is refused; pass a lent sessionId",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "Target.detachFromTarget by targetId is refused; pass a lent sessionId",
+                ));
             }
-            let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+            let Some(sid) = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 record_refused(page, page_id, method, "sessionId required").await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: sessionId required for Target.detachFromTarget",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "sessionId required for Target.detachFromTarget",
+                ));
             };
-            if !state.client_sessions.contains_key(sid) {
+            if !state.client_sessions.contains_key(&sid) {
                 record_refused(
                     page,
                     page_id,
@@ -2267,32 +2598,28 @@ where
                     "cannot detach session outside Lent page",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: cannot detach session outside Lent page",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "cannot detach session outside Lent page",
+                ));
             }
-            let detached_lent = state
-                .client_sessions
-                .remove(sid)
-                .is_some_and(|tid| tid == state.lent_target_id);
-            state.runtime_enabled.remove(sid);
             let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
             match driver
                 .send_raw_cdp(target, method.to_owned(), params, &call)
                 .await
             {
                 Ok(result) => {
+                    let detached_lent = state
+                        .client_sessions
+                        .remove(&sid)
+                        .is_some_and(|tid| tid == state.lent_target_id);
+                    state.runtime_enabled.remove(&sid);
                     if detached_lent {
                         let _guard = page.lend_teardown.begin();
                         (state.on_target_detached)().await;
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    Ok(CommandReply::Result(result))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Target.closeTarget" | "Target.activateTarget" => {
@@ -2301,13 +2628,7 @@ where
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             else {
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: targetId required",
-                )
-                .await;
+                return Ok(CommandReply::refused("targetId required"));
             };
             if !state.visible_targets.contains(&tid) {
                 record_refused(
@@ -2317,13 +2638,9 @@ where
                     "target is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: target is outside the Lent page's scope",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "target is outside the Lent page's scope",
+                ));
             }
             let closing_target = method == "Target.closeTarget";
             let closing_lent = closing_target && tid == state.lent_target_id;
@@ -2336,15 +2653,16 @@ where
                     if closing_target && target_close_succeeded(&result) {
                         state.visible_targets.remove(&tid);
                         state.created_targets.remove(&tid);
+                        state.destroyed_targets.insert(tid.clone());
                         state.announced_targets.remove(&tid);
                         drop_target_sessions(&tid, state.client_sessions, state.runtime_enabled);
                         if closing_lent {
                             (state.on_lent_target_closed)().await;
                         }
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    Ok(CommandReply::Result(result))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Target.setDiscoverTargets" => {
@@ -2390,13 +2708,13 @@ where
                 }
                 notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
             }
-            send_ws_result(ws_tx, id, session_id, json!({})).await
+            Ok(CommandReply::Result(json!({})))
         }
         "Target.setAutoAttach" => {
             if session_id.is_some() {
                 // On an already-verified visible target's session, forward so
                 // its OOPIFs and dedicated workers auto-attach.
-                return forward_raw(driver, ws_tx, id, session_id, method, params).await;
+                return Ok(call_raw_cdp(driver, session_id, method, params).await);
             }
             let enable = params
                 .get("autoAttach")
@@ -2417,6 +2735,7 @@ where
                         driver,
                         page,
                         &tid,
+                        state.pending_attach,
                         state.client_sessions,
                         state.event_tx,
                         state.connection_stop,
@@ -2425,7 +2744,7 @@ where
                     .await?;
                 }
             }
-            send_ws_result(ws_tx, id, session_id, json!({})).await
+            Ok(CommandReply::Result(json!({})))
         }
         "Browser.getWindowForTarget" => {
             let requested = match params.get("targetId") {
@@ -2434,13 +2753,7 @@ where
                         Some(tid.to_owned())
                     } else {
                         record_refused(page, page_id, method, "targetId must be a string").await;
-                        return send_ws_error(
-                            ws_tx,
-                            id,
-                            session_id,
-                            "cdp_command_refused: targetId must be a string",
-                        )
-                        .await;
+                        return Ok(CommandReply::refused("targetId must be a string"));
                     }
                 }
                 None => session_id.and_then(|sid| state.client_sessions.get(sid).cloned()),
@@ -2453,13 +2766,9 @@ where
                     "Browser.getWindowForTarget requires a visible targetId",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: Browser.getWindowForTarget requires a visible targetId",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "Browser.getWindowForTarget requires a visible targetId",
+                ));
             };
             if !state.visible_targets.contains(&tid) {
                 record_refused(
@@ -2469,13 +2778,9 @@ where
                     "target is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: target is outside the Lent page's scope",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "target is outside the Lent page's scope",
+                ));
             }
             let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
             match driver
@@ -2486,21 +2791,15 @@ where
                     if let Some(wid) = result.get("windowId").and_then(Value::as_i64) {
                         state.visible_windows.insert(wid);
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    Ok(CommandReply::Result(result))
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => Ok(CommandReply::Error(error.to_string())),
             }
         }
         "Browser.getWindowBounds" | "Browser.setWindowBounds" => {
             let Some(wid) = params.get("windowId").and_then(Value::as_i64) else {
                 record_refused(page, page_id, method, "windowId required").await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: windowId required",
-                )
-                .await;
+                return Ok(CommandReply::refused("windowId required"));
             };
             if !state.visible_windows.contains(&wid) {
                 record_refused(
@@ -2510,34 +2809,51 @@ where
                     "windowId is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
-                    ws_tx,
-                    id,
-                    session_id,
-                    "cdp_command_refused: windowId is outside the Lent page's scope",
-                )
-                .await;
+                return Ok(CommandReply::refused(
+                    "windowId is outside the Lent page's scope",
+                ));
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            Ok(call_raw_cdp(driver, session_id, method, params).await)
         }
         _ => {
             record_refused(page, page_id, method, "target command refused").await;
-            send_ws_error(
-                ws_tx,
-                id,
-                session_id,
-                "cdp_command_refused: target command refused",
-            )
-            .await
+            Ok(CommandReply::refused("target command refused"))
         }
     }
 }
 
+/// Executes `Target.attachToTarget` via the cancel-safe two-step API, storing
+/// [`PendingLentAttach`] in `pending_attach` across the RPC `.await` so
+/// teardown can reap and detach it if cancelled mid-RPC.
+async fn attach_lent_target_tracked(
+    driver: &PageDriver,
+    target_id: &str,
+    call: &Call,
+    pending_attach: &mut Option<PendingLentAttach>,
+) -> Result<String, CallError> {
+    let pending = driver.start_attach_lent_target(target_id, call).await?;
+    *pending_attach = Some(pending);
+    let rpc = pending_attach
+        .as_mut()
+        .expect("invariant: pending_attach stored immediately before wait_rpc")
+        .wait_rpc()
+        .await;
+    let pending = pending_attach
+        .take()
+        .expect("invariant: pending_attach remains stored until wait_rpc resolves");
+    pending.complete(rpc).await
+}
+
 /// Attaches the library to a visible target and emits `Target.attachedToTarget`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attaches a visible target using tracked pending_attach and forwards notifications"
+)]
 async fn attach_visible_target<S>(
     driver: &PageDriver,
     page: &OpenPage,
     target_id: &str,
+    pending_attach: &mut Option<PendingLentAttach>,
     client_sessions: &mut BTreeMap<String, String>,
     event_tx: &mpsc::Sender<SessionEventMsg>,
     connection_stop: &CancellationToken,
@@ -2549,7 +2865,7 @@ where
     let call = Call::Action {
         operation: "page.lend",
     };
-    let Ok(sid) = driver.attach_lent_target(target_id, &call).await else {
+    let Ok(sid) = attach_lent_target_tracked(driver, target_id, &call, pending_attach).await else {
         return Ok(());
     };
     client_sessions.insert(sid.clone(), target_id.to_owned());
@@ -2612,6 +2928,7 @@ where
                 driver,
                 page,
                 tid,
+                state.pending_attach,
                 state.client_sessions,
                 state.event_tx,
                 state.connection_stop,
@@ -2635,9 +2952,11 @@ async fn handle_browser_event<S>(
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
     created_ancestors: &mut BTreeSet<String>,
+    destroyed_targets: &mut BTreeSet<String>,
     announced_targets: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
+    pending_attach: &mut Option<PendingLentAttach>,
     discover_targets: bool,
     auto_attach_browser: bool,
     driver: &PageDriver,
@@ -2682,6 +3001,7 @@ where
                         driver,
                         page,
                         tid,
+                        pending_attach,
                         client_sessions,
                         event_tx,
                         connection_stop,
@@ -2714,6 +3034,7 @@ where
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {
                 return Ok(());
             };
+            destroyed_targets.insert(tid.to_owned());
             if visible_targets.remove(tid) {
                 created_targets.remove(tid);
                 announced_targets.remove(tid);
@@ -2758,16 +3079,19 @@ fn spawn_session_forwarder(
                     event
                 }
             };
-            if event_tx
-                .send(SessionEventMsg {
-                    session_id: session_id.clone(),
-                    method: event.method.clone(),
-                    params: event.raw_params(),
-                })
-                .await
-                .is_err()
-            {
-                break;
+            let msg = SessionEventMsg {
+                session_id: session_id.clone(),
+                method: event.method.clone(),
+                params: event.raw_params(),
+            };
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                sent = event_tx.send(msg) => {
+                    if sent.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -2798,7 +3122,9 @@ fn classify_cut_for_interrupt(reason: AttachCutReason) -> CommandInterrupt {
 
 async fn finish_idle_cut<S>(
     ws_tx: &mut S,
+    clock: &Clock,
     pending_close_frame: &mut Option<AttachEndReason>,
+    ws_aborted: &mut bool,
     reason: AttachCutReason,
 ) -> AttachCutReason
 where
@@ -2806,7 +3132,9 @@ where
 {
     match classify_cut_for_interrupt(reason) {
         CommandInterrupt::Lease(attach_reason) => {
-            let _ = send_ws_close(ws_tx, &attach_reason).await;
+            *ws_aborted = send_ws_close_bounded(ws_tx, &attach_reason, clock)
+                .await
+                .is_err();
             reason
         }
         CommandInterrupt::Deferred { cut, close } => {
@@ -2819,21 +3147,20 @@ where
 
 async fn finish_command_interrupt<S>(
     ws_tx: &mut S,
+    clock: &Clock,
     id: &Value,
     session_id: Option<&str>,
     work_item_id: Option<&str>,
     interrupt: CommandInterrupt,
-) -> InterruptedCommand
+) -> CutOutcome
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     match interrupt {
-        CommandInterrupt::Lease(reason) => InterruptedCommand {
-            reason: cut_ws_on_lease_end(ws_tx, id, session_id, reason, work_item_id).await,
-            pending_error: None,
-            pending_close_frame: None,
-        },
-        CommandInterrupt::Deferred { cut, close } => InterruptedCommand {
+        CommandInterrupt::Lease(reason) => {
+            cut_ws_on_lease_end_bounded(ws_tx, clock, id, session_id, reason, work_item_id).await
+        }
+        CommandInterrupt::Deferred { cut, close } => CutOutcome {
             reason: cut,
             pending_error: Some(Box::new(PendingAttachEndedError {
                 id: id.clone(),
@@ -2842,30 +3169,266 @@ where
                 work_item_id: work_item_id.map(str::to_owned),
             })),
             pending_close_frame: Some(close),
+            ws_aborted: false,
         },
-        CommandInterrupt::ClientDisconnected => InterruptedCommand {
+        CommandInterrupt::ClientDisconnected => CutOutcome {
             reason: AttachCutReason::ClientDisconnected,
             pending_error: None,
             pending_close_frame: None,
+            ws_aborted: false,
         },
     }
 }
 
-async fn cut_ws_on_lease_end<S>(
+/// Resolves an interrupt observed either after a reply for `id` was already
+/// committed via `Sink::start_send` (`feed`) or during a non-reply write
+/// (`event_rx`, `handle_browser_event`, `Pong`). Never emits an `attach_ended`
+/// error so a committed reply for `id` can never be duplicated.
+async fn finish_non_reply_interrupt<S>(
     ws_tx: &mut S,
+    clock: &Clock,
+    interrupt: CommandInterrupt,
+) -> CutOutcome
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match interrupt {
+        CommandInterrupt::Lease(reason) => {
+            let ws_aborted = send_ws_close_bounded(ws_tx, &reason, clock).await.is_err();
+            CutOutcome {
+                reason: AttachCutReason::from(reason),
+                pending_error: None,
+                pending_close_frame: None,
+                ws_aborted,
+            }
+        }
+        CommandInterrupt::Deferred { cut, close } => CutOutcome {
+            reason: cut,
+            pending_error: None,
+            pending_close_frame: Some(close),
+            ws_aborted: false,
+        },
+        CommandInterrupt::ClientDisconnected => CutOutcome {
+            reason: AttachCutReason::ClientDisconnected,
+            pending_error: None,
+            pending_close_frame: None,
+            ws_aborted: false,
+        },
+    }
+}
+
+async fn cut_ws_on_lease_end_bounded<S>(
+    ws_tx: &mut S,
+    clock: &Clock,
     id: &Value,
     session_id: Option<&str>,
     reason: AttachEndReason,
     work_item_id: Option<&str>,
-) -> AttachCutReason
+) -> CutOutcome
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let _ = send_attach_ended_error(ws_tx, id, session_id, &reason, work_item_id).await;
-    let _ = send_ws_close(ws_tx, &reason).await;
-    AttachCutReason::from(reason)
+    let ws_aborted = tokio::select! {
+        biased;
+        () = clock.sleep(WS_TEARDOWN_WRITE_TIMEOUT) => {
+            tracing::debug!(
+                reason = reason.as_str(),
+                "timed out writing lease-end attach_ended/CloseFrame to stalled lending WebSocket"
+            );
+            true
+        }
+        res = async {
+            send_attach_ended_error(ws_tx, id, session_id, &reason, work_item_id).await?;
+            send_ws_close(ws_tx, &reason).await
+        } => res.is_err(),
+    };
+    CutOutcome {
+        reason: AttachCutReason::from(reason),
+        pending_error: None,
+        pending_close_frame: None,
+        ws_aborted,
+    }
 }
 
+async fn send_ws_close_bounded<S>(
+    ws_tx: &mut S,
+    reason: &AttachEndReason,
+    clock: &Clock,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = clock.sleep(WS_TEARDOWN_WRITE_TIMEOUT) => {
+            tracing::debug!(
+                reason = reason.as_str(),
+                "timed out writing CloseFrame to stalled lending WebSocket"
+            );
+            Err(())
+        }
+        res = send_ws_close(ws_tx, reason) => res,
+    }
+}
+
+/// Drains any deferred teardown reply, `attach_ended` error, and `CloseFrame`
+/// followed by `ws_tx.close()` (run under [`WS_TEARDOWN_WRITE_TIMEOUT`] in
+/// step `(d)` so a permanently stalled TCP reader never hangs teardown).
+async fn finish_ws_teardown<S>(
+    ws_tx: &mut S,
+    pending_close_reply: Option<(Value, Option<String>)>,
+    pending_attach_ended_error: Option<Box<PendingAttachEndedError>>,
+    pending_close_frame: Option<AttachEndReason>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    if let Some((id, session_id)) = pending_close_reply
+        && send_ws_result(ws_tx, &id, session_id.as_deref(), json!({}))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    if let Some(err) = pending_attach_ended_error
+        && send_attach_ended_error(
+            ws_tx,
+            &err.id,
+            err.session_id.as_deref(),
+            &err.reason,
+            err.work_item_id.as_deref(),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if let Some(close_reason) = pending_close_frame
+        && send_ws_close(ws_tx, &close_reason).await.is_err()
+    {
+        return;
+    }
+    let _ = ws_tx.close().await;
+}
+
+/// Writes one JSON-RPC command reply in two phases:
+/// - **Sub-step 2a (Commit — `feed`)**: awaits `poll_ready` (flushing any prior
+///   frame) and runs `start_send(reply_msg)` synchronously. If interrupted
+///   before `feed` resolves, zero reply bytes for `id` entered `ws_tx`, so
+///   `attach_ended` is emitted uniquely for `id`.
+/// - **Sub-step 2b (Flush — `flush`)**: once `feed` returned `Ok(())`,
+///   `reply_msg` is irrevocably buffered in `ws_tx`. Interrupting `flush` never
+///   emits `attach_ended` for `id`, letting step `(d)` (or a bounded lease
+///   close) drain the committed reply followed by `CloseFrame`.
+async fn send_reply_with_cut_watch<S, IO, F>(
+    ws_tx: &mut S,
+    cut_watch: &mut CommandCutWatch<'_, IO, F>,
+    id: &Value,
+    session_id: Option<&str>,
+    reply: CommandReply,
+    watch_lifecycle: bool,
+) -> Result<(), CutOutcome>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = CallError>,
+{
+    let text = serde_json::to_string(&reply.into_json(id, session_id)).map_err(|_| CutOutcome {
+        reason: AttachCutReason::ClientDisconnected,
+        pending_error: None,
+        pending_close_frame: None,
+        ws_aborted: true,
+    })?;
+    let reply_msg = Message::Text(Utf8Bytes::from(text));
+    let clock = cut_watch.clock();
+
+    let feed_outcome = tokio::select! {
+        biased;
+        interrupt = cut_watch.wait_for_interrupt(watch_lifecycle) => Err(Some(interrupt)),
+        () = clock.sleep(WS_TEARDOWN_WRITE_TIMEOUT), if !watch_lifecycle => Err(None),
+        res = ws_tx.feed(reply_msg) => Ok(res),
+    };
+    match feed_outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(CutOutcome {
+                reason: AttachCutReason::ClientDisconnected,
+                pending_error: None,
+                pending_close_frame: None,
+                ws_aborted: true,
+            });
+        }
+        Err(Some(interrupt)) => {
+            return Err(finish_command_interrupt(
+                ws_tx,
+                &clock,
+                id,
+                session_id,
+                cut_watch.work_item_id(),
+                interrupt,
+            )
+            .await);
+        }
+        Err(None) => {
+            let reason = cut_watch.resolve_default_cut(AttachCutReason::PageClosed);
+            return Err(CutOutcome {
+                reason,
+                pending_error: None,
+                pending_close_frame: None,
+                ws_aborted: true,
+            });
+        }
+    }
+
+    let flush_outcome = tokio::select! {
+        biased;
+        interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
+        res = ws_tx.flush() => Ok(res),
+    };
+    match flush_outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(CutOutcome {
+            reason: AttachCutReason::ClientDisconnected,
+            pending_error: None,
+            pending_close_frame: None,
+            ws_aborted: true,
+        }),
+        Err(interrupt) => Err(finish_non_reply_interrupt(ws_tx, &clock, interrupt).await),
+    }
+}
+
+/// Sends a non-reply WebSocket message (forwarded CDP event or `Pong`) under
+/// `cut_watch` so a stalled TCP reader never blocks lifecycle or lease cuts.
+async fn send_non_reply_message_with_cut_watch<S, IO, F>(
+    ws_tx: &mut S,
+    cut_watch: &mut CommandCutWatch<'_, IO, F>,
+    msg: Message,
+) -> Result<(), CutOutcome>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = CallError>,
+{
+    let clock = cut_watch.clock();
+    let outcome = tokio::select! {
+        biased;
+        interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
+        res = ws_tx.send(msg) => Ok(res),
+    };
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(CutOutcome {
+            reason: AttachCutReason::ClientDisconnected,
+            pending_error: None,
+            pending_close_frame: None,
+            ws_aborted: true,
+        }),
+        Err(interrupt) => Err(finish_non_reply_interrupt(ws_tx, &clock, interrupt).await),
+    }
+}
+
+/// Executes a raw CDP command in Phase 1 (cancellable, zero reply bytes written
+/// for `id`) and sends its [`CommandReply`] in Phase 2 via two-phase
+/// `feed`/`flush`. Returns `Ok(true)` when the CDP reply succeeded (`result`).
 async fn forward_raw_while_leased<S, IO, F>(
     driver: &PageDriver,
     ws_tx: &mut S,
@@ -2874,57 +3437,52 @@ async fn forward_raw_while_leased<S, IO, F>(
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<(), InterruptedCommand>
+) -> Result<bool, CutOutcome>
 where
     S: futures_util::Sink<Message> + Unpin,
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Future<Output = CallError>,
 {
-    let outcome = tokio::select! {
+    let clock = cut_watch.clock();
+    let phase1 = tokio::select! {
         biased;
         interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
-        res = forward_raw(driver, ws_tx, id, session_id, method, params) => Ok(res),
+        reply = call_raw_cdp(driver, session_id, method, params) => Ok(reply),
     };
-    match outcome {
-        Err(interrupt) => Err(finish_command_interrupt(
-            ws_tx,
-            id,
-            session_id,
-            cut_watch.work_item_id(),
-            interrupt,
-        )
-        .await),
-        Ok(Err(())) => Err(InterruptedCommand {
-            reason: AttachCutReason::ClientDisconnected,
-            pending_error: None,
-            pending_close_frame: None,
-        }),
-        Ok(Ok(())) => Ok(()),
-    }
+    let reply = match phase1 {
+        Ok(reply) => reply,
+        Err(interrupt) => {
+            return Err(finish_command_interrupt(
+                ws_tx,
+                &clock,
+                id,
+                session_id,
+                cut_watch.work_item_id(),
+                interrupt,
+            )
+            .await);
+        }
+    };
+    let reply_ok = reply.is_result();
+    send_reply_with_cut_watch(ws_tx, cut_watch, id, session_id, reply, true).await?;
+    Ok(reply_ok)
 }
 
-async fn forward_raw<S>(
+async fn call_raw_cdp(
     driver: &PageDriver,
-    ws_tx: &mut S,
-    id: &Value,
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<(), ()>
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
+) -> CommandReply {
     let call = Call::Action {
         operation: "page.lend",
     };
     let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
-    match driver
-        .send_raw_cdp(target, method.to_owned(), params, &call)
-        .await
-    {
-        Ok(result) => send_ws_result(ws_tx, id, session_id, result).await,
-        Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
-    }
+    CommandReply::from_cdp(
+        driver
+            .send_raw_cdp(target, method.to_owned(), params, &call)
+            .await,
+    )
 }
 
 async fn send_ws_result<S>(
@@ -2936,34 +3494,11 @@ async fn send_ws_result<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let mut obj = Map::new();
-    obj.insert("id".to_owned(), id.clone());
-    if let Some(sid) = session_id {
-        obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
-    }
-    obj.insert("result".to_owned(), result);
-    send_ws_json(ws_tx, &Value::Object(obj)).await
-}
-
-async fn send_ws_error<S>(
-    ws_tx: &mut S,
-    id: &Value,
-    session_id: Option<&str>,
-    message: &str,
-) -> Result<(), ()>
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    let mut obj = Map::new();
-    obj.insert("id".to_owned(), id.clone());
-    if let Some(sid) = session_id {
-        obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
-    }
-    obj.insert(
-        "error".to_owned(),
-        json!({ "code": CDP_REFUSED_CODE, "message": message }),
-    );
-    send_ws_json(ws_tx, &Value::Object(obj)).await
+    send_ws_json(
+        ws_tx,
+        &CommandReply::Result(result).into_json(id, session_id),
+    )
+    .await
 }
 
 async fn send_attach_ended_error<S>(
@@ -3141,6 +3676,7 @@ mod cleanup_tests {
         let mut visible = BTreeSet::from(["lent-1".to_owned(), "loan-child".to_owned()]);
         let mut created = BTreeSet::from(["loan-child".to_owned()]);
         let mut ancestors = created.clone();
+        let mut destroyed = BTreeSet::new();
         let mut sessions = BTreeMap::new();
         let mut runtime = BTreeSet::new();
 
@@ -3155,6 +3691,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            &mut destroyed,
             &mut sessions,
             &mut runtime,
         );
@@ -3169,6 +3706,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            &mut destroyed,
             &mut sessions,
             &mut runtime,
         );
@@ -3182,6 +3720,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            &mut destroyed,
             &mut sessions,
             &mut runtime,
         );
@@ -3196,6 +3735,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            &mut destroyed,
             &mut sessions,
             &mut runtime,
         );
@@ -3269,6 +3809,7 @@ mod cleanup_tests {
         let mut visible = BTreeSet::from(["lent-1".to_owned(), "loan-launcher".to_owned()]);
         let mut created = BTreeSet::from(["loan-launcher".to_owned()]);
         let mut ancestors = BTreeSet::from(["loan-launcher".to_owned()]);
+        let mut destroyed = BTreeSet::new();
         let mut sessions = BTreeMap::new();
         let mut runtime = BTreeSet::new();
 
@@ -3280,9 +3821,11 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            &mut destroyed,
             &mut sessions,
             &mut runtime,
         );
+        assert!(destroyed.contains("loan-launcher"));
         assert!(
             !created.contains("loan-launcher"),
             "closed launcher must be pruned from created_targets for live_infos == None fallback"
@@ -3418,6 +3961,75 @@ mod cleanup_tests {
                 "expected retry after transient error and poll after reissue, got {} polls",
                 polls.get()
             );
+        });
+    }
+
+    #[test]
+    fn teardown_and_lease_cut_writes_are_bounded_on_stalled_sink() {
+        use std::task::{Context, Poll};
+
+        struct StalledSink;
+        impl futures_util::Sink<Message> for StalledSink {
+            type Error = ();
+            fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), ()> {
+                Ok(())
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Pending
+            }
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Pending
+            }
+        }
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime");
+        rt.block_on(async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test runs on Clock::paused() (ADR 0059)"
+            )]
+            let clock = goodfetch_engine::clock::Clock::paused(std::time::UNIX_EPOCH);
+            let mut sink = StalledSink;
+
+            let start = clock.now();
+            let cut = cut_ws_on_lease_end_bounded(
+                &mut sink,
+                &clock,
+                &json!(7),
+                Some("sid-1"),
+                AttachEndReason::LeaseLost,
+                Some("wi-1"),
+            )
+            .await;
+            assert!(cut.ws_aborted);
+            assert_eq!(cut.reason, AttachCutReason::LeaseLost);
+            assert!(clock.now().saturating_duration_since(start) >= WS_TEARDOWN_WRITE_TIMEOUT);
+
+            let start2 = clock.now();
+            let close_res =
+                send_ws_close_bounded(&mut sink, &AttachEndReason::LeaseReleased, &clock).await;
+            assert!(close_res.is_err());
+            assert!(clock.now().saturating_duration_since(start2) >= WS_TEARDOWN_WRITE_TIMEOUT);
+
+            let start3 = clock.now();
+            tokio::select! {
+                biased;
+                () = clock.sleep(WS_TEARDOWN_WRITE_TIMEOUT) => {}
+                () = finish_ws_teardown(
+                    &mut sink,
+                    Some((json!(9), None)),
+                    None,
+                    Some(AttachEndReason::Closed),
+                ) => panic!("stalled sink must not finish teardown"),
+            }
+            assert!(clock.now().saturating_duration_since(start3) >= WS_TEARDOWN_WRITE_TIMEOUT);
         });
     }
 }

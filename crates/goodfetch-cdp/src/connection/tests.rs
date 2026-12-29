@@ -1476,6 +1476,78 @@ fn start_ordered_preserves_wire_order_when_queue_is_full() {
     assert_eq!(work.read(Row::CdpSends), (super::REQUESTS + 2) as u64);
 }
 
+/// `start_ordered_raw` queues raw JSON commands atomically in submission order,
+/// keeps `Answer<Value>` decoupled so callers can poll or reap replies across
+/// cancellation, and counts exactly one encode, send, and decode per command
+/// (ADR 0140's C1).
+#[test]
+fn start_ordered_raw_queues_atomically_and_decodes_raw_value() {
+    let work = CountedWork::default();
+    let (connection, driver, mut browser) = connected_on(&work);
+    let reply = runtime().block_on(async {
+        // Fill all `REQUESTS` (64) queue slots while the driver is paused so a
+        // dropped `start_ordered_raw` future cannot enter the driver queue.
+        let filled: Vec<_> = (0..super::REQUESTS)
+            .map(|_| connection.start(None, &inserted("filled"), TIMEOUT))
+            .collect();
+        {
+            let blocked = connection.start_ordered_raw(
+                "Target.createTarget",
+                None,
+                json!({ "url": "about:blank", "dropped": true }),
+                TIMEOUT,
+            );
+            tokio::pin!(blocked);
+            // Poll once while queue is full -> Pending; dropping leaves zero
+            // bytes queued for this command.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(blocked.as_mut().poll(&mut cx).is_pending());
+        }
+
+        let (_, reply) = tokio::join!(driver.run(), async {
+            let producer = async {
+                let mut answer = connection
+                    .start_ordered_raw(
+                        "Target.createTarget",
+                        None,
+                        json!({ "url": "about:blank" }),
+                        TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                for prior in filled {
+                    prior.await.unwrap();
+                }
+                (&mut answer).await.unwrap()
+            };
+            let consumer = async {
+                for _ in 0..super::REQUESTS {
+                    let command = written(&mut browser).await;
+                    assert_eq!(command["params"]["text"], json!("filled"));
+                    browser
+                        .send(&json!({ "id": command["id"], "result": {} }))
+                        .await;
+                }
+                let raw_cmd = written(&mut browser).await;
+                assert_eq!(raw_cmd["method"], json!("Target.createTarget"));
+                assert_eq!(raw_cmd["params"], json!({ "url": "about:blank" }));
+                browser
+                    .send(&json!({ "id": raw_cmd["id"], "result": { "targetId": "T-RAW-1" } }))
+                    .await;
+            };
+            let (reply, ()) = tokio::join!(producer, consumer);
+            drop((connection, browser));
+            reply
+        });
+        reply
+    });
+
+    assert_eq!(reply, json!({ "targetId": "T-RAW-1" }));
+    assert_eq!(work.read(Row::CdpSends), (super::REQUESTS + 1) as u64);
+    assert_eq!(work.read(Row::CdpDecodes), (super::REQUESTS + 1) as u64);
+}
+
 /// Text inserted, one command of a burst of them.
 fn inserted(text: &str) -> InsertTextParams {
     InsertTextParams {

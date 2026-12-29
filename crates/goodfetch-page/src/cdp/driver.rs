@@ -1181,6 +1181,33 @@ impl Browser {
         }
     }
 
+    /// Queues a raw CDP command `method` with `params` on `session` in strict
+    /// submission order without waiting for its reply, checking the page's
+    /// in-memory lease and counting the command first
+    /// ([`Connection::start_ordered_raw`]).
+    async fn start_raw_ordered(
+        &self,
+        session: Option<&TargetSession>,
+        method: String,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<Answer<serde_json::Value>, CallError> {
+        let method: Cow<'static, str> = Cow::Owned(method);
+        if let Err(failure) = self.leased_method(method.clone()) {
+            return Err(self.failed(call, &failure).await);
+        }
+        self.counted();
+        let limit = self.deadlines.command_limit(call);
+        match self
+            .connection
+            .start_ordered_raw(method, session, params, limit)
+            .await
+        {
+            Ok(answer) => Ok(answer),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
+    }
+
     /// Withholds the command `C` once the page's work item's lease ended.
     fn leased<C: Command>(&self) -> Result<(), Failure> {
         self.leased_method(Cow::Borrowed(C::METHOD))
@@ -1649,43 +1676,70 @@ impl Browser {
     /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
     async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
         let session = TargetSession(attached.session_id);
-        let mut waiting = attached.waiting_for_debugger;
+        let waiting = attached.waiting_for_debugger;
         let info = attached.target_info;
-        let (opener, handler, context, adopted) = match self
+        match self
             .state
             .popups
             .resolve_attach(&info, &session, waiting)
             .await
         {
-            AttachDisposition::OwnTarget => return,
+            AttachDisposition::OwnTarget => {}
             AttachDisposition::LetGo => {
                 self.let_go_target(&session, waiting).await;
-                return;
             }
-            AttachDisposition::Popup {
-                opener,
-                handlers,
-                context,
-            } => {
-                let mut matched = None;
-                for candidate in handlers {
-                    if candidate.holds(opener.clone()).await {
-                        matched = Some(candidate);
-                        break;
-                    }
-                }
-                let Some(handler) = matched else {
-                    self.let_go_target(&session, waiting).await;
-                    return;
-                };
-                (opener, handler, context, None)
+            AttachDisposition::CloseRejected => {
+                self.close_rejected_popup(info.target_id, None).await;
             }
             AttachDisposition::LentTab {
                 opener,
                 handler,
                 context,
                 adopted,
-            } => (opener, handler, context, Some(adopted)),
+                adoption,
+            } => {
+                self.handle_lent_tab_attach(
+                    info.target_id,
+                    session,
+                    waiting,
+                    opener,
+                    handler,
+                    context,
+                    adopted,
+                    adoption,
+                )
+                .await;
+            }
+            AttachDisposition::Popup {
+                opener,
+                handlers,
+                context,
+            } => {
+                self.handle_session_popup_attach(info, session, waiting, opener, handlers, context)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_session_popup_attach(
+        self,
+        info: target::TargetInfo,
+        session: TargetSession,
+        mut waiting: bool,
+        opener: TargetId,
+        handlers: Vec<OnPopup>,
+        context: browser::BrowserContextID,
+    ) {
+        let mut matched = None;
+        for candidate in handlers {
+            if candidate.holds(opener.clone()).await {
+                matched = Some(candidate);
+                break;
+            }
+        }
+        let Some(handler) = matched else {
+            self.let_go_target(&session, waiting).await;
+            return;
         };
         let target = info.target_id.clone();
         let emulation = if self.launched {
@@ -1707,7 +1761,7 @@ impl Browser {
         // succeeds), and replay `Page.navigate` under the adopted interception
         // (ADR 0089 D3).
         let mut pre_adopt: Option<PreAdoptFetch> = None;
-        let prepared = if adopted.is_none() && waiting && !info.can_access_opener {
+        let prepared = if waiting && !info.can_access_opener {
             let res = self
                 .prepare_noopener_popup(&session, &emulation, &mut pre_adopt)
                 .await;
@@ -1722,9 +1776,7 @@ impl Browser {
             Ok(()) => {
                 let attached_target =
                     AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
-                if adopted.is_some() {
-                    handler.take_in_lent(attached_target, opener).await
-                } else if let Some(guard) = pre_adopt.as_mut() {
+                if let Some(guard) = pre_adopt.as_mut() {
                     self.run_aborting_pre_adopt_fetch(
                         &session,
                         &mut guard.events,
@@ -1743,18 +1795,83 @@ impl Browser {
             }
         };
         if taken {
-            self.finish_taken_popup(target, &session, waiting, adopted, pre_adopt)
+            self.finish_taken_popup(target, &session, waiting, None, pre_adopt)
                 .await;
             return;
-        }
-        if let Some(adopted) = adopted {
-            let _ = adopted.send(None);
         }
         tracing::warn!(
             "a popup of a Session's page was not taken in, so it is closed before it runs"
         );
         self.close_rejected_popup(target, pre_adopt.as_mut().map(|g| (&session, g)))
             .await;
+    }
+
+    /// Adopts a library-created tab (`Target.createTarget` on a Lent page)
+    /// under `adoption`'s cancellation fence so lend teardown halts adoption
+    /// cleanly and closes the tab instead of racing `finish_taken_popup`
+    /// (ADR 0089).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries lent target identity, session, handler, and adoption fence guards from handle_popup_attach"
+    )]
+    async fn handle_lent_tab_attach(
+        self,
+        target: target::TargetID,
+        session: TargetSession,
+        waiting: bool,
+        opener: TargetId,
+        handler: OnPopup,
+        context: browser::BrowserContextID,
+        adopted: tokio::sync::oneshot::Sender<Option<TargetSession>>,
+        adoption: popups::LentAdoptionGuard<OnPopup>,
+    ) {
+        let emulation = if self.launched {
+            self.state.emulations.of(&context)
+        } else {
+            SessionEmulation::borrowed()
+        };
+        let prepared = tokio::select! {
+            biased;
+            () = adoption.cancelled() => {
+                tracing::debug!(target_id = %target, "lent target adoption cancelled during prepare_page");
+                let _ = adopted.send(None);
+                self.close_rejected_popup(target, None).await;
+                return;
+            }
+            res = self.prepare_page(&session, &emulation) => res,
+        };
+        let taken = match prepared {
+            Ok(()) => {
+                let attached_target =
+                    AttachedTarget::new(self.id(), session.clone(), context, target.clone());
+                tokio::select! {
+                    biased;
+                    () = adoption.cancelled() => {
+                        tracing::debug!(target_id = %target, "lent target adoption cancelled during take_in_lent");
+                        false
+                    }
+                    taken = handler.take_in_lent(attached_target, opener) => taken,
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a lent target went before it was prepared");
+                false
+            }
+        };
+        let loan_ended = adoption.is_ended();
+        if taken && !loan_ended {
+            self.finish_taken_popup(target, &session, waiting, Some(adopted), None)
+                .await;
+            return;
+        }
+        let _ = adopted.send(None);
+        if !loan_ended {
+            tracing::warn!(
+                "a lent target of a Session's page was not taken in, so it is closed before it runs"
+            );
+        }
+        self.close_rejected_popup(target, None).await;
+        // `adoption` drops at function exit, notifying `wait_for_in_flight_adoptions`.
     }
 
     /// Completes adoption of a popup or lent tab after `take_in` /
@@ -4302,18 +4419,50 @@ impl PageDriver {
             .await
     }
 
-    /// Attaches a Lent page client's CDP session to `target_id` with
-    /// `flatten: true`, registering the session with `Popups` so the engine's
-    /// popup watcher does not detach it (ADR 0089; ticket #750).
-    pub(crate) async fn attach_lent_target(
+    /// Cancelled once this page's browser starts closing.
+    pub(crate) fn browser_closing(&self) -> &CancellationToken {
+        &self.browser.closing
+    }
+
+    /// Queues `Target.attachToTarget(flatten: true)` on `target_id` in
+    /// submission order and returns an owned [`PendingLentAttach`] that
+    /// registers the session with `Popups` and can be reaped across
+    /// cancellation so teardown never leaks an attached CDP session
+    /// (ADR 0089; ticket #750).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before `Ok` returns leaves zero bytes queued to the
+    /// CDP driver and decrements `popups.own.attaching`.
+    pub(crate) async fn start_attach_lent_target(
         &self,
         target_id: &str,
         call: &Call,
-    ) -> Result<String, CallError> {
-        self.browser
-            .attach_own(&target_id.to_owned(), call)
-            .await
-            .map(|session| session.0)
+    ) -> Result<PendingLentAttach, CallError> {
+        let target_owned = target_id.to_owned();
+        let attaching = self
+            .browser
+            .state
+            .popups
+            .begin_attaching_owned(&target_owned);
+        let started = self
+            .browser
+            .start(
+                None,
+                &target::AttachToTargetParams {
+                    target_id: target_owned.clone(),
+                    flatten: Some(true),
+                },
+                call,
+            )
+            .await?;
+        Ok(PendingLentAttach {
+            browser: self.browser.clone(),
+            target_id: target_owned,
+            attaching,
+            answer: started.answer,
+            call: call.clone(),
+        })
     }
 
     /// Subscribes to raw CDP events on `target` over `goodfetch-cdp`'s
@@ -5274,9 +5423,9 @@ impl PageDriver {
     }
 
     /// Opens a per-loan target correlation scope so only tabs created by this
-    /// Lent page via [`Self::create_lent_target`] are taken under the Session's
-    /// `Fetch` interception and `NavigationGate` before running (ADR 0056,
-    /// ADR 0089).
+    /// Lent page via [`Self::start_lent_target_create`] are taken under the
+    /// Session's `Fetch` interception and `NavigationGate` before running
+    /// (ADR 0056, ADR 0089).
     pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
         let handler = self.popup_handler.lock().clone();
         self.browser
@@ -5285,11 +5434,39 @@ impl PageDriver {
             .begin_lent(&self.context, TargetId(self.frame.clone()), handler)
     }
 
-    /// Sends a library-initiated `Target.createTarget` on a Lent page and
-    /// correlates the returned `targetId` with `Popups` so only this loan's
-    /// created tab enters the Session's `Fetch` interception and
-    /// `NavigationGate`, leaving concurrent tabs opened by other owners in a
-    /// Borrowed browser's default context untouched (ADR 0056, ADR 0089).
+    /// Queues a library-initiated `Target.createTarget` in submission order
+    /// and returns an owned [`PendingLentCreate`] that stays across
+    /// cancellation so teardown can reap its `targetId`, halt adoption, and
+    /// close the created tab (ADR 0056, ADR 0089).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before `Ok` returns leaves zero bytes queued to the
+    /// CDP driver and decrements `in_flight_creates` so other owners never
+    /// stall.
+    pub(crate) async fn start_lent_target_create(
+        &self,
+        scope: &LentTargetsGuard,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<PendingLentCreate, CallError> {
+        let create = scope.begin_create();
+        let answer = self
+            .browser
+            .start_raw_ordered(None, "Target.createTarget".to_owned(), params, call)
+            .await?;
+        Ok(PendingLentCreate {
+            browser: self.browser.clone(),
+            create,
+            answer,
+            call: call.clone(),
+        })
+    }
+
+    /// Completes Phase B (adoption wait when `!self.is_local_cdp()`) and
+    /// Phase C (`Page.navigate` when `navigate_url` is `Some`) for a lent
+    /// target whose `targetId` has already been recorded monotonically in
+    /// `LentLoan.created_targets` by [`PendingLentCreate::complete`].
     ///
     /// Whenever `!self.is_local_cdp()`, unconditionally awaits adoption
     /// (`handle_popup_attach` installing `Fetch`/`NavigationGate` on the new
@@ -5300,33 +5477,31 @@ impl PageDriver {
     /// target at `"about:blank"` and issues `Page.navigate` on the adopted
     /// session afterwards, closing the created target and propagating any
     /// `Page.navigate` error.
-    pub(crate) async fn create_lent_target(
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future at any `.await` leaves `created_target` recorded
+    /// in `LentLoan.created_targets` so lend teardown halts adoption, closes
+    /// the tab in Chromium, and evicts its `Page` from `session.pages()`.
+    pub(crate) async fn finish_lent_target_create(
         &self,
-        scope: &LentTargetsGuard,
-        params: serde_json::Value,
+        started: StartedLentTarget,
         navigate_url: Option<&str>,
         call: &Call,
     ) -> Result<serde_json::Value, CallError> {
-        let create = scope.begin_create();
-        let result = self
-            .browser
-            .send_raw(None, "Target.createTarget".to_owned(), params, call)
-            .await;
-        let created_target = result
-            .as_ref()
-            .ok()
-            .and_then(|answer| answer.get("targetId"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let adopted_rx = create.finish(created_target.clone());
-        let answer = result?;
+        let StartedLentTarget {
+            answer,
+            created_target,
+            adopted_rx,
+        } = started;
         if !self.is_local_cdp() {
             let adopted_session = if let Some(rx) = adopted_rx {
                 let limit = self.browser.deadlines.command_limit(call);
                 tokio::select! {
                     biased;
                     () = self.browser.closing.cancelled() => None,
-                    awaited = tokio::time::timeout(limit, rx) => awaited.ok().and_then(Result::ok).flatten(),
+                    () = self.browser.clock.sleep(limit) => None,
+                    awaited = rx => awaited.ok().flatten(),
                 }
             } else {
                 None
@@ -5502,6 +5677,164 @@ impl PageDriver {
     }
 }
 
+/// Opaque reply from a queued lent `Target.createTarget` RPC, keeping
+/// `goodfetch_cdp::Failure` confined to `cdp` (`modules.toml`).
+pub(crate) struct LentCreateRpcResult(Result<serde_json::Value, Failure>);
+
+/// Result of completing the `Target.createTarget` RPC phase: `created_target`
+/// is already recorded monotonically in `LentLoan.created_targets` before any
+/// adoption or navigation `.await`.
+pub(crate) struct StartedLentTarget {
+    answer: serde_json::Value,
+    created_target: Option<String>,
+    adopted_rx: Option<tokio::sync::oneshot::Receiver<Option<TargetSession>>>,
+}
+
+/// An in-flight `Target.createTarget` RPC that has already crossed the atomic
+/// `goodfetch-cdp::Driver` queue boundary and is owned by `serve_connection`
+/// across cancellation so teardown can reap its `targetId`, halt adoption, and
+/// close the created tab (ADR 0089).
+pub(crate) struct PendingLentCreate {
+    browser: Browser,
+    create: popups::LentCreateGuard<OnPopup>,
+    answer: Answer<serde_json::Value>,
+    call: Call,
+}
+
+impl PendingLentCreate {
+    /// Awaits the queued `Target.createTarget` JSON-RPC reply.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future leaves the queued RPC owned by `self` so teardown
+    /// can call [`Self::reap_for_teardown`] to learn the created `targetId`.
+    pub(crate) async fn wait_rpc(&mut self) -> LentCreateRpcResult {
+        LentCreateRpcResult((&mut self.answer).await)
+    }
+
+    /// Synchronously records any returned `targetId` in
+    /// `LentLoan.created_targets` before mapping RPC failures to
+    /// [`CallError`].
+    pub(crate) async fn complete(
+        self,
+        rpc: LentCreateRpcResult,
+    ) -> Result<StartedLentTarget, CallError> {
+        let created_target = rpc
+            .0
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.get("targetId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let adopted_rx = self.create.finish(created_target.clone());
+        let answer = match rpc.0 {
+            Ok(answer) => answer,
+            Err(failure) => return Err(self.browser.failed(&self.call, &failure).await),
+        };
+        Ok(StartedLentTarget {
+            answer,
+            created_target,
+            adopted_rx,
+        })
+    }
+
+    /// Reaps a cancelled in-flight `Target.createTarget` during teardown so
+    /// its `targetId` is recorded in `LentLoan.created_targets` (and marked
+    /// `Reject` for auto-attach) before `cleanup_lent_connection` runs.
+    pub(crate) async fn reap_for_teardown(mut self, clock: &Clock, timeout: Duration) {
+        let outcome = tokio::select! {
+            biased;
+            () = self.browser.closing.cancelled() => None,
+            rpc = &mut self.answer => Some(rpc),
+            () = clock.sleep(timeout) => {
+                tracing::warn!("timed out reaping cancelled lent Target.createTarget during teardown");
+                None
+            }
+        };
+        if let Some(Ok(answer)) = outcome {
+            let created_target = answer
+                .get("targetId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let _ = self.create.finish(created_target);
+        } else {
+            drop(self.create);
+        }
+    }
+}
+
+/// Opaque reply from a queued lent `Target.attachToTarget` RPC, keeping
+/// `goodfetch_cdp::Failure` confined to `cdp` (`modules.toml`).
+pub(crate) struct LentAttachRpcResult(Result<target::AttachToTargetReturns, Failure>);
+
+/// An in-flight `Target.attachToTarget` RPC that has already crossed the
+/// atomic `goodfetch-cdp::Driver` queue boundary and is owned by
+/// `serve_connection` across cancellation so teardown can reap its `sessionId`
+/// and detach it cleanly (ADR 0089).
+pub(crate) struct PendingLentAttach {
+    browser: Browser,
+    target_id: String,
+    attaching: popups::OwnedAttachingGuard,
+    answer: Answer<target::AttachToTargetReturns>,
+    call: Call,
+}
+
+impl PendingLentAttach {
+    /// Awaits the queued `Target.attachToTarget` JSON-RPC reply.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future leaves the queued RPC owned by `self` so teardown
+    /// can call [`Self::reap_for_teardown`] to learn any attached `sessionId`.
+    pub(crate) async fn wait_rpc(&mut self) -> LentAttachRpcResult {
+        LentAttachRpcResult((&mut self.answer).await)
+    }
+
+    /// Registers any attached `sessionId` with `Popups` and maps RPC failures
+    /// to [`CallError`].
+    pub(crate) async fn complete(self, rpc: LentAttachRpcResult) -> Result<String, CallError> {
+        self.attaching.finish(
+            rpc.0
+                .as_ref()
+                .ok()
+                .map(|attached| attached.session_id.as_str()),
+        );
+        match rpc.0 {
+            Ok(attached) => Ok(attached.session_id),
+            Err(failure) => Err(self.browser.failed(&self.call, &failure).await),
+        }
+    }
+
+    /// Reaps a cancelled in-flight `Target.attachToTarget` during teardown,
+    /// returning `Some((session_id, target_id))` when Chromium attached a
+    /// session so `cleanup_lent_connection` detaches it.
+    pub(crate) async fn reap_for_teardown(
+        mut self,
+        clock: &Clock,
+        timeout: Duration,
+    ) -> Option<(String, String)> {
+        let outcome = tokio::select! {
+            biased;
+            () = self.browser.closing.cancelled() => None,
+            rpc = &mut self.answer => Some(rpc),
+            () = clock.sleep(timeout) => {
+                tracing::warn!(
+                    target_id = %self.target_id,
+                    "timed out reaping cancelled lent Target.attachToTarget during teardown"
+                );
+                None
+            }
+        };
+        if let Some(Ok(attached)) = outcome {
+            self.attaching.finish(Some(attached.session_id.as_str()));
+            Some((attached.session_id, self.target_id))
+        } else {
+            drop(self.attaching);
+            None
+        }
+    }
+}
+
 /// Whether `events`, which ended, ended because the browser detached its
 /// target, rather than with the connection: the commands in flight on that
 /// target failed with it before it ended, so their answers say what ended
@@ -5621,13 +5954,35 @@ mod lent_tests {
             _lent_page: TargetId,
         ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
             let ok = self.take_in_result;
-            Box::pin(async move { ok })
+            let hold_before_fetch = self.hold_before_fetch.clone();
+            let entered_take_in = Arc::clone(&self.entered_take_in);
+            Box::pin(async move {
+                entered_take_in.notify_one();
+                if let Some(gate) = hold_before_fetch {
+                    gate.notified().await;
+                }
+                ok
+            })
         }
     }
 
-    /// `create_lent_target` with `about:blank` (`navigate_url: None`) must
-    /// wait for `adopted_rx` before returning `Ok(answer)`, and on adoption
-    /// rejection (`None`) must close `created_target` and return `Err`.
+    async fn create_lent_target_two_step(
+        page: &PageDriver,
+        scope: &super::LentTargetsGuard,
+        params: Value,
+        navigate_url: Option<&str>,
+        call: &Call,
+    ) -> Result<Value, goodfetch_engine::CallError> {
+        let mut pending = page.start_lent_target_create(scope, params, call).await?;
+        let rpc = pending.wait_rpc().await;
+        let started = pending.complete(rpc).await?;
+        page.finish_lent_target_create(started, navigate_url, call)
+            .await
+    }
+
+    /// `finish_lent_target_create` with `about:blank` (`navigate_url: None`)
+    /// must wait for `adopted_rx` before returning `Ok(answer)`, and on
+    /// adoption rejection (`None`) must close `created_target` and return `Err`.
     #[test]
     fn create_lent_target_about_blank_awaits_adoption_and_closes_on_rejection() {
         runtime().block_on(async {
@@ -5642,9 +5997,14 @@ mod lent_tests {
             let (_, res, commands) = tokio::join!(
                 driver.run(),
                 async {
-                    let res = page
-                        .create_lent_target(&scope, json!({ "url": "about:blank" }), None, &call)
-                        .await;
+                    let res = create_lent_target_two_step(
+                        &page,
+                        &scope,
+                        json!({ "url": "about:blank" }),
+                        None,
+                        &call,
+                    )
+                    .await;
                     drop(scope);
                     drop(page);
                     res
@@ -5690,10 +6050,10 @@ mod lent_tests {
                         let _ = adopted.send(None);
                     }
 
-                    // Because adoption failed, create_lent_target must close T-BLANK before returning Err.
+                    // Because adoption failed, finish_lent_target_create must close T-BLANK before returning Err.
                     let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
                         .await
-                        .expect("create_lent_target must close rejected blank target");
+                        .expect("finish_lent_target_create must close rejected blank target");
                     played
                         .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
                         .await;
@@ -5711,9 +6071,9 @@ mod lent_tests {
         });
     }
 
-    /// `create_lent_target` with a non-blank `navigate_url` must propagate
-    /// `Page.navigate` CDP errors (not discard them with `let _ =`) and close
-    /// `created_target` before returning `Err`.
+    /// `finish_lent_target_create` with a non-blank `navigate_url` must
+    /// propagate `Page.navigate` CDP errors (not discard them with `let _ =`)
+    /// and close `created_target` before returning `Err`.
     #[test]
     fn create_lent_target_propagates_navigate_error_and_closes_target() {
         runtime().block_on(async {
@@ -5741,14 +6101,14 @@ mod lent_tests {
             let (_, res, commands) = tokio::join!(
                 driver.run(),
                 async {
-                    let res = page
-                        .create_lent_target(
-                            &scope,
-                            json!({ "url": "about:blank" }),
-                            Some("http://access.test/corpus/article"),
-                            &call,
-                        )
-                        .await;
+                    let res = create_lent_target_two_step(
+                        &page,
+                        &scope,
+                        json!({ "url": "about:blank" }),
+                        Some("http://access.test/corpus/article"),
+                        &call,
+                    )
+                    .await;
                     drop(scope);
                     drop(page);
                     res
@@ -5797,7 +6157,9 @@ mod lent_tests {
                     // Must close T-NAV after Page.navigate returns Err!
                     let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
                         .await
-                        .expect("create_lent_target must close target when Page.navigate errors");
+                        .expect(
+                            "finish_lent_target_create must close target when Page.navigate errors",
+                        );
                     played
                         .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
                         .await;
@@ -5808,10 +6170,327 @@ mod lent_tests {
 
             assert!(
                 res.is_err(),
-                "create_lent_target must propagate Page.navigate Err, got {res:?}"
+                "finish_lent_target_create must propagate Page.navigate Err, got {res:?}"
             );
             assert_eq!(commands[2]["method"], json!("Target.closeTarget"));
             assert_eq!(commands[2]["params"]["targetId"], json!("T-NAV"));
+        });
+    }
+
+    /// Cancelling `wait_rpc` mid-`Target.createTarget` RPC leaves ownership in
+    /// `PendingLentCreate`; calling `begin_teardown` + `reap_for_teardown`
+    /// records the returned `targetId` in `scope.created_target_ids()` and
+    /// marks late auto-attaches `CloseRejected`.
+    #[test]
+    fn pending_lent_create_mid_rpc_cancel_reaps_target_and_rejects_late_attach() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let scope = page.begin_lent_targets();
+            let browser = page.browser.clone();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+            let clock = goodfetch_engine::clock::Clock::system();
+
+            let (_, (created_ids, late_disp), ()) = tokio::join!(
+                driver.run(),
+                async {
+                    let mut pending = page
+                        .start_lent_target_create(&scope, json!({ "url": "about:blank" }), &call)
+                        .await
+                        .expect("queued createTarget");
+                    // Drop `wait_rpc()` before browser answers (simulating cut mid-RPC).
+                    let _ = futures_util::FutureExt::now_or_never(pending.wait_rpc());
+                    scope.begin_teardown();
+                    pending
+                        .reap_for_teardown(&clock, Duration::from_secs(2))
+                        .await;
+                    let ids = scope.created_target_ids();
+                    let info = target::TargetInfo {
+                        target_id: "T-REAP".to_owned(),
+                        r#type: "page".to_owned(),
+                        title: String::new(),
+                        url: "about:blank".to_owned(),
+                        attached: true,
+                        opener_id: None,
+                        can_access_opener: false,
+                        opener_frame_id: None,
+                        parent_frame_id: None,
+                        parent_id: None,
+                        browser_context_id: Some("context".to_owned()),
+                        subtype: None,
+                        embedder_data: None,
+                    };
+                    let disp = browser
+                        .state
+                        .popups
+                        .resolve_attach(&info, &TargetSession("S-REAP".to_owned()), true)
+                        .await;
+                    drop(scope);
+                    drop(page);
+                    (ids, disp)
+                },
+                async {
+                    let create_cmd = played.command().await;
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+                    played
+                        .send(&[browser_answer(
+                            &create_cmd,
+                            &json!({ "targetId": "T-REAP" }),
+                        )])
+                        .await;
+                    drop(played);
+                }
+            );
+
+            assert!(created_ids.contains("T-REAP"));
+            assert!(matches!(
+                late_disp,
+                super::popups::AttachDisposition::CloseRejected
+            ));
+        });
+    }
+
+    /// Calling `scope.begin_teardown()` while `handle_popup_attach` is parked
+    /// in `take_in_lent` cancels adoption, closes the rejected target, and
+    /// unblocks `wait_for_in_flight_adoptions`.
+    #[test]
+    fn handle_popup_attach_cancels_lent_adoption_on_begin_teardown_and_closes_target() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&page.browser.shared));
+            let hold = Arc::new(Notify::new());
+            let entered = Arc::new(Notify::new());
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: page.clone(),
+                enable_real_fetch: false,
+                take_in_result: true,
+                hold_before_fetch: Some(Arc::clone(&hold)),
+                entered_take_in: Arc::clone(&entered),
+                fetch_enabled: Arc::new(AtomicBool::new(false)),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+            let scope = page.begin_lent_targets();
+            let adopted_rx = scope
+                .begin_create()
+                .finish(Some("T-MID-ADOPT".to_owned()))
+                .expect("adopted channel");
+            let clock = goodfetch_engine::clock::Clock::system();
+
+            let attached_evt = target::AttachedToTargetEvent {
+                session_id: "S-MID-ADOPT".to_owned(),
+                target_info: target::TargetInfo {
+                    target_id: "T-MID-ADOPT".to_owned(),
+                    r#type: "page".to_owned(),
+                    title: String::new(),
+                    url: "about:blank".to_owned(),
+                    attached: true,
+                    opener_id: None,
+                    can_access_opener: false,
+                    opener_frame_id: None,
+                    parent_frame_id: None,
+                    parent_id: None,
+                    browser_context_id: Some("context".to_owned()),
+                    subtype: None,
+                    embedder_data: None,
+                },
+                waiting_for_debugger: true,
+            };
+
+            let (_, (), close_target_id, adopted_val) = tokio::join!(
+                driver.run(),
+                browser.clone().handle_popup_attach(attached_evt),
+                async {
+                    // Answer prepare_page commands until take_in_lent starts, then answer Target.closeTarget.
+                    let mut closed = None;
+                    loop {
+                        let Some(cmd) =
+                            tokio::time::timeout(Duration::from_secs(2), played.command())
+                                .await
+                                .ok()
+                        else {
+                            break;
+                        };
+                        if cmd["method"] == json!("Target.closeTarget") {
+                            closed = cmd["params"]["targetId"].as_str().map(str::to_owned);
+                            played
+                                .send(&[browser_answer(&cmd, &json!({ "success": true }))])
+                                .await;
+                            break;
+                        }
+                        if cmd.get("sessionId").is_some() {
+                            played.send(&[session_answer(&cmd, &json!({}))]).await;
+                        } else {
+                            played.send(&[browser_answer(&cmd, &json!({}))]).await;
+                        }
+                    }
+                    drop(played);
+                    closed
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                        .await
+                        .expect("handle_popup_attach entered take_in_lent");
+                    scope.begin_teardown();
+                    scope
+                        .wait_for_in_flight_adoptions(
+                            &clock,
+                            Duration::from_secs(2),
+                            page.browser_closing(),
+                        )
+                        .await;
+                    let val = adopted_rx.await.ok().flatten();
+                    drop(scope);
+                    drop(page);
+                    val
+                }
+            );
+
+            assert_eq!(close_target_id.as_deref(), Some("T-MID-ADOPT"));
+            assert!(adopted_val.is_none());
+        });
+    }
+
+    /// Dropping `finish_lent_target_create` mid-`Page.navigate` leaves the
+    /// created `targetId` already recorded in `scope.created_target_ids()`.
+    #[test]
+    fn cancel_mid_navigate_keeps_created_target_in_scope() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let scope = page.begin_lent_targets();
+            let browser = page.browser.clone();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: page.clone(),
+                enable_real_fetch: false,
+                take_in_result: true,
+                hold_before_fetch: None,
+                entered_take_in: Arc::new(Notify::new()),
+                fetch_enabled: Arc::new(AtomicBool::new(false)),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+            let nav_seen = Arc::new(Notify::new());
+            let nav_seen_peer = Arc::clone(&nav_seen);
+
+            let (_, created_ids, ()) = tokio::join!(
+                driver.run(),
+                async {
+                    let mut pending = page
+                        .start_lent_target_create(&scope, json!({ "url": "about:blank" }), &call)
+                        .await
+                        .expect("queued");
+                    let rpc = pending.wait_rpc().await;
+                    let started = pending.complete(rpc).await.expect("completed RPC");
+                    // Race finish_lent_target_create against nav_seen so it is dropped mid-Page.navigate.
+                    tokio::select! {
+                        biased;
+                        () = nav_seen.notified() => {}
+                        _ = page.finish_lent_target_create(started, Some("http://access.test/hang"), &call) => {}
+                    }
+                    let ids = scope.created_target_ids();
+                    drop(scope);
+                    drop(page);
+                    ids
+                },
+                async {
+                    let create_cmd = played.command().await;
+                    played
+                        .send(&[browser_answer(
+                            &create_cmd,
+                            &json!({ "targetId": "T-MID-NAV" }),
+                        )])
+                        .await;
+                    let info = target::TargetInfo {
+                        target_id: "T-MID-NAV".to_owned(),
+                        r#type: "page".to_owned(),
+                        title: String::new(),
+                        url: "about:blank".to_owned(),
+                        attached: true,
+                        opener_id: None,
+                        can_access_opener: false,
+                        opener_frame_id: None,
+                        parent_frame_id: None,
+                        parent_id: None,
+                        browser_context_id: Some("context".to_owned()),
+                        subtype: None,
+                        embedder_data: None,
+                    };
+                    let disp = browser
+                        .state
+                        .popups
+                        .resolve_attach(&info, &TargetSession("S-MID-NAV".to_owned()), true)
+                        .await;
+                    if let super::popups::AttachDisposition::LentTab { adopted, .. } = disp {
+                        let _ = adopted.send(Some(TargetSession("S-MID-NAV".to_owned())));
+                    }
+                    let nav_cmd = played.command().await;
+                    assert_eq!(nav_cmd["method"], json!("Page.navigate"));
+                    nav_seen_peer.notify_one();
+                    // Hold nav_cmd unanswered while caller drops finish_lent_target_create.
+                    drop(played);
+                }
+            );
+
+            assert!(created_ids.contains("T-MID-NAV"));
+        });
+    }
+
+    /// Cancelling `PendingLentAttach::wait_rpc` mid-`Target.attachToTarget`
+    /// allows teardown to reap `(session_id, target_id)` and decrements
+    /// `popups.attaching_count()` back to zero.
+    #[test]
+    fn pending_lent_attach_reap_for_teardown_returns_session_and_clears_attaching() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let browser = page.browser.clone();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+            let clock = goodfetch_engine::clock::Clock::system();
+
+            let (_, (reaped, attaching_after), ()) = tokio::join!(
+                driver.run(),
+                async {
+                    let mut pending = page
+                        .start_attach_lent_target("T-ATT", &call)
+                        .await
+                        .expect("queued attach");
+                    assert_eq!(browser.state.popups.attaching_count(), 1);
+                    let _ = futures_util::FutureExt::now_or_never(pending.wait_rpc());
+                    let reaped = pending
+                        .reap_for_teardown(&clock, Duration::from_secs(2))
+                        .await;
+                    let after = browser.state.popups.attaching_count();
+                    drop(page);
+                    (reaped, after)
+                },
+                async {
+                    let attach_cmd = played.command().await;
+                    assert_eq!(attach_cmd["method"], json!("Target.attachToTarget"));
+                    played
+                        .send(&[browser_answer(
+                            &attach_cmd,
+                            &json!({ "sessionId": "SID-REAPED" }),
+                        )])
+                        .await;
+                    drop(played);
+                }
+            );
+
+            assert_eq!(reaped, Some(("SID-REAPED".to_owned(), "T-ATT".to_owned())));
+            assert_eq!(attaching_after, 0);
         });
     }
 

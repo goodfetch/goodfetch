@@ -2920,3 +2920,948 @@ fn lending_defers_ws_close_frame_until_after_cleanup_revoke_and_on_detached() {
     });
     fake.shutdown();
 }
+
+async fn ws_connect_small_rcvbuf(
+    url: &str,
+    auth_header: &str,
+    rcvbuf_bytes: u32,
+) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+    let parsed = url::Url::parse(url).expect("valid lending WS url");
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port().expect("lending WS port");
+    let addr: std::net::SocketAddr = format!("{host}:{port}").parse().expect("socket addr");
+    let socket = tokio::net::TcpSocket::new_v4().expect("tcp v4 socket");
+    socket
+        .set_recv_buffer_size(rcvbuf_bytes)
+        .expect("set SO_RCVBUF");
+    let stream = socket.connect(addr).await.expect("connect lending WS");
+    let mut req = url.into_client_request().expect("WS request");
+    req.headers_mut()
+        .insert("Authorization", HeaderValue::from_str(auth_header).unwrap());
+    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    config.max_message_size = Some(64 * 1024 * 1024);
+    config.max_frame_size = Some(64 * 1024 * 1024);
+    let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(config))
+        .await
+        .expect("upgrade lending WS");
+    ws
+}
+
+async fn attach_lent_page_session(
+    ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+    id_base: u64,
+) -> String {
+    let (targets, _) = ws_send_and_recv(ws, id_base, "Target.getTargets", None, json!({})).await;
+    let tid = targets["result"]["targetInfos"][0]["targetId"]
+        .as_str()
+        .expect("visible lent target")
+        .to_owned();
+    let (attached, _) = ws_send_and_recv(
+        ws,
+        id_base + 1,
+        "Target.attachToTarget",
+        None,
+        json!({ "targetId": tid, "flatten": true }),
+    )
+    .await;
+    attached["result"]["sessionId"]
+        .as_str()
+        .expect("attached sessionId")
+        .to_owned()
+}
+
+/// Blocker 1 regression (ADR 0089; issue 1323): interrupting
+/// `Target.createTarget({ url })` mid-RPC, mid-adoption, or mid-navigation via
+/// `cdp_endpoint.close()`, client WebSocket close, `page.close()`, or
+/// `run.finish()` deterministically closes the created target in the browser
+/// and evicts its `Page` from `session.pages()` immediately without waiting
+/// for `ending::QUIT_WINDOW`.
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_interrupted_create_target_closes_tab_and_evicts_session_page_across_all_phases() {
+    let pause_create_rpc = Arc::new(AtomicBool::new(false));
+    let create_rpc_seen = Arc::new(tokio::sync::Notify::new());
+    let (release_create_tx, release_create_rx) = std::sync::mpsc::channel::<()>();
+
+    let pause_adopt = Arc::new(AtomicBool::new(false));
+    let adopt_seen = Arc::new(tokio::sync::Notify::new());
+    let (release_adopt_tx, release_adopt_rx) = std::sync::mpsc::channel::<()>();
+
+    let nav_seen = Arc::new(tokio::sync::Notify::new());
+    let created_target_ids: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let h_pause_rpc = Arc::clone(&pause_create_rpc);
+    let h_rpc_seen = Arc::clone(&create_rpc_seen);
+    let h_pause_adopt = Arc::clone(&pause_adopt);
+    let h_adopt_seen = Arc::clone(&adopt_seen);
+    let h_nav_seen = Arc::clone(&nav_seen);
+    let h_created = Arc::clone(&created_target_ids);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, fake| {
+            if cmd.method == "Target.createTarget" {
+                if h_pause_rpc.swap(false, Ordering::AcqRel) {
+                    h_rpc_seen.notify_one();
+                    let _ = release_create_rx.recv_timeout(Duration::from_secs(5));
+                }
+                let raw = serde_json::to_string(&json!({
+                    "id": cmd.id,
+                    "method": cmd.method,
+                    "params": cmd.params,
+                }))
+                .unwrap();
+                let exchange = fake.handle_raw(&raw);
+                for msg in &exchange.messages {
+                    if let Some(tid) = msg
+                        .get("result")
+                        .and_then(|r| r.get("targetId"))
+                        .and_then(Value::as_str)
+                    {
+                        h_created.lock().unwrap().push(tid.to_owned());
+                    }
+                }
+                return CdpPipeAction::Respond {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                };
+            }
+            if cmd.method == "Page.enable"
+                && cmd.session_id.is_some()
+                && h_pause_adopt.swap(false, Ordering::AcqRel)
+            {
+                h_adopt_seen.notify_one();
+                let _ = release_adopt_rx.recv_timeout(Duration::from_secs(5));
+            }
+            if cmd.method == "Page.navigate"
+                && cmd
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| url.contains("/hang-nav"))
+            {
+                h_nav_seen.notify_one();
+                return CdpPipeAction::Withhold;
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let p1 = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let session_id = opened["result"]["session_id"].as_str().unwrap().to_owned();
+
+            let count_closed = |tid: &str| {
+                fake.received().iter().any(|cmd| {
+                    cmd.method == "Target.closeTarget"
+                        && cmd.params.get("targetId").and_then(Value::as_str) == Some(tid)
+                })
+            };
+
+            // 1. Mid-RPC cancellation via `cdp_endpoint.close()`.
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid1 = lent1["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url1 = lent1["result"]["url"].as_str().unwrap().to_owned();
+            let auth1 = lent1["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws1 = ws_connect(&url1, Some(&auth1), None).await.unwrap();
+            let before_count = created_target_ids.lock().unwrap().len();
+            pause_create_rpc.store(true, Ordering::Release);
+            ws1.send(Message::Text(Utf8Bytes::from(
+                json!({
+                    "id": 701,
+                    "method": "Target.createTarget",
+                    "params": { "url": "http://example.test/mid-rpc" },
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), create_rpc_seen.notified())
+                .await
+                .expect("Target.createTarget reached fake browser");
+            let close1_id = rpc
+                .send_request("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid1 }))
+                .await;
+            // Allow serve_connection to cancel wait_rpc and enter reap_for_teardown.
+            Clock::system().sleep(Duration::from_millis(60)).await;
+            let _ = release_create_tx.send(());
+            let close1 = tokio::time::timeout(Duration::from_secs(5), rpc.read_next_response())
+                .await
+                .expect("mid-RPC cdp_endpoint.close must complete");
+            assert_eq!(close1["id"].as_u64(), Some(close1_id));
+            assert!(close1.get("result").is_some(), "close1: {close1}");
+            let tid_rpc = created_target_ids.lock().unwrap()[before_count].clone();
+            assert!(
+                count_closed(&tid_rpc),
+                "mid-RPC cancelled target {tid_rpc} must be closed in browser"
+            );
+            let pages_after_1 = rpc
+                .call("session.pages", json!({ "session_id": session_id }))
+                .await;
+            assert_eq!(
+                pages_after_1["result"]["pages"],
+                json!([p1]),
+                "mid-RPC cancelled target must not remain in session.pages()"
+            );
+            drop(ws1);
+
+            // 2. Mid-adoption cancellation via client `ws.close()`.
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(lent2.get("result").is_some(), "re-lend 2: {lent2}");
+            let url2 = lent2["result"]["url"].as_str().unwrap().to_owned();
+            let auth2 = lent2["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws2 = ws_connect(&url2, Some(&auth2), None).await.unwrap();
+            let before_count = created_target_ids.lock().unwrap().len();
+            pause_adopt.store(true, Ordering::Release);
+            ws2.send(Message::Text(Utf8Bytes::from(
+                json!({
+                    "id": 702,
+                    "method": "Target.createTarget",
+                    "params": { "url": "http://example.test/mid-adopt" },
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), adopt_seen.notified())
+                .await
+                .expect("handle_popup_attach entered prepare_page");
+            let _ = ws2.close(None).await;
+            drop(ws2);
+            Clock::system().sleep(Duration::from_millis(60)).await;
+            let _ = release_adopt_tx.send(());
+
+            // Wait until WS-disconnect teardown returns Session to Open.
+            let lent3 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+                    if resp.get("result").is_some() {
+                        return resp;
+                    }
+                    assert_eq!(
+                        resp["error"]["data"]["code"],
+                        json!("session_reserved"),
+                        "unexpected re-lend error: {resp}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Session returns to Open after mid-adoption ws.close()");
+            let tid_adopt = created_target_ids.lock().unwrap()[before_count].clone();
+            assert!(
+                count_closed(&tid_adopt),
+                "mid-adoption cancelled target {tid_adopt} must be closed in browser"
+            );
+            let pages_after_2 = rpc
+                .call("session.pages", json!({ "session_id": session_id }))
+                .await;
+            assert_eq!(
+                pages_after_2["result"]["pages"],
+                json!([p1]),
+                "mid-adoption cancelled target must not remain in session.pages()"
+            );
+
+            // 3a. Mid-navigation cancellation via `cdp_endpoint.close()`.
+            let eid3 = lent3["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url3 = lent3["result"]["url"].as_str().unwrap().to_owned();
+            let auth3 = lent3["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws3 = ws_connect(&url3, Some(&auth3), None).await.unwrap();
+            let before_count = created_target_ids.lock().unwrap().len();
+            ws3.send(Message::Text(Utf8Bytes::from(
+                json!({
+                    "id": 703,
+                    "method": "Target.createTarget",
+                    "params": { "url": "http://example.test/hang-nav-1" },
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), nav_seen.notified())
+                .await
+                .expect("Page.navigate 1 reached fake browser");
+            let close3 = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid3 })),
+            )
+            .await
+            .expect("mid-navigate cdp_endpoint.close must complete");
+            assert!(close3.get("result").is_some(), "close3: {close3}");
+            let tid_nav1 = created_target_ids.lock().unwrap()[before_count].clone();
+            assert!(
+                count_closed(&tid_nav1),
+                "mid-navigate ep.close() target {tid_nav1} must be closed"
+            );
+            let pages_after_3 = rpc
+                .call("session.pages", json!({ "session_id": session_id }))
+                .await;
+            assert_eq!(
+                pages_after_3["result"]["pages"],
+                json!([p1]),
+                "mid-navigate ep.close() must evict created Page immediately from session.pages()"
+            );
+            drop(ws3);
+
+            // 3b. Mid-navigation cancellation via `page.close()` (keep sibling page open).
+            let p_sibling = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent4 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let url4 = lent4["result"]["url"].as_str().unwrap().to_owned();
+            let auth4 = lent4["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws4 = ws_connect(&url4, Some(&auth4), None).await.unwrap();
+            let before_count = created_target_ids.lock().unwrap().len();
+            ws4.send(Message::Text(Utf8Bytes::from(
+                json!({
+                    "id": 704,
+                    "method": "Target.createTarget",
+                    "params": { "url": "http://example.test/hang-nav-2" },
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), nav_seen.notified())
+                .await
+                .expect("Page.navigate 2 reached fake browser");
+            let pclose = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("page.close", json!({ "page_id": p1 })),
+            )
+            .await
+            .expect("mid-navigate page.close must complete");
+            assert!(pclose.get("result").is_some(), "page.close: {pclose}");
+            let tid_nav2 = created_target_ids.lock().unwrap()[before_count].clone();
+            assert!(
+                count_closed(&tid_nav2),
+                "mid-navigate page.close() target {tid_nav2} must be closed"
+            );
+            let pages_after_4 = rpc
+                .call("session.pages", json!({ "session_id": session_id }))
+                .await;
+            assert_eq!(
+                pages_after_4["result"]["pages"],
+                json!([p_sibling]),
+                "mid-navigate page.close() must evict both closed page and created tab immediately"
+            );
+            drop(ws4);
+
+            // 3c. Mid-navigation cancellation via `run.finish()`.
+            let lent5 = rpc.call("page.lend", json!({ "page_id": p_sibling })).await;
+            let url5 = lent5["result"]["url"].as_str().unwrap().to_owned();
+            let auth5 = lent5["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws5 = ws_connect(&url5, Some(&auth5), None).await.unwrap();
+            let before_count = created_target_ids.lock().unwrap().len();
+            ws5.send(Message::Text(Utf8Bytes::from(
+                json!({
+                    "id": 705,
+                    "method": "Target.createTarget",
+                    "params": { "url": "http://example.test/hang-nav-3" },
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), nav_seen.notified())
+                .await
+                .expect("Page.navigate 3 reached fake browser");
+            let finished = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("run.finish", json!({ "run_id": RUN })),
+            )
+            .await
+            .expect("mid-navigate run.finish must complete");
+            assert!(finished.get("result").is_some(), "run.finish: {finished}");
+            let tid_nav3 = created_target_ids.lock().unwrap()[before_count].clone();
+            assert!(
+                count_closed(&tid_nav3),
+                "mid-navigate run.finish() target {tid_nav3} must be closed"
+            );
+            drop(ws5);
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Blocker 2 regression (ADR 0089; issue 1323): cutting an attach mid-flush
+/// while a large CDP response is blocked by small TCP `SO_RCVBUF` backpressure
+/// emits at most one JSON-RPC response per request `id` (never both `result`
+/// and `attach_ended` `error`), followed cleanly by `CloseFrame(1008, reason)`.
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_mid_flush_cut_under_backpressure_never_emits_duplicate_response_for_id() {
+    let big_reply_sent = Arc::new(tokio::sync::Notify::new());
+    let hook_sent = Arc::clone(&big_reply_sent);
+    let big_payload = Arc::new("x".repeat(16 * 1024 * 1024));
+    let hook_payload = Arc::clone(&big_payload);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params.get("expression").and_then(Value::as_str) == Some("BIG_PAYLOAD")
+            {
+                hook_sent.notify_one();
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(
+                        cmd,
+                        &json!({ "result": { "type": "string", "value": hook_payload.as_str() } }),
+                    )],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut saw_committed_result = false;
+            for attempt in 0_u64..3 {
+                let lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+                let eid = lent["result"]["cdp_endpoint_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let url = lent["result"]["url"].as_str().unwrap().to_owned();
+                let auth = lent["result"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let mut ws = ws_connect_small_rcvbuf(&url, &auth, 4096).await;
+                let sid = attach_lent_page_session(&mut ws, 10 + attempt * 10).await;
+
+                let req_id = 900 + attempt;
+                ws.send(Message::Text(Utf8Bytes::from(
+                    json!({
+                        "id": req_id,
+                        "sessionId": sid,
+                        "method": "Runtime.evaluate",
+                        "params": { "expression": "BIG_PAYLOAD" },
+                    })
+                    .to_string(),
+                )))
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), big_reply_sent.notified())
+                    .await
+                    .expect("big reply returned by fake CDP");
+                // Wait until at least one byte of the 16 MiB reply frame
+                // physically reaches the client's TCP receive buffer (proving
+                // Phase 1 finished, `ws_tx.feed()` committed, and `ws_tx.flush()`
+                // is actively writing into a full TCP window) without reading it.
+                let mut peek_byte = [0_u8; 1];
+                let peeked = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    ws.get_ref().peek(&mut peek_byte),
+                )
+                .await
+                .expect("first byte of 16 MiB reply must reach TCP buffer")
+                .expect("TCP peek succeeds");
+                assert_eq!(peeked, 1);
+                Clock::system().sleep(Duration::from_millis(30)).await;
+
+                let close_rpc_id = rpc
+                    .send_request("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid }))
+                    .await;
+                Clock::system().sleep(Duration::from_millis(40)).await;
+
+                let mut replies_for_id = Vec::new();
+                let mut close_frame = None;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(item) = ws.next().await {
+                        match item {
+                            Ok(Message::Text(text)) => {
+                                let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                                if parsed.get("id").and_then(Value::as_u64) == Some(req_id) {
+                                    replies_for_id.push(parsed);
+                                }
+                            }
+                            Ok(Message::Close(frame)) => {
+                                close_frame = frame;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await
+                .expect("draining WS after mid-flush cut must finish");
+
+                let close_resp = rpc.read_next_response().await;
+                assert_eq!(close_resp["id"].as_u64(), Some(close_rpc_id));
+                assert!(close_resp.get("result").is_some(), "close: {close_resp}");
+
+                assert_eq!(
+                    replies_for_id.len(),
+                    1,
+                    "attempt {attempt}: request id={req_id} must receive exactly one JSON-RPC response, never result + attach_ended: {replies_for_id:?}"
+                );
+                if replies_for_id[0].get("result").is_some() {
+                    saw_committed_result = true;
+                }
+                if let Some(frame) = close_frame {
+                    assert_eq!(
+                        frame.code,
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+                    );
+                    assert_eq!(frame.reason.as_str(), "closed");
+                }
+                drop(ws);
+            }
+            assert!(
+                saw_committed_result,
+                "expected at least one attempt to observe the committed 16 MiB result without duplicate attach_ended"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Stalled TCP reader regression (ADR 0059, ADR 0089; issue 1323): a client
+/// socket that permanently stops reading after triggering TCP write
+/// backpressure never hangs `cdp_endpoint.close()`, `page.close()`,
+/// `run.finish()`, or a handler lease cut beyond `WS_TEARDOWN_WRITE_TIMEOUT`.
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_stalled_tcp_reader_does_not_hang_teardown_or_lease_cut() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation, LeaseCheck, LeaseEnded};
+    use goodfetch_engine::{CallError, Channel, Composition, Engine, Identity};
+    use goodfetch_page::page_value::{
+        DocumentResponse, HandlerPages, Navigation, NavigationGate, Observer, PageOpening,
+        PageValue, Permit, Refusal,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{CLOSED, ProductVersion};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::lend::AttachEndReason;
+    use goodfetch_protocol::run::RunId;
+    use tokio::sync::watch;
+
+    #[derive(Debug)]
+    struct AlwaysAdmits;
+    impl NavigationGate for AlwaysAdmits {
+        fn admit<'a>(
+            &'a self,
+            _navigation: &'a Navigation,
+        ) -> Pin<Box<dyn Future<Output = Result<Permit, Refusal>> + Send + 'a>> {
+            Box::pin(async { Ok(Permit::unlimited()) })
+        }
+        fn sending<'a>(&'a self, _url: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct ToggleAttachLease {
+        alive: Arc<watch::Sender<bool>>,
+        signal: watch::Receiver<AttachLeaseSignal>,
+    }
+
+    impl LeaseCheck for ToggleAttachLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            if *self.alive.borrow() {
+                Ok(())
+            } else {
+                Err(LeaseEnded::Lost)
+            }
+        }
+        fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
+            CallError::new(
+                &CLOSED,
+                format!("withheld `{method}`"),
+                &json!({ "reason": "attach_ended" }),
+            )
+        }
+        fn reserve_session_for_attach(
+            &self,
+            _session_id: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<AttachReservation>, CallError>> + Send + '_>>
+        {
+            let rx = self.signal.clone();
+            Box::pin(async move {
+                Ok(Some(AttachReservation::with_commit(
+                    "wi-stalled".to_owned(),
+                    rx,
+                    None,
+                    (),
+                )))
+            })
+        }
+    }
+
+    struct LeasedLendPages {
+        alive: Arc<watch::Sender<bool>>,
+        signal: watch::Receiver<AttachLeaseSignal>,
+    }
+
+    impl HandlerPages for LeasedLendPages {
+        fn value(
+            &self,
+            _run: &RunId,
+            _session: &SessionId,
+            _opening: PageOpening<'_>,
+        ) -> PageValue {
+            PageValue::new(
+                AlwaysAdmits,
+                ToggleAttachLease {
+                    alive: Arc::clone(&self.alive),
+                    signal: self.signal.clone(),
+                },
+            )
+        }
+        fn observer(
+            &self,
+            _run: &RunId,
+            _session: &SessionId,
+            _opening: PageOpening<'_>,
+        ) -> Option<Observer> {
+            None
+        }
+    }
+
+    async fn open_stalled_ws(
+        url: &str,
+        auth: &str,
+        id_base: u64,
+        big_reply_sent: &tokio::sync::Notify,
+    ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+        let mut ws = ws_connect_small_rcvbuf(url, auth, 4096).await;
+        let sid = attach_lent_page_session(&mut ws, id_base).await;
+        ws.send(Message::Text(Utf8Bytes::from(
+            json!({
+                "id": id_base + 5,
+                "sessionId": sid,
+                "method": "Runtime.evaluate",
+                "params": { "expression": "STALL_PAYLOAD" },
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), big_reply_sent.notified())
+            .await
+            .expect("big payload sent by fake CDP");
+        // Wait until the first byte of the 16 MiB reply enters the client's
+        // TCP receive buffer without consuming it, proving `ws_tx.flush()` is
+        // parked on TCP backpressure before triggering teardown / lease cut.
+        let mut peek_byte = [0_u8; 1];
+        let peeked =
+            tokio::time::timeout(Duration::from_secs(10), ws.get_ref().peek(&mut peek_byte))
+                .await
+                .expect("first byte of stalled payload must reach TCP buffer")
+                .expect("TCP peek succeeds");
+        assert_eq!(peeked, 1);
+        Clock::system().sleep(Duration::from_millis(30)).await;
+        ws
+    }
+
+    let big_reply_sent = Arc::new(tokio::sync::Notify::new());
+    let hook_sent = Arc::clone(&big_reply_sent);
+    let big_payload = Arc::new("z".repeat(16 * 1024 * 1024));
+    let hook_payload = Arc::clone(&big_payload);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params.get("expression").and_then(Value::as_str) == Some("STALL_PAYLOAD")
+            {
+                hook_sent.notify_one();
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(
+                        cmd,
+                        &json!({ "result": { "type": "string", "value": hook_payload.as_str() } }),
+                    )],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    // Part A: `cdp_endpoint.close()`, `page.close()`, and `run.finish()` on a stalled TCP reader.
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 1. `cdp_endpoint.close()` completes within bounded timeout while reader stays stalled.
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid1 = lent1["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let stalled_ws1 = open_stalled_ws(
+                lent1["result"]["url"].as_str().unwrap(),
+                lent1["result"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap(),
+                10,
+                &big_reply_sent,
+            )
+            .await;
+            let close1 = tokio::time::timeout(
+                Duration::from_secs(6),
+                rpc.call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid1 })),
+            )
+            .await
+            .expect("cdp_endpoint.close must not hang on stalled TCP reader");
+            assert!(close1.get("result").is_some(), "close1: {close1}");
+            drop(stalled_ws1);
+
+            // 2. `page.close()` completes within bounded timeout while reader stays stalled.
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(lent2.get("result").is_some(), "re-lend 2: {lent2}");
+            let stalled_ws2 = open_stalled_ws(
+                lent2["result"]["url"].as_str().unwrap(),
+                lent2["result"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap(),
+                30,
+                &big_reply_sent,
+            )
+            .await;
+            let pclose = tokio::time::timeout(
+                Duration::from_secs(6),
+                rpc.call("page.close", json!({ "page_id": p1 })),
+            )
+            .await
+            .expect("page.close must not hang on stalled TCP reader");
+            assert!(pclose.get("result").is_some(), "page.close: {pclose}");
+            drop(stalled_ws2);
+
+            // 3. `run.finish()` completes within bounded timeout while reader stays stalled.
+            let p2 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent3 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let stalled_ws3 = open_stalled_ws(
+                lent3["result"]["url"].as_str().unwrap(),
+                lent3["result"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap(),
+                50,
+                &big_reply_sent,
+            )
+            .await;
+            let finished = tokio::time::timeout(
+                Duration::from_secs(6),
+                rpc.call("run.finish", json!({ "run_id": RUN })),
+            )
+            .await
+            .expect("run.finish must not hang on stalled TCP reader");
+            assert!(finished.get("result").is_some(), "run.finish: {finished}");
+            drop(stalled_ws3);
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+
+    // Part B: Urgent lease cut (`LeaseLost`) against a permanently stalled TCP reader.
+    let env_lease = TestEnv::new();
+    let home_lease = env_lease.folder().to_path_buf();
+    let lease_alive = Arc::new(watch::Sender::new(true));
+    let (lease_tx, lease_rx) = watch::channel(AttachLeaseSignal::Active {
+        remaining: Duration::from_secs(60),
+    });
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_page::contribution_with(
+            (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+            LeasedLendPages {
+                alive: Arc::clone(&lease_alive),
+                signal: lease_rx,
+            },
+            Arc::new(crate::handler_page::NoBlocks),
+        ));
+    let leased_engine = Engine::new(identity, &composition)
+        .expect("invariant: one handler each")
+        .with_metrics(Metrics::none());
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(lent.get("result").is_some(), "leased lend: {lent}");
+            let eid = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let stalled_ws = open_stalled_ws(
+                lent["result"]["url"].as_str().unwrap(),
+                lent["result"]["headers"]["Authorization"].as_str().unwrap(),
+                70,
+                &big_reply_sent,
+            )
+            .await;
+
+            // Fire urgent `LeaseLost` while the TCP reader is permanently stalled.
+            lease_alive.send_replace(false);
+            let _ = lease_tx.send(AttachLeaseSignal::Ended(AttachEndReason::LeaseLost));
+
+            // Awaiting `cdp_endpoint.close` joins the already-running lease-cut
+            // teardown and MUST finish within a single `WS_TEARDOWN_WRITE_TIMEOUT`
+            // (never hanging or waiting a second timeout in step (d)).
+            let close_resp = tokio::time::timeout(
+                Duration::from_secs(6),
+                rpc.call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid })),
+            )
+            .await
+            .expect("lease cut on stalled TCP reader must not hang");
+            assert!(
+                close_resp.get("result").is_some(),
+                "lease cut close: {close_resp}"
+            );
+            drop(stalled_ws);
+
+            let prov = read_provenance_entries(&home_lease);
+            assert!(
+                prov.iter().any(|e| {
+                    e["action"] == json!("lent_page_ended") && e["reason"] == json!("lease_lost")
+                }),
+                "Provenance must record lease_lost after bounded stalled-reader cut: {prov:?}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home_lease)
+        };
+        let (ended, ()) = tokio::join!(
+            leased_engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        assert!(ended.is_ok(), "lease engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

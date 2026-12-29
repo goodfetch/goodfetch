@@ -16,19 +16,20 @@ use goodfetch_protocol::page::lend::{
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use recording::{
-    record_cut_in_run_state, record_lend_audit, record_lend_end_audit, record_open_in_run_state,
+    record_cut_in_run_state, record_lend_end_audit, record_lend_opened, record_lent_page_ended,
 };
-use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::{Pages, check_chromium_family, in_call};
 use crate::cdp::driver::OtherCodeGuard;
-use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
+use crate::lending::{
+    self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart,
+    TargetsClosedCallback,
+};
 use crate::page_value::PageValue;
 use crate::pool::Hold;
 use crate::sessions::{LendRestorationOutcome, OpenPage, StartingLend};
 use crate::sync::Mutex;
-use crate::trace;
 
 /// Active lending endpoints across open pages.
 #[derive(Clone, Default)]
@@ -279,8 +280,16 @@ struct PreparedLend {
     pool_hold: Hold,
 }
 
+struct LendCallbacks {
+    detached: DetachedCallback,
+    target_detached: AsyncCallback,
+    lent_target_closed: AsyncCallback,
+    created_targets_closed: TargetsClosedCallback,
+}
+
 struct OpenLend {
     id: CdpEndpointId,
+    page_id: PageId,
     endpoint: LendEndpoint,
     /// Holds the Session reservation in Foxhound's Session pool (or the
     /// Browser host's active lease entry) until the attach ends (ADR 0003).
@@ -299,6 +308,27 @@ struct OpenLend {
 impl ActiveLends {
     fn next_id(&self, page_id: &PageId) -> CdpEndpointId {
         self.inner.lock().next_id(page_id)
+    }
+
+    /// Waits for any active lending endpoint bound to `page_id` to complete
+    /// teardown so callers of `page.close()` observe closed created tabs and
+    /// evicted `session.pages()` entries immediately (ADR 0089).
+    pub(super) async fn close_for_page(&self, page_id: &PageId, reason: AttachCutReason) {
+        let handles: Vec<LendHandle> = self
+            .inner
+            .lock()
+            .lends
+            .values()
+            .filter_map(|slot| match slot {
+                LendSlot::Active { open, .. } if open.page_id == *page_id => {
+                    Some(open.endpoint.handle())
+                }
+                _ => None,
+            })
+            .collect();
+        for handle in handles {
+            handle.close_and_wait(reason).await;
+        }
     }
 
     fn insert_unless_finalized(
@@ -555,6 +585,7 @@ impl Pages {
         let restore_cancel = CancellationToken::new();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
+            page_id: params.page_id.clone(),
             endpoint,
             _reservation: reservation,
             _other_code: page.driver.attach_other_code(),
@@ -618,8 +649,7 @@ impl Pages {
             tokio::sync::watch::Receiver<goodfetch_engine::lease::AttachLeaseSignal>,
         >,
     ) -> Result<LendEndpoint, CallError> {
-        let (on_detached, on_target_detached, on_lent_target_closed) =
-            self.lend_callbacks(cdp_endpoint_id, page, page_id, work_item_id.clone());
+        let callbacks = self.lend_callbacks(cdp_endpoint_id, page, page_id, work_item_id.clone());
 
         match lending::start(LendStart {
             endpoint_id: cdp_endpoint_id.0.clone(),
@@ -628,9 +658,10 @@ impl Pages {
             shared_host,
             work_item_id,
             lease_signal,
-            on_detached,
-            on_target_detached,
-            on_lent_target_closed,
+            on_detached: callbacks.detached,
+            on_target_detached: callbacks.target_detached,
+            on_lent_target_closed: callbacks.lent_target_closed,
+            on_created_targets_closed: callbacks.created_targets_closed,
         })
         .await
         {
@@ -648,7 +679,7 @@ impl Pages {
         page: &OpenPage,
         page_id: &PageId,
         work_item_id: Option<String>,
-    ) -> (DetachedCallback, AsyncCallback, AsyncCallback) {
+    ) -> LendCallbacks {
         let cleanup_pages = self.clone();
         let cleanup_id = cdp_endpoint_id.clone();
         let cleanup_page = page.clone();
@@ -690,7 +721,22 @@ impl Pages {
             })
         });
 
-        (on_detached, on_target_detached, on_lent_target_closed)
+        let created_closed_sessions = self.sessions.clone();
+        let created_closed_session = page.session.clone();
+        let on_created_targets_closed: TargetsClosedCallback = Arc::new(move |targets| {
+            let sessions = created_closed_sessions.clone();
+            let session = created_closed_session.clone();
+            Box::pin(async move {
+                sessions.mark_lent_targets_closed(&session, &targets).await;
+            })
+        });
+
+        LendCallbacks {
+            detached: on_detached,
+            target_detached: on_target_detached,
+            lent_target_closed: on_lent_target_closed,
+            created_targets_closed: on_created_targets_closed,
+        }
     }
 
     fn spawn_lend_watcher(
@@ -872,84 +918,6 @@ impl Pages {
             .finish_remove(id, page.session.clone(), page_id.clone(), outcome);
         drop(open);
     }
-}
-
-async fn record_lent_page_ended(
-    run_trace: &goodfetch_engine::run_trace::RunTrace,
-    page_id: &PageId,
-    session_id: &SessionId,
-    cdp_endpoint_id: &CdpEndpointId,
-    work_item_id: Option<&str>,
-    reason: AttachCutReason,
-    outcome: &LendRestorationOutcome,
-) {
-    let entry = match outcome {
-        LendRestorationOutcome::Restored => json!({
-            "action": "lent_page_ended",
-            "page_id": page_id,
-            "session_id": session_id,
-            "cdp_endpoint_id": cdp_endpoint_id,
-            "work_item_id": work_item_id,
-            "reason": reason.as_str(),
-            "reapplied": true,
-            "restoration": "succeeded",
-            "quarantined": false,
-        }),
-        LendRestorationOutcome::Failed { scope, error } => json!({
-            "action": "lent_page_ended",
-            "page_id": page_id,
-            "session_id": session_id,
-            "cdp_endpoint_id": cdp_endpoint_id,
-            "work_item_id": work_item_id,
-            "reason": reason.as_str(),
-            "reapplied": false,
-            "restoration": "failed",
-            "restoration_scope": scope.as_str(),
-            "quarantined": outcome.session_quarantined(),
-            "page_quarantined": outcome.page_quarantined(),
-            "error": error,
-        }),
-        LendRestorationOutcome::Cancelled { scope } => json!({
-            "action": "lent_page_ended",
-            "page_id": page_id,
-            "session_id": session_id,
-            "cdp_endpoint_id": cdp_endpoint_id,
-            "work_item_id": work_item_id,
-            "reason": reason.as_str(),
-            "reapplied": false,
-            "restoration": "cancelled",
-            "restoration_scope": scope.as_str(),
-            "quarantined": outcome.session_quarantined(),
-            "page_quarantined": outcome.page_quarantined(),
-        }),
-    };
-    trace::provenance(run_trace, entry).await;
-}
-
-async fn record_lend_opened(
-    context: &CallContext,
-    page: &OpenPage,
-    page_id: &PageId,
-    cdp_endpoint_id: &CdpEndpointId,
-    work_item_id: Option<&str>,
-    record_open_row: bool,
-) {
-    if record_open_row {
-        record_open_in_run_state(page, cdp_endpoint_id, page_id, work_item_id).await;
-    }
-    record_lend_audit(context, page, page_id, cdp_endpoint_id, work_item_id).await;
-    trace::provenance(
-        &page.run.trace,
-        json!({
-            "action": "lent_page_attached",
-            "unguarded": true,
-            "page_id": page_id,
-            "session_id": page.session,
-            "cdp_endpoint_id": cdp_endpoint_id,
-            "work_item_id": work_item_id,
-        }),
-    )
-    .await;
 }
 
 #[cfg(test)]

@@ -631,27 +631,70 @@ impl Connection {
         C: crate::Command,
         C::Returns: Send + 'static,
     {
-        let method = C::METHOD;
+        self.start_ordered_inner(Cow::Borrowed(C::METHOD), session, params, timeout)
+            .await
+    }
+
+    /// Queues `method` with raw JSON `params` on `session` (the browser's own
+    /// when `None`) in submission order without waiting for its reply,
+    /// returning an [`Answer`] whose `timeout` runs from this call.
+    ///
+    /// Unlike [`Connection::send_raw`], queueing and awaiting the reply are
+    /// separated at the atomic driver-queue boundary: once `Ok(answer)`
+    /// returns, the command is already in the driver's queue and `answer` can
+    /// be stored and awaited or reaped across caller cancellation.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Disconnected`] if the driver stopped, or
+    /// [`Failure::TimedOut`] if queueing did not finish within `timeout`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves either leaves the command
+    /// unqueued (zero bytes queued to the driver) or queued once; once it
+    /// returns `Ok(answer)`, the command is already in the driver's queue and
+    /// will be written in order.
+    pub async fn start_ordered_raw(
+        &self,
+        method: impl Into<Cow<'static, str>>,
+        session: Option<&SessionId>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Answer<Value>, Failure> {
+        self.start_ordered_inner(method.into(), session, &params, timeout)
+            .await
+    }
+
+    async fn start_ordered_inner<P, T>(
+        &self,
+        method: Cow<'static, str>,
+        session: Option<&SessionId>,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<Answer<T>, Failure>
+    where
+        P: Serialize + ?Sized,
+        T: DeserializeOwned + Send + 'static,
+    {
         let deadline = tokio::time::sleep(timeout).deadline();
-        let (request, mut waiting) = self.request(Cow::Borrowed(method), session, params);
+        let (request, mut waiting) = self.request(method.clone(), session, params);
         tokio::time::timeout_at(deadline, self.queue(request))
             .await
             .unwrap_or(Err(Failure::TimedOut {
-                method: Cow::Borrowed(method),
+                method: method.clone(),
             }))?;
         let work = self.work.clone();
+        let span = tracing::trace_span!("cdp_command", cdp.method = method.as_ref());
         let answer = async move {
             tokio::time::timeout_at(deadline, waiting.answer())
                 .await
                 .unwrap_or(Err(Failure::TimedOut {
-                    method: Cow::Borrowed(method),
+                    method: method.clone(),
                 }))
-                .and_then(|bytes| decode_answer(&work, Cow::Borrowed(method), &bytes))
+                .and_then(|bytes| decode_answer(&work, method, &bytes))
         };
-        Ok(Answer::new(answer.instrument(tracing::trace_span!(
-            "cdp_command",
-            cdp.method = method
-        ))))
+        Ok(Answer::new(answer.instrument(span)))
     }
 
     /// The framed request of `method` on `session` with `params` encoded once

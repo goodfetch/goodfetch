@@ -16,6 +16,7 @@
 //! drop cleanup), popup hand-off, target watching, and `session.pages`/
 //! `page.close` share the Session's page-table and admission invariants.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -1052,6 +1053,36 @@ impl Sessions {
         };
         if let Ok(effect) = page.life.destroyed() {
             self.page_ended(&page.run, &page.life, effect).await;
+        }
+    }
+
+    /// Marks every adopted `Page` in `session` whose CDP target is in
+    /// `target_ids` closed synchronously after lend teardown closes library-
+    /// created tabs, eliminating the `ending::QUIT_WINDOW` ghost-page lag in
+    /// `session.pages()` (ADR 0089).
+    pub(crate) async fn mark_lent_targets_closed(
+        &self,
+        session: &SessionId,
+        target_ids: &BTreeSet<String>,
+    ) {
+        if target_ids.is_empty() {
+            return;
+        }
+        let Some(open) = self.index.session(session) else {
+            return;
+        };
+        let to_evict: Vec<PageId> = open
+            .pages
+            .all()
+            .into_iter()
+            .filter_map(|(page_id, page)| {
+                target_ids
+                    .contains(page.driver.main_frame())
+                    .then_some(page_id)
+            })
+            .collect();
+        for page_id in to_evict {
+            self.mark_lent_page_closed(&page_id).await;
         }
     }
 

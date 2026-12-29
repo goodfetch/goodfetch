@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use goodfetch_engine::transport::{self, Connection, ConnectionReader, ConnectionWriter};
 use goodfetch_engine::{CallError, Identity};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{CONNECTION_LOST, HELLO, HelloParams, Surface};
+use goodfetch_protocol::connection::{
+    CONNECTION_LOST, EngineInstance, HELLO, HelloParams, Surface,
+};
 use goodfetch_protocol::daemon::{
     DAEMON_UNREACHABLE, DaemonEndpoint, DaemonToken, DaemonUnreachableDetails,
 };
@@ -207,6 +209,9 @@ pub(crate) struct Link {
     writer: ConnectionWriter,
     /// The operation of the call in flight, or last made.
     method: String,
+    /// The engine instance returned in `hello`, used to build `after: LastRead`
+    /// when following an `events.subscribe` `StreamRedirect` (ADR 0055).
+    engine_instance: Option<EngineInstance>,
     /// The signals that interrupt the command, listened for from the
     /// Connection's opening to its end; none for a Link that leaves them
     /// to their default, as a `daemon` command's does.
@@ -222,6 +227,7 @@ impl Link {
             lines: BufReader::new(reader).lines(),
             writer,
             method: HELLO.to_owned(),
+            engine_instance: None,
             interrupts,
         }
     }
@@ -255,6 +261,18 @@ impl Link {
     /// Records `method` as the operation of the call now in flight.
     pub(super) fn set_method(&mut self, method: &str) {
         method.clone_into(&mut self.method);
+    }
+
+    /// The engine instance reported by `hello`, if available.
+    pub(super) fn engine_instance(&self) -> Option<&EngineInstance> {
+        self.engine_instance.as_ref()
+    }
+
+    /// Borrows this Link's signal listener so a single-hop redirected call
+    /// preserves the exact same `SIGINT`/`SIGTERM` handling without
+    /// double-registering OS signal handlers.
+    pub(super) fn interrupts_mut(&mut self) -> &mut Interrupts {
+        &mut self.interrupts
     }
 
     /// Closes the Connection.
@@ -363,7 +381,14 @@ impl Link {
                 interrupt = self.interrupts.next() => return Err(Opening::Interrupted(interrupt)),
                 message = next(&mut self.lines) => match message {
                     None => return Err(Opening::Gone),
-                    Some(Message::Response(response)) if response.id == RequestId::Number(HELLO_ID) => return Ok(()),
+                    Some(Message::Response(response)) if response.id == RequestId::Number(HELLO_ID) => {
+                        self.engine_instance = response
+                            .result
+                            .get("engine_instance")
+                            .and_then(Value::as_str)
+                            .map(EngineInstance::new);
+                        return Ok(());
+                    }
                     // An error whose id is null answers a message the
                     // engine could not read, which can only be `hello`.
                     Some(Message::Error(failure)) if failure.id.is_none() || failure.id == Some(RequestId::Number(HELLO_ID)) => {
@@ -472,7 +497,7 @@ impl Interrupts {
     ///
     /// Dropping the future loses no signal.
     #[cfg(unix)]
-    async fn next(&mut self) -> Interrupt {
+    pub(super) async fn next(&mut self) -> Interrupt {
         tokio::select! {
             () = received(self.interrupt.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Interrupted,
             () = received(self.terminate.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Terminated,
@@ -485,7 +510,7 @@ impl Interrupts {
     ///
     /// Dropping the future loses no signal.
     #[cfg(windows)]
-    async fn next(&mut self) -> Interrupt {
+    pub(super) async fn next(&mut self) -> Interrupt {
         tokio::select! {
             () = received(self.ctrl_c.as_mut().map(tokio::signal::windows::CtrlC::recv)) => Interrupt::Interrupted,
             () = received(self.ctrl_break.as_mut().map(tokio::signal::windows::CtrlBreak::recv)) => Interrupt::Interrupted,

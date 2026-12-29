@@ -29,7 +29,7 @@ use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::deadline::{Deadline, redirect_engine_deadline};
 pub use goodfetch_rpc_client::error::RedirectDialError;
 pub use goodfetch_rpc_client::redirect::{
     BoxedRead, BoxedWrite, DialFuture, RedirectDialer, SharedRedirectDialer,
@@ -37,6 +37,7 @@ pub use goodfetch_rpc_client::redirect::{
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
+use goodfetch_rpc_client::wire::patch_map_timeout;
 use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
 use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard, TrackerCloseGuard};
@@ -334,6 +335,7 @@ impl EngineLink {
             wake_rx,
             tasks.clone(),
             CancellationToken::new(),
+            redirect.clone(),
         );
         tasks.spawn(actor.run(read_half, write_half, writes, writer_rx, hello_tx));
 
@@ -384,6 +386,7 @@ impl EngineLink {
             wake_rx,
             tasks.clone(),
             CancellationToken::new(),
+            None,
         );
         tasks.spawn(actor.run_greeted(
             greeted.reader,
@@ -627,7 +630,7 @@ impl EngineLink {
             Err(failure) => failure,
         };
 
-        let Some((context, saved_args, saved_trace, saved_progress, saved_seq)) = saved else {
+        let Some((context, mut saved_args, saved_trace, saved_progress, saved_seq)) = saved else {
             return Err(failure.error);
         };
         if failure.sequence_items_received || run_moved_advertise_url(&failure.error).is_none() {
@@ -640,10 +643,14 @@ impl EngineLink {
             ));
         }
 
-        let call_timeout = meta
+        let initial_deadline = meta
             .timeout_setting
-            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")))
-            .and_then(Deadline::explicit_after);
+            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")));
+        let (_, call_timeout) =
+            redirect_engine_deadline(initial_deadline, failure.first_dispatched_timeout_ms);
+        if let Some(reduced_ms) = failure.first_dispatched_timeout_ms {
+            patch_map_timeout(&mut saved_args, reduced_ms);
+        }
         let hello_params = build_hello_params(&context.temp_config);
         let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
         let runtime = tokio::runtime::Handle::current();

@@ -71,11 +71,13 @@ impl Drop for Permit {
 
 /// Terminal failure delivered for an admitted call, recording whether any
 /// sequence notification (`$/record` or `$/chunk`) had already been observed
-/// so callers only follow `run_moved` before the first sequence item (ADR 0055).
+/// so callers only follow `run_moved` before the first sequence item (ADR 0055),
+/// and any reduced first-dispatched explicit wire timeout (ADR 0038).
 #[derive(Debug)]
 pub(super) struct CallFailure {
     pub(super) error: ErrorObject,
     pub(super) sequence_items_received: bool,
+    pub(super) first_dispatched_timeout_ms: Option<u64>,
 }
 
 impl CallFailure {
@@ -83,6 +85,7 @@ impl CallFailure {
         Self {
             error,
             sequence_items_received: false,
+            first_dispatched_timeout_ms: None,
         }
     }
 }

@@ -109,15 +109,22 @@ impl PeerIo {
     }
 
     async fn expect_cancel_for(&mut self, expected_id: &RequestId) {
-        let msg = self
-            .next_message()
-            .await
-            .expect("$/cancel expected before EOF");
-        let Message::Notification(notif) = msg else {
-            panic!("expected $/cancel notification, got {msg:?}");
-        };
-        assert_eq!(notif.method, "$/cancel");
-        assert_eq!(notif.params.unwrap()["id"], json!(expected_id));
+        loop {
+            let msg = self
+                .next_message()
+                .await
+                .expect("$/cancel expected before EOF");
+            let Message::Notification(notif) = msg else {
+                panic!("expected $/cancel notification, got {msg:?}");
+            };
+            assert_eq!(notif.method, "$/cancel");
+            let id = notif.params.unwrap()["id"].clone();
+            if id == json!(2) && *expected_id != RequestId::Number(2) {
+                continue;
+            }
+            assert_eq!(id, json!(expected_id));
+            return;
+        }
     }
 
     async fn expect_initial_sequence_credit(&mut self, expected_id: i64) {
@@ -137,7 +144,14 @@ impl PeerIo {
                     None => return,
                     Some(line) => {
                         let msg: Message = serde_json::from_str(&line).expect("valid json");
-                        if matches!(msg, Message::Notification(ref n) if n.method == "$/credit") {
+                        if matches!(
+                            msg,
+                            Message::Notification(ref n)
+                                if n.method == "$/credit"
+                                    || (n.method == "$/cancel"
+                                        && n.params.as_ref().and_then(|p| p.get("id"))
+                                            == Some(&json!(2)))
+                        ) {
                             continue;
                         }
                         panic!("expected EOF, got message: {msg:?}");

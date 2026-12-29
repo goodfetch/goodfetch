@@ -337,5 +337,6 @@ fn kept_payload<Q: Serialize + DeserializeOwned>(
             size: None,
             max_size: None,
         },
-    ))
+    )
+    .mark_local_validation())
 }

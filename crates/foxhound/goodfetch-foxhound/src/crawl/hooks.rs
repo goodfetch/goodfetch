@@ -825,7 +825,8 @@ fn build_declaration(
                 hook: name,
                 stage: stage.as_str().to_owned(),
             },
-        ));
+        )
+        .mark_local_validation());
     }
 
     let wire_labels = scope_names(
@@ -893,6 +894,7 @@ fn hook_ineffective(hook: &str, stage: &CrawlHookStage, reason: &str) -> Error {
             stage: stage.as_str().to_owned(),
         },
     )
+    .mark_local_validation()
 }
 
 fn dataset_unknown(dataset: &str, declared: Vec<String>) -> Error {
@@ -905,6 +907,7 @@ fn dataset_unknown(dataset: &str, declared: Vec<String>) -> Error {
             declared,
         },
     )
+    .mark_local_validation()
 }
 
 fn missing_input(reason: &str) -> Error {

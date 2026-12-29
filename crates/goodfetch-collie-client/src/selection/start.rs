@@ -363,8 +363,9 @@ pub enum StartFailureKind {
     Uncertain,
 }
 
-/// Classifies a start error using protocol error codes, `waited_for`, and
-/// whether the request had already been written to the wire.
+/// Classifies a start error using the internal local-validation origin marker
+/// (ADR 0095), protocol error codes, `waited_for`, and whether the request had
+/// already been written to the wire.
 #[doc(hidden)]
 #[must_use]
 pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind {
@@ -380,14 +381,7 @@ pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind
             waited_for: waited_for.to_owned(),
         });
     }
-    if !error.is_answer()
-        && (matches!(
-            error.code(),
-            ErrorCode::SETTING_INVALID
-                | ErrorCode::SETTING_NOT_APPLICABLE
-                | ErrorCode::RECORDING_INVALID
-        ) || error.code().as_str() == "invalid_params")
-    {
+    if !error.is_answer() && error.is_local_validation() {
         return StartFailureKind::Unsent(UnsentReason::InvalidInput);
     }
     if !dispatched && error.code() == ErrorCode::CALL_CANCELLED && !error.is_answer() {
@@ -1207,5 +1201,106 @@ mod tests {
                 reason: "revoked".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn classify_start_error_uses_local_validation_origin_marker_and_preserves_across_transforms() {
+        use goodfetch_protocol::catalog::SettingScope;
+        use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+        use goodfetch_protocol::settings::{
+            SETTING_INVALID, SettingInvalidDetails, SettingUnknownDetails,
+        };
+
+        use super::{StartFailureKind, classify_start_error};
+        use crate::error::Error;
+        use crate::settings::{Settings, timeout};
+
+        let local_invalid = Error::setting_invalid(
+            "bad setting".to_owned(),
+            &SettingInvalidDetails {
+                key: "timeout".to_owned(),
+                layer: None,
+                reason: "invalid".to_owned(),
+                limit: None,
+                fix: None,
+            },
+        )
+        .in_call("run.start")
+        .with_fix("use a positive timeout")
+        .clone_without_source();
+        assert!(matches!(
+            classify_start_error(&local_invalid, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        let local_unknown = Error::setting_unknown(
+            "unknown var".to_owned(),
+            &SettingUnknownDetails {
+                key: "GOODFETCH_EXTRA".to_owned(),
+                layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
+                closest: None,
+            },
+            "remove it".to_owned(),
+        );
+        assert!(matches!(
+            classify_start_error(&local_unknown, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        let local_refused = Error::refused("run.start", "missing seed", "add a seed");
+        assert!(matches!(
+            classify_start_error(&local_refused, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        let not_applicable = Settings::new()
+            .set(timeout::RUN, Duration::from_secs(1))
+            .within(SettingScope::Page)
+            .unwrap_err();
+        assert!(!not_applicable.is_answer());
+        assert!(matches!(
+            classify_start_error(&not_applicable, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        let marked_sdk = Error::of_sdk(
+            &goodfetch_protocol::key_value_store::VALUE_INVALID,
+            "local sdk validation",
+            "fix input",
+            &json!({ "key": "k" }),
+        )
+        .mark_local_validation()
+        .in_call("crawl.start")
+        .with_fix("fix it")
+        .clone_without_source();
+        assert!(matches!(
+            classify_start_error(&marked_sdk, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        let unmarked_sdk = Error::of_sdk(
+            &goodfetch_protocol::key_value_store::VALUE_INVALID,
+            "runtime sdk error",
+            "retry",
+            &json!({ "key": "k" }),
+        );
+        assert!(matches!(
+            classify_start_error(&unmarked_sdk, false),
+            StartFailureKind::Uncertain
+        ));
+
+        let engine_answered_invalid = Error::answered(ErrorObject {
+            code: SETTING_INVALID.group.json_rpc_class(),
+            message: "engine refused setting".to_owned(),
+            data: ErrorData {
+                code: SETTING_INVALID.name.to_owned(),
+                retryable: false,
+                details: serde_json::Map::new(),
+            },
+        });
+        assert!(matches!(
+            classify_start_error(&engine_answered_invalid, true),
+            StartFailureKind::Refused
+        ));
     }
 }

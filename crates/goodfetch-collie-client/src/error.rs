@@ -74,6 +74,8 @@ struct Inner {
     data: Map<String, Value>,
     /// Whether the engine answered the call with it.
     answered: bool,
+    /// Whether this error originated from client-side pre-send validation (ADR 0095).
+    local_validation: bool,
     source: Option<BoxError>,
 }
 
@@ -144,6 +146,7 @@ impl Error {
             message: self.0.message.clone(),
             data: self.0.data.clone(),
             answered: self.0.answered,
+            local_validation: self.0.local_validation,
             source: None,
         }))
     }
@@ -256,6 +259,7 @@ impl Error {
                     message: format!("the program's code failed with {BOX_ERROR}: {chain}"),
                     data,
                     answered: false,
+                    local_validation: false,
                     source: Some(error),
                 }))
             }
@@ -308,13 +312,27 @@ impl Error {
     /// `setting_invalid`, with `details`.
     #[must_use]
     pub fn setting_invalid(message: String, details: &SettingInvalidDetails) -> Self {
-        Self::of(&SETTING_INVALID, message).with_details(details)
+        Self::of(&SETTING_INVALID, message)
+            .with_details(details)
+            .mark_local_validation()
     }
 
-    /// A protocol-coded error carrying only the given `details` map and
-    /// `message`, used where caller errors must be redacted before crossing
-    /// the wire (ADR 0067).
+    /// A protocol-coded pre-send validation error carrying the given
+    /// `details` map and `message` (ADR 0095).
     pub(crate) fn of_protocol_details(
+        defined: &ErrorCodeDefinition,
+        message: String,
+        details: Map<String, Value>,
+    ) -> Self {
+        let mut error = Self::of(defined, message);
+        error.0.data.extend(details);
+        error.mark_local_validation()
+    }
+
+    /// A redacted runtime protocol-coded error carrying only the given
+    /// `details` map and `message`, used where caller errors must be
+    /// redacted before crossing the wire (ADR 0067).
+    pub(crate) fn redacted_protocol_details(
         defined: &ErrorCodeDefinition,
         message: String,
         details: Map<String, Value>,
@@ -332,7 +350,7 @@ impl Error {
     pub fn setting_unknown(message: String, details: &SettingUnknownDetails, fix: String) -> Self {
         let mut error = Self::of(&SETTING_UNKNOWN, message).with_details(details);
         error.0.data.insert("fix".to_owned(), fix.into());
-        error
+        error.mark_local_validation()
     }
 
     /// A failure a Product crate's SDK raises itself, of the code
@@ -367,6 +385,7 @@ impl Error {
             message: format!("{operation}: {reason}"),
             data,
             answered: false,
+            local_validation: true,
             source: None,
         }))
     }
@@ -398,6 +417,7 @@ impl Error {
             message,
             data: details,
             answered: true,
+            local_validation: false,
             source: None,
         }))
     }
@@ -406,6 +426,22 @@ impl Error {
     /// Connection failing it, as on a timeout.
     pub(crate) fn is_answer(&self) -> bool {
         self.0.answered
+    }
+
+    /// Whether this error originated from client-side pre-send validation
+    /// (ADR 0095).
+    pub(crate) fn is_local_validation(&self) -> bool {
+        self.0.local_validation
+    }
+
+    /// Marks this error as originating from client-side pre-send validation
+    /// (ADR 0095). Internal helper shared with Product crates; outside
+    /// ADR 0079's public error surface.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn mark_local_validation(mut self) -> Self {
+        self.0.local_validation = true;
+        self
     }
 
     /// The JSON-RPC error object it answers an engine's request with.
@@ -853,6 +889,7 @@ impl Error {
             message,
             data: Map::new(),
             answered: false,
+            local_validation: false,
             source: None,
         }))
     }

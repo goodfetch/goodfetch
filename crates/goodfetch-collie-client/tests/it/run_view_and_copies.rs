@@ -476,9 +476,12 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 let _ = seen_tx.try_send((method.clone(), params.clone()));
 
                 let response: Vec<u8> = match method.as_str() {
-                    "run.list" => json_reply(
-                        id,
-                        &json!({
+                    "run.list" => {
+                        let include_report = params
+                            .get("include_report")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let mut result = json!({
                             "runs": [
                                 {
                                     "run_id": "run-active",
@@ -534,31 +537,39 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                                     "replayed": false
                                 }
                             ]
-                        }),
-                    ),
-                    "run.report" => {
-                        let run_id = params["run_id"].as_str().unwrap();
-                        if run_id == "run-erased" {
-                            json_error(
-                                id,
-                                "token_not_authorized",
-                                "refused",
-                                "token lacks permission",
-                            )
-                        } else {
-                            json_reply(
-                                id,
-                                &json!({
-                                    "run_id": run_id,
-                                    "lifecycle": "finished",
-                                    "verdict": "verified",
-                                    "completeness": "complete",
-                                    "started_at": "2026-12-16T00:00:00Z",
-                                    "ended_at": "2026-12-16T00:01:00Z",
-                                    "usage": serde_json::to_value(RunUsage::default()).unwrap()
-                                }),
-                            )
+                        });
+                        if include_report {
+                            result["reports"] = json!({
+                                "run-finished": {
+                                    "status": "available",
+                                    "report": {
+                                        "run_id": "run-finished",
+                                        "lifecycle": "finished",
+                                        "verdict": "verified",
+                                        "completeness": "complete",
+                                        "started_at": "2026-12-16T00:00:00Z",
+                                        "ended_at": "2026-12-16T00:01:00Z",
+                                        "usage": serde_json::to_value(RunUsage::default()).unwrap(),
+                                        "future_field": "kept-raw"
+                                    }
+                                },
+                                "run-erased": {
+                                    "status": "unavailable",
+                                    "error": {
+                                        "code": -32002,
+                                        "message": "token lacks permission",
+                                        "data": {
+                                            "code": "token_not_authorized",
+                                            "retryable": false
+                                        }
+                                    }
+                                }
+                            });
                         }
+                        json_reply(id, &result)
+                    }
+                    "run.report" => {
+                        panic!("inspect_runs must never call run.report (ADR 0102)");
                     }
                     "run.stop" => {
                         let run_id = params["run_id"].as_str().unwrap();
@@ -685,6 +696,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 && row.verdict == Some(Verdict::Verified)
                 && row.completeness == Some(Completeness::Complete)
                 && report.run_id == r_finished
+                && report.raw()["future_field"] == "kept-raw"
         ));
         assert!(matches!(
             &inspected[2],
@@ -786,6 +798,13 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
                 .filter(|(m, p)| m == "run.stop" && p["run_id"] == "run-unsent-after-cancel")
                 .count();
             assert_eq!(unsent_sends, 0, "unsent target must not be sent");
+            let report_sends = methods.iter().filter(|(m, _)| m == "run.report").count();
+            assert_eq!(
+                report_sends, 0,
+                "inspect_runs must send zero run.report calls"
+            );
+            let list_sends = methods.iter().filter(|(m, _)| m == "run.list").count();
+            assert_eq!(list_sends, 1, "4 runs must fit in one run.list batch");
             let start_sends = methods
                 .iter()
                 .filter(|(m, _)| m.rsplit('.').next() == Some("start"))
@@ -897,7 +916,6 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
     use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
     use goodfetch_collie_client::transport::ExposedDaemon;
     use goodfetch_collie_client::{InspectRunOutcome, InspectRunsOptions, SelectionCancel};
-    use goodfetch_protocol::run::RunUsage;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::task::TaskTracker;
@@ -933,69 +951,58 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
                 };
                 let method = req["method"].as_str().unwrap();
                 let response = match method {
-                    "run.list" => blocking_json_reply(
-                        id,
-                        &json!({
-                            "runs": [
-                                {
-                                    "run_id": "run-hanging",
-                                    "location": "runs/run-hanging",
-                                    "kind": "collie",
-                                    "needs": "collie",
-                                    "tags": [],
-                                    "lifecycle": "finished",
-                                    "verdict": "verified",
-                                    "completeness": "complete",
-                                    "started_at": "2026-12-16T00:00:00Z",
-                                    "ended_at": "2026-12-16T00:01:00Z",
-                                    "owner": null,
-                                    "presence": "present",
-                                    "progress_message": null,
-                                    "stop_reason": null,
-                                    "replayed": false
-                                },
-                                {
-                                    "run_id": "run-after",
-                                    "location": "runs/run-after",
-                                    "kind": "collie",
-                                    "needs": "collie",
-                                    "tags": [],
-                                    "lifecycle": "finished",
-                                    "verdict": "verified",
-                                    "completeness": "complete",
-                                    "started_at": "2026-12-16T00:00:00Z",
-                                    "ended_at": "2026-12-16T00:01:00Z",
-                                    "owner": null,
-                                    "presence": "present",
-                                    "progress_message": null,
-                                    "stop_reason": null,
-                                    "replayed": false
-                                }
-                            ]
-                        }),
-                    ),
-                    "run.report" => {
-                        let run_id = req["params"]["run_id"].as_str().unwrap();
-                        if run_id == "run-hanging" {
-                            if let Some(tx) = report_seen_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            if let Some(rx) = release_rx.take() {
-                                let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
-                            }
+                    "run.list" => {
+                        assert_eq!(req["params"]["include_report"], json!(true));
+                        if let Some(tx) = report_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.take() {
+                            let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
                         }
                         blocking_json_reply(
                             id,
                             &json!({
-                                "run_id": run_id,
-                                "lifecycle": "finished",
-                                "verdict": "verified",
-                                "completeness": "complete",
-                                "started_at": "2026-12-16T00:00:00Z",
-                                "ended_at": "2026-12-16T00:01:00Z",
-                                "usage": serde_json::to_value(RunUsage::default()).unwrap()
+                                "runs": [
+                                    {
+                                        "run_id": "run-hanging",
+                                        "location": "runs/run-hanging",
+                                        "kind": "collie",
+                                        "needs": "collie",
+                                        "tags": [],
+                                        "lifecycle": "finished",
+                                        "verdict": "verified",
+                                        "completeness": "complete",
+                                        "started_at": "2026-12-16T00:00:00Z",
+                                        "ended_at": "2026-12-16T00:01:00Z",
+                                        "owner": null,
+                                        "presence": "present",
+                                        "progress_message": null,
+                                        "stop_reason": null,
+                                        "replayed": false
+                                    },
+                                    {
+                                        "run_id": "run-after",
+                                        "location": "runs/run-after",
+                                        "kind": "collie",
+                                        "needs": "collie",
+                                        "tags": [],
+                                        "lifecycle": "finished",
+                                        "verdict": "verified",
+                                        "completeness": "complete",
+                                        "started_at": "2026-12-16T00:00:00Z",
+                                        "ended_at": "2026-12-16T00:01:00Z",
+                                        "owner": null,
+                                        "presence": "present",
+                                        "progress_message": null,
+                                        "stop_reason": null,
+                                        "replayed": false
+                                    }
+                                ]
                             }),
                         )
+                    }
+                    "run.report" => {
+                        panic!("blocking::inspect_runs must never call run.report (ADR 0102)");
                     }
                     _ => blocking_json_reply(id, &json!({})),
                 };
@@ -1526,6 +1533,310 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
 
     // Drop handles from phase 2 before closing connection cleanly.
     drop(conc_outcomes);
+    blocking_conn.close().unwrap();
+    peer.abort();
+    runtime.block_on(async {
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_cancels_between_batches()
+ {
+    use std::sync::{Arc, Mutex};
+
+    use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
+    use goodfetch_collie_client::transport::ExposedDaemon;
+    use goodfetch_collie_client::{InspectRunOutcome, InspectRunsOptions, SelectionCancel};
+    use goodfetch_protocol::run::{Lifecycle, Presence, RUN_LIST_REPORT_LIMIT, RunUsage};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+    use tokio::sync::mpsc;
+    use tokio_util::task::TaskTracker;
+
+    use crate::connection::{hello, reply, said};
+
+    let runtime = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    let (dial_tx, mut dial_rx) = mpsc::channel::<DuplexStream>(8);
+    let recorded_batches: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancel_on_second_batch: Arc<Mutex<Option<(usize, SelectionCancel)>>> =
+        Arc::new(Mutex::new(None));
+    let peer_batches = Arc::clone(&recorded_batches);
+    let peer_cancel = Arc::clone(&cancel_on_second_batch);
+    let tasks = TaskTracker::new();
+
+    let peer = tasks.spawn_on(
+        async move {
+            let p1 = dial_rx.recv().await.expect("link dialed");
+            let (p1_r, mut p1_w) = tokio::io::split(p1);
+            let mut lines = BufReader::new(p1_r).lines();
+
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            p1_w.write_all(&reply(&hello_line, &said())).await.unwrap();
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap();
+                assert_ne!(
+                    method, "run.report",
+                    "inspect_runs must never call run.report (ADR 0102)"
+                );
+                assert_eq!(method, "run.list");
+                let ids: Vec<String> = req["params"]["run_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                let include_report = req["params"]
+                    .get("include_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                assert!(
+                    ids.len() <= RUN_LIST_REPORT_LIMIT,
+                    "batch exceeded limit: {}",
+                    ids.len()
+                );
+                peer_batches
+                    .lock()
+                    .unwrap()
+                    .push((ids.len(), include_report));
+
+                let mut runs = Vec::new();
+                let mut reports = serde_json::Map::new();
+                for run_id in &ids {
+                    if run_id == "run-not-found" {
+                        continue;
+                    }
+                    let presence = if run_id == "run-missing" {
+                        "missing"
+                    } else {
+                        "present"
+                    };
+                    runs.push(json!({
+                        "run_id": run_id,
+                        "location": format!("runs/{run_id}"),
+                        "kind": "collie",
+                        "needs": "collie",
+                        "tags": [],
+                        "lifecycle": "finished",
+                        "verdict": "verified",
+                        "completeness": "complete",
+                        "started_at": "2026-12-16T00:00:00Z",
+                        "ended_at": "2026-12-16T00:01:00Z",
+                        "owner": null,
+                        "presence": presence,
+                        "progress_message": null,
+                        "stop_reason": null,
+                        "replayed": false
+                    }));
+                    if include_report {
+                        if run_id == "run-corrupt" {
+                            reports.insert(
+                                run_id.clone(),
+                                json!({
+                                    "status": "unavailable",
+                                    "error": {
+                                        "code": -32007,
+                                        "message": "corrupt run report",
+                                        "data": {
+                                            "code": "run_state_corrupt",
+                                            "retryable": false
+                                        }
+                                    }
+                                }),
+                            );
+                        } else if run_id != "run-missing" {
+                            reports.insert(
+                                run_id.clone(),
+                                json!({
+                                    "status": "available",
+                                    "report": {
+                                        "run_id": run_id,
+                                        "lifecycle": "finished",
+                                        "verdict": "verified",
+                                        "completeness": "complete",
+                                        "started_at": "2026-12-16T00:00:00Z",
+                                        "ended_at": "2026-12-16T00:01:00Z",
+                                        "usage": serde_json::to_value(RunUsage::default()).unwrap(),
+                                        "extra_tag": run_id
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                }
+                let mut result = json!({ "runs": runs });
+                if !reports.is_empty() {
+                    result["reports"] = Value::Object(reports);
+                }
+                let cancel_now = {
+                    let mut guard = peer_cancel.lock().unwrap();
+                    match guard.as_mut() {
+                        Some((remaining, _)) if *remaining > 1 => {
+                            *remaining -= 1;
+                            None
+                        }
+                        Some(_) => guard.take().map(|(_, cancel)| cancel),
+                        None => None,
+                    }
+                };
+                if let Some(cancel) = cancel_now {
+                    cancel.cancel();
+                    continue;
+                }
+                let response = blocking_json_reply(id, &result);
+                if p1_w.write_all(&response).await.is_err() {
+                    break;
+                }
+            }
+        },
+        &handle,
+    );
+
+    let endpoint = Endpoint::Exposed(ExposedDaemon {
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
+        authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
+    });
+    let network = Network::in_memory(BlockingTestDialer(dial_tx));
+    let (async_conn, _said) = runtime
+        .block_on(ClientConnection::open(
+            ConnectionRuntime::driven(handle.clone()),
+            &network,
+            &endpoint,
+            hello(),
+        ))
+        .expect("connect over in-memory dialer");
+    let blocking_conn = BlockingTestConn(blocking::ClientConnection::from(async_conn.clone()));
+
+    // Build 260 unique IDs + 3 duplicates interspersed (total 263 inputs).
+    let mut input: Vec<RunId> = Vec::with_capacity(263);
+    input.push(RunId::parse("run-corrupt").unwrap());
+    input.push(RunId::parse("run-missing").unwrap());
+    input.push(RunId::parse("run-not-found").unwrap());
+    for i in 0..257 {
+        input.push(RunId::parse(&format!("run-{i:03}")).unwrap());
+    }
+    // Repeat first, corrupt, and last IDs at the tail.
+    input.push(RunId::parse("run-000").unwrap());
+    input.push(RunId::parse("run-corrupt").unwrap());
+    input.push(RunId::parse("run-256").unwrap());
+    assert_eq!(input.len(), 263);
+
+    // 1. Async ClientConnection::inspect_runs batches into 256 + 4 = 2 calls.
+    let async_outcomes = runtime
+        .block_on(async_conn.inspect_runs(&input, InspectRunsOptions::new().include_report(true)));
+    assert_eq!(async_outcomes.len(), 263);
+    assert_eq!(
+        *recorded_batches.lock().unwrap(),
+        vec![(256, true), (4, true)]
+    );
+    assert!(matches!(
+        &async_outcomes[0],
+        InspectRunOutcome::Inspected {
+            run_id,
+            report: None,
+            report_error: Some(err),
+            ..
+        } if run_id.as_str() == "run-corrupt" && err.code().as_str() == "run_state_corrupt"
+    ));
+    assert!(matches!(
+        &async_outcomes[1],
+        InspectRunOutcome::Inspected {
+            run_id,
+            row,
+            report: None,
+            report_error: None,
+        } if run_id.as_str() == "run-missing" && row.presence == Presence::Missing
+    ));
+    assert!(matches!(
+        &async_outcomes[2],
+        InspectRunOutcome::NotFound { run_id } if run_id.as_str() == "run-not-found"
+    ));
+    assert!(matches!(
+        &async_outcomes[3],
+        InspectRunOutcome::Inspected {
+            run_id,
+            row,
+            report: Some(report),
+            report_error: None,
+        } if run_id.as_str() == "run-000"
+            && row.lifecycle == Lifecycle::Finished
+            && report.raw()["extra_tag"] == "run-000"
+    ));
+    // Duplicates at tail preserve order and outcomes.
+    assert!(matches!(
+        &async_outcomes[260],
+        InspectRunOutcome::Inspected {
+            run_id,
+            report: Some(report),
+            ..
+        } if run_id.as_str() == "run-000" && report.raw()["extra_tag"] == "run-000"
+    ));
+    assert!(matches!(
+        &async_outcomes[261],
+        InspectRunOutcome::Inspected {
+            run_id,
+            report_error: Some(err),
+            ..
+        } if run_id.as_str() == "run-corrupt" && err.code().as_str() == "run_state_corrupt"
+    ));
+    assert!(matches!(
+        &async_outcomes[262],
+        InspectRunOutcome::Inspected {
+            run_id,
+            report: Some(report),
+            ..
+        } if run_id.as_str() == "run-256" && report.raw()["extra_tag"] == "run-256"
+    ));
+
+    // 2. Blocking inspect_runs batches identically (256 + 4) and cancels mid-batch-2 while keeping batch-1 outcomes.
+    recorded_batches.lock().unwrap().clear();
+    let cancel = SelectionCancel::new();
+    *cancel_on_second_batch.lock().unwrap() = Some((2, cancel.clone()));
+    let cancelled_outcomes = blocking::inspect_runs(
+        &blocking_conn,
+        &input,
+        InspectRunsOptions::new()
+            .include_report(true)
+            .cancel(cancel),
+    );
+    assert_eq!(cancelled_outcomes.len(), 263);
+    assert_eq!(
+        *recorded_batches.lock().unwrap(),
+        vec![(256, true), (4, true)],
+        "batch 1 completes before batch 2 is cancelled mid-flight"
+    );
+    // Batch 1 entries keep their outcomes, including duplicate of batch-1 ID at index 260.
+    assert!(matches!(
+        &cancelled_outcomes[3],
+        InspectRunOutcome::Inspected { run_id, report: Some(_), .. } if run_id.as_str() == "run-000"
+    ));
+    assert!(matches!(
+        &cancelled_outcomes[260],
+        InspectRunOutcome::Inspected { run_id, report: Some(_), .. } if run_id.as_str() == "run-000"
+    ));
+    // Batch 2 entries (unique indices 256..260 -> run-253..run-256, plus duplicate run-256 at 262) are Cancelled.
+    assert!(matches!(
+        &cancelled_outcomes[256],
+        InspectRunOutcome::Cancelled { run_id } if run_id.as_str() == "run-253"
+    ));
+    assert!(matches!(
+        &cancelled_outcomes[262],
+        InspectRunOutcome::Cancelled { run_id } if run_id.as_str() == "run-256"
+    ));
+
     blocking_conn.close().unwrap();
     peer.abort();
     runtime.block_on(async {

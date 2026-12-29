@@ -512,6 +512,11 @@ impl RawCall {
         Self { raw, runtime }
     }
 
+    /// Splits this blocking raw call into its async call and driving runtime.
+    pub(crate) fn into_parts(self) -> (crate::RawCall, BlockingRuntime) {
+        (self.raw, self.runtime)
+    }
+
     /// Sends `params`, as [`crate::RawCall::params`] does.
     pub fn params(self, params: Value) -> Self {
         Self {

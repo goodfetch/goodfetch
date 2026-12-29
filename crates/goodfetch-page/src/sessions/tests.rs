@@ -60,8 +60,8 @@ use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
 use super::opening::settings::set_outside_code;
-use super::opening::setup::held_browser;
-use super::{EngineWork, Opener, ResolvedSource, Sessions};
+use super::opening::setup::{OpeningGuard, held_browser};
+use super::{EngineWork, Opener, ResolvedSource, SessionPlans, Sessions};
 use crate::access_mode::{AccessMode, SessionIdentityPlan};
 use crate::approvals::Approvals;
 use crate::browser_run::BrowserRun;
@@ -104,6 +104,12 @@ const STOPPED_OPEN: Operation = Operation {
 const CANCELLED_BORROWED_OPEN: Operation = Operation {
     name: "test.cancelled_borrowed_open",
     description: "Cancels open_held while record() is pending on a borrowed cdp_url and verifies a second Run can borrow it immediately.",
+    ..STOPPED_OPEN
+};
+
+const OPENING_GUARD_UNWIND: Operation = Operation {
+    name: "test.opening_guard_unwind",
+    description: "Drops an armed OpeningGuard while unwinding past interrupted borrowed_browser_key and Index::entries mutexes without aborting.",
     ..STOPPED_OPEN
 };
 
@@ -409,7 +415,10 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
         let mut open = std::pin::pin!(sessions.open_held(
             &browser,
             &fresh,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context
         ));
@@ -455,7 +464,10 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             opener,
             &context,
         )
@@ -487,7 +499,10 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             &context,
         )
@@ -558,7 +573,10 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -641,7 +659,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -901,6 +922,7 @@ fn engine() -> Engine {
                     &CANCELLED_BORROWED_OPEN,
                     cancelled_borrowed_open,
                 ))
+                .with_handler(Handler::new(&OPENING_GUARD_UNWIND, opening_guard_unwind))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
                     teardown_flushes_late_failed,
@@ -1923,7 +1945,10 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             &context,
         )
@@ -3097,7 +3122,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
         let mut open = std::pin::pin!(sessions.open_held(
             &browser1,
             &borrowed,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context
         ));
@@ -3120,7 +3148,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
         .open_held(
             &browser2,
             &borrowed,
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -3146,6 +3177,95 @@ fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
     );
     assert_eq!(reply["result"]["run2_ok"], json!(true), "{reply}");
     assert_eq!(reply["result"]["run2_err"], json!(null), "{reply}");
+}
+
+async fn opening_guard_unwind(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let run1 = started(&run1_id, &context).await?;
+    let run2 = started(&run2_id, &context).await?;
+    let emulation = super::SessionEmulation::default();
+
+    // Case 1: unwinding while `borrowed_browser_key` is interrupted.
+    let sessions1 = table();
+    let browser1 = browser_run(&run1, &context);
+    sessions1.reach(&browser1, &context).await?;
+    let pos1 = sessions1
+        .open_held(
+            &browser1,
+            &fresh_source(),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let sid1 = super::session_id(&run1_id, pos1);
+    let open1 = sessions1.index.session(&sid1).unwrap();
+    let caught_key = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = OpeningGuard::new(&sessions1, sid1.clone(), Arc::clone(&open1), false);
+        let _key_lock = open1.borrowed.borrowed_browser_key.lock();
+        panic!("interrupted borrowed_browser_key while OpeningGuard armed");
+    }))
+    .is_err();
+    let removed_after_key_unwind = sessions1.index.session(&sid1).is_none();
+
+    // Case 2: unwinding while `Index::entries` is interrupted.
+    let sessions2 = table();
+    let browser2 = browser_run(&run2, &context);
+    sessions2.reach(&browser2, &context).await?;
+    let pos2 = sessions2
+        .open_held(
+            &browser2,
+            &fresh_source(),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let sid2 = super::session_id(&run2_id, pos2);
+    let open2 = sessions2.index.session(&sid2).unwrap();
+    let caught_entries = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = OpeningGuard::new(&sessions2, sid2.clone(), Arc::clone(&open2), false);
+        let _entries_lock = sessions2.index.entries();
+        panic!("interrupted Index::entries while OpeningGuard armed");
+    }))
+    .is_err();
+
+    let_go(&run1).await;
+    let_go(&run2).await;
+    Ok(json!({
+        "caught_key": caught_key,
+        "removed_after_key_unwind": removed_after_key_unwind,
+        "caught_entries": caught_entries,
+    }))
+}
+
+/// An armed [`OpeningGuard`] dropped during stack unwinding when either
+/// `borrowed_browser_key` or `Index::entries` is already interrupted must use
+/// `lock_on_drop` and unwind cleanly without aborting the process (ADR 0148).
+///
+/// Covers: `story:5-71`
+#[test]
+fn opening_guard_drop_survives_unwind_past_interrupted_locks() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.opening_guard_unwind",
+        json!({ "run1": "guard-unwind-1", "run2": "guard-unwind-2" }),
+    );
+    assert_eq!(reply["result"]["caught_key"], json!(true), "{reply}");
+    assert_eq!(
+        reply["result"]["removed_after_key_unwind"],
+        json!(true),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["caught_entries"], json!(true), "{reply}");
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:
@@ -3457,7 +3577,10 @@ async fn run_stop_flushes_open_page_provenance(
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &emulation),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
             Opener::Default,
             &context,
         )
@@ -7278,7 +7401,10 @@ async fn setup_seat_race(
         .open_held(
             &browser1,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
             Opener::Default,
             context,
         )

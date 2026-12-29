@@ -141,12 +141,14 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
 }
 
 /// Live `watch` streams ignore the document generation already present when
-/// `TurnWatch::start` runs and report only commits past `baseline_generation`.
-/// Covers: `story:5-107`
+/// `TurnWatch::start` runs, report each later commit once without re-emitting
+/// it, capture newer commits past the consumed generation, and allow
+/// `page_events_lost` to surface once an earlier navigation has been drained.
+/// Covers: `story:5-107`, `error:page_events_lost`
 #[test]
 fn watch_streams_ignore_baseline_navigation_and_report_later_commit() {
     let (nav_tx, nav_rx) = watch::channel(Some((3_u64, "https://site.test/initial".to_owned())));
-    let (_lost_tx, lost_rx) = watch::channel(false);
+    let (lost_tx, lost_rx) = watch::channel(false);
 
     let mut watch = TurnWatch::start(
         "https://site.test/initial",
@@ -169,6 +171,78 @@ fn watch_streams_ignore_baseline_navigation_and_report_later_commit() {
             navigated_to: "https://site.test/next".to_owned(),
         })
     );
+    assert!(
+        watch.take_navigation().is_none(),
+        "consumed generation must not be re-emitted on subsequent take_navigation()"
+    );
+
+    // A newer commit past generation 4 is captured once and then consumed.
+    nav_tx.send_replace(Some((5_u64, "https://site.test/third".to_owned())));
+    assert_eq!(
+        watch.take_navigation(),
+        Some(NavigatedDuringCall {
+            url: "https://site.test/initial".to_owned(),
+            navigated_to: "https://site.test/third".to_owned(),
+        })
+    );
+    assert!(
+        watch.take_navigation().is_none(),
+        "second consumed generation must not be re-emitted"
+    );
+
+    // Once the navigation has been drained, `events_lost` is no longer masked
+    // by a re-emitted navigation on `check()` or `check_agent_step()`, and
+    // cancel safety holds when a `check()` future is dropped after draining.
+    let dir = tempfile::tempdir().expect("tempdir");
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let run_trace = RunTrace::new(
+            Arc::clone(&owner),
+            dir.path(),
+            Masks::new().for_run(Redaction::On),
+            CountedWork::default(),
+            true,
+        );
+
+        assert!(
+            watch.check(&run_trace, "page.extract").await.is_ok(),
+            "check() must not re-emit an already-consumed navigation"
+        );
+
+        lost_tx.send_replace(true);
+        let lost_err = watch
+            .check(&run_trace, "page.extract")
+            .await
+            .expect_err("events_lost must surface once prior navigation was consumed");
+        assert_eq!(lost_err.code(), "page_events_lost");
+
+        // Cancel safety: polling `check()` once drains the navigation; if the
+        // future is then dropped before completion, the navigation is not
+        // re-emitted on a later `take_navigation()` or `check()`.
+        let (cancel_nav_tx, cancel_nav_rx) = watch::channel(None);
+        let (_cancel_lost_tx, cancel_lost_rx) = watch::channel(false);
+        let mut cancel_watch = TurnWatch::start(
+            "https://site.test/start",
+            PageId("page-cancel".to_owned()),
+            true,
+            Some((cancel_nav_rx, cancel_lost_rx)),
+        );
+        cancel_nav_tx.send_replace(Some((1_u64, "https://site.test/replaced".to_owned())));
+        {
+            let mut fut = std::pin::pin!(cancel_watch.check(&run_trace, "page.observe"));
+            let _ = std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await;
+        }
+        assert!(
+            cancel_watch.take_navigation().is_none(),
+            "dropping check() after polling must leave the drained navigation consumed"
+        );
+        assert!(
+            cancel_watch.check(&run_trace, "page.observe").await.is_ok(),
+            "subsequent check() must not re-emit a navigation drained by a cancelled check()"
+        );
+
+        owner.stop().await;
+    });
 }
 
 /// `TurnWatch` surfaces `page_events_lost` from `check` and `check_agent_step`

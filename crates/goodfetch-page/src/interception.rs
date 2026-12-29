@@ -710,6 +710,11 @@ impl SessionInterception {
         self.routes.close();
     }
 
+    /// Like [`Self::close`], for `Drop` clean-up guards (ADR 0148).
+    pub(crate) fn close_on_drop(&self) {
+        self.routes.close_on_drop();
+    }
+
     /// Enables CDP `Fetch` on every currently open clean page of this Session
     /// after a Session-level route is armed (#1895).
     pub(crate) async fn ensure_fetch_all(&self) -> Result<(), CallError> {

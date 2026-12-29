@@ -1160,7 +1160,8 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Url(&params.url), Navigating::Program),
+                            Destination::Url(&params.url),
+                            Navigating::Program,
                             params.wait_until.unwrap_or_default(),
                             params.timeout,
                             Charge::OneRequest,
@@ -1178,7 +1179,8 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Reload, Navigating::Program),
+                            Destination::Reload,
+                            Navigating::Program,
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1196,7 +1198,8 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Back, Navigating::Program),
+                            Destination::Back,
+                            Navigating::Program,
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1214,7 +1217,8 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                     pages
                         .navigate(
                             &params.page_id,
-                            (Destination::Forward, Navigating::Program),
+                            Destination::Forward,
+                            Navigating::Program,
                             WaitUntil::Load,
                             params.timeout,
                             Charge::Nothing,
@@ -1639,7 +1643,8 @@ impl Opener {
                 .pages
                 .navigate_with_before(
                     &page_id,
-                    (Destination::Url(own.url), Navigating::OwnDocument),
+                    Destination::Url(own.url),
+                    Navigating::OwnDocument,
                     WaitUntil::Load,
                     None,
                     Charge::Nothing,
@@ -2301,7 +2306,11 @@ impl Pages {
     /// network serves is charged as one `requests` Usage to the page's Run
     /// before the navigation is sent (issue 3416). A program's navigation
     /// marks the page's send window before it goes out (ADR 0106).
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = target.0.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal navigation entry point forwarding flat destination and navigating parameters to navigate_with_before"
+    )]
     #[expect(
         clippy::option_option,
         reason = "the param's three states as the protocol carries them (ADR 0080)"
@@ -2309,14 +2318,24 @@ impl Pages {
     async fn navigate(
         &self,
         page_id: &PageId,
-        target: (Destination<'_>, Navigating),
+        destination: Destination<'_>,
+        navigating: Navigating,
         wait_until: WaitUntil,
         timeout: Option<Option<u64>>,
         charge: Charge,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
-        self.navigate_with_before(page_id, target, wait_until, timeout, charge, None, context)
-            .await
+        self.navigate_with_before(
+            page_id,
+            destination,
+            navigating,
+            wait_until,
+            timeout,
+            charge,
+            None,
+            context,
+        )
+        .await
     }
 
     #[expect(
@@ -2330,7 +2349,8 @@ impl Pages {
     async fn navigate_with_before(
         &self,
         page_id: &PageId,
-        (destination, navigating): (Destination<'_>, Navigating),
+        destination: Destination<'_>,
+        navigating: Navigating,
         wait_until: WaitUntil,
         timeout: Option<Option<u64>>,
         charge: Charge,

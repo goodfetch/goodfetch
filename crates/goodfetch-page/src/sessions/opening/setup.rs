@@ -12,7 +12,7 @@ use goodfetch_engine::runs;
 use goodfetch_engine::secrets::{Purpose, secret_error};
 use goodfetch_engine::settings::{RunSettings, SettingsError, Values, value_as};
 use goodfetch_engine::settings_error::settings_error;
-use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CALLER, CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -27,7 +27,9 @@ use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::json;
 use tokio::sync::OnceCell;
 
-use crate::access_mode::{Refusal, SessionIdentityPlan, SessionSettings, SigningPlan};
+use crate::access_mode::{
+    BrowserFamily, Refusal, SessionIdentityPlan, SessionSettings, SigningPlan,
+};
 use crate::approvals::{Approvals, SourceDomains, caller_actor_label};
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
@@ -45,8 +47,9 @@ use crate::pool::{BrowserPlacement, LocalFailure, Placement, Pool, Seat, SeatPla
 use crate::proxy::{Opening, SessionProxy};
 use crate::sessions::lifecycle::{SessionEffect, SessionEvent};
 use crate::sessions::{
-    BorrowedTarget, EGRESS_RELAY, INTERCEPTION_ONLY, Session, Sessions, proxy_run, relay_run,
-    session_id, unavailable, unavailable_state,
+    BorrowedTarget, EGRESS_RELAY, INTERCEPTION_ONLY, ResolvedSource, Session,
+    SessionIdentityContext, SessionIdentityInit, Sessions, proxy_run, relay_run, session_id,
+    unavailable, unavailable_state,
 };
 use crate::trace;
 
@@ -676,11 +679,197 @@ pub(super) async fn open_relay(
         .map_err(|error| unavailable(run, &error, context))
 }
 
+/// Inputs for preparing the shared per-Session runtime resources (human input,
+/// child task owner, proxy, egress relay, HTTP credentials, identity
+/// resolution, interception, and browser seat) used by both `new_session` and
+/// `open_held_with_settings` (#5212).
+pub(super) struct PrepareSessionResources<'a> {
+    pub(super) run: &'a Arc<BrowserRun>,
+    pub(super) settings: &'a Values,
+    pub(super) resolved: &'a ResolvedSource,
+    pub(super) identity: &'a SessionIdentityPlan,
+    pub(super) emulation: SessionEmulation,
+    pub(super) browser_family: BrowserFamily,
+    pub(super) seed: IdentitySeed,
+    pub(super) fingerprint: Option<&'a FingerprintPlan>,
+    pub(super) signing: Option<Arc<RequestSigner>>,
+    pub(super) gpc: GpcPlan,
+    pub(super) position: u32,
+    pub(super) pool: &'a Pool,
+    pub(super) human_cell: &'a OnceCell<human_input::Plan>,
+    pub(super) proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    pub(super) address_ordinal: u64,
+    pub(super) local_cdp: Option<String>,
+    pub(super) suppress_favicon: bool,
+    pub(super) approvals: &'a Approvals,
+}
+
+/// Runtime resources prepared before registering a Session in [`Index`].
+pub(super) struct PreparedSession {
+    pub(super) session: SessionId,
+    pub(super) owner: TaskOwner,
+    pub(super) human_input: Option<human_input::Plan>,
+    pub(super) proxy: Option<Arc<SessionProxy>>,
+    pub(super) relay: Option<Arc<EgressRelay>>,
+    pub(super) http_credentials: Option<Arc<crate::cdp::driver::HttpCredentials>>,
+    pub(super) session_identity: SessionIdentityInit,
+    pub(super) window: Window,
+    pub(super) interception: Arc<SessionInterception>,
+    pub(super) seat: Seat,
+}
+
+async fn open_validated_relay(
+    params: &PrepareSessionResources<'_>,
+    owner: &TaskStarter,
+    proxy: Option<&Arc<SessionProxy>>,
+    context: &CallContext,
+) -> Result<Option<Arc<EgressRelay>>, CallError> {
+    let opened = &params.resolved.opened;
+    let borrowed = opened.borrowed();
+    no_proxy_under(borrowed, proxy.map(Arc::as_ref))?;
+    if let Some(saved) = opened.saved_identity() {
+        let actual_proxy = proxy.map(|p| p.binding());
+        crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
+        crate::saved_identity::check_machine_binding(
+            saved.machine_binding.as_deref(),
+            proxy.is_some(),
+            params.run.identity.id(),
+            context,
+        )
+        .await?;
+    }
+    let relay = open_relay(
+        RelayOwner {
+            run: params.run,
+            tasks: owner,
+        },
+        params.settings,
+        proxy,
+        borrowed.is_some() || params.local_cdp.is_some(),
+        params.pool,
+        params.address_ordinal,
+        context,
+    )
+    .await?;
+    if let Some(saved) = opened.saved_identity() {
+        crate::saved_identity::audit_reused(saved, params.run.identity.id(), context).await?;
+    }
+    Ok(relay)
+}
+
+/// Prepares the shared Session resources (human input, task owner, proxy,
+/// validated relay, HTTP credentials, identity, placement, interception, and
+/// seat) before inserting the Session into the membership index.
+pub(super) async fn prepare_session_resources(
+    params: PrepareSessionResources<'_>,
+    context: &CallContext,
+) -> Result<PreparedSession, CallError> {
+    let opened = &params.resolved.opened;
+    let borrowed = opened.borrowed();
+    let carried = opened.carried();
+    let human_input = human_input_of(params.human_cell, params.run, params.identity, context).await;
+    let owner = params.run.identity.owner().child();
+    let requested_provider = requested_proxy_provider(params.run, params.settings);
+    let reuse_sticky = opened.saved_identity().and_then(|saved| {
+        crate::identity_binding::sticky_session_for_reuse(
+            saved.proxy_binding.as_ref(),
+            requested_provider.as_deref(),
+        )
+    });
+    let proxy = match open_proxy(
+        (params.run, &owner),
+        params.settings,
+        context,
+        params.position,
+        params.proxy_kind,
+        reuse_sticky,
+    )
+    .await
+    {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            owner.stop().await;
+            return Err(error);
+        }
+    };
+    let relay = match open_validated_relay(&params, &owner, proxy.as_ref(), context).await {
+        Ok(relay) => relay,
+        Err(error) => {
+            owner.stop().await;
+            return Err(error);
+        }
+    };
+    let http_credentials = http_credentials_of(params.run, params.settings);
+    let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
+    let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
+        browser_family: params.browser_family,
+        identity: params.identity,
+        seed: params.seed,
+        fingerprint: params.fingerprint,
+        emulation: &params.emulation,
+        has_proxy: proxy.is_some(),
+        opened,
+        host_zone: context.engine().host_zone(),
+    });
+    let session = session_id(params.run.identity.id(), params.position);
+    let seat_placement = placement(
+        params.run,
+        params.settings,
+        params.fingerprint,
+        params.gpc,
+        opened.profile(),
+    );
+    let window = seat_placement.window;
+    let interception = Arc::new(
+        session_interception(SessionInterceptionParams {
+            session: &session,
+            run: params.run,
+            borrowed,
+            relayed: relay.is_some(),
+            signing: params.signing,
+            send_gpc_header: params.gpc.header_only(),
+            identified: params.identity.mode == crate::access_mode::AccessMode::Identified,
+            own_settings: params.settings.clone(),
+            source_domains: params.resolved.source_domains.clone(),
+            saved_identity_name,
+            approvals: Some((params.approvals, context)),
+            proxy: proxy.as_deref(),
+            fingerprint: params.fingerprint,
+            emulation: &params.emulation,
+        })
+        .with_suppress_favicon(params.suppress_favicon),
+    );
+    let seat = match (borrowed, params.local_cdp) {
+        (None, Some(ws_url)) => Seat::local_cdp(params.pool, ws_url, TaskStarter::clone(&owner)),
+        _ => open_seat(
+            params.pool,
+            borrowed,
+            carried,
+            seat_placement,
+            egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+            params.emulation,
+            TaskStarter::clone(&owner),
+        ),
+    };
+    Ok(PreparedSession {
+        session,
+        owner,
+        human_input,
+        proxy,
+        relay,
+        http_credentials,
+        session_identity,
+        window,
+        interception,
+        seat,
+    })
+}
+
 /// Rolls back a newly indexed [`Session`] synchronously if the opening future
 /// is dropped before commit (e.g. caller cancellation during `seat.open()`,
 /// `ensure_external_driver()`, or `record()`), preventing leaked index entries
 /// or borrowed-browser claims (#743, #5212).
-pub(super) struct OpeningGuard<'a> {
+pub(in crate::sessions) struct OpeningGuard<'a> {
     sessions: &'a Sessions,
     session: SessionId,
     open: Arc<Session>,
@@ -689,7 +878,7 @@ pub(super) struct OpeningGuard<'a> {
 }
 
 impl<'a> OpeningGuard<'a> {
-    pub(super) fn new(
+    pub(in crate::sessions) fn new(
         sessions: &'a Sessions,
         session: SessionId,
         open: Arc<Session>,
@@ -718,10 +907,10 @@ impl Drop for OpeningGuard<'_> {
         if !self.armed {
             return;
         }
-        self.sessions.index.session_ended(
+        self.sessions.index.session_ended_on_drop(
             &self.session,
             &self.open,
-            self.open.take_borrowed_browser_key(),
+            self.open.take_borrowed_browser_key_on_drop(),
             false,
         );
         let closing = matches!(
@@ -730,7 +919,7 @@ impl Drop for OpeningGuard<'_> {
                 | SessionEffect::CloseChildren
                 | SessionEffect::EndAttachAndClose)
         );
-        self.open.interception.close();
+        self.open.interception.close_on_drop();
         let open = Arc::clone(&self.open);
         let close_seat = self.close_seat;
         self.open.run.identity.spawn(async move {

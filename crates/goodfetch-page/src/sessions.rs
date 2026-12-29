@@ -968,6 +968,13 @@ impl Session {
         self.borrowed.borrowed_browser_key.lock().take()
     }
 
+    fn take_borrowed_browser_key_on_drop(&self) -> Option<String> {
+        self.borrowed
+            .borrowed_browser_key
+            .lock_on_drop()
+            .and_then(|mut slot| slot.take())
+    }
+
     /// Ensures the Run's Effect send window holds an external-driver guard for
     /// this non-exclusive Borrowed browser Session, coalescing concurrent
     /// callers so `begin_external_driver` runs at most once and only after
@@ -1919,7 +1926,10 @@ impl Sessions {
                 self.open_held(
                     &run,
                     &opened,
-                    (&identity, &emulation),
+                    SessionPlans {
+                        identity: &identity,
+                        emulation: &emulation,
+                    },
                     Opener::Default,
                     context,
                 )

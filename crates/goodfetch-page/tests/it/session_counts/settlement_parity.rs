@@ -32,13 +32,12 @@
 )]
 #![expect(
     clippy::disallowed_methods,
-    reason = "test reads written Run trace and SQLite files and briefly yields for replacement ingestion"
+    reason = "test reads written Run trace and SQLite files"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::metrics::Metrics;
@@ -58,7 +57,7 @@ use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::session_counts::session::{
     Page, RUN, Wire, answered_with, dependencies, devtools_listener,
@@ -131,14 +130,16 @@ struct UnjudgedSpec {
     redirect_from: Option<String>,
     status: u16,
     blocked_trackers: usize,
-    replace_on_check: Option<(String, u16)>,
+    /// `(replacement_url, replacement_status, expected_client_load_events)` to
+    /// commit during `pageCheck` and synchronize on before answering.
+    replace_on_check: Option<(String, u16, usize)>,
     initial_body: Option<String>,
 }
 
 enum ScriptCmd {
     Unjudged(UnjudgedSpec),
     SetCookie(Option<(String, String, String)>),
-    LateConsentWall,
+    LateConsentWall(oneshot::Sender<()>),
 }
 
 #[derive(Clone, Default)]
@@ -392,6 +393,7 @@ struct PendingUnjudged {
 async fn scripted_browser(
     mut wire: Wire,
     mut cmds: mpsc::UnboundedReceiver<ScriptCmd>,
+    mut load_events_rx: watch::Receiver<usize>,
     config: BehaviorConfig,
     telemetry: Arc<Mutex<BrowserTelemetry>>,
 ) {
@@ -403,13 +405,14 @@ async fn scripted_browser(
     let mut pending_after_trackers: BTreeMap<String, PendingUnjudged> = BTreeMap::new();
     let mut pending_nav_trackers: BTreeMap<String, PausedDoc> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
-    let mut pending_replacements: BTreeMap<String, (String, u16)> = BTreeMap::new();
+    let mut pending_replacements: BTreeMap<String, (String, u16, usize)> = BTreeMap::new();
     let mut load_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut current_session = String::new();
     let mut current_frame = String::from("TARGET-1");
     let mut current_url = String::from("about:blank");
     let mut current_loader = String::new();
     let mut last_consent_ctx: Option<u64> = None;
+    let mut late_wall_ack: Option<oneshot::Sender<()>> = None;
     let mut active_cookie: Option<(String, String, String)> = None;
     let mut next_seq = 0_u64;
 
@@ -423,8 +426,9 @@ async fn scripted_browser(
                     ScriptCmd::SetCookie(cookie) => {
                         active_cookie = cookie;
                     }
-                    ScriptCmd::LateConsentWall => {
+                    ScriptCmd::LateConsentWall(ack) => {
                         if let Some(ctx) = last_consent_ctx {
+                            late_wall_ack = Some(ack);
                             for ev in [
                                 binding_event(&current_session, ctx, &json!({ "kind": "detected" })),
                                 binding_event(&current_session, ctx, &json!({ "kind": "wall", "id": 9, "reason": "covers" })),
@@ -433,6 +437,8 @@ async fn scripted_browser(
                                     return;
                                 }
                             }
+                        } else {
+                            let _ = ack.send(());
                         }
                     }
                     ScriptCmd::Unjudged(spec) => {
@@ -500,6 +506,7 @@ async fn scripted_browser(
                 }
 
                 let mut custom: Option<Result<(Value, Vec<Value>), Value>> = None;
+                let mut notify_late_wall_settled = false;
                 match method {
                     "Network.getResponseBody" => {
                         let req_id = params["requestId"].as_str().unwrap_or_default().to_owned();
@@ -571,9 +578,10 @@ async fn scripted_browser(
                                 .push((current_url.clone(), check_consent));
 
                             // If this document has a scheduled replacement, commit it
-                            // BEFORE returning `pageCheck` so `reclassify_replaced_document`
-                            // observes the new document loader immediately after `detect`.
-                            if let Some((repl_url, repl_status)) = pending_replacements.remove(&current_loader) {
+                            // BEFORE returning `pageCheck` and wait until the client
+                            // observes the replacement's `load` event so `PageEvents`
+                            // has definitively updated the current document loader.
+                            if let Some((repl_url, repl_status, expected_loads)) = pending_replacements.remove(&current_loader) {
                                 next_seq += 1;
                                 let repl_loader = format!("repl-loader-{next_seq}");
                                 *load_counts.entry(repl_url.clone()).or_insert(0) += 1;
@@ -584,7 +592,9 @@ async fn scripted_browser(
                                         return;
                                     }
                                 }
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let _ = load_events_rx
+                                    .wait_for(|&count| count >= expected_loads)
+                                    .await;
                             }
 
                             let count = load_counts.get(&current_url).copied().unwrap_or(1);
@@ -683,8 +693,11 @@ async fn scripted_browser(
                             )));
                         } else if fn_decl.starts_with("function answer(") {
                             let req_id = arg0["id"].as_u64().unwrap_or(0);
+                            if req_id == 10 {
+                                notify_late_wall_settled = true;
+                            }
                             let events = if req_id == 1 || req_id == 9 {
-                                vec![
+                                let mut evs = vec![
                                     binding_event(
                                         &current_session,
                                         ctx,
@@ -697,7 +710,17 @@ async fn scripted_browser(
                                         }),
                                     ),
                                     binding_event(&current_session, ctx, &json!({ "kind": "settled" })),
-                                ]
+                                ];
+                                if req_id == 9 {
+                                    // FIFO barrier: `consent::listen` processes `outcome` (`walls.put`)
+                                    // and `settled` to completion before dispatching `wall` id=10.
+                                    evs.push(binding_event(
+                                        &current_session,
+                                        ctx,
+                                        &json!({ "kind": "wall", "id": 10, "reason": "covers" }),
+                                    ));
+                                }
+                                evs
                             } else {
                                 Vec::new()
                             };
@@ -897,6 +920,11 @@ async fn scripted_browser(
                         return;
                     }
                 }
+                if notify_late_wall_settled
+                    && let Some(ack) = late_wall_ack.take()
+                {
+                    let _ = ack.send(());
+                }
             }
         }
     }
@@ -908,11 +936,15 @@ struct ParityClient {
     next_id: u64,
     ahead: BTreeMap<u64, Value>,
     load_events: usize,
+    load_events_tx: watch::Sender<usize>,
     login_requests: Vec<Value>,
 }
 
 impl ParityClient {
-    async fn connect(dialer: &transport::InMemoryDialer) -> Self {
+    async fn connect(
+        dialer: &transport::InMemoryDialer,
+        load_events_tx: watch::Sender<usize>,
+    ) -> Self {
         let (reader, writer) = dialer
             .connect()
             .await
@@ -924,6 +956,7 @@ impl ParityClient {
             next_id: 0,
             ahead: BTreeMap::new(),
             load_events: 0,
+            load_events_tx,
             login_requests: Vec::new(),
         };
         client
@@ -981,6 +1014,7 @@ impl ParityClient {
             Some("$/events") => {
                 if let Some(batch) = parsed["params"]["events"].as_array() {
                     self.load_events += batch.len();
+                    self.load_events_tx.send_replace(self.load_events);
                 }
                 None
             }
@@ -1113,10 +1147,11 @@ where
     rt.block_on(async {
         let (listener, endpoint) = devtools_listener().await;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (load_events_tx, load_events_rx) = watch::channel(0_usize);
         let browser_telemetry = Arc::clone(&telemetry);
         let browser = async move {
             if let Some(wire) = Wire::accept(&listener).await {
-                scripted_browser(wire, cmd_rx, config, browser_telemetry).await;
+                scripted_browser(wire, cmd_rx, load_events_rx, config, browser_telemetry).await;
             }
         };
 
@@ -1141,7 +1176,7 @@ where
         let serve = engine.run_attached(Network::InMemory(network), deps);
 
         let scenario = async {
-            let mut client = ParityClient::connect(&dialer).await;
+            let mut client = ParityClient::connect(&dialer, load_events_tx).await;
             client
                 .call(
                     "run.start",
@@ -1231,7 +1266,7 @@ fn unjudged_and_waited_replaced_document_reclassifies_initial_block_or_advances_
                 redirect_from: None,
                 status: 403,
                 blocked_trackers: 0,
-                replace_on_check: Some((URL_AFTER_BLOCK.to_owned(), 200)),
+                replace_on_check: Some((URL_AFTER_BLOCK.to_owned(), 200, 2)),
                 initial_body: Some(format!("<html>{WAF_MARKER}</html>")),
             }))
             .expect("send unjudged block");
@@ -1283,7 +1318,7 @@ fn unjudged_and_waited_replaced_document_reclassifies_initial_block_or_advances_
                 redirect_from: None,
                 status: 403,
                 blocked_trackers: 0,
-                replace_on_check: Some((URL_REPLACEMENT_OK.to_owned(), 200)),
+                replace_on_check: Some((URL_REPLACEMENT_OK.to_owned(), 200, 4)),
                 initial_body: Some("<html>not a block</html>".to_owned()),
             }))
             .expect("send unjudged clean replacement");
@@ -1805,10 +1840,15 @@ fn opened_deduplicates_verdicts_for_pending_unjudged_and_keeps_fallback_without_
 
             // Part B: No unjudged document pending -> late consent wall arrives on current doc,
             // so `opened` runs fallback `consent_verdict` and raises `blocked / consent_required`.
-            cmds.send(ScriptCmd::LateConsentWall)
+            let (late_ack_tx, late_ack_rx) = oneshot::channel();
+            cmds.send(ScriptCmd::LateConsentWall(late_ack_tx))
                 .expect("send late consent wall");
-            // Let the binding event reach `PageEvents` before calling `page.content`.
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Wait until the consent runner has processed `detected` + `wall` and
+            // received `answer` (sending `outcome` + `settled`), so `Walls` is
+            // guaranteed pending or settled with the wall before `page.content`.
+            late_ack_rx
+                .await
+                .expect("late consent wall must be answered by consent listener");
             let late_id = client
                 .start("page.content", &json!({ "page_id": page_id }))
                 .await;

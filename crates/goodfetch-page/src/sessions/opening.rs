@@ -29,10 +29,9 @@ use self::settings::{
     source_of, validate_strict_replay_override,
 };
 use self::setup::{
-    OpeningGuard, RelayOwner, SessionInterceptionParams, egress, fingerprint_of,
-    http_credentials_of, human_input_of, mark_egress, mark_opened_session, no_proxy_under,
-    open_cancelled_error, open_proxy, open_relay, open_seat, open_signing, placement,
-    requested_proxy_provider, session_interception,
+    OpeningGuard, PrepareSessionResources, PreparedSession, SessionInterceptionParams,
+    fingerprint_of, mark_egress, mark_opened_session, open_cancelled_error, open_signing,
+    prepare_session_resources, session_interception,
 };
 use self::source::{
     audit_opened_source, checked_new_source, opening_source_and_gpc, warn_gpc, warn_import,
@@ -44,8 +43,7 @@ use super::persistence::{RecordedSettings, SessionRow, is_sync_off};
 use super::{
     BORROWED, FRESH, IN_PLACE_PROFILE, OpenSessionInit, OpenedSource, POOL, POOL_BORROWED,
     POOL_IN_PLACE_PROFILE, RecordedSourceBase, ResolvedSource, Session, SessionBuild,
-    SessionIdentityContext, SessionIdentityInit, SessionLendState, SessionPersistenceState,
-    Sessions, live, session_id,
+    SessionIdentityInit, SessionLendState, SessionPersistenceState, Sessions, live,
 };
 use crate::access_mode::{BrowserFamily, SessionIdentityPlan};
 use crate::browser_run::BrowserRun;
@@ -55,7 +53,6 @@ use crate::consent::gpc::GpcPlan;
 use crate::emulation::SessionEmulation;
 use crate::errors::cancelled;
 use crate::pool::Seat;
-use crate::proxy::SessionProxy;
 use crate::recovery::Declared;
 use crate::sync::AsyncMutex as Mutex;
 
@@ -175,7 +172,6 @@ impl Sessions {
             .as_ref()
             .is_some_and(|p| p.runtime == crate::access_mode::RuntimeDomain::Allowed);
         let borrowed = opened.borrowed();
-        let carried = opened.carried();
         no_local_address_on(&run, &settings, source_of(borrowed))?;
         no_certificate_exception_on(
             &run,
@@ -186,71 +182,41 @@ impl Sessions {
         let signing = open_signing(&run, identity.signing.as_ref(), context).await?;
         self.reach(&run, context).await?;
         let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
-        let human_input = human_input_of(&human_cell, &run, &identity, context).await;
-        let owner = run.identity.owner().child();
-        let requested_provider = requested_proxy_provider(&run, &settings);
-        let reuse_sticky = opened.saved_identity().and_then(|saved| {
-            crate::identity_binding::sticky_session_for_reuse(
-                saved.proxy_binding.as_ref(),
-                requested_provider.as_deref(),
-            )
-        });
-        let proxy = match open_proxy(
-            (&run, &owner),
-            &settings,
+        let PreparedSession {
+            session,
+            owner,
+            human_input,
+            proxy,
+            relay,
+            http_credentials,
+            session_identity,
+            window,
+            interception,
+            seat,
+        } = prepare_session_resources(
+            PrepareSessionResources {
+                run: &run,
+                settings: &settings,
+                resolved: &resolved_source,
+                identity: &identity,
+                emulation,
+                browser_family,
+                seed,
+                fingerprint: fingerprint.as_ref(),
+                signing,
+                gpc,
+                position,
+                pool: &pool,
+                human_cell: &human_cell,
+                proxy_kind: None,
+                address_ordinal: rotation_ordinal(position),
+                local_cdp: None,
+                suppress_favicon: false,
+                approvals: &self.approvals,
+            },
             context,
-            position,
-            None,
-            reuse_sticky,
         )
-        .await
-        {
-            Ok(proxy) => proxy,
-            Err(error) => {
-                owner.stop().await;
-                return Err(error);
-            }
-        };
-        let relay = match async {
-            no_proxy_under(borrowed, proxy.as_deref())?;
-            if let Some(saved) = opened.saved_identity() {
-                let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
-                crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
-                crate::saved_identity::check_machine_binding(
-                    saved.machine_binding.as_deref(),
-                    proxy.is_some(),
-                    run.identity.id(),
-                    context,
-                )
-                .await?;
-            }
-            let relay = open_relay(
-                RelayOwner {
-                    run: &run,
-                    tasks: &owner,
-                },
-                &settings,
-                proxy.as_ref(),
-                borrowed.is_some(),
-                &pool,
-                rotation_ordinal(position),
-                context,
-            )
-            .await?;
-            if let Some(saved) = opened.saved_identity() {
-                crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
-            }
-            Ok(relay)
-        }
-        .await
-        {
-            Ok(relay) => relay,
-            Err(error) => {
-                owner.stop().await;
-                return Err(error);
-            }
-        };
-        let http_credentials = http_credentials_of(&run, &settings);
+        .await?;
         let attributes = if borrowed.is_some() {
             BORROWED
         } else if opened.profile().is_some() {
@@ -258,50 +224,10 @@ impl Sessions {
         } else {
             FRESH
         };
-        let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
-        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
-            browser_family,
-            identity: &identity,
-            seed,
-            fingerprint: fingerprint.as_ref(),
-            emulation: &emulation,
-            has_proxy: proxy.is_some(),
-            opened,
-            host_zone: context.engine().host_zone(),
-        });
         // It goes into the table under the lock, while its Run is there:
         // once the Run stops, its clean-up has taken the Run out, and a
         // Session put in after it would hold the Run forever (#1763).
-        let session = session_id(run.identity.id(), position);
-        let seat_placement =
-            placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
-        let window = seat_placement.window;
         let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-        let interception = Arc::new(session_interception(SessionInterceptionParams {
-            session: &session,
-            run: &run,
-            borrowed,
-            relayed: relay.is_some(),
-            signing,
-            send_gpc_header: gpc.header_only(),
-            identified: identity.mode == crate::access_mode::AccessMode::Identified,
-            own_settings: settings.clone(),
-            source_domains: resolved_source.source_domains.clone(),
-            saved_identity_name,
-            approvals: Some((&self.approvals, context)),
-            proxy: proxy.as_deref(),
-            fingerprint: fingerprint.as_ref(),
-            emulation: &emulation,
-        }));
-        let seat = open_seat(
-            &pool,
-            borrowed,
-            carried,
-            seat_placement,
-            egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-            emulation,
-            TaskStarter::clone(&owner),
-        );
         let mut pending = Some((owner, seat, interception));
         let (open, ()) = match self.index.open_session(
             &run.identity,
@@ -509,17 +435,14 @@ impl Sessions {
         &self,
         run: &Arc<BrowserRun>,
         resolved: &ResolvedSource,
-        plans: (&SessionIdentityPlan, &SessionEmulation),
+        plans: SessionPlans<'_>,
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
         self.open_held_with_settings(
             run,
             resolved,
-            SessionPlans {
-                identity: plans.0,
-                emulation: plans.1,
-            },
+            plans,
             HeldSettings {
                 own: &Values::default(),
                 own_source: None,
@@ -554,7 +477,6 @@ impl Sessions {
         let own_source = own_source.map(|inner| inner.map(|source| source.redacted()));
         let source = &resolved.opened;
         let borrowed = source.borrowed();
-        let carried = source.carried();
         let mut emulation = emulation.clone();
         apply_source_emulation_defaults(source, identity, &mut emulation)?;
         no_local_address_on(run, own, source_of(borrowed))?;
@@ -587,97 +509,44 @@ impl Sessions {
             borrowed.is_some(),
         );
         let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
-        let human_input = human_input_of(&human_cell, run, identity, context).await;
-        let owner = run.identity.owner().child();
-        let requested_provider = requested_proxy_provider(run, own);
-        let reuse_sticky = source.saved_identity().and_then(|saved| {
-            crate::identity_binding::sticky_session_for_reuse(
-                saved.proxy_binding.as_ref(),
-                requested_provider.as_deref(),
-            )
-        });
-        let proxy = match open_proxy(
-            (run, &owner),
-            own,
+        let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
+        // A pool Session's relay binds the position its pool gave it, which
+        // its HTTP requests leave from too (ADR 0044's #682 note).
+        let PreparedSession {
+            session,
+            owner,
+            human_input,
+            proxy,
+            relay,
+            http_credentials,
+            session_identity,
+            window,
+            interception,
+            seat,
+        } = prepare_session_resources(
+            PrepareSessionResources {
+                run,
+                settings: own,
+                resolved,
+                identity,
+                emulation,
+                browser_family,
+                seed,
+                fingerprint: fingerprint.as_ref(),
+                signing,
+                gpc,
+                position,
+                pool: &pool,
+                human_cell: &human_cell,
+                proxy_kind: opener.proxy_kind(),
+                address_ordinal: opener.address_ordinal(position),
+                local_cdp: opener.local_cdp().map(str::to_owned),
+                suppress_favicon,
+                approvals: &self.approvals,
+            },
             context,
-            position,
-            opener.proxy_kind(),
-            reuse_sticky,
         )
-        .await
-        {
-            Ok(proxy) => proxy,
-            Err(error) => {
-                owner.stop().await;
-                return Err(error);
-            }
-        };
-        let address_ordinal = opener.address_ordinal(position);
-        let local_cdp = opener.local_cdp().map(str::to_owned);
-        let relay = match async {
-            no_proxy_under(borrowed, proxy.as_deref())?;
-            if let Some(saved) = source.saved_identity() {
-                let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
-                crate::saved_identity::check_proxy_binding(saved, actual_proxy.as_ref())?;
-                crate::saved_identity::check_machine_binding(
-                    saved.machine_binding.as_deref(),
-                    proxy.is_some(),
-                    run.identity.id(),
-                    context,
-                )
-                .await?;
-            }
-            // A pool Session's relay binds the position its pool gave it, which
-            // its HTTP requests leave from too (ADR 0044's #682 note).
-            let relay = open_relay(
-                RelayOwner { run, tasks: &owner },
-                own,
-                proxy.as_ref(),
-                borrowed.is_some() || local_cdp.is_some(),
-                &pool,
-                address_ordinal,
-                context,
-            )
-            .await?;
-            if let Some(saved) = source.saved_identity() {
-                crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
-            }
-            Ok(relay)
-        }
-        .await
-        {
-            Ok(relay) => relay,
-            Err(error) => {
-                owner.stop().await;
-                return Err(error);
-            }
-        };
-        let http_credentials = http_credentials_of(run, own);
-        let saved_identity_name = source.saved_identity().map(|s| s.name.as_str());
-        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
-            browser_family,
-            identity,
-            seed,
-            fingerprint: fingerprint.as_ref(),
-            emulation: &emulation,
-            has_proxy: proxy.is_some(),
-            opened: source,
-            host_zone: context.engine().host_zone(),
-        });
-        let seat_placement = placement(run, own, fingerprint.as_ref(), gpc, source.profile());
-        let window = seat_placement.window;
-        let seat = match (borrowed, local_cdp) {
-            (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
-            _ => open_seat(
-                &pool,
-                borrowed,
-                carried,
-                seat_placement,
-                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                emulation.clone(),
-                TaskStarter::clone(&owner),
-            ),
-        };
+        .await?;
         let attributes = match (&opener, borrowed.is_some(), source.profile().is_some()) {
             (Opener::Default, true, _) => BORROWED,
             (Opener::Default, false, true) => IN_PLACE_PROFILE,
@@ -686,30 +555,9 @@ impl Sessions {
             (Opener::Pool { .. }, false, true) => POOL_IN_PLACE_PROFILE,
             (Opener::Pool { .. }, false, false) => POOL,
         };
-        let session = session_id(run.identity.id(), position);
         // The Run may have stopped while its record was written: a Session
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
-        let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
-        let interception = Arc::new(
-            session_interception(SessionInterceptionParams {
-                session: &session,
-                run,
-                borrowed,
-                relayed: relay.is_some(),
-                signing,
-                send_gpc_header: gpc.header_only(),
-                identified: identity.mode == crate::access_mode::AccessMode::Identified,
-                own_settings: own.clone(),
-                source_domains: resolved.source_domains.clone(),
-                saved_identity_name,
-                approvals: Some((&self.approvals, context)),
-                proxy: proxy.as_deref(),
-                fingerprint: fingerprint.as_ref(),
-                emulation: &emulation,
-            })
-            .with_suppress_favicon(suppress_favicon),
-        );
         let is_default_opener = matches!(opener, Opener::Default);
         let pool_id = match opener {
             Opener::Pool { id, .. } => Some(id),
@@ -770,8 +618,7 @@ impl Sessions {
         let claimed_key = held.borrowed.borrowed_browser_key.lock().is_some();
         if claimed_key || (is_default_opener && borrowed.is_some()) {
             let _guard = held.borrowed.borrowed_claim_lock.lock().await;
-            let mut close_seat = claimed_key;
-            guard.set_close_seat(close_seat);
+            let mut close_seat = false;
             let mut activation_err = None;
             if !claimed_key {
                 if let Err(error) = held.seat.open().await {
@@ -981,12 +828,19 @@ impl Sessions {
         let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(&open), false);
         if let Err(error) = open.seat.open().await {
             let _ = open.life.open_failed(error.clone());
-            self.index.session_ended(&session, &open, None, false);
-            open.owner.stop().await;
+            self.rollback_opened_session(&session, &open, false).await;
             guard.disarm();
             return Err(error);
         }
-        open.life.apply(SessionEvent::SourceReady, None)?;
+        guard.set_close_seat(true);
+        match open.life.apply(SessionEvent::SourceReady, None)? {
+            SessionEffect::Opened => {}
+            // A `close()` while it opened abandoned the open (S3).
+            _ => {
+                guard.disarm();
+                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
+            }
+        }
         guard.disarm();
         mark_egress(&open, &session).await;
         Ok(session)

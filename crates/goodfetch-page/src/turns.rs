@@ -186,6 +186,7 @@ impl TurnWatch {
                 streams.navigations.borrow_and_update().as_ref()
             && *generation > self.baseline_generation
         {
+            self.baseline_generation = *generation;
             self.detected = Some(NavigatedDuringCall {
                 url: self.initial_url.clone(),
                 navigated_to: navigated_to.clone(),

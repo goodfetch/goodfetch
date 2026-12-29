@@ -333,11 +333,11 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
                 None,
                 "unsent navigation to undated recording must sync to None instead of leaking T1"
             );
-            // Subsequent `judge_unjudged_once` record for `loader-2` is idempotent.
+            // Subsequent `judge_unjudged` record for `loader-2` is idempotent.
             page.record_navigation_observation(&clock, Some("loader-2"));
             assert_eq!(page.observed_at(&clock), None);
 
-            // 4. Unsent navigation to a second dated page (`T2`, `loader-3`) recorded by `judge_unjudged_once`.
+            // 4. Unsent navigation to a second dated page (`T2`, `loader-3`) recorded by `judge_unjudged`.
             state.note_navigation_observation(Some("loader-3"), NavigationObservation::At(t2));
             assert!(
                 played

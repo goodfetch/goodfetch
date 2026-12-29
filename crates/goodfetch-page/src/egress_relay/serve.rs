@@ -24,6 +24,7 @@ use std::time::Duration;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind, Stopped};
 use goodfetch_engine::endpoint::same_token;
+use goodfetch_engine::happy_eyeballs::{Delays, Families, Race, RaceError};
 use goodfetch_engine::tls::ExceptionUsed;
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf,
@@ -62,6 +63,17 @@ pub(crate) trait Network: Sync {
 
     /// A connection to the Session's upstream proxy.
     fn connect_upstream(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+
+    /// The IP families this network may connect over.
+    fn families(&self) -> Families {
+        Families::Both
+    }
+
+    /// Drops cached DNS entries for `host` when every address failed to
+    /// connect (RFC 8305 section 9).
+    fn forget(&self, _host: &str) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 /// The egress policy's refusal of the Session's upstream proxy's own
@@ -187,17 +199,14 @@ pub(crate) struct Relaying {
     pub(crate) terminating: Option<Arc<Terminating>>,
     /// The Run's clock, which its deadlines run on.
     pub(crate) clock: Clock,
+    /// The Happy Eyeballs race delays (`resolver.attempt_delay`).
+    pub(crate) delays: Delays,
     /// How long a connection it opens, to a site or to the upstream
     /// proxy, may take to open.
     pub(crate) connect_deadline: Duration,
 }
 
 impl Relaying {
-    /// A connection to `address` on `network`, within the connect deadline.
-    async fn connect<N: Network>(&self, network: &N, address: SocketAddr) -> io::Result<N::Stream> {
-        within(&self.clock, self.connect_deadline, network.connect(address)).await
-    }
-
     /// A connection to the upstream proxy on `network`, within the connect
     /// deadline.
     async fn connect_upstream<N: Network>(&self, network: &N) -> io::Result<N::Stream> {
@@ -474,9 +483,11 @@ where
     forward(browser, site, rest, head, relaying, observe).await
 }
 
-/// A connection to the first of `addresses` that answers `head`'s, and
-/// that address; else how the browser's connection ended, as
-/// [`unreached`] answers it.
+/// A connection to the first of `addresses` that answers `head`'s under
+/// RFC 8305 Happy Eyeballs (ADR 0118) within one shared `connect_deadline`,
+/// and that address; else how the browser's connection ended, as
+/// [`unreached`] answers it, forgetting failed DNS entries under
+/// `LocalBinding` (RFC 8305 section 9).
 async fn connect_site<B, N, O>(
     browser: &mut B,
     head: &Head,
@@ -489,21 +500,52 @@ where
     N: Network,
     O: Observe,
 {
-    let mut last = Unreached::ConnectionFailed;
-    for address in addresses {
-        match relaying.connect(network, *address).await {
-            Ok(stream) => {
-                observe.reached(&head.target.authority());
-                return Ok((stream, *address));
+    let race = Race {
+        clock: relaying.clock,
+        delays: relaying.delays,
+        families: network.families(),
+    };
+    let raced = within_or_none(
+        &relaying.clock,
+        relaying.connect_deadline,
+        race.connect_addresses(head.target.host(), addresses, |address| {
+            network.connect(address)
+        }),
+    )
+    .await;
+    match raced {
+        Some(Ok(won)) => {
+            observe.reached(&head.target.authority());
+            Ok((won.connection, won.address))
+        }
+        Some(Err(failed)) => {
+            if matches!(&failed.error, RaceError::Unreachable { tried } if !tried.is_empty()) {
+                network.forget(head.target.host()).await;
             }
-            Err(error) => last = Unreached::of(&error),
+            let last = failed
+                .last_io
+                .as_ref()
+                .map_or(Unreached::ConnectionFailed, Unreached::of);
+            let error = match last {
+                Unreached::TimedOut => "connection_timeout",
+                _ => "connection_refused",
+            };
+            Err(unreached(browser, head, observe, last, error).await)
+        }
+        None => {
+            if !addresses.is_empty() {
+                network.forget(head.target.host()).await;
+            }
+            Err(unreached(
+                browser,
+                head,
+                observe,
+                Unreached::TimedOut,
+                "connection_timeout",
+            )
+            .await)
         }
     }
-    let error = match last {
-        Unreached::TimedOut => "connection_timeout",
-        _ => "connection_refused",
-    };
-    Err(unreached(browser, head, observe, last, error).await)
 }
 
 /// A connection to the upstream proxy for `head`; else how the browser's

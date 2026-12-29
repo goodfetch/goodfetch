@@ -5,9 +5,11 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::HostMapping;
 use goodfetch_engine::egress::{EndpointPolicy, Gate};
-use goodfetch_engine::http_client::{self, LocalBinding};
+use goodfetch_engine::happy_eyeballs::{Delays, Families};
+use goodfetch_engine::http_client::{self, DialError, DialOptions, LocalBinding};
 
 use super::leg::Leg;
 use super::serve::{self, Network, Observe, ProxyRefused, Relaying, Resolved};
@@ -29,6 +31,10 @@ pub(super) struct Tcp {
     pub(super) judged: Option<EndpointPolicy>,
     /// The Session's local addresses, when it has them.
     pub(super) local: Option<LocalBinding>,
+    /// The Run's clock, used by Happy Eyeballs dialing.
+    pub(super) clock: Clock,
+    /// The Happy Eyeballs race delays (`resolver.attempt_delay`).
+    pub(super) delays: Delays,
 }
 
 /// Binds the per-Session loopback egress relay listener on `127.0.0.1:0`.
@@ -85,6 +91,18 @@ impl Network for Tcp {
         self.tcp(address).await.map(Leg::Plain)
     }
 
+    fn families(&self) -> Families {
+        self.local
+            .as_ref()
+            .map_or(Families::Both, LocalBinding::families)
+    }
+
+    async fn forget(&self, host: &str) {
+        if let Some(local) = &self.local {
+            local.forget(host).await;
+        }
+    }
+
     async fn connect_upstream(&self) -> io::Result<Leg> {
         let Some((host, port)) = &self.upstream else {
             return Err(io::ErrorKind::NotConnected.into());
@@ -109,18 +127,33 @@ impl Network for Tcp {
                     io::Error::new(io::ErrorKind::PermissionDenied, ProxyRefused(refused))
                 })?;
         }
-        let mut last = io::Error::from(io::ErrorKind::NotFound);
-        let mut connected = None;
-        for address in resolved.addresses {
-            match self.tcp(address).await {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(error) => last = error,
+        let mut options = self
+            .local
+            .as_ref()
+            .map_or_else(DialOptions::default, LocalBinding::dial_options);
+        options.nodelay = true;
+        let stream = match http_client::race_addresses(
+            host,
+            &resolved.addresses,
+            self.clock,
+            self.delays,
+            &options,
+        )
+        .await
+        {
+            Ok(won) => won.connection,
+            Err(DialError::FamilyUnavailable(_)) => {
+                return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
             }
-        }
-        let stream = connected.ok_or(last)?;
+            Err(DialError::Unreachable { tried, last_error }) => {
+                if !tried.is_empty()
+                    && let Some(local) = &self.local
+                {
+                    local.forget(host).await;
+                }
+                return Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
+            }
+        };
         let Some(config) = &self.upstream_tls else {
             return Ok(Leg::Plain(stream));
         };

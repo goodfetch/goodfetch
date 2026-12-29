@@ -224,3 +224,100 @@ fn endpoint_settings_caches_trusted_cas_across_clones_and_repeated_calls() {
         assert_eq!(scope.authorities.len(), 1);
     });
 }
+
+/// `race_addresses` dials pre-judged socket addresses via RFC 8305 Happy
+/// Eyeballs, applies `DialOptions::nodelay`, enforces single-family
+/// `LocalBinding` restrictions (`FamilyUnavailable`), and preserves the last
+/// failed attempt's `io::Error` (ADR 0118, #5218).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "unit test binds loopback TCP listeners on the paused test clock"
+)]
+fn race_addresses_honors_nodelay_single_family_and_last_error() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::SystemTime;
+
+    use crate::clock::Clock;
+    use crate::dns::IpFamily;
+    use crate::happy_eyeballs::{Delays, FamilyUnavailable};
+    use crate::local_addresses::SessionAddresses;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let live = listener.local_addr().unwrap();
+
+        let closed_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let closed = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let nodelay_opts = super::DialOptions {
+            nodelay: true,
+            ..super::DialOptions::default()
+        };
+        let targets = [closed, live];
+        let (raced, accepted) = tokio::join!(
+            super::race_addresses(
+                "live.test",
+                &targets,
+                clock,
+                Delays::default(),
+                &nodelay_opts
+            ),
+            listener.accept()
+        );
+        let _ = accepted.unwrap();
+        let won = raced.expect("second address must connect after first refuses");
+        assert_eq!(won.address, live);
+        assert!(won.connection.nodelay().unwrap());
+
+        let ipv6_only = super::DialOptions {
+            local: Some(SessionAddresses {
+                ipv4: None,
+                ipv6: Some(Ipv6Addr::LOCALHOST),
+            }),
+            ..super::DialOptions::default()
+        };
+        let unavailable = super::race_addresses(
+            "v4-only.test",
+            &[SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                live.port(),
+            )],
+            clock,
+            Delays::default(),
+            &ipv6_only,
+        )
+        .await;
+        assert!(matches!(
+            unavailable,
+            Err(super::DialError::FamilyUnavailable(FamilyUnavailable {
+                ref name,
+                held: IpFamily::Ipv6,
+            })) if name == "v4-only.test"
+        ));
+
+        let unreachable = super::race_addresses(
+            "closed.test",
+            &[closed],
+            clock,
+            Delays::default(),
+            &super::DialOptions::default(),
+        )
+        .await;
+        match unreachable {
+            Err(super::DialError::Unreachable { tried, last_error }) => {
+                assert_eq!(tried, vec![closed]);
+                let error = last_error.expect("last failed attempt's io::Error must be preserved");
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected Unreachable with last io::Error, got {other:?}"),
+        }
+    });
+}

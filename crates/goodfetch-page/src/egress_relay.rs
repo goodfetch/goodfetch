@@ -77,6 +77,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping};
 use goodfetch_engine::egress::{EndpointPolicy, Policy, Refused};
 use goodfetch_engine::endpoint::{REFUSAL_TARGET, Refusals, new_token};
+use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::http_client::LocalBinding;
 use goodfetch_engine::known_certificates::ExceptionKind;
 use goodfetch_engine::local_addresses::SessionAddresses;
@@ -396,6 +397,7 @@ impl EgressRelay {
                 sessions: Arc::default(),
             })
         });
+        let delays = settings.map(Delays::of).unwrap_or_default();
         let relaying = Relaying {
             policy,
             authorization: authorization.clone(),
@@ -403,6 +405,7 @@ impl EgressRelay {
             bypasses,
             terminating: terminating.clone(),
             clock,
+            delays,
             connect_deadline: connect_deadline(&run.identity),
         };
         let addresses = local.as_ref().map(|local| local.addresses);
@@ -416,6 +419,8 @@ impl EgressRelay {
             upstream_tls,
             judged,
             local: local.map(|local| LocalBinding::new(local.addresses, local.device, &local.dns)),
+            clock,
+            delays,
         };
         let listener = tcp::bind_loopback().await?;
         let address = listener.local_addr()?;

@@ -59,6 +59,7 @@ fn relaying(policy: Policy, upstream: Upstream) -> Relaying {
         bypasses: Box::new(|_| false),
         terminating: None,
         clock: goodfetch_engine::clock::Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
         connect_deadline: CONNECT_DEADLINE,
     }
 }
@@ -661,6 +662,8 @@ fn tls_proxy_network(port: u16, trust: &Trust) -> super::Tcp {
         )),
         judged: None,
         local: None,
+        clock: goodfetch_engine::clock::Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
     }
 }
 
@@ -1926,6 +1929,8 @@ fn bound_network(case: &SsrfCase, dns: &goodfetch_engine::dns::Dns) -> super::Tc
             goodfetch_engine::local_addresses::Device::of(None),
             dns,
         )),
+        clock: goodfetch_engine::clock::Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
     }
 }
 
@@ -2628,6 +2633,8 @@ async fn tcp_network_enables_tcp_nodelay_on_upstream_connections() {
         upstream_tls: None,
         judged: None,
         local: None,
+        clock: goodfetch_engine::clock::Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
     };
 
     let (stream, accepted) = tokio::join!(network.tcp(address), listener.accept());
@@ -3095,4 +3102,237 @@ fn refusal_invalid_response_projects_navigation_failed() {
         serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
     );
     assert_eq!(error.details().unwrap()["url"], serde_json::json!(url));
+}
+
+/// In-memory [`Network`] for deterministic fake-clock Happy Eyeballs tests of
+/// `egress_relay::serve::connect_site` (ADR 0118, #5218).
+struct RacingNetwork {
+    addresses: Vec<SocketAddr>,
+    stalled: Vec<SocketAddr>,
+    refused: Vec<SocketAddr>,
+    started: Mutex<Vec<(SocketAddr, std::time::Duration)>>,
+    forgotten: Mutex<Vec<String>>,
+    clock: goodfetch_engine::clock::Clock,
+    origin: tokio::time::Instant,
+}
+
+impl Network for RacingNetwork {
+    type Stream = DuplexStream;
+
+    async fn resolve(&self, _host: &str, _port: u16) -> Option<Resolved> {
+        Some(Resolved {
+            addresses: self.addresses.clone(),
+        })
+    }
+
+    async fn connect(&self, address: SocketAddr) -> io::Result<DuplexStream> {
+        let elapsed = self.clock.now().duration_since(self.origin);
+        self.started.lock().unwrap().push((address, elapsed));
+        if self.stalled.contains(&address) {
+            std::future::pending::<()>().await;
+        }
+        if self.refused.contains(&address) {
+            return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+        }
+        let (near, mut far) = duplex(1 << 16);
+        drop(tokio::task::spawn_local(async move {
+            let _ = read_head(&mut far).await;
+            let _ = far.write_all(SITE_ANSWER.as_bytes()).await;
+            let _ = far.shutdown().await;
+        }));
+        Ok(near)
+    }
+
+    async fn connect_upstream(&self) -> io::Result<DuplexStream> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn forget(&self, host: &str) {
+        self.forgotten.lock().unwrap().push(host.to_owned());
+    }
+}
+
+/// A stalled first site address starts the second address after
+/// `resolver.attempt_delay` and wins without calling `Network::forget`
+/// (ADR 0118, #5218).
+///
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
+#[test]
+fn connect_site_starts_second_address_after_attempt_delay() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let first = SocketAddr::new(PUBLIC, 443);
+    let second = SocketAddr::new(OTHER, 443);
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, started, forgotten, waited) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let origin = clock.now();
+        let network = RacingNetwork {
+            addresses: vec![first, second],
+            stalled: vec![first],
+            refused: vec![],
+            started: Mutex::default(),
+            forgotten: Mutex::default(),
+            clock,
+            origin,
+        };
+        let told = Told::default();
+        let relaying = Relaying {
+            clock,
+            delays,
+            ..relaying(every_host(), Upstream::Direct)
+        };
+        let (answer, served) = through(
+            &connect("dual.egress.test:443"),
+            GET,
+            &relaying,
+            &network,
+            &told,
+        )
+        .await;
+        let waited = clock.now().duration_since(origin);
+        (
+            answer,
+            served,
+            network.started.into_inner().unwrap(),
+            network.forgotten.into_inner().unwrap(),
+            waited,
+        )
+    });
+
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(matches!(served, Served::Relayed { .. }));
+    assert_eq!(
+        started,
+        vec![(first, Duration::ZERO), (second, delays.attempt)]
+    );
+    assert_eq!(waited, delays.attempt);
+    assert!(
+        forgotten.is_empty(),
+        "successful race must retain DNS cache"
+    );
+}
+
+/// Multiple stalled site addresses share one `connect_deadline` (not one per
+/// address) and invoke `Network::forget` when the race fails (ADR 0118, #5218).
+///
+/// Covers: `story:3-147`, `story:3-148`
+#[test]
+fn connect_site_multiple_stalled_addresses_time_out_within_one_connect_deadline() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let first = SocketAddr::new(PUBLIC, 443);
+    let second = SocketAddr::new(OTHER, 443);
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, started, forgotten, waited, unreached) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let origin = clock.now();
+        let network = RacingNetwork {
+            addresses: vec![first, second],
+            stalled: vec![first, second],
+            refused: vec![],
+            started: Mutex::default(),
+            forgotten: Mutex::default(),
+            clock,
+            origin,
+        };
+        let told = Told::default();
+        let relaying = Relaying {
+            clock,
+            delays,
+            ..relaying(every_host(), Upstream::Direct)
+        };
+        let (answer, served) = through(
+            &connect("stalled.egress.test:443"),
+            GET,
+            &relaying,
+            &network,
+            &told,
+        )
+        .await;
+        let waited = clock.now().duration_since(origin);
+        (
+            answer,
+            served,
+            network.started.into_inner().unwrap(),
+            network.forgotten.into_inner().unwrap(),
+            waited,
+            told.unreached.into_inner().unwrap(),
+        )
+    });
+
+    assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway"), "{answer}");
+    assert!(answer.contains("error=connection_timeout"), "{answer}");
+    assert_eq!(served, Served::Failed);
+    assert_eq!(
+        started,
+        vec![(first, Duration::ZERO), (second, delays.attempt)]
+    );
+    assert_eq!(waited, CONNECT_DEADLINE);
+    assert_eq!(forgotten, vec!["stalled.egress.test".to_owned()]);
+    assert_eq!(
+        unreached,
+        vec![("stalled.egress.test:443".to_owned(), Unreached::TimedOut)]
+    );
+}
+
+/// When every site address refuses the connection, `connect_site` invokes
+/// `Network::forget` so `LocalBinding` drops the failed DNS entry (RFC 8305
+/// section 9, #5218).
+#[test]
+fn connect_site_forgets_host_when_every_address_is_refused() {
+    use std::time::UNIX_EPOCH;
+
+    let first = SocketAddr::new(PUBLIC, 443);
+    let second = SocketAddr::new(OTHER, 443);
+    let runtime = goodfetch_test_support::runtime();
+    let (served, forgotten, unreached) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let origin = clock.now();
+        let network = RacingNetwork {
+            addresses: vec![first, second],
+            stalled: vec![],
+            refused: vec![first, second],
+            started: Mutex::default(),
+            forgotten: Mutex::default(),
+            clock,
+            origin,
+        };
+        let told = Told::default();
+        let relaying = Relaying {
+            clock,
+            ..relaying(every_host(), Upstream::Direct)
+        };
+        let (_, served) = through(
+            &connect("refused.egress.test:443"),
+            GET,
+            &relaying,
+            &network,
+            &told,
+        )
+        .await;
+        (
+            served,
+            network.forgotten.into_inner().unwrap(),
+            told.unreached.into_inner().unwrap(),
+        )
+    });
+
+    assert_eq!(served, Served::Failed);
+    assert_eq!(forgotten, vec!["refused.egress.test".to_owned()]);
+    assert_eq!(
+        unreached,
+        vec![(
+            "refused.egress.test:443".to_owned(),
+            Unreached::ConnectionRefused
+        )]
+    );
 }

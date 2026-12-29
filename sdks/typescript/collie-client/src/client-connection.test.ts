@@ -1032,4 +1032,73 @@ describe("Run raw handle abort signal forwarding", () => {
     expect(nextMsg["method"]).toBe("$/cancel");
     expect(paramsOf(nextMsg)["id"]).toBe(saveReq["id"]);
   });
+
+  test("preserves Client-kept dispatchTimeout remaining wall budget on run_moved and fails closed when expired", async () => {
+    const targetReceived: Record<string, unknown>[] = [];
+    let targetMode: "slow-call" | "slow-hello" = "slow-call";
+    const target = await startWsPeer(async (msg, send) => {
+      if (msg["method"] === "hello") {
+        if (targetMode === "slow-hello") {
+          await new Promise((resolve) => setTimeout(resolve, 160));
+        }
+        send({
+          id: msg["id"],
+          result: {
+            protocol_version: "0.1",
+            product: "collie",
+            product_version: "0.0.0",
+            engine_instance: "eng-target-dispatch",
+          },
+        });
+        return;
+      }
+      if (msg["method"] === "run.start") {
+        targetReceived.push(msg);
+      }
+      // Stall longer than the remaining Client-kept dispatchTimeout budget.
+    });
+    onTestFinished(async () => {
+      await target.close();
+    });
+
+    const primary = playedEngine();
+    const opening = ClientConnection.open({
+      transport: primary.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      timeout: 5_000,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+    });
+    await answerGreeting(primary);
+    const connection = await opening;
+    onTestFinished(async () => {
+      primary.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    // 1) Partially elapsed dispatchTimeout (250 ms; 100 ms on primary) carries
+    //    remaining ~150 ms across redirect without adding `timeout` to wire params.
+    const t0 = Date.now();
+    const starting1 = failure(connection.start({ dispatchTimeout: 250 }));
+    const req1 = await nextMethod(primary, "run.start");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    primary.send(runMovedReply(req1["id"], target.url));
+    const err1 = await starting1;
+    expect(err1).toBeInstanceOf(DeadlineExceededError);
+    expect(Date.now() - t0).toBeLessThan(450);
+    expect(targetReceived).toHaveLength(1);
+    expect(targetReceived.map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
+
+    // 2) Remaining budget exhausted during redirected `hello` fails closed
+    //    without ever dispatching `run.start` to the target.
+    targetMode = "slow-hello";
+    const starting2 = failure(connection.start({ dispatchTimeout: 200 }));
+    const req2 = await nextMethod(primary, "run.start");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    primary.send(runMovedReply(req2["id"], target.url));
+    const err2 = await starting2;
+    expect(err2).toBeInstanceOf(DeadlineExceededError);
+    expect(targetReceived).toHaveLength(1);
+  });
 });

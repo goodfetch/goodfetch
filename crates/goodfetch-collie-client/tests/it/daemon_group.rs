@@ -1354,3 +1354,131 @@ fn published_and_explicit_event_stream_follow_stream_redirect_carry_after_fail_o
         tokio::join!(client, primary, target1, target2);
     });
 }
+
+/// Explicit global `events.subscribe {}` (or empty `run_id`) must fail closed
+/// without dialing any redirect peer on both `StreamRedirect` and `run_moved`
+/// (ADR 0055, `#5219` AC 4).
+#[test]
+fn explicit_global_events_subscribe_refuses_stream_redirect_and_run_moved_without_dialing() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (p_tx, p_rx) = oneshot::channel();
+        let (network, dials) = MultiDial::network(vec![DialStep::Accept(p_tx)]);
+
+        let primary = async {
+            let (mut lines, mut writer) = p_rx.await.unwrap();
+            let h = read_peer(&mut lines).await.unwrap();
+            send_peer(&mut writer, &hello_ok(&h["id"], "inst-primary", Some(8))).await;
+
+            let mut sub_opens = 0u32;
+            while let Some(msg) = read_peer(&mut lines).await {
+                if msg.get("method").and_then(Value::as_str) != Some(EVENTS_SUBSCRIBE.name) {
+                    continue;
+                }
+                sub_opens += 1;
+                match sub_opens {
+                    1 => {
+                        // Global `{}` receiving `StreamRedirect`.
+                        assert!(msg["params"].get("run_id").is_none());
+                        send_peer(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "redirect": {
+                                        "url": "ws://127.0.0.1:9141",
+                                        "owner": "member-b"
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    2 => {
+                        // Global `{}` receiving `run_moved`.
+                        assert!(msg["params"].get("run_id").is_none());
+                        send_peer(
+                            &mut writer,
+                            &run_moved_reply(&msg["id"], Some("ws://127.0.0.1:9142")),
+                        )
+                        .await;
+                    }
+                    3 => {
+                        // Empty `run_id: ""` receiving `StreamRedirect`.
+                        assert_eq!(msg["params"]["run_id"], json!(""));
+                        send_peer(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "redirect": {
+                                        "url": "ws://127.0.0.1:9143",
+                                        "owner": "member-b"
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    other => panic!("unexpected events.subscribe #{other}"),
+                }
+            }
+            assert_eq!(sub_opens, 3);
+        };
+
+        let client = async {
+            let (conn, _) = ClientConnection::open_within(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &exposed_endpoint(),
+                hello(),
+                ConnectTimeout::after(Duration::from_secs(10)),
+                ListenerQueue::DEFAULT,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let mut global_redirect =
+                conn.stream::<Value>(EVENTS_SUBSCRIBE.name, &json!({}), "events.resync");
+            let err1 = global_redirect
+                .next()
+                .await
+                .unwrap()
+                .expect_err("global events.subscribe must refuse StreamRedirect");
+            assert_eq!(err1.code(), ErrorCode::RUN_MOVED);
+
+            let mut global_moved =
+                conn.stream::<Value>(EVENTS_SUBSCRIBE.name, &json!({}), "events.resync");
+            let err2 = global_moved
+                .next()
+                .await
+                .unwrap()
+                .expect_err("global events.subscribe must refuse run_moved");
+            assert_eq!(err2.code(), ErrorCode::RUN_MOVED);
+
+            let mut empty_run_id = conn.stream::<Value>(
+                EVENTS_SUBSCRIBE.name,
+                &json!({ "run_id": "" }),
+                "events.resync",
+            );
+            let err3 = empty_run_id
+                .next()
+                .await
+                .unwrap()
+                .expect_err("empty run_id events.subscribe must refuse StreamRedirect");
+            assert_eq!(err3.code(), ErrorCode::RUN_MOVED);
+
+            assert_eq!(
+                dials.load(Ordering::Acquire),
+                1,
+                "global/empty-run_id events.subscribe must perform zero redirect dials"
+            );
+            conn.close().await.unwrap();
+        };
+
+        tokio::join!(client, primary);
+    });
+}

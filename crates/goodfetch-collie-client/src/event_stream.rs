@@ -744,7 +744,8 @@ impl Flow {
             let run_id = self
                 .redirect
                 .as_ref()
-                .and_then(|(_, params)| params.get("run_id").and_then(Value::as_str));
+                .and_then(|(_, params)| params.get("run_id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty());
             let redirect_err = Error::answered(stream_redirect_error_object(
                 run_id,
                 &owner,
@@ -752,6 +753,7 @@ impl Flow {
                 format!("the event Subscription redirected to Group member `{owner}`"),
             ));
             if !self.owns_sender
+                && run_id.is_some()
                 && let Some((method, params)) = self.redirect.clone()
             {
                 let patched = self.patch_events_after(params);
@@ -787,7 +789,14 @@ impl Flow {
         {
             return EndOrRedirect::Redirected;
         }
+        let events_has_run_id = !is_events
+            || self
+                .redirect
+                .as_ref()
+                .and_then(|(_, params)| params.get("run_id").and_then(Value::as_str))
+                .is_some_and(|id| !id.is_empty());
         let error = if !self.owns_sender
+            && events_has_run_id
             && error.code() == ErrorCode::RUN_MOVED
             && let Some(advertise_url) = error.detail_text("advertise_url").map(str::to_owned)
             && let Some((method, params)) = if is_events {

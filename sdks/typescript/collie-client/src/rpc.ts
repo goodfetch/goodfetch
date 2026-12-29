@@ -511,6 +511,7 @@ export type ChannelCallOutcome =
       readonly ok: false;
       readonly error: unknown;
       readonly firstDispatchedTimeoutMs: number | undefined;
+      readonly clientExpiresAt: number | undefined;
     };
 
 /** One transport's calls. */
@@ -588,10 +589,16 @@ export class Channel {
       waiting = opened.waiting;
       return { ok: true, value: await opened.result };
     } catch (error) {
+      const deadline = waiting?.deadline;
+      const clientExpiresAt =
+        deadline !== undefined && deadline.own && !deadline.rewriteTimeoutParam
+          ? deadline.startedAt + deadline.limit.value
+          : undefined;
       return {
         ok: false,
         error,
         firstDispatchedTimeoutMs: waiting?.firstDispatchedTimeoutMs,
+        clientExpiresAt,
       };
     }
   }

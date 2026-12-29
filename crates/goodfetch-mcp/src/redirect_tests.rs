@@ -1484,44 +1484,32 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             .await;
 
             // Explicit timeout: 5000 ms, queued 1200 ms -> first-dispatched 3800 ms.
-            let blocker = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "engine.info",
-                        Map::new(),
-                        TraceContext::default(),
-                        None,
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let blocker_req = primary.expect_tool_request().await;
-            let goto = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "page.goto",
-                        obj(json!({ "page": "p1", "url": "https://a.test/", "timeout": 5_000 })),
-                        TraceContext::default(),
-                        None,
-                        CallMeta {
-                            cancellable: true,
-                            timeout_setting: Some("timeout.navigation"),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            yield_turns(20).await;
-            tokio::time::advance(Duration::from_millis(1_200)).await;
-            primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
-                .await;
-            blocker.await.unwrap().expect("blocker ok");
+            let goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_200),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://a.test/", "timeout": 5_000 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
 
             let primary_goto = primary.expect_tool_request().await;
             assert_eq!(
@@ -1539,44 +1527,32 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             target_eof.notified().await;
 
             // Default-governed call (no explicit timeout): queued 1000 ms -> target gets no wire timeout.
-            let blocker2 = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "engine.info",
-                        Map::new(),
-                        TraceContext::default(),
-                        None,
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let second_blocker_req = primary.expect_tool_request().await;
-            let default_goto = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "page.goto",
-                        obj(json!({ "page": "p1", "url": "https://default.test/" })),
-                        TraceContext::default(),
-                        None,
-                        CallMeta {
-                            cancellable: true,
-                            timeout_setting: Some("timeout.navigation"),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            yield_turns(20).await;
-            tokio::time::advance(Duration::from_millis(1_000)).await;
-            primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": second_blocker_req.id, "result": {} }))
-                .await;
-            blocker2.await.unwrap().expect("blocker2 ok");
+            let default_goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_000),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://default.test/" })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
 
             let primary_default = primary.expect_tool_request().await;
             assert!(
@@ -1615,44 +1591,32 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             )
             .await;
 
-            let blocker = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "engine.info",
-                        Map::new(),
-                        TraceContext::default(),
-                        None,
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let blocker_req = primary.expect_tool_request().await;
-            let goto = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "page.goto",
-                        obj(json!({ "page": "p1", "url": "https://clamp.test/", "timeout": 500 })),
-                        TraceContext::default(),
-                        None,
-                        CallMeta {
-                            cancellable: true,
-                            timeout_setting: Some("timeout.navigation"),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            yield_turns(20).await;
-            tokio::time::advance(Duration::from_millis(350)).await;
-            primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
-                .await;
-            blocker.await.unwrap().expect("blocker ok");
+            let goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(350),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://clamp.test/", "timeout": 500 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
 
             let req = primary.expect_tool_request().await;
             assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(150));
@@ -1708,43 +1672,31 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             )
             .await;
 
-            let blocker = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "engine.info",
-                        Map::new(),
-                        TraceContext::default(),
-                        None,
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let blocker_req = primary.expect_tool_request().await;
-            let seq = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call_records(
-                        obj(json!({ "run_id": "run-moved-1", "timeout": 4_000 })),
-                        TraceContext::default(),
-                        None,
-                        CallMeta {
-                            cancellable: true,
-                            timeout_setting: Some("timeout.navigation"),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            yield_turns(20).await;
-            tokio::time::advance(Duration::from_millis(1_000)).await;
-            primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
-                .await;
-            blocker.await.unwrap().expect("blocker ok");
+            let seq = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_000),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call_records(
+                                obj(json!({ "run_id": "run-moved-1", "timeout": 4_000 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
 
             let req = primary.expect_tool_request().await;
             assert_eq!(req.method, "run.records");
@@ -1798,40 +1750,28 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             )
             .await;
 
-            let blocker = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "engine.info",
-                        Map::new(),
-                        TraceContext::default(),
-                        None,
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let blocker_req = primary.expect_tool_request().await;
-            let sup = link
-                .start_supervised_call(
-                    "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
-                    TraceContext::default(),
-                    None,
-                    CallMeta {
-                        cancellable: true,
-                        timeout_setting: Some("timeout.navigation"),
-                    },
-                )
-                .unwrap();
-            let waiter = tasks.spawn(sup.wait());
-            yield_turns(20).await;
-            tokio::time::advance(Duration::from_millis(1_500)).await;
-            primary
-                .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
-                .await;
-            blocker.await.unwrap().expect("blocker ok");
+            let waiter = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_500),
+                || {
+                    let sup = link
+                        .start_supervised_call(
+                            "page.goto",
+                            obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
+                            TraceContext::default(),
+                            None,
+                            CallMeta {
+                                cancellable: true,
+                                timeout_setting: Some("timeout.navigation"),
+                            },
+                        )
+                        .unwrap();
+                    tasks.spawn(sup.wait())
+                },
+            )
+            .await;
 
             let req = primary.expect_tool_request().await;
             assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(2_500));
@@ -1847,6 +1787,38 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
             tasks.wait().await;
         }
     });
+}
+
+async fn run_behind_blocker<T>(
+    tasks: &TaskTracker,
+    link: &EngineLink,
+    primary: &mut PeerIo,
+    wait: Duration,
+    submit_queued: impl FnOnce() -> T,
+) -> T {
+    let blocker = tasks.spawn({
+        let link = link.clone();
+        async move {
+            link.call(
+                "engine.info",
+                Map::new(),
+                TraceContext::default(),
+                None,
+                CallMeta::default(),
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    let blocker_req = primary.expect_tool_request().await;
+    let queued = submit_queued();
+    yield_turns(20).await;
+    tokio::time::advance(wait).await;
+    primary
+        .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
+        .await;
+    blocker.await.unwrap().expect("blocker ok");
+    queued
 }
 
 #[test]

@@ -2241,12 +2241,12 @@ impl<'owner> Session<'owner> {
 
     /// Group ownership guard for Run-scoped streaming operations beyond
     /// `events.subscribe` (ADR 0055): entered only when this engine belongs to
-    /// a Daemon group. Uses the zero-copy [`extract_run_id_fast`] scan so
-    /// operations carrying only `session_id`/`page_id` stay unaffected,
-    /// fast-paths locally coordinated and locally owned Runs with zero network
-    /// round trips, and answers `run_moved { run_id, owner, advertise_url }`
-    /// before starting local stream execution when another Group member owns
-    /// the Run.
+    /// a Daemon group. Uses the zero-copy [`extract_streaming_run_id_fast`]
+    /// scan over `"run_id"` and `"export_id"` so operations carrying only
+    /// `session_id`/`page_id`/`download_id` stay unaffected, fast-paths
+    /// locally coordinated and locally owned Runs with zero network round
+    /// trips, and answers `run_moved { run_id, owner, advertise_url }` before
+    /// starting local stream execution when another Group member owns the Run.
     async fn call_streaming_group_guarded(
         &mut self,
         id: RequestId,
@@ -2259,7 +2259,8 @@ impl<'owner> Session<'owner> {
         {
             return self.call(id, handler, params).await;
         }
-        let Some(run_id) = extract_run_id_fast(params) else {
+        let Some(run_id) = extract_streaming_run_id_fast(params, &self.dispatch.runs_of_calls)
+        else {
             return self.call(id, handler, params).await;
         };
         if self.connection.engine.is_coordinated_locally(&run_id) {
@@ -2939,37 +2940,139 @@ pub(super) async fn collie_recipe_operation_error(
     None
 }
 
-/// Zero-copy top-level scan of raw JSON `params` for `"run_id"` without
-/// allocating a `serde_json::Value` tree or counting `MessageDecodes` (E1).
-fn extract_run_id_fast(params: Option<&str>) -> Option<RunId> {
+/// Deserializes a JSON string as `Some(Cow<'de, str>)` without allocating on
+/// unescaped strings, while cleanly consuming and ignoring any non-string JSON
+/// value (`null`, bool, number, array, object) so `MapAccess` stays synchronized.
+struct StrOrIgnore<'de>(Option<Cow<'de, str>>);
+
+impl<'de> serde::Deserialize<'de> for StrOrIgnore<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+        struct StrOrIgnoreVisitor;
+        impl<'de> Visitor<'de> for StrOrIgnoreVisitor {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(value)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(StrOrIgnoreVisitor).map(Self)
+    }
+}
+
+/// Zero-copy top-level scan of raw JSON object `text` for two named string
+/// fields without allocating a `serde_json::Value` tree or counting
+/// `MessageDecodes` (E1).
+fn extract_two_string_fields<'de>(
+    text: &'de str,
+    primary_key: &'static str,
+    secondary_key: &'static str,
+) -> Option<(Option<Cow<'de, str>>, Option<Cow<'de, str>>)> {
     use serde::Deserializer as _;
     use serde::de::{IgnoredAny, MapAccess, Visitor};
 
-    struct RunIdVisitor;
-    impl<'de> Visitor<'de> for RunIdVisitor {
-        type Value = Option<String>;
+    struct TwoFieldVisitor {
+        primary_key: &'static str,
+        secondary_key: &'static str,
+    }
+    impl<'de> Visitor<'de> for TwoFieldVisitor {
+        type Value = (Option<Cow<'de, str>>, Option<Cow<'de, str>>);
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut found = None;
+            let mut primary = None;
+            let mut secondary = None;
             while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                if key == "run_id" {
-                    found = map.next_value::<Option<String>>().ok().flatten();
+                if key == self.primary_key {
+                    primary = map.next_value::<StrOrIgnore<'de>>()?.0;
+                } else if key == self.secondary_key {
+                    secondary = map.next_value::<StrOrIgnore<'de>>()?.0;
                 } else {
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }
-            Ok(found)
+            Ok((primary, secondary))
         }
     }
 
-    let text = params?;
     let mut de = serde_json::Deserializer::from_str(text);
-    let raw = de.deserialize_map(RunIdVisitor).ok()??;
-    RunId::parse(&raw).ok()
+    de.deserialize_map(TwoFieldVisitor {
+        primary_key,
+        secondary_key,
+    })
+    .ok()
+}
+
+/// Zero-copy top-level scan of raw JSON `params` for `"run_id"`, falling back
+/// to `"export_id"` resolved through `runs_of_calls` (covering `export.stream`,
+/// `export.save_as`, and `static_export.save_as`), without allocating a
+/// `serde_json::Value` tree or counting `MessageDecodes` (E1).
+fn extract_streaming_run_id_fast(
+    params: Option<&str>,
+    runs_of_calls: &[Arc<dyn RunOfCall>],
+) -> Option<RunId> {
+    let text = params?;
+    let (raw_run, raw_export) = extract_two_string_fields(text, "run_id", "export_id")?;
+    if let Some(raw) = raw_run
+        && let Ok(run_id) = RunId::parse(&raw)
+    {
+        return Some(run_id);
+    }
+    let export_id = raw_export?;
+    runs_of_calls
+        .iter()
+        .find_map(|runs| runs.export_run(&export_id))
 }
 
 /// Zero-copy top-level scan of raw JSON `params` for `"run_id"`, falling back
@@ -2979,36 +3082,8 @@ fn extract_run_id_or_session_fast(
     params: Option<&str>,
     runs_of_calls: &[Arc<dyn RunOfCall>],
 ) -> Option<RunId> {
-    use serde::Deserializer as _;
-    use serde::de::{IgnoredAny, MapAccess, Visitor};
-
-    struct RunOrSessionVisitor;
-    impl<'de> Visitor<'de> for RunOrSessionVisitor {
-        type Value = (Option<String>, Option<String>);
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut run_id = None;
-            let mut session_id = None;
-            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                if key == "run_id" {
-                    run_id = map.next_value::<Option<String>>().ok().flatten();
-                } else if key == "session_id" {
-                    session_id = map.next_value::<Option<String>>().ok().flatten();
-                } else {
-                    let _ = map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok((run_id, session_id))
-        }
-    }
-
     let text = params?;
-    let mut de = serde_json::Deserializer::from_str(text);
-    let (raw_run, raw_session) = de.deserialize_map(RunOrSessionVisitor).ok()?;
+    let (raw_run, raw_session) = extract_two_string_fields(text, "run_id", "session_id")?;
     if let Some(raw) = raw_run
         && let Ok(run_id) = RunId::parse(&raw)
     {
@@ -4702,6 +4777,18 @@ mod tests {
             cancellable: true,
             ..GRAB_CLIENT
         };
+        const EXPORT_SAVE_AS_OP: Operation = Operation {
+            name: "export.save_as",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+        const STATIC_EXPORT_SAVE_AS_OP: Operation = Operation {
+            name: "static_export.save_as",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
         const PAGE_ON_OP: Operation = Operation {
             name: "page.on",
             kind: OperationKind::Event,
@@ -4714,6 +4801,25 @@ mod tests {
             cancellable: true,
             ..GRAB_CLIENT
         };
+
+        struct StubExportRunLookup;
+        impl super::RunOfCall for StubExportRunLookup {
+            fn page_run<'a>(
+                &'a self,
+                _page_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
+                Box::pin(std::future::ready(None))
+            }
+
+            fn session_run(&self, _session_id: &str) -> Option<RunId> {
+                None
+            }
+
+            fn export_run(&self, export_id: &str) -> Option<RunId> {
+                let (run, _) = export_id.rsplit_once(".export-")?;
+                RunId::parse(run).ok()
+            }
+        }
 
         struct StubStreamRouter {
             remote_run: RunId,
@@ -4855,12 +4961,15 @@ mod tests {
         };
         goodfetch_test_support::runtime().block_on(async {
             let mut contribution = Contribution::new("streaming-guard-test")
+                .with_run_of_call(Arc::new(StubExportRunLookup))
                 .with_local_run_coordinator(Arc::new(|run_id| {
                     run_id.as_str() == "run-coordinated-local"
                 }));
             for op in [
                 &RUN_RECORDS_OP,
                 &EXPORT_STREAM_OP,
+                &EXPORT_SAVE_AS_OP,
+                &STATIC_EXPORT_SAVE_AS_OP,
                 &PAGE_ON_OP,
                 &UNSCOPED_SAVE_AS_OP,
             ] {
@@ -4885,23 +4994,26 @@ mod tests {
                     advertise_url: Some("ws://127.0.0.1:9443".to_owned()),
                 })));
 
-            for (idx, method) in [
-                "run.records",
-                "export.stream",
-                "page.body",
-                "checkpoint.stream",
-                "trace.stream",
-                "key_value_store.keys",
-                "download.save_as",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let remote_export_id = format!("run-remote-b.export-1-{}", "a".repeat(64));
+            let guarded_cases = [
+                ("run.records", json!({ "run_id": "run-remote-b" })),
+                ("export.stream", json!({ "export_id": remote_export_id })),
+                ("export.save_as", json!({ "export_id": remote_export_id })),
+                (
+                    "static_export.save_as",
+                    json!({ "export_id": remote_export_id }),
+                ),
+                ("page.body", json!({ "run_id": "run-remote-b" })),
+                ("checkpoint.stream", json!({ "run_id": "run-remote-b" })),
+                ("trace.stream", json!({ "run_id": "run-remote-b" })),
+                ("key_value_store.keys", json!({ "run_id": "run-remote-b" })),
+            ];
+            for (idx, (method, params)) in guarded_cases.into_iter().enumerate() {
                 let req = json!({
                     "jsonrpc": "2.0",
                     "id": 100 + idx,
                     "method": method,
-                    "params": { "run_id": "run-remote-b" },
+                    "params": params,
                 });
                 session
                     .writer
@@ -4963,7 +5075,7 @@ mod tests {
 
         use goodfetch_protocol::run::RunId;
 
-        use super::{RunOfCall, extract_run_id_or_session_fast};
+        use super::{RunOfCall, extract_run_id_or_session_fast, extract_streaming_run_id_fast};
 
         struct StubSessionLookup;
         impl RunOfCall for StubSessionLookup {
@@ -4977,6 +5089,12 @@ mod tests {
             fn session_run(&self, session_id: &str) -> Option<RunId> {
                 session_id
                     .split_once('.')
+                    .and_then(|(run, _)| RunId::parse(run).ok())
+            }
+
+            fn export_run(&self, export_id: &str) -> Option<RunId> {
+                export_id
+                    .rsplit_once(".export-")
                     .and_then(|(run, _)| RunId::parse(run).ok())
             }
         }
@@ -4996,6 +5114,27 @@ mod tests {
                 &resolvers,
             ),
             Some(RunId::parse("run-from-session-2").unwrap()),
+        );
+        assert_eq!(
+            extract_run_id_or_session_fast(
+                Some(r#"{"session_id":{"nested":[1,true,null]},"run_id":"run-after-non-string"}"#),
+                &resolvers,
+            ),
+            Some(RunId::parse("run-after-non-string").unwrap()),
+        );
+        assert_eq!(
+            extract_run_id_or_session_fast(
+                Some(r#"{"run_id":42,"session_id":"run-after-bad-run.session-3"}"#),
+                &resolvers,
+            ),
+            Some(RunId::parse("run-after-bad-run").unwrap()),
+        );
+        assert_eq!(
+            extract_streaming_run_id_fast(
+                Some(r#"{"run_id":null,"export_id":"run-from-export-9.export-1-abc"}"#),
+                &resolvers,
+            ),
+            Some(RunId::parse("run-from-export-9").unwrap()),
         );
         assert_eq!(
             extract_run_id_or_session_fast(Some(r#"{"page_id":"page-1"}"#), &resolvers),

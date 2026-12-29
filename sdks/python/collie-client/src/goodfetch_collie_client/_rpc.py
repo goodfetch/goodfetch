@@ -471,12 +471,13 @@ class ServedRequest:
 
 @dataclass(frozen=True)
 class CallOutcome:
-    """Result of `Channel.call_outcome`, preserving reduced first-dispatched timeout."""
+    """Result of `Channel.call_outcome`, preserving redirect deadline state."""
 
     ok: bool
     value: object = None
     error: BaseGoodfetchError | None = None
     first_dispatched_timeout_ms: int | None = None
+    client_expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -872,10 +873,17 @@ class Channel:
             raised = (
                 outcome.error if outcome.answered else in_call(outcome.error, method)
             )
+            held = waiter.deadline
+            client_expires_at = (
+                held.started_at + held.value / 1000
+                if held is not None and held.own and not held.rewrite_timeout_param
+                else None
+            )
             return CallOutcome(
                 ok=False,
                 error=raised,
                 first_dispatched_timeout_ms=waiter.first_dispatched_timeout_ms,
+                client_expires_at=client_expires_at,
             )
         return CallOutcome(ok=True, value=outcome.result)
 

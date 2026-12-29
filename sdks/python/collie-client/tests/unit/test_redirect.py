@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import socket
+from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
@@ -21,6 +22,7 @@ import pytest
 from anyio.abc import ByteStream, Listener, SocketStream
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._relink import Reconnect
+from goodfetch_collie_client._rpc import CallDeadline
 from goodfetch_collie_client.connection import ClientConnection, Reached
 from goodfetch_collie_client.generated.connection import (
     PROTOCOL_VERSION,
@@ -1156,4 +1158,207 @@ async def test_connection_close_cancels_active_redirected_events_stream() -> Non
             assert target.closed_connections >= 1
         finally:
             await target.stop()
+            servers.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_client_kept_dispatch_timeout_budget_and_expiry() -> None:
+    """Client-kept `dispatch_timeout` carries remaining budget across `run_moved`."""
+    received_params: list[dict[str, object]] = []
+    target_mode = "slow"
+
+    async def handle_target(msg: dict[str, object], peer: _WsPeerHandle) -> None:
+        method = msg.get("method")
+        if method == "hello":
+            await peer.send_json(_hello_reply(msg["id"], engine_instance="eng-b"))
+            return
+        if method == "run.start":
+            received_params.append(dict(_params_of(msg)))
+            if target_mode == "slow":
+                await anyio.sleep(2.0)
+            else:
+                await peer.send_json(
+                    {
+                        "id": msg["id"],
+                        "result": {
+                            "run_id": "run-dispatch-ok",
+                            "lifecycle": "running",
+                            "needs": "collie",
+                            "started_as": "new",
+                        },
+                    }
+                )
+
+    primary = _PlayedEngine()
+    target = _LoopbackWsServer(handle_target)
+
+    async with anyio.create_task_group() as servers:
+        await target.start(servers)
+        try:
+            conn_holder: list[ClientConnection] = []
+
+            async def open_conn() -> None:
+                conn_holder.append(
+                    await ClientConnection.open(
+                        primary,
+                        needs="collie",
+                        error_classes=ERROR_CLASSES,
+                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
+                        connect_timeout=5_000,
+                    )
+                )
+
+            async with anyio.create_task_group() as open_tg:
+                open_tg.start_soon(open_conn)
+                hello_req = await primary.next_message(0)
+                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
+
+            connection = conn_holder[0]
+            try:
+                # 1) Partially elapsed `dispatch_timeout` (250 ms; 100 ms on primary)
+                #    carries remaining ~150 ms without adding `timeout` to wire params,
+                #    so a stalled target fails well before a reset 250 ms budget.
+                started_at = anyio.current_time()
+
+                async def run_partial() -> None:
+                    with pytest.raises(DeadlineExceededError):
+                        await connection.start(
+                            dispatch_timeout=timedelta(milliseconds=250)
+                        )
+
+                cursor = len(primary.written)
+                async with anyio.create_task_group() as tg1:
+                    tg1.start_soon(run_partial)
+                    _, start_req = await primary.next_method("run.start", start=cursor)
+                    await anyio.sleep(0.10)
+                    primary.reply(
+                        {
+                            "id": start_req["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "run moved",
+                                "data": {
+                                    "code": "run_moved",
+                                    "group": "unavailable",
+                                    "retryable": True,
+                                    "run_id": "run-1",
+                                    "owner": "member-b",
+                                    "advertise_url": target.url,
+                                },
+                            },
+                        }
+                    )
+                elapsed = anyio.current_time() - started_at
+                assert elapsed < 0.45, (
+                    f"expected remaining budget expiry, got {elapsed:.3f}s"
+                )
+                assert len(received_params) == 1
+                assert "timeout" not in received_params[0]
+                accepted_after_partial = target.accepted_connections
+
+                # 2) Already-expired `dispatch_timeout` fails closed with zero dials.
+                async def run_expired() -> None:
+                    with pytest.raises(DeadlineExceededError):
+                        await connection._follow_run_moved(  # pyright: ignore[reportPrivateUsage]
+                            target.url,
+                            "run.start",
+                            {},
+                            deadline=CallDeadline(
+                                key="timeout.run",
+                                value=80,
+                                rewrite_timeout_param=False,
+                            ),
+                            client_expires_at=anyio.current_time() - 0.01,
+                            original=RunMovedError(
+                                "run moved",
+                                details={
+                                    "run_id": "run-1",
+                                    "owner": "member-b",
+                                    "advertise_url": target.url,
+                                },
+                            ),
+                        )
+
+                await run_expired()
+                assert target.accepted_connections == accepted_after_partial
+            finally:
+                primary.end()
+                with contextlib.suppress(Exception):
+                    await connection.close()
+        finally:
+            await target.stop()
+            servers.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_connection_close_cancels_in_flight_redirect_dial() -> None:
+    """`ClientConnection.close()` cancels a redirect dial/`hello` immediately."""
+    hello_received = anyio.Event()
+
+    async def handle_stalled(msg: dict[str, object], peer: _WsPeerHandle) -> None:
+        del peer
+        if msg.get("method") == "hello":
+            hello_received.set()
+            await anyio.sleep(30)
+
+    primary = _PlayedEngine()
+    stalled = _LoopbackWsServer(handle_stalled)
+
+    async with anyio.create_task_group() as servers:
+        await stalled.start(servers)
+        try:
+            conn_holder: list[ClientConnection] = []
+
+            async def open_conn() -> None:
+                conn_holder.append(
+                    await ClientConnection.open(
+                        primary,
+                        needs="collie",
+                        error_classes=ERROR_CLASSES,
+                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
+                        connect_timeout=30_000,
+                    )
+                )
+
+            async with anyio.create_task_group() as open_tg:
+                open_tg.start_soon(open_conn)
+                hello_req = await primary.next_message(0)
+                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
+
+            connection = conn_holder[0]
+            caught: list[CallCancelledError] = []
+
+            async def run_sub() -> None:
+                with pytest.raises(CallCancelledError) as exc_info:
+                    await connection.stream(
+                        "events.subscribe",
+                        {"run_id": "run-close-dial"},
+                        lambda _m, _p: None,
+                    )
+                caught.append(exc_info.value)
+
+            started_at = anyio.current_time()
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_sub)
+                _, sub_req = await primary.next_method("events.subscribe")
+                primary.reply(
+                    {
+                        "id": sub_req["id"],
+                        "result": {
+                            "redirect": {"owner": "member-slow", "url": stalled.url}
+                        },
+                    }
+                )
+                with anyio.fail_after(3.0):
+                    await hello_received.wait()
+
+                primary.end()
+                await connection.close()
+
+            elapsed = anyio.current_time() - started_at
+            assert elapsed < 3.0, f"close() waited on redirect dial ({elapsed:.3f}s)"
+            assert len(caught) == 1
+            assert caught[0].code == "call_cancelled"
+        finally:
+            await stalled.stop()
             servers.cancel_scope.cancel()

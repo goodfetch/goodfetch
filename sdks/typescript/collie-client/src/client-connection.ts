@@ -23,6 +23,7 @@ import {
   CollieOperations,
   collieOperations,
   DaemonUnreachableError,
+  DeadlineExceededError,
   EngineExitedError,
   EngineOutputInvalidError,
   GoodfetchError,
@@ -1084,21 +1085,23 @@ export class ClientConnection implements AsyncDisposable {
       carried,
       options,
       outcome.firstDispatchedTimeoutMs,
+      outcome.clientExpiresAt,
       outcome.error,
     );
   }
 
   /**
    * Opens a temporary WebSocket channel to `advertiseUrl`, completes `hello`
-   * bounded by the tighter of `timeout.connect` and the call's first-dispatched
-   * timeout (or explicit deadline), and checks `speaks()` on the redirected
-   * `hello` reply (ADR 0038, ADR 0055).
+   * bounded by the tighter of `timeout.connect` and the call's budget
+   * (reduced `firstDispatchedTimeoutMs`, remaining Client-kept budget, or
+   * explicit deadline), and checks `speaks()` on the redirected `hello` reply
+   * (ADR 0038, ADR 0055).
    */
   async #openRedirectChannel(
     advertiseUrl: string,
     options: CallOptions,
     originalError: unknown,
-    firstDispatchedTimeoutMs?: number,
+    callBudgetMs?: number,
   ): Promise<RedirectedEventsChannel> {
     const target = normalizeRedirectUrl(advertiseUrl);
     if (target === undefined) {
@@ -1106,7 +1109,7 @@ export class ClientConnection implements AsyncDisposable {
     }
     const connect = connectLimit(this.#options.timeout, this.#options.project);
     const callMs =
-      firstDispatchedTimeoutMs ??
+      callBudgetMs ??
       (typeof options.deadline?.value === "number" ? options.deadline.value : undefined);
     let boundMs: number | undefined = connect?.value;
     if (callMs !== undefined && (boundMs === undefined || callMs < boundMs)) {
@@ -1230,9 +1233,12 @@ export class ClientConnection implements AsyncDisposable {
 
   /**
    * Follows a `run_moved` redirect to the named Group member's `advertise_url`
-   * once (ADR 0038, ADR 0055). Sends any reduced `firstDispatchedTimeoutMs`
-   * untouched as wire `params["timeout"]` without subtracting redirect RTT or
-   * handshake duration; resolved `timeout.*` defaults apply afresh on target.
+   * once (ADR 0038, ADR 0055). For engine-kept explicit timeouts, sends any
+   * reduced `firstDispatchedTimeoutMs` untouched as wire `params["timeout"]`
+   * without subtracting redirect RTT or handshake duration; for Client-kept
+   * deadlines (`rewriteTimeoutParam: false`, e.g. `dispatchTimeout`), fails
+   * closed when expired and carries remaining wall budget (1 ms floor) across
+   * handshake and redirected call without mutating wire `params["timeout"]`.
    */
   async #followRunMoved(
     advertiseUrl: string,
@@ -1240,27 +1246,102 @@ export class ClientConnection implements AsyncDisposable {
     params: unknown,
     options: CallOptions,
     firstDispatchedTimeoutMs: number | undefined,
+    clientExpiresAt: number | undefined,
     originalError: unknown,
   ): Promise<unknown> {
+    const deadline = options.deadline;
+    const clientDeadlineValue =
+      deadline !== undefined &&
+      !deadline.rewriteTimeoutParam &&
+      typeof deadline.value === "number" &&
+      clientExpiresAt !== undefined
+        ? deadline.value
+        : undefined;
+    let handshakeBudgetMs = firstDispatchedTimeoutMs;
+    if (
+      deadline !== undefined &&
+      clientDeadlineValue !== undefined &&
+      clientExpiresAt !== undefined
+    ) {
+      const remainingBefore = clientExpiresAt - Date.now();
+      if (remainingBefore <= 0) {
+        throw this.#clientDeadlineExceeded(
+          operation,
+          deadline.key,
+          clientDeadlineValue,
+          clientExpiresAt,
+        );
+      }
+      handshakeBudgetMs = Math.max(1, Math.ceil(remainingBefore));
+    }
     const redirected = await this.#openRedirectChannel(
       advertiseUrl,
       options,
       originalError,
-      firstDispatchedTimeoutMs,
+      handshakeBudgetMs,
     );
-    const redirectParams =
-      firstDispatchedTimeoutMs !== undefined && isRecord(params)
-        ? { ...params, timeout: firstDispatchedTimeoutMs }
-        : params;
-    const redirectOptions: CallOptions =
-      firstDispatchedTimeoutMs !== undefined && options.deadline !== undefined
-        ? { ...options, deadline: { ...options.deadline, value: firstDispatchedTimeoutMs } }
-        : options;
+    let redirectParams = params;
+    let redirectOptions: CallOptions = options;
+    if (
+      deadline !== undefined &&
+      clientDeadlineValue !== undefined &&
+      clientExpiresAt !== undefined
+    ) {
+      const remainingAfter = clientExpiresAt - Date.now();
+      if (remainingAfter <= 0) {
+        await redirected.close();
+        throw this.#clientDeadlineExceeded(
+          operation,
+          deadline.key,
+          clientDeadlineValue,
+          clientExpiresAt,
+        );
+      }
+      redirectOptions = {
+        ...options,
+        deadline: { ...deadline, value: Math.max(1, Math.ceil(remainingAfter)) },
+      };
+    } else {
+      if (firstDispatchedTimeoutMs !== undefined && isRecord(params)) {
+        redirectParams = { ...params, timeout: firstDispatchedTimeoutMs };
+      }
+      if (firstDispatchedTimeoutMs !== undefined && deadline !== undefined) {
+        redirectOptions = {
+          ...options,
+          deadline: { ...deadline, value: firstDispatchedTimeoutMs },
+        };
+      }
+    }
     try {
       return await redirected.channel.call(operation, redirectParams, redirectOptions);
     } finally {
       await redirected.close();
     }
+  }
+
+  #clientDeadlineExceeded(
+    operation: string,
+    key: string,
+    value: number,
+    clientExpiresAt: number,
+  ): DeadlineExceededError {
+    return new DeadlineExceededError(
+      `the call waited ${value} ms after dispatch without an answer`,
+      {
+        code: "deadline_exceeded",
+        group: "deadline_exceeded",
+        retryable: true,
+        operation,
+        fix: "Inspect the Run through authorized reads before trying again.",
+        limit: {
+          key,
+          value,
+          layer: "run",
+          origin: "argument",
+        },
+        details: { elapsed: Math.max(0, Date.now() - (clientExpiresAt - value)) },
+      },
+    );
   }
 
   #openOrThrow(operation: string): void {

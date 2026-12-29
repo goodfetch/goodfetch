@@ -8,6 +8,7 @@ mod actor;
 mod admission;
 mod redirect;
 mod sequence;
+mod subscription;
 
 use std::collections::BTreeMap;
 use std::fmt;

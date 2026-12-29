@@ -757,6 +757,12 @@ pub trait RunOfCall: Send + Sync {
     /// contribution's.
     fn session_run(&self, session_id: &str) -> Option<RunId>;
 
+    /// The Run of the Export `export_id`, if this contribution owns Exports
+    /// (`export.stream`, `export.save_as`, `static_export.save_as`; ADR 0055).
+    fn export_run(&self, _export_id: &str) -> Option<RunId> {
+        None
+    }
+
     /// The live Session's Run, own `settings`, and optional own `source`
     /// argument for `config.explain` (ADR 0083; issue #3082). Returns `None`
     /// when this contribution does not own Sessions; returns `Some(Err(..))`

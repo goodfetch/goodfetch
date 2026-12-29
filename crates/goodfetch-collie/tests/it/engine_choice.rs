@@ -830,4 +830,142 @@ fn cli_unary_and_pre_first_item_streaming_follow_run_moved_and_attached_stays_lo
         assert_eq!(parsed["error"]["code"], "run_not_found");
         assert!(!runtime_file(&env).exists());
     }
+
+    // Case 4: streaming call that already received an item refuses a subsequent `run_moved`.
+    {
+        let env = TestEnv::new();
+        let primary_script = json!({
+            "description": "CLI streaming primary sends one event batch then run_moved",
+            "steps": [
+                { "expect": { "method": "hello", "params": hello } },
+                { "reply": { "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "engine_instance": "cli-post-item-primary"
+                } } },
+                { "expect": { "method": "events.subscribe", "params": { "run_id": RUN_ID } } },
+                { "expect": { "method": "$/credit", "params": { "id": 1, "credits": 64 } } },
+                { "send": { "notification": { "method": "$/events", "params": {
+                    "id": 1,
+                    "events": [
+                        { "position": 1, "event": "run.axes_changed", "data": { "run_id": RUN_ID, "lifecycle": "running" } }
+                    ]
+                } } } },
+                { "expect": { "method": "$/credit", "params": { "id": 1, "credits": 1 } } },
+                { "reply": { "error": {
+                    "code": -32006,
+                    "message": "Run moved mid-stream to `member-b`.",
+                    "data": {
+                        "code": "run_moved",
+                        "group": "unavailable",
+                        "retryable": true,
+                        "run_id": RUN_ID,
+                        "owner": "member-b",
+                        "advertise_url": "ws://127.0.0.1:1"
+                    }
+                } } }
+            ]
+        });
+        let primary_proc =
+            cli_socket_scripted_daemon(&env, "post-item-primary.json", &primary_script);
+
+        let output = cli(&env, COLLIE)
+            .args([
+                "events",
+                "subscribe",
+                "--run-id",
+                RUN_ID,
+                "--follow",
+                "--daemon",
+                "--json",
+            ])
+            .run()
+            .unwrap();
+
+        assert!(primary_proc.child().wait().unwrap().success());
+        assert_ne!(output.exit, Some(0), "{output}");
+        assert!(
+            output.stdout.contains("\"lifecycle\":\"running\""),
+            "{output}"
+        );
+        assert!(output.stdout.contains("\"code\":\"run_moved\""), "{output}");
+    }
+
+    // Case 5: single-hop guardrail refuses a second consecutive `run_moved` without dialing again.
+    {
+        let env = TestEnv::new();
+        let target_script = json!({
+            "description": "CLI redirected target returning a second run_moved",
+            "steps": [
+                { "expect": { "method": "hello", "params": hello } },
+                { "reply": { "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "engine_instance": "cli-second-hop-target"
+                } } },
+                { "expect": { "method": "run.finish", "params": { "run_id": RUN_ID } } },
+                { "reply": { "error": {
+                    "code": -32006,
+                    "message": "Run moved again to `member-c`.",
+                    "data": {
+                        "code": "run_moved",
+                        "group": "unavailable",
+                        "retryable": true,
+                        "run_id": RUN_ID,
+                        "owner": "member-c",
+                        "advertise_url": "ws://127.0.0.1:1"
+                    }
+                } } }
+            ]
+        });
+        let (target_proc, target_url) =
+            cli_ws_scripted_daemon(&env, "second-hop-target.json", &target_script);
+
+        let primary_script = json!({
+            "description": "CLI primary returning first run_moved",
+            "steps": [
+                { "expect": { "method": "hello", "params": hello } },
+                { "reply": { "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "engine_instance": "cli-second-hop-primary"
+                } } },
+                { "expect": { "method": "run.finish", "params": { "run_id": RUN_ID } } },
+                { "reply": { "error": {
+                    "code": -32006,
+                    "message": "Run moved to `member-b`.",
+                    "data": {
+                        "code": "run_moved",
+                        "group": "unavailable",
+                        "retryable": true,
+                        "run_id": RUN_ID,
+                        "owner": "member-b",
+                        "advertise_url": target_url
+                    }
+                } } }
+            ]
+        });
+        let primary_proc =
+            cli_socket_scripted_daemon(&env, "second-hop-primary.json", &primary_script);
+
+        let output = cli(&env, COLLIE)
+            .args(["run", "finish", RUN_ID, "--daemon", "--json"])
+            .run()
+            .unwrap();
+
+        assert!(target_proc.child().wait().unwrap().success());
+        assert!(primary_proc.child().wait().unwrap().success());
+        assert_ne!(output.exit, Some(0), "{output}");
+        let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(parsed["error"]["code"], "run_moved");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("member-c")),
+            "{parsed}"
+        );
+    }
 }

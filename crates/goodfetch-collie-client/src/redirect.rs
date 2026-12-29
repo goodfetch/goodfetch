@@ -27,7 +27,6 @@ use crate::logging;
 use crate::rpc::{
     CallFailure, CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start_from_id,
 };
-use crate::sync::Mutex;
 use crate::transport::{self, AdvertiseDialError, Link, Network};
 
 /// Shared, once-initialised slot holding a Connection's [`Redirector`] once
@@ -55,7 +54,7 @@ impl RedirectSlot {
     pub(crate) fn primary_engine_instance(&self) -> Option<EngineInstance> {
         self.0
             .get()
-            .and_then(|redirector| redirector.engine_instance.lock().clone())
+            .and_then(|redirector| (redirector.engine_instance)())
     }
 
     /// Opens a temporary WebSocket channel to `advertise_url` when a redirector
@@ -102,39 +101,12 @@ impl RedirectSlot {
     }
 
     /// Follows a `run_moved` redirect once when a redirector is attached, or
-    /// returns `original`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
-    )]
-    pub(crate) async fn follow_once(
-        &self,
-        advertise_url: &str,
-        method: Arc<str>,
-        params: OutgoingParams,
-        timeout: Option<Deadline>,
-        first_dispatched_timeout_ms: Option<u64>,
-        client_expires_at: Option<Instant>,
-        engine_cancels: bool,
-        resend: bool,
-        original: Error,
-    ) -> Result<Value, Error> {
+    /// returns `request.original`.
+    pub(crate) async fn follow_once(&self, request: FollowOnceRequest<'_>) -> Result<Value, Error> {
         let Some(redirector) = self.0.get() else {
-            return Err(original);
+            return Err(request.original);
         };
-        redirector
-            .follow_once(
-                advertise_url,
-                method,
-                params,
-                timeout,
-                first_dispatched_timeout_ms,
-                client_expires_at,
-                engine_cancels,
-                resend,
-                original,
-            )
-            .await
+        redirector.follow_once(request).await
     }
 
     /// Spawns a single-hop streaming redirect when a redirector is attached, or
@@ -163,12 +135,29 @@ impl RedirectSlot {
 /// Reads the current engine log level without coupling `redirect` to `sync`.
 pub(crate) type ReadLogLevel = Arc<dyn Fn() -> LogLevel + Send + Sync>;
 
+/// Reads the primary link's latest observed [`EngineInstance`] without
+/// coupling `redirect` to `sync`.
+pub(crate) type ReadEngineInstance = Arc<dyn Fn() -> Option<EngineInstance> + Send + Sync>;
+
+/// Metadata for a single-hop unary `run_moved` redirect follow.
+pub(crate) struct FollowOnceRequest<'a> {
+    pub(crate) advertise_url: &'a str,
+    pub(crate) method: Arc<str>,
+    pub(crate) params: OutgoingParams,
+    pub(crate) timeout: Option<Deadline>,
+    pub(crate) first_dispatched_timeout_ms: Option<u64>,
+    pub(crate) client_expires_at: Option<Instant>,
+    pub(crate) engine_cancels: bool,
+    pub(crate) resend: bool,
+    pub(crate) original: Error,
+}
+
 /// Parameters needed to construct a [`Redirector`].
 pub(crate) struct RedirectConfig {
     pub(crate) network: Network,
     pub(crate) hello: HelloParams,
     pub(crate) log_level: ReadLogLevel,
-    pub(crate) engine_instance: Arc<Mutex<Option<EngineInstance>>>,
+    pub(crate) engine_instance: ReadEngineInstance,
     pub(crate) streams: Streams,
     pub(crate) bounds: CallBounds,
     pub(crate) ca_file: Option<PathBuf>,
@@ -264,7 +253,7 @@ struct Redirector {
     orchestrator: RedirectOrchestrator,
     hello: HelloParams,
     log_level: ReadLogLevel,
-    engine_instance: Arc<Mutex<Option<EngineInstance>>>,
+    engine_instance: ReadEngineInstance,
     streams: Streams,
     bounds: CallBounds,
     runtime: Handle,
@@ -368,23 +357,20 @@ impl Redirector {
         }
     }
 
-    /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
-    )]
-    async fn follow_once(
-        &self,
-        advertise_url: &str,
-        method: Arc<str>,
-        params: OutgoingParams,
-        timeout: Option<Deadline>,
-        first_dispatched_timeout_ms: Option<u64>,
-        client_expires_at: Option<Instant>,
-        engine_cancels: bool,
-        resend: bool,
-        original: Error,
-    ) -> Result<Value, Error> {
+    /// Follows a `run_moved` redirect to `request.advertise_url` once for
+    /// `(request.method, request.params)`.
+    async fn follow_once(&self, request: FollowOnceRequest<'_>) -> Result<Value, Error> {
+        let FollowOnceRequest {
+            advertise_url,
+            method,
+            params,
+            timeout,
+            first_dispatched_timeout_ms,
+            client_expires_at,
+            engine_cancels,
+            resend,
+            original,
+        } = request;
         let (guard, redirect_timeout, call_params) = if matches!(timeout, Some(Deadline::Client(_)))
             && let Some(expires_at) = client_expires_at
         {

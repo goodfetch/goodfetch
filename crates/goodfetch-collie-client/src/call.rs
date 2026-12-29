@@ -596,17 +596,17 @@ impl<P: Serialize> Request<P> {
                     && let Some((method, shared)) = redirect_saved =>
             {
                 self.redirect
-                    .follow_once(
-                        &advertise_url,
+                    .follow_once(crate::redirect::FollowOnceRequest {
+                        advertise_url: &advertise_url,
                         method,
-                        OutgoingParams::Shared(shared),
+                        params: OutgoingParams::Shared(shared),
                         timeout,
-                        failure.first_dispatched_timeout_ms,
-                        failure.client_expires_at,
+                        first_dispatched_timeout_ms: failure.first_dispatched_timeout_ms,
+                        client_expires_at: failure.client_expires_at,
                         engine_cancels,
-                        self.resend,
-                        failure.error,
-                    )
+                        resend: self.resend,
+                        original: failure.error,
+                    })
                     .await?
             }
             Err(failure) => return Err(failure.error),

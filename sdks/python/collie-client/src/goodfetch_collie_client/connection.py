@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +54,7 @@ from goodfetch_collie_client.generated.connection import (
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
+    DeadlineExceededError,
     EngineExitedError,
     EngineOutputInvalidError,
     ProtocolVersionUnsupportedError,
@@ -620,6 +622,7 @@ class ClientConnection:
             wire,
             deadline=deadline,
             first_dispatched_timeout_ms=outcome.first_dispatched_timeout_ms,
+            client_expires_at=outcome.client_expires_at,
             original=error,
         )
 
@@ -629,23 +632,24 @@ class ClientConnection:
         *,
         deadline: CallDeadline | None,
         original: GoodfetchError,
-        first_dispatched_timeout_ms: int | None = None,
+        call_budget_ms: int | None = None,
     ) -> tuple[ByteStream, Channel, _RedirectChannelOwner, str | None]:
         """Opens a temporary redirected WebSocket channel and completes `hello`.
 
         Validates `advertise_url` via `parse_redirect_address` (raising
         `original` if refused), preserves `SSL_CERT_FILE`, bounds open + `hello`
-        by the tighter of `timeout.connect` and `first_dispatched_timeout_ms`
-        (or `deadline.value`), refreshes target defaults, and checks `speaks()`
-        on the redirected `hello` reply.
+        by the tighter of `timeout.connect` and `call_budget_ms` (or
+        `deadline.value`), registers the handshake scope with
+        `_active_redirect_scopes` so `close()` cancels in-flight dials,
+        refreshes target defaults, and checks `speaks()` on `hello`.
         """
         address = parse_redirect_address(advertise_url)
         if address is None or self._hello_params is None:
             raise original
         connect_ms = _connect_timeout_ms(self._connect_timeout)
         call_ms = (
-            first_dispatched_timeout_ms
-            if first_dispatched_timeout_ms is not None
+            call_budget_ms
+            if call_budget_ms is not None
             else (deadline.value if deadline is not None else None)
         )
         bound_ms: int | None = connect_ms
@@ -661,38 +665,49 @@ class ClientConnection:
         target_instance: str | None = None
         hello: dict[str, object] = {**self._hello_params, "log_level": self._log_level}
         with anyio.CancelScope(deadline=handshake_deadline) as handshake:
-            stream = await open_remote_transport(
-                address.ws_url, cafile=self._cafile, address=address
-            )
-            channel = Channel(stream, owner, self._error_classes, self._bounds)
+            self._active_redirect_scopes.add(handshake)
             try:
-                answer = await channel.call("hello", hello)
-                fields, _ = _check_protocol_version(answer)
-                cap = fields.get("max_calls_in_flight")
-                channel.cap_calls_in_flight(
-                    cap
-                    if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
-                    else None
+                stream = await open_remote_transport(
+                    address.ws_url, cafile=self._cafile, address=address
                 )
-                channel.bound_by_timeout_settings(
-                    _timeout_settings_of(fields.get("timeouts"))
-                )
-                raw_instance = fields.get("engine_instance")
-                target_instance = (
-                    raw_instance if isinstance(raw_instance, str) else None
-                )
-            except BaseException:
-                with anyio.CancelScope(shield=True):
-                    with contextlib.suppress(OSError):
-                        await stream.send_eof()
-                    await stream.aclose()
-                raise
+                channel = Channel(stream, owner, self._error_classes, self._bounds)
+                try:
+                    answer = await channel.call("hello", hello)
+                    fields, _ = _check_protocol_version(answer)
+                    cap = fields.get("max_calls_in_flight")
+                    channel.cap_calls_in_flight(
+                        cap
+                        if isinstance(cap, int)
+                        and not isinstance(cap, bool)
+                        and cap >= 1
+                        else None
+                    )
+                    channel.bound_by_timeout_settings(
+                        _timeout_settings_of(fields.get("timeouts"))
+                    )
+                    raw_instance = fields.get("engine_instance")
+                    target_instance = (
+                        raw_instance if isinstance(raw_instance, str) else None
+                    )
+                except BaseException:
+                    with anyio.CancelScope(shield=True):
+                        with contextlib.suppress(OSError):
+                            await stream.send_eof()
+                        await stream.aclose()
+                    raise
+            finally:
+                self._active_redirect_scopes.discard(handshake)
         if handshake.cancelled_caught:
             if stream is not None:
                 with anyio.CancelScope(shield=True):
                     with contextlib.suppress(OSError):
                         await stream.send_eof()
                     await stream.aclose()
+            if self._closing.started:
+                raise CallCancelledError(
+                    "the call's Connection was closed",
+                    details={"by": "program", "closed": "connection"},
+                )
             connect = connect_limit(self._connect_timeout)
             if connect is not None and bound_ms == connect[0]:
                 limit = connect[1]
@@ -733,34 +748,80 @@ class ClientConnection:
         *,
         deadline: CallDeadline | None,
         first_dispatched_timeout_ms: int | None = None,
+        client_expires_at: float | None = None,
         original: GoodfetchError,
     ) -> object:
         """Follows a `run_moved` redirect to `advertise_url` once (ADR 0038, ADR 0055).
 
-        Sends any reduced `first_dispatched_timeout_ms` untouched as wire
-        `params["timeout"]` without subtracting redirect RTT or handshake
-        duration; resolved `timeout.*` defaults apply afresh on target.
+        For engine-kept explicit timeouts, sends any reduced
+        `first_dispatched_timeout_ms` untouched as wire `params["timeout"]`
+        without subtracting redirect RTT or handshake duration; for Client-kept
+        deadlines (`rewrite_timeout_param=False`, e.g. `dispatch_timeout`),
+        fails closed when already expired and carries remaining wall budget
+        (1 ms floor) across handshake and redirected call without mutating wire
+        `params["timeout"]`.
         """
+        client_deadline_value = (
+            deadline.value
+            if deadline is not None
+            and not deadline.rewrite_timeout_param
+            and deadline.value is not None
+            and client_expires_at is not None
+            else None
+        )
+        handshake_budget_ms = first_dispatched_timeout_ms
+        if (
+            deadline is not None
+            and client_deadline_value is not None
+            and client_expires_at is not None
+        ):
+            remaining_before = client_expires_at - anyio.current_time()
+            if remaining_before <= 0:
+                raise self._client_deadline_exceeded(
+                    operation, deadline.key, client_deadline_value, client_expires_at
+                )
+            handshake_budget_ms = max(1, math.ceil(remaining_before * 1000))
         stream, channel, _, _ = await self._open_redirect_channel(
             advertise_url,
             deadline=deadline,
-            first_dispatched_timeout_ms=first_dispatched_timeout_ms,
+            call_budget_ms=handshake_budget_ms,
             original=original,
         )
-        redirect_wire: Mapping[str, object] = (
-            {**wire, "timeout": first_dispatched_timeout_ms}
-            if first_dispatched_timeout_ms is not None
-            else wire
-        )
-        redirect_deadline = (
-            CallDeadline(
+        if (
+            deadline is not None
+            and client_deadline_value is not None
+            and client_expires_at is not None
+        ):
+            remaining_after = client_expires_at - anyio.current_time()
+            if remaining_after <= 0:
+                with anyio.CancelScope(shield=True):
+                    with contextlib.suppress(OSError):
+                        await stream.send_eof()
+                    await stream.aclose()
+                raise self._client_deadline_exceeded(
+                    operation, deadline.key, client_deadline_value, client_expires_at
+                )
+            redirect_wire: Mapping[str, object] = wire
+            redirect_deadline: CallDeadline | None = CallDeadline(
                 key=deadline.key,
-                value=first_dispatched_timeout_ms,
-                rewrite_timeout_param=deadline.rewrite_timeout_param,
+                value=max(1, math.ceil(remaining_after * 1000)),
+                rewrite_timeout_param=False,
             )
-            if first_dispatched_timeout_ms is not None and deadline is not None
-            else deadline
-        )
+        else:
+            redirect_wire = (
+                {**wire, "timeout": first_dispatched_timeout_ms}
+                if first_dispatched_timeout_ms is not None
+                else wire
+            )
+            redirect_deadline = (
+                CallDeadline(
+                    key=deadline.key,
+                    value=first_dispatched_timeout_ms,
+                    rewrite_timeout_param=deadline.rewrite_timeout_param,
+                )
+                if first_dispatched_timeout_ms is not None and deadline is not None
+                else deadline
+            )
         try:
             return await channel.call(
                 operation, redirect_wire, deadline=redirect_deadline
@@ -770,6 +831,37 @@ class ClientConnection:
                 with contextlib.suppress(OSError):
                     await stream.send_eof()
                 await stream.aclose()
+
+    def _client_deadline_exceeded(
+        self,
+        operation: str,
+        key: str,
+        value: int,
+        client_expires_at: float,
+    ) -> DeadlineExceededError:
+        from goodfetch_collie_client.generated.models import (
+            RunOrigin,
+            SettingLimit,
+            SettingsLayer,
+        )
+
+        started_at = client_expires_at - value / 1000
+        elapsed = max(0, round((anyio.current_time() - started_at) * 1000))
+        return DeadlineExceededError(
+            f"the call waited {value} ms after dispatch without an answer",
+            code="deadline_exceeded",
+            group="deadline_exceeded",
+            retryable=True,
+            operation=operation,
+            fix="Inspect the Run through authorized reads before trying again.",
+            limit=SettingLimit(
+                key=key,
+                value=value,
+                layer=SettingsLayer.run,
+                origin=RunOrigin.argument,
+            ),
+            details={"elapsed": elapsed},
+        )
 
     async def stream(
         self,

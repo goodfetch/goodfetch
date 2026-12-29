@@ -1,7 +1,7 @@
 //! Connection opening, `hello` handshake, and post-`hello` redirect/relink
 //! setup for [`ClientConnection`] (ADRs 0055, 0081, 0083, and 0132).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
@@ -121,6 +121,7 @@ impl ClientConnection {
             project,
             is_daemon,
             is_exposed,
+            wait_timeout: OnceLock::new(),
             closed: AtomicBool::new(false),
             resolve_secret_declared: AtomicBool::new(false),
             default_empty_replay: AtomicBool::new(false),
@@ -176,6 +177,11 @@ impl ClientConnection {
         said: &HelloResult,
     ) {
         *self.0.0.engine_instance.lock() = Some(said.engine_instance.clone());
+        let _already = self
+            .0
+            .0
+            .wait_timeout
+            .set(super::body::resolve_wait_timeout(&said.timeouts));
         let sender = &self.0.0.sender;
         sender.greeted(said.max_calls_in_flight, said.timeouts.clone());
         // Follow `run_moved` redirects to a Group member's

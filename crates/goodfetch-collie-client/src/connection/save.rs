@@ -1,7 +1,6 @@
 //! Streaming file and folder saves driven by a [`Core`] connection (ADR 0116).
 
 use std::future::IntoFuture;
-use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::error_code::ErrorCode;
-use goodfetch_protocol::page::{BodyHandle, CHUNK, Chunk};
+use goodfetch_protocol::page::{CHUNK, Chunk};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
@@ -22,10 +21,10 @@ use crate::file_saving::{self, FileSaving, FolderSaving};
 use crate::rpc::{CallFailure, CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender};
 use crate::trace_context;
 
-/// How many `$/chunk` notifications a save takes ahead of those it has
-/// written: the credits it grants when its call is sent, then one more for
-/// each chunk written.
-const CHUNKS_AHEAD: u32 = 16;
+/// How many `$/chunk` notifications a save or remote body read takes ahead of
+/// those it has processed: the credits it grants when its call is sent, then
+/// one more for each chunk handled.
+pub(super) const CHUNKS_AHEAD: u32 = 16;
 
 impl Core {
     pub(crate) fn save_file<T>(
@@ -225,30 +224,6 @@ impl Core {
                 None => SavingSink::create_at(kind, &given, path, &call)?,
             };
             sink.finish()
-        })
-        .await
-    }
-
-    pub(crate) async fn read_body(&self, handle: BodyHandle) -> Result<Vec<u8>, Error> {
-        self.run_blocking(move || {
-            let path = PathBuf::from(handle.path);
-            let unreadable = |source| Error::body_unreadable(&path, source);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a blocking task on the Connection's tracker reads the file"
-            )]
-            let bytes = std::fs::read(&path).map_err(unreadable)?;
-            if u64::try_from(bytes.len()).ok() != Some(handle.size) {
-                return Err(unreadable(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "the file holds {} bytes where the body has {}",
-                        bytes.len(),
-                        handle.size
-                    ),
-                )));
-            }
-            Ok(bytes)
         })
         .await
     }

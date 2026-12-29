@@ -2,8 +2,9 @@
 //! (ADR 0085): what `page.goto`, `reload`, `go_back`, `go_forward` and
 //! `request` answer, and beside its request what `wait_for_response` and
 //! `wait_for_request_finished` answer. Its head is in hand; its body is read on demand,
-//! through `response.body`, from the file the engine keeps it in, which a
-//! Client on the same machine reads (ADR 0118).
+//! through `response.body`, from the file the engine keeps it in on local
+//! Connections (ADR 0118) or streamed through `page.body` on Exposed Daemon
+//! Connections (ADR 0024).
 
 mod decoding;
 #[cfg(test)]
@@ -141,6 +142,10 @@ impl Response {
     /// raises what ended it, as a call on the page does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Reads a page body by its handle, for a Client that cannot read the
+    /// handle's file: sends the body in `$/chunk` notifications of at most 64
+    /// KiB, one per credit granted with `$/credit`, then answers its size.
     ///
     /// It answers its body's bytes, as the server sent them once their
     /// content coding is undone, read through that handle.

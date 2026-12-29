@@ -7,13 +7,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails, ReportedHookStage};
 use goodfetch_protocol::plugin::HookStageName;
 use goodfetch_protocol::plugin::hook::{HOOK_CALL, HookCallParams, HookCallResult};
 use goodfetch_protocol::settings::TIMEOUT_HOOK;
 
-use super::{Accounts, PluginCall, Primitive};
+use super::{Accounts, PluginCall, Primitive, accounted};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::deadline::Deadline;
@@ -27,21 +26,6 @@ use crate::wire::Received;
 #[must_use]
 pub fn hook_deadline(settings: Option<&Resolved>) -> Deadline {
     Deadline::of_resolved(settings, &TIMEOUT_HOOK)
-}
-
-/// What every Hook implementation fills: `hook.call` for one stage invocation.
-pub trait HookPrimitives: Send + Sync {
-    /// The Hook's name, as `hooks.<entry>.name` or the Plugin's name names it.
-    fn name(&self) -> &str;
-
-    /// Calls `hook.call` with `params`, under `deadline` and optional
-    /// `page_callback` for page-stage callbacks.
-    fn call_under<'call>(
-        &'call self,
-        params: &'call HookCallParams,
-        deadline: &'call Deadline,
-        page_callback: Option<Arc<dyn PageCallBack>>,
-    ) -> BoxFuture<'call, Result<Received, CallFailure>>;
 }
 
 /// A Hook implemented by a process Plugin, through its [`PluginInstance`].
@@ -112,24 +96,30 @@ impl ProcessHook {
     pub fn implements_stage(&self, stage: &HookStageName) -> bool {
         self.stages.contains(stage)
     }
-}
 
-impl HookPrimitives for ProcessHook {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn call_under<'call>(
-        &'call self,
-        params: &'call HookCallParams,
-        deadline: &'call Deadline,
+    /// Calls `hook.call` with `params`, under `deadline` and optional
+    /// `page_callback` for page-stage callbacks.
+    ///
+    /// # Errors
+    ///
+    /// [`CallFailure`] on deadline expiry, refusal, malformed reply, answered
+    /// error, or unavailable Plugin instance.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the in-flight call on the underlying
+    /// [`PluginInstance`].
+    pub async fn call_under(
+        &self,
+        params: &HookCallParams,
+        deadline: &Deadline,
         page_callback: Option<Arc<dyn PageCallBack>>,
-    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+    ) -> Result<Received, CallFailure> {
         let mut options = CallOptions::read(deadline.clone());
         if let Some(callback) = page_callback {
             options = options.with_page_callback(callback);
         }
-        Box::pin(self.instance.call_under(HOOK_CALL, params, options))
+        self.instance.call_under(HOOK_CALL, params, options).await
     }
 }
 
@@ -138,7 +128,7 @@ impl HookPrimitives for ProcessHook {
 /// `deadline_exceeded`.
 pub struct HookDriver<'a> {
     hook_name: &'a str,
-    implementation: &'a dyn HookPrimitives,
+    implementation: &'a ProcessHook,
     accounts: &'a dyn Accounts,
     clock: &'a Clock,
     deadline: &'a Deadline,
@@ -150,7 +140,7 @@ impl<'a> HookDriver<'a> {
     #[must_use]
     pub fn new(
         hook_name: &'a str,
-        implementation: &'a dyn HookPrimitives,
+        implementation: &'a ProcessHook,
         accounts: &'a dyn Accounts,
         clock: &'a Clock,
         deadline: &'a Deadline,
@@ -172,21 +162,27 @@ impl<'a> HookDriver<'a> {
     /// `limit_reached` when the Run's Usage refuses the call,
     /// `deadline_exceeded` naming `timeout.hook` when the Hook exceeds its
     /// deadline, or `hook_failed` naming the stage, Hook and cause.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the in-flight Hook call; a call dropped
+    /// once started stays charged in `plugin_calls` without a `plugin_time`
+    /// entry.
     pub async fn call(
         &self,
         params: &HookCallParams,
         page_callback: Option<Arc<dyn PageCallBack>>,
     ) -> Result<(), CallError> {
         let call = PluginCall::of(self.implementation.name(), Primitive::HookCall);
-        self.accounts.call_starts(&call).await?;
-        let started = self.clock.now();
-        let outcome = self.invoke(params, page_callback).await;
-        let failed = outcome.as_ref().err().map(CallError::code);
-        let ended = call.ended(self.clock.now().duration_since(started), failed);
-        match (outcome, self.accounts.call_ended(&ended).await) {
-            (Ok(()), Err(refused)) => Err(refused),
-            (outcome, _) => outcome,
-        }
+        accounted::run(
+            call,
+            self.accounts,
+            self.clock,
+            self.invoke(params, page_callback),
+            |error| Some(error.code()),
+            |_, refused| refused,
+        )
+        .await
     }
 
     async fn invoke(

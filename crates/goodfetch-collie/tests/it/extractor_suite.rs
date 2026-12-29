@@ -13,7 +13,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::framing::Received;
-use goodfetch_engine::plugin_host::instance::CallFailure;
+use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions};
 use goodfetch_engine::plugin_kinds::extractor::{ExtractPrimitives, ExtractorDriver};
 use goodfetch_engine::plugin_kinds::{Accounts, PluginCall};
 use goodfetch_extractor::{BuiltIn, Chosen, Context, Document, Serialization, formats};
@@ -158,6 +158,7 @@ impl ExtractPrimitives for BuiltInExtractor {
     fn content<'call>(
         &'call self,
         params: &'call ExtractContentParams,
+        _options: CallOptions,
     ) -> Pin<Box<dyn Future<Output = Result<Received, CallFailure>> + Send + 'call>> {
         let chosen = Chosen {
             built_in: self.0,

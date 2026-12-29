@@ -20,7 +20,9 @@ use goodfetch_protocol::run::PluginConfinement;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
+use super::{
+    Accounts, Failure, PluginCall, Primitive, SdkCallBounds, accounted, call_sdk_handler_bounded,
+};
 use crate::call_error::{CallError, named};
 use crate::client::Client;
 use crate::clock::Clock;
@@ -34,37 +36,13 @@ pub trait ExtractPrimitives: Send + Sync {
     /// Its name, as `content.extractor` names it.
     fn name(&self) -> &str;
 
-    /// Answers `extract.content` for `params`.
+    /// Answers `extract.content` for `params` under `options` (including
+    /// `deadline`, `forbid_network_callbacks`, and caller `cancel`).
     fn content<'call>(
         &'call self,
         params: &'call ExtractContentParams,
-    ) -> BoxFuture<'call, Result<Received, CallFailure>>;
-
-    /// Answers `extract.content` for `params` under `deadline` directly
-    /// when the implementation enforces deadlines itself (such as a process
-    /// Plugin sending `$/cancel`). Defaults to delegating to
-    /// [`Self::content`] while the driver enforces `deadline`.
-    fn content_under<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
-        deadline: &'call Deadline,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        let _ = (params, deadline);
-        None
-    }
-
-    /// Answers `extract.content` for `params` under full [`CallOptions`] (such
-    /// as `forbid_network_callbacks` and caller `cancel`) when supported by the
-    /// implementation (#4860). Defaults to `None`, letting the driver fall back
-    /// to [`Self::content_under`].
-    fn content_with_options<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
         options: CallOptions,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        let _ = (params, options);
-        None
-    }
+    ) -> BoxFuture<'call, Result<Received, CallFailure>>;
 }
 
 /// An Extractor a process Plugin implements, through its instance.
@@ -115,32 +93,9 @@ impl ExtractPrimitives for ProcessExtractor {
     fn content<'call>(
         &'call self,
         params: &'call ExtractContentParams,
-    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.instance.call(EXTRACT_CONTENT, params))
-    }
-
-    fn content_under<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
-        deadline: &'call Deadline,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.instance.call_under(
-            EXTRACT_CONTENT,
-            params,
-            CallOptions::read(deadline.clone()),
-        )))
-    }
-
-    fn content_with_options<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
         options: CallOptions,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.instance.call_under(
-            EXTRACT_CONTENT,
-            params,
-            options,
-        )))
+    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+        Box::pin(self.instance.call_under(EXTRACT_CONTENT, params, options))
     }
 }
 
@@ -169,7 +124,7 @@ impl SdkExtractor {
     async fn call_client(
         &self,
         params: &ExtractContentParams,
-        deadline: Option<&Deadline>,
+        options: CallOptions,
     ) -> Result<Received, CallFailure> {
         let wire_params = ExtractContentParams {
             url: params.url.clone(),
@@ -179,12 +134,19 @@ impl SdkExtractor {
             bytes: params.bytes.clone(),
             filename: params.filename.clone(),
         };
-        call_sdk_handler(
+        call_sdk_handler_bounded(
             &self.client,
             &self.clock,
             EXTRACT_CONTENT,
             &wire_params,
-            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
+            SdkCallBounds {
+                deadline: options
+                    .deadline
+                    .as_ref()
+                    .map(|d| (d, WaitedFor::PLUGIN_ANSWER)),
+                enclosing: options.enclosing.as_ref(),
+                cancel: options.cancel.as_ref(),
+            },
             || unavailable(&self.name),
             (
                 EXTRACT_HANDLER_FAILED.name,
@@ -207,16 +169,9 @@ impl ExtractPrimitives for SdkExtractor {
     fn content<'call>(
         &'call self,
         params: &'call ExtractContentParams,
+        options: CallOptions,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.call_client(params, None))
-    }
-
-    fn content_under<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
-        deadline: &'call Deadline,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.call_client(params, Some(deadline))))
+        Box::pin(self.call_client(params, options))
     }
 }
 
@@ -258,32 +213,11 @@ impl ExtractPrimitives for RunExtractor {
     fn content<'call>(
         &'call self,
         params: &'call ExtractContentParams,
+        options: CallOptions,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
         match self {
-            Self::Process(extractor) => extractor.content(params),
-            Self::Sdk(extractor) => extractor.content(params),
-        }
-    }
-
-    fn content_under<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
-        deadline: &'call Deadline,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        match self {
-            Self::Process(extractor) => extractor.content_under(params, deadline),
-            Self::Sdk(extractor) => extractor.content_under(params, deadline),
-        }
-    }
-
-    fn content_with_options<'call>(
-        &'call self,
-        params: &'call ExtractContentParams,
-        options: CallOptions,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        match self {
-            Self::Process(extractor) => extractor.content_with_options(params, options),
-            Self::Sdk(_) => None,
+            Self::Process(extractor) => extractor.content(params, options),
+            Self::Sdk(extractor) => extractor.content(params, options),
         }
     }
 }
@@ -430,18 +364,15 @@ impl<'a> ExtractorDriver<'a> {
         forbid_network_callbacks: bool,
     ) -> Result<ExtractContentResult, Failure> {
         let call = PluginCall::of(self.implementation.name(), Primitive::ExtractContent);
-        self.accounts
-            .call_starts(&call)
-            .await
-            .map_err(Failure::Refused)?;
-        let started = self.clock.now();
-        let read = self.read_params(params, forbid_network_callbacks).await;
-        let failed = read.as_ref().err().map(|failure| failure.error().code());
-        let ended = call.ended(self.clock.now().duration_since(started), failed);
-        match (read, self.accounts.call_ended(&ended).await) {
-            (Ok(_), Err(refused)) => Err(Failure::Refused(refused)),
-            (read, _) => read,
-        }
+        accounted::run(
+            call,
+            self.accounts,
+            self.clock,
+            self.read_params(params, forbid_network_callbacks),
+            |failure| Some(failure.error().code()),
+            |_, refused| Failure::Refused(refused),
+        )
+        .await
     }
 
     /// What the implementation answers for `params`, as the driver reads and
@@ -460,26 +391,11 @@ impl<'a> ExtractorDriver<'a> {
         if let Some(cancel) = &self.cancel {
             options = options.with_cancel(cancel.clone());
         }
-        let received =
-            if let Some(with_opts) = self.implementation.content_with_options(&params, options) {
-                with_opts
-                    .await
-                    .map_err(|failure| Failure::of(failure, handler_failed))?
-            } else if let Some(under) = self.implementation.content_under(&params, self.deadline) {
-                under
-                    .await
-                    .map_err(|failure| Failure::of(failure, handler_failed))?
-            } else {
-                self.deadline
-                    .within(
-                        self.clock,
-                        WaitedFor::PLUGIN_ANSWER,
-                        self.implementation.content(&params),
-                    )
-                    .await
-                    .map_err(Failure::DeadlineExceeded)?
-                    .map_err(|failure| Failure::of(failure, handler_failed))?
-            };
+        let received = self
+            .implementation
+            .content(&params, options)
+            .await
+            .map_err(|failure| Failure::of(failure, handler_failed))?;
         if let Some(work) = self.counted_work {
             work.count(CountedRow::PagePluginAnswerParses);
         }
@@ -581,19 +497,12 @@ mod tests {
 
         fn content<'call>(
             &'call self,
-            _params: &'call ExtractContentParams,
-        ) -> BoxFuture<'call, Result<Received, CallFailure>> {
-            unreachable!("content_for_document must invoke content_with_options when implemented")
-        }
-
-        fn content_with_options<'call>(
-            &'call self,
             params: &'call ExtractContentParams,
             options: CallOptions,
-        ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        ) -> BoxFuture<'call, Result<Received, CallFailure>> {
             let captured = Arc::clone(&self.captured);
             let params = params.clone();
-            Some(Box::pin(async move {
+            Box::pin(async move {
                 *captured.lock() = Some((params, options));
                 let result = ExtractContentResult {
                     title: Some("Doc Title".to_owned()),
@@ -602,7 +511,7 @@ mod tests {
                     metadata: BTreeMap::from([("reader".to_owned(), "capturing".to_owned())]),
                 };
                 Ok(Received::of_json(serde_json::to_string(&result).unwrap()))
-            }))
+            })
         }
     }
 
@@ -680,6 +589,113 @@ mod tests {
                 Some(BASE64.encode(b"abc").as_str())
             );
             assert_eq!(params_no_file.filename, None);
+        });
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-process unit test drives SdkExtractor on a paused Clock (ADR 0059)"
+    )]
+    #[test]
+    fn run_extractor_sdk_honors_caller_cancel_and_sends_cancel_notification() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use goodfetch_protocol::connection::CALL_CANCELLED;
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        use crate::client::Outgoing;
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
+            let (client, mut outgoing) = Client::new();
+            let extractor = RunExtractor::Sdk(SdkExtractor::new(
+                "sdk-ext".to_owned(),
+                client,
+                clock,
+            ));
+            let deadline = Deadline::given(&TIMEOUT_PLUGIN, 5_000, SettingsLayer::Default);
+            let cancel = CancellationToken::new();
+            let driver = ExtractorDriver::new(&extractor, &NoopAccounts, &clock, &deadline)
+                .with_cancel(cancel.clone());
+            let url = Url::parse("https://example.test/page").unwrap();
+
+            let call_fut = driver.content(&url, "<p>hello</p>".to_owned());
+            tokio::pin!(call_fut);
+
+            let (sent_id, _reply) = tokio::select! {
+                biased;
+                res = &mut call_fut => panic!("expected request before cancel, got {res:?}"),
+                req = outgoing.recv() => match req {
+                    Some(Outgoing::Request { id, method, reply, .. }) => {
+                        assert_eq!(method, EXTRACT_CONTENT);
+                        (id, reply)
+                    }
+                    _ => panic!("expected Outgoing::Request"),
+                }
+            };
+
+            cancel.cancel();
+
+            // Must resolve promptly without waiting for the 5s deadline.
+            let outcome = tokio::time::timeout(Duration::from_millis(50), &mut call_fut)
+                .await
+                .expect("cancelling CallOptions.cancel must abort SdkExtractor without waiting for deadline");
+            let failure = outcome.expect_err("cancelled call must fail");
+            assert_eq!(failure.error().code(), CALL_CANCELLED.name);
+
+            match outgoing.try_recv() {
+                Ok(Outgoing::Cancel(cancel_id)) => assert_eq!(cancel_id, sent_id),
+                _ => panic!("expected Outgoing::Cancel({sent_id:?})"),
+            }
+        });
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-process unit test drives SdkExtractor on a paused Clock (ADR 0059)"
+    )]
+    #[test]
+    fn run_extractor_sdk_honors_deadline_and_sends_cancel_notification() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        use crate::client::Outgoing;
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
+            let (client, mut outgoing) = Client::new();
+            let extractor =
+                RunExtractor::Sdk(SdkExtractor::new("sdk-ext".to_owned(), client, clock));
+            let deadline = Deadline::given(&TIMEOUT_PLUGIN, 500, SettingsLayer::Default);
+            let driver = ExtractorDriver::new(&extractor, &NoopAccounts, &clock, &deadline);
+            let url = Url::parse("https://example.test/page").unwrap();
+
+            let call_fut = driver.content(&url, "<p>slow</p>".to_owned());
+            tokio::pin!(call_fut);
+
+            let (sent_id, _reply) = tokio::select! {
+                biased;
+                res = &mut call_fut => panic!("expected request before deadline, got {res:?}"),
+                req = outgoing.recv() => match req {
+                    Some(Outgoing::Request { id, method, reply, .. }) => {
+                        assert_eq!(method, EXTRACT_CONTENT);
+                        (id, reply)
+                    }
+                    _ => panic!("expected Outgoing::Request"),
+                }
+            };
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let outcome = call_fut.await;
+            assert!(
+                matches!(outcome, Err(Failure::DeadlineExceeded(_))),
+                "expected DeadlineExceeded, got {outcome:?}"
+            );
+            match outgoing.try_recv() {
+                Ok(Outgoing::Cancel(cancel_id)) => assert_eq!(cancel_id, sent_id),
+                _ => panic!("expected Outgoing::Cancel({sent_id:?})"),
+            }
         });
     }
 }

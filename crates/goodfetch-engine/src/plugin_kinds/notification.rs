@@ -18,7 +18,7 @@ use goodfetch_protocol::plugin::notification::{
     NotificationSendParams, NotificationSendResult,
 };
 
-use super::{Accounts, Failure, PluginCall, Primitive};
+use super::{Accounts, Failure, PluginCall, Primitive, accounted};
 use crate::call_error::{CallError, named};
 use crate::client::{Client, ClientRawError};
 use crate::clock::Clock;
@@ -40,26 +40,13 @@ pub trait NotificationPrimitives: Send + Sync {
     /// Its Plugin or handler name, under which Usage accounts for it.
     fn name(&self) -> &str;
 
-    /// Answers `notification.send` for `params`.
+    /// Answers `notification.send` for `params` as an Effect-class call under
+    /// `options` (carrying `deadline` and `uncertain` reporter).
     fn send<'call>(
         &'call self,
         params: &'call NotificationSendParams,
+        options: CallOptions,
     ) -> BoxFuture<'call, Result<Received, CallFailure>>;
-
-    /// Answers `notification.send` for `params` under `deadline` as an
-    /// Effect-class call directly when the implementation enforces deadlines
-    /// and uncertain reporting itself (such as a process Plugin sending
-    /// `$/cancel` and reporting abandoned Effects). Defaults to `None`, so
-    /// [`NotificationDriver`] enforces `deadline` and reports uncertainty.
-    fn send_under<'call>(
-        &'call self,
-        params: &'call NotificationSendParams,
-        deadline: &'call Deadline,
-        uncertain: Arc<dyn UncertainReporter>,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        let _ = (params, deadline, uncertain);
-        None
-    }
 }
 
 /// A Notification channel a process Plugin implements, through its instance.
@@ -91,28 +78,16 @@ impl NotificationPrimitives for ProcessNotificationChannel {
     fn send<'call>(
         &'call self,
         params: &'call NotificationSendParams,
+        options: CallOptions,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
         Box::pin(self.instance.call_under(
             NOTIFICATION_SEND,
             params,
             CallOptions {
                 class: OperationClass::Effect,
-                ..CallOptions::default()
+                ..options
             },
         ))
-    }
-
-    fn send_under<'call>(
-        &'call self,
-        params: &'call NotificationSendParams,
-        deadline: &'call Deadline,
-        uncertain: Arc<dyn UncertainReporter>,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.instance.call_under(
-            NOTIFICATION_SEND,
-            params,
-            CallOptions::effect(deadline.clone(), uncertain),
-        )))
     }
 }
 
@@ -190,8 +165,7 @@ impl SdkNotificationChannel {
     async fn call_client(
         &self,
         params: &NotificationSendParams,
-        deadline: Option<&Deadline>,
-        uncertain: Option<Arc<dyn UncertainReporter>>,
+        options: CallOptions,
     ) -> Result<Received, CallFailure> {
         let wire_params = NotificationSendParams {
             event_id: params.event_id.clone(),
@@ -205,9 +179,10 @@ impl SdkNotificationChannel {
             .send_raw(NOTIFICATION_SEND, &wire_params)
             .await
             .map_err(|_| CallFailure::Unavailable(unavailable(&self.channel)))?;
-        let mut guard = uncertain
+        let mut guard = options
+            .uncertain
             .map(|reporter| UncertainGuard::new(reporter, self.name.clone(), sent.id().clone()));
-        let outcome = match deadline {
+        let outcome = match options.deadline.as_ref() {
             Some(deadline) => match deadline
                 .within(&self.clock, WaitedFor::PLUGIN_ANSWER, sent.answer())
                 .await
@@ -267,21 +242,9 @@ impl NotificationPrimitives for SdkNotificationChannel {
     fn send<'call>(
         &'call self,
         params: &'call NotificationSendParams,
+        options: CallOptions,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.call_client(params, None, None))
-    }
-
-    fn send_under<'call>(
-        &'call self,
-        params: &'call NotificationSendParams,
-        deadline: &'call Deadline,
-        uncertain: Arc<dyn UncertainReporter>,
-    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.call_client(
-            params,
-            Some(deadline),
-            Some(uncertain),
-        )))
+        Box::pin(self.call_client(params, options))
     }
 }
 
@@ -426,23 +389,15 @@ impl<'a> NotificationDriver<'a> {
         params: &NotificationSendParams,
     ) -> Result<(), NotificationSendFailure> {
         let call = PluginCall::of(self.implementation.name(), Primitive::NotificationSend);
-        self.accounts
-            .call_starts(&call)
-            .await
-            .map_err(|refused| NotificationSendFailure::Failed(Failure::Refused(refused)))?;
-        let started = self.clock.now();
-        let outcome = self.deliver(params).await;
-        let failed = outcome
-            .as_ref()
-            .err()
-            .map(|failure| failure.failure().error().code());
-        let ended = call.ended(self.clock.now().duration_since(started), failed);
-        match (outcome, self.accounts.call_ended(&ended).await) {
-            (Ok(()), Err(refused)) => {
-                Err(NotificationSendFailure::Failed(Failure::Refused(refused)))
-            }
-            (outcome, _) => outcome,
-        }
+        accounted::run(
+            call,
+            self.accounts,
+            self.clock,
+            self.deliver(params),
+            |failure| Some(failure.failure().error().code()),
+            |_, refused| NotificationSendFailure::Failed(Failure::Refused(refused)),
+        )
+        .await
     }
 
     /// Calls `notification.send`, checks `{ delivered: true }`, and splits
@@ -454,69 +409,23 @@ impl<'a> NotificationDriver<'a> {
         let tracker = Arc::new(TrackingReporter::new(self.uncertain.clone()));
         let reporter: Arc<dyn UncertainReporter> = Arc::clone(&tracker) as _;
         let handler_failed = || self.handler_failed(&params.event_id);
-        let received = if let Some(under) =
-            self.implementation
-                .send_under(params, self.deadline, reporter)
-        {
-            match under.await {
-                Ok(received) => received,
-                Err(failure) => {
-                    let kind_failure = Failure::of(failure, handler_failed);
-                    return Err(
-                        if tracker.was_reported()
-                            || matches!(
-                                kind_failure,
-                                Failure::DeadlineExceeded(_) | Failure::Crashed(_)
-                            )
-                        {
-                            NotificationSendFailure::Uncertain(kind_failure)
-                        } else {
-                            NotificationSendFailure::Failed(kind_failure)
-                        },
-                    );
-                }
-            }
-        } else {
-            let answer = match self
-                .deadline
-                .within(
-                    self.clock,
-                    WaitedFor::PLUGIN_ANSWER,
-                    self.implementation.send(params),
-                )
-                .await
-            {
-                Ok(answer) => answer,
-                Err(deadline_error) => {
-                    tracker.report(UncertainCall {
-                        plugin: self.implementation.name().to_owned(),
-                        call_id: RequestId::Text(params.event_id.clone()),
-                        method: NOTIFICATION_SEND.to_owned(),
-                        reason: UncertainReason::Interrupted,
-                    });
-                    return Err(NotificationSendFailure::Uncertain(
-                        Failure::DeadlineExceeded(deadline_error),
-                    ));
-                }
-            };
-            match answer {
-                Ok(received) => received,
-                Err(failure) => {
-                    let kind_failure = Failure::of(failure, handler_failed);
-                    if matches!(
-                        kind_failure,
-                        Failure::DeadlineExceeded(_) | Failure::Crashed(_)
-                    ) {
-                        tracker.report(UncertainCall {
-                            plugin: self.implementation.name().to_owned(),
-                            call_id: RequestId::Text(params.event_id.clone()),
-                            method: NOTIFICATION_SEND.to_owned(),
-                            reason: UncertainReason::Interrupted,
-                        });
-                        return Err(NotificationSendFailure::Uncertain(kind_failure));
-                    }
-                    return Err(NotificationSendFailure::Failed(kind_failure));
-                }
+        let options = CallOptions::effect(self.deadline.clone(), reporter);
+        let received = match self.implementation.send(params, options).await {
+            Ok(received) => received,
+            Err(failure) => {
+                let kind_failure = Failure::of(failure, handler_failed);
+                return Err(
+                    if tracker.was_reported()
+                        || matches!(
+                            kind_failure,
+                            Failure::DeadlineExceeded(_) | Failure::Crashed(_)
+                        )
+                    {
+                        NotificationSendFailure::Uncertain(kind_failure)
+                    } else {
+                        NotificationSendFailure::Failed(kind_failure)
+                    },
+                );
             }
         };
         let result = received.read::<NotificationSendResult>().map_err(|error| {

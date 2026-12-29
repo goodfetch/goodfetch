@@ -94,6 +94,16 @@ expression: changes(&workspace)
 @@ -3 +3 @@
 -  "version": "0.0.0",
 +  "version": "1.4.0",
+--- a/sdks/typescript/collie-live-view-react/package.json
++++ b/sdks/typescript/collie-live-view-react/package.json
+@@ -3 +3 @@
+-  "version": "0.0.0",
++  "version": "1.4.0",
+--- a/sdks/typescript/collie-live-view/package.json
++++ b/sdks/typescript/collie-live-view/package.json
+@@ -3 +3 @@
+-  "version": "0.0.0",
++  "version": "1.4.0",
 --- a/sdks/typescript/collie/package.json
 +++ b/sdks/typescript/collie/package.json
 @@ -3 +3 @@

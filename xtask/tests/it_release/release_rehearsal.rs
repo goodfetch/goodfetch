@@ -85,6 +85,8 @@ fn packaged_wheels_and_npm_packages_install_cleanly_without_install_scripts() {
     // Verify no npm package defines any lifecycle/install script.
     for dir in [
         "collie-client",
+        "collie-live-view",
+        "collie-live-view-react",
         "collie",
         "foxhound",
         "collie-linux-x64",

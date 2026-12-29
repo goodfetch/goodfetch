@@ -223,6 +223,33 @@ fn assert_npm_packages(workspace: &Workspace) {
     assert!(client_pkg.get("private").is_none());
     assert!(client_pkg.get("scripts").is_none());
 
+    let live_view_pkg: Value =
+        serde_json::from_str(&workspace.read_text("packaged/npm/collie-live-view/package.json"))
+            .unwrap();
+    assert_eq!(
+        live_view_pkg["name"].as_str(),
+        Some("@goodfetch/collie-live-view")
+    );
+    assert_eq!(live_view_pkg["version"].as_str(), Some("1.4.0"));
+    assert!(live_view_pkg.get("private").is_none());
+    assert!(live_view_pkg.get("scripts").is_none());
+
+    let live_view_react_pkg: Value = serde_json::from_str(
+        &workspace.read_text("packaged/npm/collie-live-view-react/package.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        live_view_react_pkg["name"].as_str(),
+        Some("@goodfetch/collie-live-view-react")
+    );
+    assert_eq!(live_view_react_pkg["version"].as_str(), Some("1.4.0"));
+    assert!(live_view_react_pkg.get("private").is_none());
+    assert!(live_view_react_pkg.get("scripts").is_none());
+    assert_eq!(
+        live_view_react_pkg["dependencies"]["@goodfetch/collie-live-view"].as_str(),
+        Some("1.4.0")
+    );
+
     for product in ["collie", "foxhound"] {
         let root_pkg: Value = serde_json::from_str(
             &workspace.read_text(&format!("packaged/npm/{product}/package.json")),

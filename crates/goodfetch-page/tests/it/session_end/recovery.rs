@@ -1578,33 +1578,39 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
     >;
 
-    async fn approve_next_pending(person: &mut RpcClient, expected_kind: &str) -> Value {
+    async fn approve_next_pending(
+        person: &mut RpcClient,
+        expected_action: &str,
+        answer: &str,
+    ) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let listed = person.call("needs_you.list", json!({})).await;
             assert!(listed.get("result").is_some(), "needs_you.list: {listed}");
-            if let Some(item) = listed["result"]["items"]
-                .as_array()
-                .and_then(|items| items.iter().find(|i| i["kind"] == json!(expected_kind)))
-                .cloned()
-            {
+            if let Some(item) = listed["result"]["items"].as_array().and_then(|items| {
+                items.iter().find(|i| {
+                    i["kind"] == json!("human_pause")
+                        && i["details"]["action"] == json!(expected_action)
+                })
+            }) {
+                let item = item.clone();
                 let id = item["id"].as_str().unwrap().to_owned();
                 let answered = person
                     .call(
-                        "needs_you.answer_approval",
-                        json!({ "id": id, "approve": true }),
+                        "human_pause.answer",
+                        json!({ "pause": id, "answer": answer }),
                     )
                     .await;
                 assert_eq!(
                     answered["result"]["accepted"],
                     json!(true),
-                    "needs_you.answer_approval: {answered}"
+                    "human_pause.answer: {answered}"
                 );
                 return item;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for `{expected_kind}` in needs_you.list; last={listed}"
+                "timed out waiting for `human_pause` ({expected_action}) in needs_you.list; last={listed}"
             );
             tokio::task::yield_now().await;
         }
@@ -1757,9 +1763,9 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                             }
                         }),
                     ),
-                    approve_next_pending(&mut person, "approval_requested"),
+                    approve_next_pending(&mut person, "import_login", "approve"),
                 );
-                assert_eq!(open_approval["kind"], json!("approval_requested"));
+                assert_eq!(open_approval["kind"], json!("human_pause"));
                 assert!(opened.get("result").is_some(), "run.new_session: {opened}");
                 let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
                 *sid_out.lock().unwrap() = sid.clone();
@@ -1810,12 +1816,12 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
 
                 let (went, nav_approval) = tokio::join!(
                     recipe.call("page.goto", json!({ "page_id": pid, "url": unlisted_p2 })),
-                    approve_next_pending(&mut person, "approval_requested"),
+                    approve_next_pending(&mut person, "navigate_unlisted_domain", "add_domain"),
                 );
                 assert_eq!(
                     nav_approval["kind"],
-                    json!("approval_requested"),
-                    "resumed Recipe bound Session must raise approval_requested: {nav_approval}"
+                    json!("human_pause"),
+                    "resumed Recipe bound Session must raise human_pause: {nav_approval}"
                 );
                 assert_eq!(
                     nav_approval["details"]["target_domain"],

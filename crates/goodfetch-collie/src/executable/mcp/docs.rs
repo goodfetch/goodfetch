@@ -24,6 +24,10 @@ const EMBEDDED_DOC_PAGES: &[(&str, &str)] = &[
         include_str!("../../../../../docs/lent-page-commands.md"),
     ),
     (
+        "live-view.md",
+        include_str!("../../../../../docs/live-view.md"),
+    ),
+    (
         "mcp-frameworks.md",
         include_str!("../../../../../docs/mcp-frameworks.md"),
     ),

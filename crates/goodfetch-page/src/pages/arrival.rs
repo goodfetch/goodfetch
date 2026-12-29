@@ -4,6 +4,7 @@
 
 use goodfetch_engine::events::Events;
 use goodfetch_protocol::page::{PAGE_DOWNLOAD, PageDownload, PageId};
+use goodfetch_protocol::run::RunId;
 
 use crate::cdp::driver::{Arrived, ArrivedDocument};
 use crate::page_navigation::Destination;
@@ -14,6 +15,7 @@ use crate::sessions::OpenPage;
 /// committed `loaderId`); none for a document without one, and for a download,
 /// which is published on `events`.
 pub(super) async fn arrived(
+    run_id: &RunId,
     page_id: &PageId,
     arrived: Arrived,
     events: &Events,
@@ -25,8 +27,9 @@ pub(super) async fn arrived(
             suggested_filename,
         } => {
             events
-                .publish(
+                .publish_for_run(
                     &PAGE_DOWNLOAD,
+                    run_id,
                     Some(&page_id.0),
                     &PageDownload {
                         page_id: page_id.clone(),

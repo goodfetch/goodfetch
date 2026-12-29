@@ -70,7 +70,7 @@ use goodfetch_protocol::connection::{
     TOO_MANY_CALLS, TooManyCallsDetails,
 };
 use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
-use goodfetch_protocol::events::{CREDIT, CreditParams};
+use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::foxhound_names;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId, TraceContext};
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
@@ -1974,14 +1974,17 @@ impl<'owner> Session<'owner> {
                         .err();
                     Some(refused.unwrap_or_else(too_many_calls))
                 } else {
-                    let result = if self.connection.engine.has_group_router()
-                        && !handler.streams()
-                        && handler.input().is_none()
-                    {
-                        self.call_group_routed(id, &handler, call.params()).await
-                    } else {
-                        self.call(id, &handler, call.params()).await
-                    };
+                    let result =
+                        if self.connection.engine.has_group_router() && handler.input().is_none() {
+                            if handler.streams() {
+                                self.call_streaming_group_guarded(id, &handler, call.params())
+                                    .await
+                            } else {
+                                self.call_group_routed(id, &handler, call.params()).await
+                            }
+                        } else {
+                            self.call(id, &handler, call.params()).await
+                        };
                     match result {
                         Ok(()) => return Flow::Continue,
                         Err((refused, error)) => {
@@ -2232,6 +2235,74 @@ impl<'owner> Session<'owner> {
             .await;
             let _ = completed.send(Told::CallEnded(id)).await;
             let _ = outgoing.send(line).await;
+        });
+        Ok(())
+    }
+
+    /// Group ownership guard for Run-scoped streaming operations beyond
+    /// `events.subscribe` (ADR 0055): entered only when this engine belongs to
+    /// a Daemon group. Uses the zero-copy [`extract_run_id_fast`] scan so
+    /// operations carrying only `session_id`/`page_id` stay unaffected,
+    /// fast-paths locally coordinated and locally owned Runs with zero network
+    /// round trips, and answers `run_moved { run_id, owner, advertise_url }`
+    /// before starting local stream execution when another Group member owns
+    /// the Run.
+    async fn call_streaming_group_guarded(
+        &mut self,
+        id: RequestId,
+        handler: &Handler,
+        params: Option<&str>,
+    ) -> Result<(), (RequestId, CallError)> {
+        let operation = handler.operation();
+        if operation.name == EVENTS_SUBSCRIBE.name
+            || matches!(operation.group_routing(), GroupRouting::Local)
+        {
+            return self.call(id, handler, params).await;
+        }
+        let Some(run_id) = extract_run_id_fast(params) else {
+            return self.call(id, handler, params).await;
+        };
+        if self.connection.engine.is_coordinated_locally(&run_id) {
+            return self.call(id, handler, params).await;
+        }
+        let Some(router) = self.connection.engine.group_router() else {
+            return self.call(id, handler, params).await;
+        };
+        let token = self.owner.token().child_token();
+        let credits = Credits::new();
+        let stream = CallStream::new(
+            CallNotifier::new(id.clone(), self.outgoing.clone()),
+            credits.clone(),
+        );
+        let closing = self.closing.clone().filter(|_| operation.cancellable);
+        self.in_flight.insert(
+            id.clone(),
+            InFlight {
+                token: token.clone(),
+                cancellable: operation.cancellable,
+                credits: Some(credits),
+                input: None,
+            },
+        );
+        let call = StreamingGuardCall {
+            router,
+            run_id,
+            stream,
+            dispatch: Arc::clone(&self.dispatch),
+            connection: Arc::clone(&self.connection),
+            handler: handler.clone(),
+            id: id.clone(),
+            token,
+            params_raw: params.map(str::to_owned),
+            closing,
+            form: self.form(),
+            fallback_trace: self.fallback_trace.clone(),
+        };
+        let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
+        self.owner.spawn(async move {
+            let line = verify_and_run_streaming_locally(call).await;
+            let _ = completed.send(Told::CallEnded(id)).await;
+            let _ = outgoing.send(line.into()).await;
         });
         Ok(())
     }
@@ -3171,6 +3242,76 @@ async fn route_or_run_locally(
         Err(error) => {
             record(operation.name, Some(error.code()));
             failure_line(Some(id.clone()), &error, form).into()
+        }
+    }
+}
+
+struct StreamingGuardCall {
+    router: Arc<dyn crate::engine_context::GroupRouter>,
+    run_id: RunId,
+    stream: CallStream,
+    dispatch: Arc<Dispatch>,
+    connection: Arc<ConnectionContext>,
+    handler: Handler,
+    id: RequestId,
+    token: CancellationToken,
+    params_raw: Option<String>,
+    closing: Option<Closing>,
+    form: Form,
+    fallback_trace: Option<TraceContext>,
+}
+
+async fn verify_and_run_streaming_locally(call: StreamingGuardCall) -> Vec<u8> {
+    let StreamingGuardCall {
+        router,
+        run_id,
+        stream,
+        dispatch,
+        connection,
+        handler,
+        id,
+        token,
+        params_raw,
+        closing,
+        form,
+        fallback_trace,
+    } = call;
+    let operation = handler.operation();
+    let check = if operation.cancellable {
+        tokio::select! {
+            biased;
+            res = router.verify_streaming_run_ownership(run_id) => res,
+            () = token.cancelled() => Err(closing
+                .as_ref()
+                .and_then(Closing::error)
+                .unwrap_or_else(cancelled_by_client)),
+        }
+    } else {
+        router.verify_streaming_run_ownership(run_id).await
+    };
+    if let Err(error) = check {
+        record(operation.name, Some(error.code()));
+        return failure_line(Some(id), &error, form);
+    }
+    let origin = CallOrigin::Client {
+        connection: &connection,
+        closing: closing.as_ref(),
+        fallback_trace: fallback_trace.as_ref(),
+        channels: Some(CallChannels::new(Some(stream), None)),
+    };
+    match dispatch
+        .start_call(&handler, &id, &token, params_raw.as_deref(), origin)
+        .await
+    {
+        Ok(started) => {
+            let call_form = started.form.unwrap_or(form);
+            started
+                .into_line(operation.name, &id, &token, closing.as_ref(), call_form)
+                .await
+        }
+        Err(error) => {
+            record(operation.name, Some(error.code()));
+            failure_line(Some(id), &error, form)
         }
     }
 }
@@ -4472,5 +4613,285 @@ mod tests {
         };
         assert_rejected(rpc_answer);
         assert_rejected(records_answer);
+    }
+
+    /// On a Group member, Run-scoped streaming operations carrying top-level
+    /// `run_id` (`run.records`, `export.stream`, `page.body`, `checkpoint.stream`,
+    /// `trace.stream`, `key_value_store.keys`, `download.save_as` with `run_id`)
+    /// answer `run_moved { run_id, owner, advertise_url }` before starting
+    /// local execution, while locally coordinated Runs and `session_id`/`page_id`
+    /// streaming operations without `run_id` execute locally (ADR 0055).
+    #[test]
+    fn run_scoped_streaming_calls_answer_run_moved_before_local_execution_while_unscoped_streams_run_locally()
+     {
+        use std::pin::Pin;
+
+        use goodfetch_protocol::catalog::OperationKind;
+        use goodfetch_protocol::jsonrpc::ProtocolFailure;
+        use goodfetch_protocol::run::RunId;
+
+        use crate::call_error::CallError;
+
+        const RUN_RECORDS_OP: Operation = Operation {
+            name: "run.records",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+        const EXPORT_STREAM_OP: Operation = Operation {
+            name: "export.stream",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+        const PAGE_ON_OP: Operation = Operation {
+            name: "page.on",
+            kind: OperationKind::Event,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+        const UNSCOPED_SAVE_AS_OP: Operation = Operation {
+            name: "test.save_as",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+
+        struct StubStreamRouter {
+            remote_run: RunId,
+            advertise_url: Option<String>,
+        }
+
+        impl crate::engine_context::GroupRouter for StubStreamRouter {
+            fn route_unary(
+                &self,
+                _call: crate::engine_context::ForwardedCall,
+                _run_id: Option<RunId>,
+                _placement: Option<goodfetch_protocol::group::PlacementRequest>,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::engine_context::RoutedCall, CallError>>
+                        + Send,
+                >,
+            > {
+                Box::pin(async { Ok(crate::engine_context::RoutedCall::Local) })
+            }
+
+            fn verify_streaming_run_ownership(
+                &self,
+                run_id: RunId,
+            ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
+                let remote_run = self.remote_run.clone();
+                let advertise_url = self.advertise_url.clone();
+                Box::pin(async move {
+                    if run_id == remote_run {
+                        Err(CallError::new(
+                            &goodfetch_protocol::group::RUN_MOVED,
+                            format!("Run `{run_id}` moved to Group member `worker-b`."),
+                            &goodfetch_protocol::group::RunMovedDetails {
+                                run_id,
+                                owner: Some("worker-b".to_owned()),
+                                advertise_url,
+                            },
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+
+            fn route_events(
+                &self,
+                _run_id: RunId,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::engine_context::EventsRoute, CallError>>
+                        + Send,
+                >,
+            > {
+                Box::pin(async { Ok(crate::engine_context::EventsRoute::Local) })
+            }
+
+            fn forward_events(
+                &self,
+                _owner: String,
+                _peer_address: String,
+                _params: goodfetch_protocol::events::EventsSubscribeParams,
+                _for_model: bool,
+            ) -> crate::engine_context::ForwardedEventsFuture {
+                Box::pin(async {
+                    Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "unused",
+                    ))
+                })
+            }
+
+            fn route_live_view(
+                &self,
+                _session: goodfetch_protocol::page::SessionId,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::engine_context::LiveViewRoute, CallError>>
+                        + Send,
+                >,
+            > {
+                Box::pin(async {
+                    Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "unused",
+                    ))
+                })
+            }
+
+            fn open_live_view_relay(
+                &self,
+                _owner: String,
+                _peer_address: String,
+                _session: goodfetch_protocol::page::SessionId,
+                _screen: goodfetch_protocol::live_view::LiveViewScreen,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::engine_context::LiveViewRelay, CallError>>
+                        + Send,
+                >,
+            > {
+                Box::pin(async {
+                    Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "unused",
+                    ))
+                })
+            }
+
+            fn verify_live_view_token(
+                &self,
+                _session: &goodfetch_protocol::page::SessionId,
+                _token: &str,
+            ) -> bool {
+                false
+            }
+
+            fn handoff_after_drain(
+                &self,
+                _deadline: tokio::time::Instant,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+
+            fn member_name(&self) -> &str {
+                "lead-a"
+            }
+        }
+
+        let env = TestEnv::new();
+        let executed = Arc::new(crate::sync::AtomicUsize::new(0));
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        goodfetch_test_support::runtime().block_on(async {
+            let mut contribution = Contribution::new("streaming-guard-test")
+                .with_local_run_coordinator(Arc::new(|run_id| {
+                    run_id.as_str() == "run-coordinated-local"
+                }));
+            for op in [
+                &RUN_RECORDS_OP,
+                &EXPORT_STREAM_OP,
+                &PAGE_ON_OP,
+                &UNSCOPED_SAVE_AS_OP,
+            ] {
+                let count = Arc::clone(&executed);
+                contribution = contribution.with_handler(
+                    Handler::new(op, move |_: Value, _: CallContext| {
+                        let count = Arc::clone(&count);
+                        async move {
+                            count.fetch_add(1, crate::sync::Ordering::SeqCst);
+                            Ok(json!({ "local": true }))
+                        }
+                    })
+                    .streaming(),
+                );
+            }
+            let composition = Composition::default().with(contribution);
+            let mut session = start_session_with(&env, &identity, composition).await;
+            session
+                .engine_ctx
+                .set_group_router(Some(Arc::new(StubStreamRouter {
+                    remote_run: RunId::parse("run-remote-b").unwrap(),
+                    advertise_url: Some("ws://127.0.0.1:9443".to_owned()),
+                })));
+
+            for (idx, method) in [
+                "run.records",
+                "export.stream",
+                "page.body",
+                "checkpoint.stream",
+                "trace.stream",
+                "key_value_store.keys",
+                "download.save_as",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": method,
+                    "params": { "run_id": "run-remote-b" },
+                });
+                session
+                    .writer
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .unwrap();
+                session.writer.flush().await.unwrap();
+                let line = session.lines.next_line().await.unwrap().unwrap();
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                let err = &reply["error"];
+                assert_eq!(err["data"]["code"], json!("run_moved"), "{method}: {reply}");
+                assert_eq!(err["data"]["owner"], json!("worker-b"), "{method}: {reply}");
+                assert_eq!(
+                    err["data"]["advertise_url"],
+                    json!("ws://127.0.0.1:9443"),
+                    "{method}: {reply}"
+                );
+            }
+            assert_eq!(
+                executed.load(crate::sync::Ordering::SeqCst),
+                0,
+                "local streaming handlers must never execute for remote-owned Runs"
+            );
+
+            // Locally coordinated Run bypasses the router and executes locally.
+            let local_coord = session
+                .request("run.records", &json!({ "run_id": "run-coordinated-local" }))
+                .await;
+            assert_eq!(local_coord, json!({ "local": true }));
+
+            // Streaming ops without top-level `run_id` stay unaffected.
+            let page_on = session
+                .request("page.on", &json!({ "page_id": "p-1" }))
+                .await;
+            assert_eq!(page_on, json!({ "local": true }));
+            let dl_unscoped = session
+                .request("test.save_as", &json!({ "download_id": "d-1" }))
+                .await;
+            assert_eq!(dl_unscoped, json!({ "local": true }));
+            assert_eq!(executed.load(crate::sync::Ordering::SeqCst), 3);
+
+            let SessionParts {
+                client,
+                runs,
+                events,
+                engine_ctx,
+                engine_owner,
+                lines,
+                writer,
+            } = session;
+            drop((client, runs, events, engine_ctx, lines, writer));
+            engine_owner.wait().await;
+        });
     }
 }

@@ -309,7 +309,7 @@ impl Pages {
             read_encoding,
         } = navigated;
         let arrived_doc = match events {
-            Some(events) => arrived(page_id, landed, events).await,
+            Some(events) => arrived(page.run.identity.id(), page_id, landed, events).await,
             None => match landed {
                 crate::cdp::driver::Arrived::Document(doc) => doc.map(|doc| *doc),
                 crate::cdp::driver::Arrived::Download { .. } => None,

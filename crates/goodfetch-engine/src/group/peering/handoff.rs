@@ -81,6 +81,12 @@ struct PreparedCheckpoint {
     sha256: String,
 }
 
+/// Destination recorded once a Run handoff succeeds on the target Group member.
+struct HandoffOutcome {
+    owner: String,
+    advertise_url: Option<String>,
+}
+
 impl Peering {
     /// Drains live Runs for a removal (`group leave` or `StatefulSet` scale-down)
     /// and hands every non-machine-bound Run's Checkpoint over the peer link to
@@ -182,8 +188,12 @@ impl Peering {
                 () = self.clock.sleep(remaining) => None,
             };
             match outcome {
-                Some(Ok(answered)) => {
-                    self.mark_run_moved(&prepared.run_id, Some(answered.owner));
+                Some(Ok(outcome)) => {
+                    self.mark_run_moved(
+                        &prepared.run_id,
+                        Some(outcome.owner),
+                        outcome.advertise_url,
+                    );
                     summary.handed_off.push(prepared.run_id.as_str().to_owned());
                 }
                 Some(Err(error)) => {
@@ -249,7 +259,7 @@ impl Peering {
         kept: &KeptIdentity,
         prepared: &PreparedCheckpoint,
         adopt: bool,
-    ) -> Result<PeerRunHandoffResult, CallError> {
+    ) -> Result<HandoffOutcome, CallError> {
         let request = PlacementRequest {
             receiving_member: self.name.clone(),
             exclude_members: vec![self.name.clone()],
@@ -258,7 +268,7 @@ impl Peering {
         };
         let route = self.place_run(&request).await?;
         let lead_epoch = self.highest_epoch().await;
-        send_handoff_to_route(
+        let answered = send_handoff_to_route(
             kept,
             &self.identity,
             (self.clock, self.waits().peer_opening_timeout),
@@ -268,7 +278,11 @@ impl Peering {
             Some(self.name.clone()),
             adopt,
         )
-        .await
+        .await?;
+        Ok(HandoffOutcome {
+            owner: answered.owner,
+            advertise_url: route.advertise_url,
+        })
     }
 
     /// Answers an incoming `group.run.handoff` peer RPC on the destination

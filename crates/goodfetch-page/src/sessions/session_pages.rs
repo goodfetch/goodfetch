@@ -543,7 +543,9 @@ impl Sessions {
                 page_id: page.clone(),
                 session_id: session.clone(),
             };
-            stream.publish(&SESSION_PAGE, Some(&session.0), &ev).await;
+            stream
+                .publish_for_run(&SESSION_PAGE, open.run.identity.id(), Some(&session.0), &ev)
+                .await;
         }
         page
     }

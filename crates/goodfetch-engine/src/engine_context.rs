@@ -664,6 +664,16 @@ pub(crate) trait GroupRouter: Send + Sync {
         placement: Option<PlacementRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<RoutedCall, CallError>> + Send>>;
 
+    /// Verifies that this Group member owns `run_id` before starting a
+    /// Run-scoped streaming operation (other than `events.subscribe`).
+    /// Fast-paths locally owned Runs with zero network round trips and answers
+    /// `Err(run_moved)` carrying `advertise_url` when another Group member
+    /// owns `run_id` (ADR 0055).
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: RunId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
+
     /// Resolves how `events.subscribe` for `run_id` should be served: locally,
     /// redirected to `daemon.advertise_url`, or forwarded over the peer link.
     fn route_events(

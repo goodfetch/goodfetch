@@ -783,6 +783,14 @@ impl crate::engine_context::GroupRouter for GroupRouterImpl {
         Box::pin(async move { peering.route_unary_call(call, run_id, placement).await })
     }
 
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: goodfetch_protocol::run::RunId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.verify_streaming_run_ownership(&run_id).await })
+    }
+
     fn route_events(
         &self,
         run_id: goodfetch_protocol::run::RunId,

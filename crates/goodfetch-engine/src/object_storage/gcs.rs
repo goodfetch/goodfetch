@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::sync::AsyncMutex;
 use data_encoding::BASE64URL_NOPAD;
 use hyper::body::Bytes;
 use hyper::header::HeaderValue;
@@ -16,7 +17,6 @@ use rustls::pki_types::pem::PemObject as _;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use url::Url;
 
 use super::url::{ObjectLocation, encode_component};
@@ -27,14 +27,14 @@ const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 const ASSERTION_LIFETIME_SECS: u64 = 3600;
 
-/// Cached OAuth2 Bearer access token obtained via service-account JWT exchange.
+/// Cached `OAuth2` Bearer access token obtained via service-account JWT exchange.
 #[derive(Clone)]
 struct CachedToken {
     token: SecretString,
     expires_at: SystemTime,
 }
 
-/// Google service account key parsed from JSON, with an in-memory cached OAuth2
+/// Google service account key parsed from JSON, with an in-memory cached `OAuth2`
 /// access token exchanged over `http_client` (zero IMDS probes, ADR 0043).
 #[derive(Clone)]
 pub(crate) struct ServiceAccountAuth {
@@ -42,7 +42,7 @@ pub(crate) struct ServiceAccountAuth {
     private_key: SecretString,
     private_key_id: Option<String>,
     token_uri: Url,
-    cached: Arc<Mutex<Option<CachedToken>>>,
+    cached: Arc<AsyncMutex<Option<CachedToken>>>,
 }
 
 impl std::fmt::Debug for ServiceAccountAuth {
@@ -96,7 +96,7 @@ impl ServiceAccountAuth {
             private_key: SecretString::from(private_key.to_owned()),
             private_key_id: field("private_key_id").map(str::to_owned),
             token_uri,
-            cached: Arc::new(Mutex::new(None)),
+            cached: Arc::new(AsyncMutex::new(None)),
         };
         // Validate that the private key loads and supports RS256 up front.
         let _ = account.load_signer()?;
@@ -492,7 +492,7 @@ pub(crate) fn translate_error(status: u16, body: &str) -> StoreError {
     }
 }
 
-/// Translates an OAuth2 token endpoint error response (`error` JSON field or HTTP status).
+/// Translates an `OAuth2` token endpoint error response (`error` JSON field or HTTP status).
 pub(super) fn translate_token_error(status: u16, body: &str) -> StoreError {
     let code = serde_json::from_str::<Value>(body)
         .ok()

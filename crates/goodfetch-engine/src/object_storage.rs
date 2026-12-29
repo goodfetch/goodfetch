@@ -61,7 +61,7 @@ const DEFAULT_S3_REGION: &str = "us-east-1";
 /// Maximum object response size downloaded in one request (512 MiB).
 const MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 
-/// Maximum OAuth2 token exchange response size (1 MiB).
+/// Maximum `OAuth2` token exchange response size (1 MiB).
 const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Default single-PUT threshold for S3 (5 MiB): payloads above this use
@@ -697,113 +697,123 @@ impl Driver {
     /// Dropping the future closes any in-flight HTTP request and discards buffered bytes.
     pub async fn get_object(&self, object: &ObjectLocation) -> Result<GetResponse, StoreError> {
         match &self.config {
-            StoreConfig::S3(cfg) => {
-                let url = cfg.object_url(object, None)?;
-                let (headers, bytes) = self
-                    .send_with_retry(
-                        || cfg.sign(Method::GET, &url, &[], Bytes::new(), self.clock.wall()),
-                        |status, body, _| s3::translate_error(status, body),
-                    )
-                    .await?;
-                let etag = headers
-                    .get(hyper::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                Ok(GetResponse {
-                    bytes,
-                    version: ObjectVersion {
-                        etag,
-                        generation: None,
-                    },
-                })
-            }
-            StoreConfig::Gcs(cfg) => {
-                let url = cfg.download_url(object)?;
-                let token = self.gcs_token(cfg).await?;
-                let (headers, bytes) = self
-                    .send_with_retry(
-                        || {
-                            gcs::GcsConfig::request_with_token(
-                                Method::GET,
-                                &url,
-                                None,
-                                token.as_ref(),
-                                Bytes::new(),
-                            )
-                        },
-                        |status, body, _| gcs::translate_error(status, body),
-                    )
-                    .await?;
-                let header_gen = headers
-                    .get("x-goog-generation")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let header_etag = headers
-                    .get(hyper::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let version = if header_gen.is_some() {
-                    ObjectVersion {
-                        etag: header_etag,
-                        generation: header_gen,
-                    }
-                } else {
-                    // Fallback for emulators (such as fake-gcs-server) that omit
-                    // `x-goog-generation` on `?alt=media` downloads.
-                    let meta_url = cfg.metadata_url(object)?;
-                    let (_, meta_body) = self
-                        .send_with_retry(
-                            || {
-                                gcs::GcsConfig::request_with_token(
-                                    Method::GET,
-                                    &meta_url,
-                                    None,
-                                    token.as_ref(),
-                                    Bytes::new(),
-                                )
-                            },
-                            |status, body, _| gcs::translate_error(status, body),
-                        )
-                        .await?;
-                    let mut parsed = gcs::parse_metadata_json(&meta_body);
-                    if parsed.etag.is_none() {
-                        parsed.etag = header_etag;
-                    }
-                    parsed
-                };
-                Ok(GetResponse { bytes, version })
-            }
-            StoreConfig::Azure(cfg) => {
-                let url = cfg.blob_url(object, &[])?;
-                let (headers, bytes) = self
-                    .send_with_retry(
-                        || {
-                            cfg.signed_request(
-                                &Method::GET,
-                                &url,
-                                &[],
-                                Bytes::new(),
-                                self.clock.wall(),
-                            )
-                        },
-                        azure::translate_error,
-                    )
-                    .await?;
-                let etag = headers
-                    .get(hyper::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                Ok(GetResponse {
-                    bytes,
-                    version: ObjectVersion {
-                        etag,
-                        generation: None,
-                    },
-                })
-            }
+            StoreConfig::S3(cfg) => self.get_s3(cfg, object).await,
+            StoreConfig::Gcs(cfg) => self.get_gcs(cfg, object).await,
+            StoreConfig::Azure(cfg) => self.get_azure(cfg, object).await,
         }
+    }
+
+    async fn get_s3(
+        &self,
+        cfg: &s3::S3Config,
+        object: &ObjectLocation,
+    ) -> Result<GetResponse, StoreError> {
+        let url = cfg.object_url(object, None)?;
+        let (headers, bytes) = self
+            .send_with_retry(
+                || cfg.sign(Method::GET, &url, &[], Bytes::new(), self.clock.wall()),
+                |status, body, _| s3::translate_error(status, body),
+            )
+            .await?;
+        let etag = headers
+            .get(hyper::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok(GetResponse {
+            bytes,
+            version: ObjectVersion {
+                etag,
+                generation: None,
+            },
+        })
+    }
+
+    async fn get_gcs(
+        &self,
+        cfg: &gcs::GcsConfig,
+        object: &ObjectLocation,
+    ) -> Result<GetResponse, StoreError> {
+        let url = cfg.download_url(object)?;
+        let token = self.gcs_token(cfg).await?;
+        let (headers, bytes) = self
+            .send_with_retry(
+                || {
+                    gcs::GcsConfig::request_with_token(
+                        Method::GET,
+                        &url,
+                        None,
+                        token.as_ref(),
+                        Bytes::new(),
+                    )
+                },
+                |status, body, _| gcs::translate_error(status, body),
+            )
+            .await?;
+        let header_gen = headers
+            .get("x-goog-generation")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let header_etag = headers
+            .get(hyper::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let version = if header_gen.is_some() {
+            ObjectVersion {
+                etag: header_etag,
+                generation: header_gen,
+            }
+        } else {
+            // Fallback for emulators (such as fake-gcs-server) that omit
+            // `x-goog-generation` on `?alt=media` downloads.
+            let meta_url = cfg.metadata_url(object)?;
+            let (_, meta_body) = self
+                .send_with_retry(
+                    || {
+                        gcs::GcsConfig::request_with_token(
+                            Method::GET,
+                            &meta_url,
+                            None,
+                            token.as_ref(),
+                            Bytes::new(),
+                        )
+                    },
+                    |status, body, _| gcs::translate_error(status, body),
+                )
+                .await?;
+            let mut parsed = gcs::parse_metadata_json(&meta_body);
+            if parsed.etag.is_none() {
+                parsed.etag = header_etag;
+            }
+            parsed
+        };
+        Ok(GetResponse { bytes, version })
+    }
+
+    async fn get_azure(
+        &self,
+        cfg: &azure::AzureConfig,
+        object: &ObjectLocation,
+    ) -> Result<GetResponse, StoreError> {
+        let url = cfg.blob_url(object, &[])?;
+        let (headers, bytes) = self
+            .send_with_retry(
+                || cfg.signed_request(&Method::GET, &url, &[], Bytes::new(), self.clock.wall()),
+                azure::translate_error,
+            )
+            .await?;
+        let etag = headers
+            .get(hyper::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok(GetResponse {
+            bytes,
+            version: ObjectVersion {
+                etag,
+                generation: None,
+            },
+        })
     }
 
     /// Lists all object keys in `bucket` starting with `prefix`, automatically

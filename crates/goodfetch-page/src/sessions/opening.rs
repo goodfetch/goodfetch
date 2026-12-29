@@ -338,13 +338,10 @@ impl Sessions {
         if open.persistence.recorded_source_base.borrowed.is_some() {
             let _ = open.borrowed.borrowed_browser_verified.set(());
         }
-        match life.apply(SessionEvent::SourceReady, None)? {
-            SessionEffect::Opened => {}
-            // A `close()` while it opened abandoned the open (S3).
-            _ => {
-                guard.disarm();
-                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
-            }
+        // A `close()` while it opened abandoned the open (S3).
+        if life.apply(SessionEvent::SourceReady, None)? != SessionEffect::Opened {
+            guard.disarm();
+            return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
         }
         if let Err(error) = self
             .record(
@@ -833,13 +830,10 @@ impl Sessions {
             return Err(error);
         }
         guard.set_close_seat(true);
-        match open.life.apply(SessionEvent::SourceReady, None)? {
-            SessionEffect::Opened => {}
-            // A `close()` while it opened abandoned the open (S3).
-            _ => {
-                guard.disarm();
-                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
-            }
+        // A `close()` while it opened abandoned the open (S3).
+        if open.life.apply(SessionEvent::SourceReady, None)? != SessionEffect::Opened {
+            guard.disarm();
+            return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
         }
         guard.disarm();
         mark_egress(&open, &session).await;

@@ -56,8 +56,14 @@ pub enum FrameNavigation {
     Subframe(String),
 }
 
+/// Typed cross-document main-frame navigation stream `(generation, url)`.
+pub(crate) type NavigationStream = watch::Receiver<Option<(u64, String)>>;
+
+/// Navigation and event-loss streams backing a live [`TurnWatch`].
+pub(crate) type TurnWatchStreams = (NavigationStream, watch::Receiver<bool>);
+
 struct WatchStreams {
-    navigations: watch::Receiver<Option<(u64, String)>>,
+    navigations: NavigationStream,
     lost: watch::Receiver<bool>,
 }
 
@@ -81,10 +87,7 @@ impl TurnWatch {
         initial_url: impl Into<String>,
         page_id: PageId,
         active: bool,
-        streams: Option<(
-            watch::Receiver<Option<(u64, String)>>,
-            watch::Receiver<bool>,
-        )>,
+        streams: Option<TurnWatchStreams>,
     ) -> Self {
         let (baseline_generation, events_lost, streams) = match streams {
             Some((mut navigations, mut lost)) if active => {

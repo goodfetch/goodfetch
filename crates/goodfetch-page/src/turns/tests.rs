@@ -264,134 +264,143 @@ fn events_lost_precedence_and_detached_disconnected_handling() {
             true,
         );
 
+        let page_id = PageId("page-lost".to_owned());
+
         // 1. `lost == true` with no captured navigation -> `page_events_lost`
         //    on `check` and both `check_agent_step` modes.
-        let (_nav_tx, nav_rx) = watch::channel(None);
-        let (lost_tx, lost_rx) = watch::channel(false);
-        let page_id = PageId("page-lost".to_owned());
-        let mut watch = TurnWatch::start(
-            "https://site.test/a",
-            page_id.clone(),
-            true,
-            Some((nav_rx, lost_rx)),
-        );
-        lost_tx.send_replace(true);
-        assert!(watch.is_events_lost());
-        assert!(watch.take_navigation().is_none());
+        {
+            let (_nav_tx, nav_rx) = watch::channel(None);
+            let (lost_tx, lost_rx) = watch::channel(false);
+            let mut watch = TurnWatch::start(
+                "https://site.test/a",
+                page_id.clone(),
+                true,
+                Some((nav_rx, lost_rx)),
+            );
+            lost_tx.send_replace(true);
+            assert!(watch.is_events_lost());
+            assert!(watch.take_navigation().is_none());
 
-        let check_err = watch
-            .check(&run_trace, "page.extract")
-            .await
-            .expect_err("lost stream must fail check with page_events_lost");
-        assert_eq!(check_err.code(), "page_events_lost");
-        assert_eq!(
-            check_err.details().and_then(|d| d.get("page_id")),
-            Some(&serde_json::json!("page-lost"))
-        );
+            let check_err = watch
+                .check(&run_trace, "page.extract")
+                .await
+                .expect_err("lost stream must fail check with page_events_lost");
+            assert_eq!(check_err.code(), "page_events_lost");
+            assert_eq!(
+                check_err.details().and_then(|d| d.get("page_id")),
+                Some(&serde_json::json!("page-lost"))
+            );
 
-        let live_step_err = watch
-            .check_agent_step(&run_trace, false)
-            .await
-            .expect_err("lost stream must fail live check_agent_step with page_events_lost");
-        assert_eq!(live_step_err.code(), "page_events_lost");
+            let live_step_err = watch
+                .check_agent_step(&run_trace, false)
+                .await
+                .expect_err("lost stream must fail live check_agent_step with page_events_lost");
+            assert_eq!(live_step_err.code(), "page_events_lost");
 
-        let frozen_step_err = watch
-            .check_agent_step(&run_trace, true)
-            .await
-            .expect_err("lost stream must fail frozen check_agent_step with page_events_lost");
-        assert_eq!(frozen_step_err.code(), "page_events_lost");
+            let frozen_step_err = watch
+                .check_agent_step(&run_trace, true)
+                .await
+                .expect_err("lost stream must fail frozen check_agent_step with page_events_lost");
+            assert_eq!(frozen_step_err.code(), "page_events_lost");
+        }
 
         // 2. Cross-document navigation captured before (or alongside) `lost == true`
         //    takes precedence over `page_events_lost`.
-        let (nav_tx2, nav_rx2) = watch::channel(None);
-        let (lost_tx2, lost_rx2) = watch::channel(false);
-        let mut nav_wins_check = TurnWatch::start(
-            "https://site.test/a",
-            page_id.clone(),
-            true,
-            Some((nav_rx2.clone(), lost_rx2.clone())),
-        );
-        let mut nav_wins_agent = TurnWatch::start(
-            "https://site.test/a",
-            page_id.clone(),
-            true,
-            Some((nav_rx2, lost_rx2)),
-        );
-        nav_tx2.send_replace(Some((1_u64, "https://site.test/b".to_owned())));
-        lost_tx2.send_replace(true);
-        assert!(nav_wins_check.is_events_lost());
-        let check_nav_err = nav_wins_check
-            .check(&run_trace, "page.observe")
-            .await
-            .expect_err("captured navigation takes precedence over page_events_lost");
-        assert_eq!(check_nav_err.code(), "page_navigated_during_call");
+        {
+            let (nav_tx, nav_rx) = watch::channel(None);
+            let (lost_tx, lost_rx) = watch::channel(false);
+            let mut nav_wins_check = TurnWatch::start(
+                "https://site.test/a",
+                page_id.clone(),
+                true,
+                Some((nav_rx.clone(), lost_rx.clone())),
+            );
+            let mut nav_wins_agent = TurnWatch::start(
+                "https://site.test/a",
+                page_id.clone(),
+                true,
+                Some((nav_rx, lost_rx)),
+            );
+            nav_tx.send_replace(Some((1_u64, "https://site.test/b".to_owned())));
+            lost_tx.send_replace(true);
+            assert!(nav_wins_check.is_events_lost());
+            let check_nav_err = nav_wins_check
+                .check(&run_trace, "page.observe")
+                .await
+                .expect_err("captured navigation takes precedence over page_events_lost");
+            assert_eq!(check_nav_err.code(), "page_navigated_during_call");
 
-        let agent_outcome = nav_wins_agent
-            .check_agent_step(&run_trace, false)
-            .await
-            .expect("captured navigation takes precedence in live agent step");
-        assert_eq!(
-            agent_outcome,
-            Some(NavigatedDuringCall {
-                url: "https://site.test/a".to_owned(),
-                navigated_to: "https://site.test/b".to_owned(),
-            })
-        );
+            let agent_outcome = nav_wins_agent
+                .check_agent_step(&run_trace, false)
+                .await
+                .expect("captured navigation takes precedence in live agent step");
+            assert_eq!(
+                agent_outcome,
+                Some(NavigatedDuringCall {
+                    url: "https://site.test/a".to_owned(),
+                    navigated_to: "https://site.test/b".to_owned(),
+                })
+            );
+        }
 
         // 3. Detached/Disconnected channel drop without `lost == true` leaves
         //    lifecycle handling to `closed`/`page_crashed`.
-        let (nav_tx3, nav_rx3) = watch::channel(None);
-        let (lost_tx3, lost_rx3) = watch::channel(false);
-        let mut detached_end = TurnWatch::start(
-            "https://site.test/a",
-            page_id.clone(),
-            true,
-            Some((nav_rx3, lost_rx3)),
-        );
-        drop((nav_tx3, lost_tx3));
-        assert!(!detached_end.is_events_lost());
-        assert!(detached_end.check(&run_trace, "page.extract").await.is_ok());
-        assert_eq!(
-            detached_end
-                .check_agent_step(&run_trace, false)
-                .await
-                .expect("disconnected without FellBehind must not fail with page_events_lost"),
-            None
-        );
+        {
+            let (nav_tx, nav_rx) = watch::channel(None);
+            let (lost_tx, lost_rx) = watch::channel(false);
+            let mut detached_end = TurnWatch::start(
+                "https://site.test/a",
+                page_id.clone(),
+                true,
+                Some((nav_rx, lost_rx)),
+            );
+            drop((nav_tx, lost_tx));
+            assert!(!detached_end.is_events_lost());
+            assert!(detached_end.check(&run_trace, "page.extract").await.is_ok());
+            assert_eq!(
+                detached_end
+                    .check_agent_step(&run_trace, false)
+                    .await
+                    .expect("disconnected without FellBehind must not fail with page_events_lost"),
+                None
+            );
+        }
 
         // 4. `disarm_on_input` ignores subsequent `lost == true`, while
         //    retaining `lost == true` observed prior to disarm.
-        let (_nav_tx4, nav_rx4) = watch::channel(None);
-        let (lost_tx4, lost_rx4) = watch::channel(false);
-        let mut disarmed_before_loss = TurnWatch::start(
-            "https://site.test/a",
-            page_id.clone(),
-            true,
-            Some((nav_rx4.clone(), lost_rx4.clone())),
-        );
-        disarmed_before_loss.disarm_on_input();
-        lost_tx4.send_replace(true);
-        assert!(!disarmed_before_loss.is_events_lost());
-        assert!(
-            disarmed_before_loss
+        {
+            let (_nav_tx, nav_rx) = watch::channel(None);
+            let (lost_tx, lost_rx) = watch::channel(false);
+            let mut disarmed_before_loss = TurnWatch::start(
+                "https://site.test/a",
+                page_id.clone(),
+                true,
+                Some((nav_rx.clone(), lost_rx.clone())),
+            );
+            disarmed_before_loss.disarm_on_input();
+            lost_tx.send_replace(true);
+            assert!(!disarmed_before_loss.is_events_lost());
+            assert!(
+                disarmed_before_loss
+                    .check(&run_trace, "page.act")
+                    .await
+                    .is_ok()
+            );
+
+            let mut lost_before_disarm = TurnWatch::start(
+                "https://site.test/a",
+                page_id,
+                true,
+                Some((nav_rx, lost_rx)),
+            );
+            lost_before_disarm.disarm_on_input();
+            assert!(lost_before_disarm.is_events_lost());
+            let prior_loss_err = lost_before_disarm
                 .check(&run_trace, "page.act")
                 .await
-                .is_ok()
-        );
-
-        let mut lost_before_disarm = TurnWatch::start(
-            "https://site.test/a",
-            page_id,
-            true,
-            Some((nav_rx4, lost_rx4)),
-        );
-        lost_before_disarm.disarm_on_input();
-        assert!(lost_before_disarm.is_events_lost());
-        let prior_loss_err = lost_before_disarm
-            .check(&run_trace, "page.act")
-            .await
-            .expect_err("loss before disarm_on_input must still surface page_events_lost");
-        assert_eq!(prior_loss_err.code(), "page_events_lost");
+                .expect_err("loss before disarm_on_input must still surface page_events_lost");
+            assert_eq!(prior_loss_err.code(), "page_events_lost");
+        }
 
         owner.stop().await;
     });

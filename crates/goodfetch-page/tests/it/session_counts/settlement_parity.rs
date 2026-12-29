@@ -143,6 +143,10 @@ enum ScriptCmd {
 }
 
 #[derive(Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test fixture toggles independent scripted browser behaviors"
+)]
 struct BehaviorConfig {
     /// Fail `expected_page` (`found: [false]`) on the 1st load of `URL_BROKEN_BY_LISTS`,
     /// passing on the 2nd load (Filter-list retry). Always fail on `URL_PAUSE_BROKEN`.
@@ -612,16 +616,10 @@ async fn scripted_browser(
                                     matches
                                         .iter()
                                         .map(|_| {
-                                            if current_url == URL_PAUSE_BROKEN {
-                                                false
-                                            } else if current_url == URL_BROKEN_BY_LISTS
-                                                && config.broken_by_lists_retry
-                                                && count == 1
-                                            {
-                                                false
-                                            } else {
-                                                true
-                                            }
+                                            current_url != URL_PAUSE_BROKEN
+                                                && !(current_url == URL_BROKEN_BY_LISTS
+                                                    && config.broken_by_lists_retry
+                                                    && count == 1)
                                         })
                                         .collect()
                                 })
@@ -819,8 +817,8 @@ async fn scripted_browser(
                                 },
                             }));
                         } else {
-                            current_url = url.clone();
-                            current_loader = loader.clone();
+                            current_url.clone_from(&url);
+                            current_loader.clone_from(&loader);
                             events.extend(doc_events(sid, &frame_id, &loader, &url, None, status));
                         }
                     }
@@ -857,15 +855,15 @@ async fn scripted_browser(
                 {
                     if doc.trackers_to_pause > 0 {
                         next_seq += 1;
-                        let tfid = format!("nav-trk-{next_seq}");
-                        let tnid = format!("nav-trk-net-{next_seq}");
+                        let fetch_id = format!("nav-trk-{next_seq}");
+                        let network_id = format!("nav-trk-net-{next_seq}");
                         let sid = doc.session_id.clone();
                         let fr = doc.frame_id.clone();
-                        pending_nav_trackers.insert(tfid.clone(), doc);
-                        events.push(tracker_pause_event(&sid, &fr, &tfid, &tnid));
+                        pending_nav_trackers.insert(fetch_id.clone(), doc);
+                        events.push(tracker_pause_event(&sid, &fr, &fetch_id, &network_id));
                     } else {
-                        current_url = doc.url.clone();
-                        current_loader = doc.loader.clone();
+                        current_url.clone_from(&doc.url);
+                        current_loader.clone_from(&doc.loader);
                         events.extend(doc_events(
                             &doc.session_id,
                             &doc.frame_id,
@@ -880,8 +878,8 @@ async fn scripted_browser(
                 {
                     telemetry.lock().expect("telemetry").tracker_fails += 1;
                     if let Some(doc) = pending_nav_trackers.remove(fid) {
-                        current_url = doc.url.clone();
-                        current_loader = doc.loader.clone();
+                        current_url.clone_from(&doc.url);
+                        current_loader.clone_from(&doc.loader);
                         events.extend(doc_events(
                             &doc.session_id,
                             &doc.frame_id,
@@ -898,8 +896,8 @@ async fn scripted_browser(
                             && let Some(done) = pending_after_trackers.remove(&group)
                         {
                             *load_counts.entry(done.spec.url.clone()).or_insert(0) += 1;
-                            current_url = done.spec.url.clone();
-                            current_loader = done.loader.clone();
+                            current_url.clone_from(&done.spec.url);
+                            current_loader.clone_from(&done.loader);
                             events.extend(doc_events(
                                 &done.session_id,
                                 &done.frame_id,

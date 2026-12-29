@@ -323,7 +323,7 @@ impl PageOwner {
         &self,
     ) -> (
         PageId,
-        watch::Receiver<Option<(u64, String)>>,
+        crate::turns::NavigationStream,
         watch::Receiver<bool>,
     ) {
         self.parts.request.events.turn_watch_streams()

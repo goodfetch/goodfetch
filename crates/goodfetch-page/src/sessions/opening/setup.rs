@@ -766,7 +766,6 @@ pub(super) async fn prepare_session_resources(
 ) -> Result<PreparedSession, CallError> {
     let opened = &params.resolved.opened;
     let borrowed = opened.borrowed();
-    let carried = opened.carried();
     let human_input = human_input_of(params.human_cell, params.run, params.identity, context).await;
     let owner = params.run.identity.owner().child();
     let requested_provider = requested_proxy_provider(params.run, params.settings);
@@ -800,7 +799,6 @@ pub(super) async fn prepare_session_resources(
         }
     };
     let http_credentials = http_credentials_of(params.run, params.settings);
-    let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
     let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
         browser_family: params.browser_family,
         identity: params.identity,
@@ -831,7 +829,7 @@ pub(super) async fn prepare_session_resources(
             identified: params.identity.mode == crate::access_mode::AccessMode::Identified,
             own_settings: params.settings.clone(),
             source_domains: params.resolved.source_domains.clone(),
-            saved_identity_name,
+            saved_identity_name: opened.saved_identity().map(|s| s.name.as_str()),
             approvals: Some((params.approvals, context)),
             proxy: proxy.as_deref(),
             fingerprint: params.fingerprint,
@@ -844,7 +842,7 @@ pub(super) async fn prepare_session_resources(
         _ => open_seat(
             params.pool,
             borrowed,
-            carried,
+            opened.carried(),
             seat_placement,
             egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
             params.emulation,

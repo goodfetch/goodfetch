@@ -2270,6 +2270,7 @@ fn build_turn_watch_engine(
 /// Covers: `story:5-107`, `error:page_events_lost`
 #[test]
 fn active_turn_watch_keeps_single_event_visit_and_decode_and_surfaces_page_events_lost() {
+    let _env = goodfetch_test_support::TestEnv::new();
     assert_active_turn_watch_single_visit_and_decode();
     assert_active_turn_watch_surfaces_page_events_lost();
 }

@@ -298,7 +298,16 @@ impl LinkReader {
             && let Some(pause_id) = entry.get("pause_id").and_then(Value::as_u64)
         {
             if let Some(link) = self.link.upgrade() {
-                link.mirrored_pauses.lock().remove(&pause_id);
+                let removed = {
+                    let calls = link.calls.lock();
+                    if !link.shutdown.is_cancelled() && calls.is_generation_active(self.generation)
+                    {
+                        link.mirrored_pauses.lock().remove(&pause_id)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
             }
         } else if method == CONSENT_WALL_NOTIFICATION
             && let Some(raw) = notification.params()
@@ -378,16 +387,23 @@ impl LinkReader {
             return;
         };
         self.remote.translate_human_pause(self.link_id, &mut pause);
-        if let Some(link) = self.link.upgrade()
-            && !link.shutdown.is_cancelled()
-        {
-            let mut pauses = link.mirrored_pauses.lock();
-            if !link.shutdown.is_cancelled()
-                && (pauses.contains_key(&pause_id) || pauses.len() < MAX_MIRRORED_PAUSES_PER_LINK)
-            {
-                let held = link.progress.pause(pause);
-                pauses.insert(pause_id, held);
-            }
+        if let Some(link) = self.link.upgrade() {
+            let replaced = {
+                let calls = link.calls.lock();
+                if !link.shutdown.is_cancelled() && calls.is_generation_active(self.generation) {
+                    let mut pauses = link.mirrored_pauses.lock();
+                    if pauses.contains_key(&pause_id) || pauses.len() < MAX_MIRRORED_PAUSES_PER_LINK
+                    {
+                        let held = link.progress.pause(pause);
+                        pauses.insert(pause_id, held)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(replaced);
         }
     }
 

@@ -122,31 +122,41 @@ impl BrowserHostLink {
     }
 
     /// Sends one `$/attach_lease` notification over `generation`'s outgoing
-    /// channel only while `generation` remains active (ADR 0003).
-    async fn send_attach_lease_for_generation(
+    /// channel only while `generation` remains active and the link is not
+    /// shutting down (ADR 0003). Returns `true` when queued onto `generation`.
+    pub(in crate::browser_host) async fn send_attach_lease_for_generation(
+        &self,
+        generation: TransportGeneration,
+        notice: &AttachLeaseNotice,
+    ) -> bool {
+        let Some(outgoing) = self.outgoing_for_generation(generation) else {
+            return false;
+        };
+        let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
+        outgoing.send(Outbound::Bytes(bytes)).await.is_ok()
+    }
+
+    /// Best-effort non-blocking send of a `$/attach_lease` notification pinned
+    /// to `generation` from a synchronous `Drop` cleanup path (STYLE.md:85).
+    pub(in crate::browser_host) fn try_send_attach_lease_for_generation(
         &self,
         generation: TransportGeneration,
         notice: &AttachLeaseNotice,
     ) {
-        if let Some(outgoing) = self.outgoing_for_generation(generation) {
-            let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
-            let _ = outgoing.send(Outbound::Bytes(bytes)).await;
-        }
-    }
-
-    /// Sends one `$/attach_lease` notification over this Browser host link
-    /// (grant, revoke, renewal, or lease termination, ADR 0003).
-    pub(in crate::browser_host) async fn send_attach_lease(&self, notice: &AttachLeaseNotice) {
-        if let Some(outgoing) = self.current_outgoing() {
-            let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
-            let _ = outgoing.send(Outbound::Bytes(bytes)).await;
-        }
-    }
-
-    /// Best-effort non-blocking send of a `$/attach_lease` notification from a
-    /// synchronous `Drop` cleanup path.
-    pub(in crate::browser_host) fn try_send_attach_lease(&self, notice: &AttachLeaseNotice) {
-        if let Some(outgoing) = self.current_outgoing() {
+        let outgoing = {
+            let Some(calls) = self.calls.lock_on_drop() else {
+                return;
+            };
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            calls
+                .transport
+                .as_ref()
+                .filter(|active| active.generation == generation)
+                .map(|active| active.outgoing.clone())
+        };
+        if let Some(outgoing) = outgoing {
             let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
             let _ = outgoing.try_send(Outbound::Bytes(bytes));
         }
@@ -227,7 +237,15 @@ impl BrowserHostLink {
             }
             let open = local_cdp_endpoint_id
                 .as_deref()
-                .and_then(|local| lends.open.remove(local));
+                .and_then(|local| lends.open.remove(local))
+                .or_else(|| {
+                    let local_key = lends
+                        .open
+                        .iter()
+                        .find(|(_, entry)| entry.remote_cdp_endpoint_id == remote_cdp_endpoint_id)
+                        .map(|(local, _)| local.clone())?;
+                    lends.open.remove(&local_key)
+                });
             if let Some(open) = open {
                 lends.mark_closed(open.remote_cdp_endpoint_id.clone());
                 Some(open)
@@ -242,14 +260,32 @@ impl BrowserHostLink {
             return;
         };
         open.stop_forwarder.cancel();
-        let work_item_id = open
-            .work_item_id
+        let OpenRemoteLend {
+            cdp_endpoint_id,
+            page_id,
+            session_id,
+            work_item_id: open_work_item_id,
+            _reservation: reservation,
+            ..
+        } = open;
+        drop(reservation);
+        self.tracker
+            .end_lent_if(|| {
+                let calls = self.calls.lock();
+                let lends = self.lends.lock();
+                !self.shutdown.is_cancelled()
+                    && calls.is_generation_active(generation)
+                    && !lends.is_generation_lost(generation)
+                    && lends.open.is_empty()
+            })
+            .await;
+        let work_item_id = open_work_item_id
             .as_deref()
             .or(notice.work_item_id.as_deref());
         self.record_remote_attach_cut(
-            &open.cdp_endpoint_id,
-            &open.page_id,
-            &open.session_id,
+            &cdp_endpoint_id,
+            &page_id,
+            &session_id,
             work_item_id,
             notice.reason,
         )
@@ -424,14 +460,15 @@ impl BrowserHostLink {
             let current = *rx.borrow();
             if let AttachLeaseSignal::Ended(end_reason) = current {
                 let _ = *rx.borrow_and_update();
-                link.send_attach_lease_for_generation(
-                    generation,
-                    &AttachLeaseNotice::Cut {
-                        cdp_endpoint_id: remote_cdp_endpoint_id,
-                        end_reason,
-                    },
-                )
-                .await;
+                let _ = link
+                    .send_attach_lease_for_generation(
+                        generation,
+                        &AttachLeaseNotice::Cut {
+                            cdp_endpoint_id: remote_cdp_endpoint_id,
+                            end_reason,
+                        },
+                    )
+                    .await;
                 return;
             }
             loop {
@@ -447,24 +484,26 @@ impl BrowserHostLink {
                                 }
                                 let remaining_ms =
                                     u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-                                link.send_attach_lease_for_generation(
-                                    generation,
-                                    &AttachLeaseNotice::Renew {
-                                        cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
-                                        remaining_ms,
-                                    },
-                                )
-                                .await;
+                                let _ = link
+                                    .send_attach_lease_for_generation(
+                                        generation,
+                                        &AttachLeaseNotice::Renew {
+                                            cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                            remaining_ms,
+                                        },
+                                    )
+                                    .await;
                             }
                             AttachLeaseSignal::Ended(end_reason) => {
-                                link.send_attach_lease_for_generation(
-                                    generation,
-                                    &AttachLeaseNotice::Cut {
-                                        cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
-                                        end_reason,
-                                    },
-                                )
-                                .await;
+                                let _ = link
+                                    .send_attach_lease_for_generation(
+                                        generation,
+                                        &AttachLeaseNotice::Cut {
+                                            cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                            end_reason,
+                                        },
+                                    )
+                                    .await;
                                 break;
                             }
                         }

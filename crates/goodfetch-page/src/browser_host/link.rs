@@ -155,7 +155,10 @@ impl BrowserHostLink {
             Arc::downgrade(&remote),
             None,
         );
-        let _ = link.attach_connection(connection, Arc::clone(&remote));
+        let (Some(generation), _) = link.attach_connection(connection, Arc::clone(&remote)) else {
+            link.shutdown().await;
+            return Err(unreachable_error("Browser host link closed during open"));
+        };
 
         let setup: Result<(), CallError> = async {
             let hello_params = HelloParams {
@@ -184,10 +187,14 @@ impl BrowserHostLink {
             .map_err(unreachable_error)?;
             let _ = link.negotiated.set(settled);
 
-            link.sync_cert_pins_to_host().await;
-            link.start_remote_run().await?;
-            link.seed_blocking_off_to_host(&remote).await;
-            link.start_event_bridge(Arc::clone(&remote));
+            link.sync_cert_pins_to_host(generation).await;
+            link.start_remote_run(generation).await?;
+            link.seed_blocking_off_to_host(generation, &remote).await;
+            if !link.start_event_bridge(generation, Arc::clone(&remote)) {
+                return Err(unreachable_error(
+                    "the Browser host connection closed before subscribing to events",
+                ));
+            }
             Ok(())
         }
         .await;
@@ -229,13 +236,21 @@ impl BrowserHostLink {
             Some(waiter_guard),
         );
         let _ = link.negotiated.set(first.negotiated);
-        let _ = link.attach_connection(first.connection, Arc::clone(&remote));
+        let (Some(generation), _) = link.attach_connection(first.connection, Arc::clone(&remote))
+        else {
+            link.shutdown().await;
+            return Err(unreachable_error("Browser host link closed during open"));
+        };
 
         let setup: Result<(), CallError> = async {
-            link.sync_cert_pins_to_host().await;
-            link.start_remote_run().await?;
-            link.seed_blocking_off_to_host(&remote).await;
-            link.start_event_bridge(Arc::clone(&remote));
+            link.sync_cert_pins_to_host(generation).await;
+            link.start_remote_run(generation).await?;
+            link.seed_blocking_off_to_host(generation, &remote).await;
+            if !link.start_event_bridge(generation, Arc::clone(&remote)) {
+                return Err(unreachable_error(
+                    "the Browser host connection closed before subscribing to events",
+                ));
+            }
             Ok(())
         }
         .await;
@@ -334,49 +349,51 @@ impl BrowserHostLink {
     }
 
     /// Attaches `connection`'s reader and writer tasks to this link, replacing
-    /// any previous transport and atomically retiring open lends from any
-    /// superseded transport generation under strict `calls -> lends` lock order
-    /// (ADR 0003).
+    /// any previous transport and atomically retiring open lends and mirrored
+    /// pauses from any superseded transport generation under strict
+    /// `calls -> {lends, mirrored_pauses}` lock order (ADR 0003).
     pub(super) fn attach_connection(
         self: &Arc<Self>,
         connection: Connection,
         remote: Arc<RemoteSessions>,
-    ) -> Vec<lends::OpenRemoteLend> {
+    ) -> (Option<TransportGeneration>, Vec<lends::OpenRemoteLend>) {
         let transport_shutdown = self.shutdown.child_token();
         let (reader, writer) = connection.split();
         let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(OUTGOING_CAPACITY);
 
-        let (generation, previous, retired, dropped_lends) = {
+        let (generation, previous, retired, dropped_lends, cleared_pauses) = {
             let mut calls = self.calls.lock();
             if self.shutdown.is_cancelled() {
                 let dropped_lends = self
                     .lends
                     .lock()
                     .clear_all_for_lost_generation(TransportGeneration(calls.next_generation));
+                let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
                 drop(calls);
+                drop(cleared_pauses);
                 for open in &dropped_lends {
                     open.stop_forwarder.cancel();
                 }
                 remote.drop_lends_for_link_through(self, TransportGeneration(u64::MAX));
-                return dropped_lends;
+                return (None, dropped_lends);
             }
             let (generation, previous) =
                 calls.attach_transport(outgoing.clone(), transport_shutdown.clone());
-            let (retired, dropped_lends) = if generation.0 > 1 {
+            let (retired, dropped_lends, cleared_pauses) = if generation.0 > 1 {
                 let retired = previous
                     .as_ref()
                     .map_or(TransportGeneration(generation.0 - 1), |prev| {
                         prev.generation
                     });
-                (
-                    Some(retired),
-                    self.lends.lock().clear_all_for_lost_generation(retired),
-                )
+                let dropped_lends = self.lends.lock().clear_all_for_lost_generation(retired);
+                let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+                (Some(retired), dropped_lends, cleared_pauses)
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), BTreeMap::new())
             };
-            (generation, previous, retired, dropped_lends)
+            (generation, previous, retired, dropped_lends, cleared_pauses)
         };
+        drop(cleared_pauses);
         if let Some(previous) = previous {
             previous.transport_shutdown.cancel();
         }
@@ -384,12 +401,12 @@ impl BrowserHostLink {
             open.stop_forwarder.cancel();
         }
         if let Some(retired) = retired {
-            self.mirrored_pauses.lock().clear();
             remote.drop_lends_for_link_through(self, retired);
         }
         if self.shutdown.is_cancelled() {
             let _ = self.calls.lock().detach_generation(generation);
-            return dropped_lends;
+            transport_shutdown.cancel();
+            return (None, dropped_lends);
         }
 
         spawn_writer(
@@ -421,23 +438,34 @@ impl BrowserHostLink {
         }
         .spawn(reader, transport_shutdown);
 
-        dropped_lends
+        (Some(generation), dropped_lends)
+    }
+
+    pub(super) fn active_generation(&self) -> Option<TransportGeneration> {
+        let calls = self.calls.lock();
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        calls.transport.as_ref().map(|t| t.generation)
     }
 
     pub(super) fn current_outgoing(&self) -> Option<mpsc::Sender<Outbound>> {
-        self.calls
-            .lock()
-            .transport
-            .as_ref()
-            .map(|t| t.outgoing.clone())
+        let calls = self.calls.lock();
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        calls.transport.as_ref().map(|t| t.outgoing.clone())
     }
 
     pub(super) fn outgoing_for_generation(
         &self,
         generation: TransportGeneration,
     ) -> Option<mpsc::Sender<Outbound>> {
-        self.calls
-            .lock()
+        let calls = self.calls.lock();
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        calls
             .transport
             .as_ref()
             .filter(|t| t.generation == generation)
@@ -447,7 +475,7 @@ impl BrowserHostLink {
     /// Sends the caller's existing `known_certificates` pins to the Browser
     /// host before `run.start` so the host's egress relay enforces prior pins
     /// (ADR 0042; ticket #754).
-    pub(super) async fn sync_cert_pins_to_host(&self) {
+    pub(super) async fn sync_cert_pins_to_host(&self, generation: TransportGeneration) {
         let Ok(pins) = self.known_certificates.list(CALLER).await else {
             return;
         };
@@ -470,12 +498,15 @@ impl BrowserHostLink {
             }).collect::<Vec<_>>(),
         });
         let bytes = wire::notification_line(CERT_PINS_NOTIFICATION, &payload);
-        if let Some(outgoing) = self.current_outgoing() {
+        if let Some(outgoing) = self.outgoing_for_generation(generation) {
             let _ = outgoing.send(Outbound::Bytes(bytes)).await;
         }
     }
 
-    pub(super) async fn start_remote_run(self: &Arc<Self>) -> Result<(), CallError> {
+    pub(super) async fn start_remote_run(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+    ) -> Result<(), CallError> {
         let mut start_params = json!({
             "run_id": self.run_id,
             "settings": self.run_settings,
@@ -485,14 +516,23 @@ impl BrowserHostLink {
         {
             obj.insert("tags".to_owned(), json!(["goodfetch.recipe:browser-host"]));
         }
-        self.call_raw(RUN_START.name, start_params, CancellationToken::new(), true)
-            .await
-            .map(drop)
+        self.call_for_generation(
+            generation,
+            RUN_START.name,
+            start_params,
+            CancellationToken::new(),
+        )
+        .await
+        .map(drop)
     }
 
     /// Seeds domains already learned blocking-off by sibling Sessions of this
     /// Run onto this Browser host before any navigation runs (ADR 0047; #753).
-    pub(super) async fn seed_blocking_off_to_host(&self, remote: &RemoteSessions) {
+    pub(super) async fn seed_blocking_off_to_host(
+        &self,
+        generation: TransportGeneration,
+        remote: &RemoteSessions,
+    ) {
         let domains = remote.blocking_off_domains(&self.run_id);
         if domains.is_empty() {
             return;
@@ -502,7 +542,7 @@ impl BrowserHostLink {
             "domains": domains,
         });
         let bytes = wire::notification_line(BLOCKING_OFF_LEARNED_NOTIFICATION, &payload);
-        if let Some(outgoing) = self.current_outgoing() {
+        if let Some(outgoing) = self.outgoing_for_generation(generation) {
             let _ = outgoing.send(Outbound::Bytes(bytes)).await;
         }
     }
@@ -539,6 +579,20 @@ impl BrowserHostLink {
         }
     }
 
+    fn raise_offline_pause(&self, session: String) -> PauseHeld {
+        self.progress.pause(HumanPause {
+            session,
+            page: String::new(),
+            reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
+            until: Some("browser_host_reconnect".to_owned()),
+            raised_by: PauseOrigin::Engine {
+                step: EngineStep::BrowserOffline,
+            },
+            since: std::time::SystemTime::from(self.clock.timestamp()),
+            deadline: None,
+        })
+    }
+
     /// Handles an unexpected transport drop on this link (`LinkReader` EOF
     /// while `!self.shutdown.is_cancelled()`).
     pub(super) async fn on_transport_lost(
@@ -550,21 +604,23 @@ impl BrowserHostLink {
             return;
         }
         // Ignore late EOF notifications from a superseded transport generation,
-        // and atomically clear open lends under strict lock order `calls -> lends`
-        // so a racing `register_remote_lend` observes the lost generation.
-        let (detached, dropped) = {
+        // and atomically clear open lends and mirrored pauses under strict lock
+        // order `calls -> {lends, mirrored_pauses}` so a racing
+        // `register_remote_lend` or stale `LinkReader` sees the lost generation.
+        let (detached, dropped, cleared_pauses) = {
             let mut calls = self.calls.lock();
             if calls.has_newer_generation(generation) {
                 return;
             }
             let detached = calls.detach_generation(generation);
             let dropped = self.lends.lock().clear_all_for_lost_generation(generation);
-            (detached, dropped)
+            let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+            (detached, dropped, cleared_pauses)
         };
+        drop(cleared_pauses);
         if let Some(previous) = detached {
             previous.transport_shutdown.cancel();
         }
-        self.mirrored_pauses.lock().clear();
         remote.drop_lends_for_link_through(self, generation);
         // Record every open remote raw CDP attach on this link as `unconfirmed`
         // in the Audit log and Run state (ADR 0003).
@@ -572,11 +628,20 @@ impl BrowserHostLink {
         if self.tracker.kind() != HostKind::Personal {
             remote.drop_page_leases_for_link(self);
         }
+        let session = self
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
         if let Ok(Some(effect)) = self
             .tracker
-            .on_link_lost_if(|| {
-                !self.shutdown.is_cancelled() && !self.calls.lock().has_newer_generation(generation)
-            })
+            .on_link_lost_with_pause_if(
+                || {
+                    !self.shutdown.is_cancelled()
+                        && !self.calls.lock().has_newer_generation(generation)
+                },
+                || Some(self.raise_offline_pause(session)),
+            )
             .await
             && matches!(
                 effect,
@@ -588,13 +653,8 @@ impl BrowserHostLink {
         }
     }
 
-    pub(super) async fn apply_offline_effect(self: &Arc<Self>, generation: TransportGeneration) {
-        // `on_link_lost_if` already refused superseded generations under the
-        // tracker lock, so seeing a newer generation here means a reconnect
-        // attached after this generation transitioned to `Offline`. Skip
-        // raising a stale offline pause and let `handle_personal_reconnect`
-        // call `on_host_back(true)` once `start_remote_run` and setup succeed.
-        if self.shutdown.is_cancelled() || self.calls.lock().has_newer_generation(generation) {
+    pub(super) async fn apply_offline_effect(self: &Arc<Self>, _generation: TransportGeneration) {
+        if self.shutdown.is_cancelled() {
             return;
         }
         let session = self
@@ -602,49 +662,58 @@ impl BrowserHostLink {
             .lock()
             .as_ref()
             .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
-        let held = self.progress.pause(HumanPause {
-            session,
-            page: String::new(),
-            reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
-            until: Some("browser_host_reconnect".to_owned()),
-            raised_by: PauseOrigin::Engine {
-                step: EngineStep::BrowserOffline,
-            },
-            since: std::time::SystemTime::from(self.clock.timestamp()),
-            deadline: None,
-        });
         self.tracker
-            .hold_pause_if(held, || {
-                !self.shutdown.is_cancelled() && !self.calls.lock().has_newer_generation(generation)
-            })
+            .hold_pause_if(
+                || !self.shutdown.is_cancelled(),
+                || self.raise_offline_pause(session),
+            )
             .await;
     }
 
     /// Attaches a reconnected personal Browser host transport, retires any
     /// stale lends from the replaced generation, and transitions the tracker
-    /// back to `Open` (clearing `"your browser is offline"`).
+    /// back to `Open` (clearing `"your browser is offline"`) only if every
+    /// setup step completes while the attached generation remains active.
     pub(super) async fn handle_personal_reconnect(
         self: &Arc<Self>,
         accepted: AcceptedPersonalHost,
         remote: Arc<RemoteSessions>,
     ) {
-        let dropped = self.attach_connection(accepted.connection, Arc::clone(&remote));
+        let (generation, dropped) =
+            self.attach_connection(accepted.connection, Arc::clone(&remote));
         if !dropped.is_empty() {
             self.retire_dropped_lends(dropped).await;
         }
-        if self.shutdown.is_cancelled() {
+        let Some(generation) = generation else {
+            return;
+        };
+        if !self.is_generation_active(generation) {
             return;
         }
         self.tracker
-            .end_lent_if(|| self.lends.lock().open.is_empty())
+            .end_lent_if(|| {
+                let calls = self.calls.lock();
+                let lends = self.lends.lock();
+                !self.shutdown.is_cancelled()
+                    && calls.is_generation_active(generation)
+                    && !lends.is_generation_lost(generation)
+                    && lends.open.is_empty()
+            })
             .await;
-        self.sync_cert_pins_to_host().await;
-        if self.start_remote_run().await.is_err() {
+        self.sync_cert_pins_to_host(generation).await;
+        if self.start_remote_run(generation).await.is_err() {
             return;
         }
-        self.seed_blocking_off_to_host(&remote).await;
-        self.start_event_bridge(remote);
-        let _ = self.tracker.on_host_back(true).await;
+        self.seed_blocking_off_to_host(generation, &remote).await;
+        if !self.start_event_bridge(generation, remote) {
+            return;
+        }
+        let _ = self
+            .tracker
+            .on_host_back_if(true, || {
+                !self.shutdown.is_cancelled() && self.calls.lock().is_generation_active(generation)
+            })
+            .await;
     }
 
     /// When this link is a `Personal` Browser host currently `Offline`, waits
@@ -672,24 +741,34 @@ impl BrowserHostLink {
     /// `page.close`, `page.request`, `page.response`, etc.) onto the engine's
     /// `Events`, registering any newly announced `page_id` first and updating
     /// [`HostGovernor`] on `engine.system_info`.
-    pub(super) fn start_event_bridge(self: &Arc<Self>, remote: Arc<RemoteSessions>) {
+    pub(super) fn start_event_bridge(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        remote: Arc<RemoteSessions>,
+    ) -> bool {
         let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed).cast_signed());
         let Ok(subscribe_bytes) = wire::request_line(
             &id,
             EVENTS_SUBSCRIBE.name,
             &EventsSubscribeParams::default(),
         ) else {
-            return;
+            return false;
         };
         let (tx, mut rx) = mpsc::channel::<Vec<Value>>(64);
         let (reply_tx, _reply_rx) = oneshot::channel();
         let (outgoing, shutdown) = {
             let mut calls = self.calls.lock();
-            let Some(active) = calls.transport.as_ref() else {
-                return;
+            if self.shutdown.is_cancelled() {
+                return false;
+            }
+            let Some(active) = calls
+                .transport
+                .as_ref()
+                .filter(|active| active.generation == generation)
+            else {
+                return false;
             };
             let outgoing = active.outgoing.clone();
-            let generation = active.generation;
             let shutdown = active.transport_shutdown.clone();
             calls.insert_call(id.clone(), generation, reply_tx, None, Some(tx));
             if outgoing
@@ -700,7 +779,7 @@ impl BrowserHostLink {
                 .is_err()
             {
                 calls.remove_call(&id);
-                return;
+                return false;
             }
             let credit = wire::notification_line(
                 CREDIT,
@@ -709,7 +788,10 @@ impl BrowserHostLink {
                     credits: EVENT_CREDITS,
                 },
             );
-            let _ = outgoing.try_send(Outbound::Bytes(credit));
+            if outgoing.try_send(Outbound::Bytes(credit)).is_err() {
+                calls.remove_call(&id);
+                return false;
+            }
             (outgoing, shutdown)
         };
         let link = Arc::clone(self);
@@ -747,6 +829,7 @@ impl BrowserHostLink {
                 }
             }
         });
+        true
     }
 
     async fn publish_event_bridge_batch(

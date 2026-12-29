@@ -18,7 +18,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
 use super::{
@@ -300,7 +299,7 @@ impl BrowserHostLink {
         };
         let (outgoing, generation) = {
             let mut calls = self.calls.lock();
-            if expected_generation.is_some() && self.shutdown.is_cancelled() {
+            if self.shutdown.is_cancelled() {
                 return Err(unreachable_error(
                     "the Browser host connection closed before the request was sent",
                 ));
@@ -759,9 +758,11 @@ impl BrowserHostLink {
     /// Finishes the remote Run and closes the connection so a listening
     /// Browser host wipes its profile and exits.
     pub(crate) async fn finish_and_close(self: &Arc<Self>) {
-        self.tracker.set_lifecycle(SessionState::Closed).await;
-        self.page_permits.lock().clear();
-        self.mirrored_pauses.lock().clear();
+        self.tracker.close().await;
+        let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
+        drop(dropped_permits);
+        let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+        drop(cleared_pauses);
         let _ = self
             .call_raw(
                 RUN_FINISH.name,
@@ -775,22 +776,36 @@ impl BrowserHostLink {
 
     pub(super) async fn shutdown(&self) {
         self.shutdown.cancel();
+        self.tracker.close().await;
         for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
             cancel.cancel();
         }
-        let previous = {
+        let (previous, dropped_lends, cleared_pauses) = {
             let mut calls = self.calls.lock();
             let previous = calls.transport.take();
             if let Some(ref prev) = previous {
                 calls.clear_generation(prev.generation);
             }
-            previous
+            let dropped_lends = self
+                .lends
+                .lock()
+                .clear_all_for_lost_generation(TransportGeneration(calls.next_generation));
+            let cleared_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+            (previous, dropped_lends, cleared_pauses)
         };
+        drop(cleared_pauses);
+        for open in &dropped_lends {
+            open.stop_forwarder.cancel();
+        }
+        drop(dropped_lends);
+        let dropped_permits = std::mem::take(&mut *self.page_permits.lock());
+        drop(dropped_permits);
         if let Some(t) = previous {
             t.transport_shutdown.cancel();
         }
         self.owner.stop().await;
-        self.mirrored_pauses.lock().clear();
+        let trailing_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
+        drop(trailing_pauses);
     }
 
     /// Translates and routes over this link the pages `batch` announces, then

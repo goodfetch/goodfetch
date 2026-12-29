@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::governor::Permit;
 use goodfetch_engine::lease::{
     AttachLeaseNotice, AttachLeaseSignal, AttachReservation, LeaseCheck, LeaseEnded,
 };
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::cdp_session::{CDP_SESSION_CLOSE, PAGE_NEW_CDP_SESSION};
@@ -21,9 +21,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{RemoteSessions, RemoteState};
-use crate::browser_host::BrowserHostLink;
 use crate::browser_host::calls::TransportGeneration;
 use crate::browser_host::translation::{CDP_ENDPOINT_FIELD, RouteKey};
+use crate::browser_host::{BrowserHostLink, cancelled_by_client, unreachable_error};
 
 /// Result of translating a remote `page.lend` reply's `cdp_endpoint_id`.
 pub(in crate::browser_host) struct InternedLend {
@@ -210,9 +210,11 @@ pub(in crate::browser_host) struct ReservedRemoteLend {
 
 /// Ensures an unconsumed `$/attach_lease` `Grant` sent before a remote
 /// `page.lend` is revoked on cancellation, drop, or RPC failure before
-/// `take_grant` runs on the Browser host.
+/// `take_grant` runs on the Browser host, pinned to the single transport
+/// generation that received the `Grant` (ADR 0003).
 pub(in crate::browser_host) struct PendingAttachGrant {
     link: Arc<BrowserHostLink>,
+    generation: TransportGeneration,
     remote_pid: String,
     grant_id: u64,
     active: bool,
@@ -221,15 +223,21 @@ pub(in crate::browser_host) struct PendingAttachGrant {
 impl PendingAttachGrant {
     pub(in crate::browser_host) fn new(
         link: Arc<BrowserHostLink>,
+        generation: TransportGeneration,
         remote_pid: String,
         grant_id: u64,
     ) -> Self {
         Self {
             link,
+            generation,
             remote_pid,
             grant_id,
             active: true,
         }
+    }
+
+    pub(in crate::browser_host) fn generation(&self) -> TransportGeneration {
+        self.generation
     }
 
     pub(in crate::browser_host) fn disarm(&mut self) {
@@ -241,11 +249,15 @@ impl PendingAttachGrant {
             return;
         }
         self.active = false;
-        self.link
-            .send_attach_lease(&AttachLeaseNotice::RevokeGrant {
-                page_id: self.remote_pid.clone(),
-                grant_id: Some(self.grant_id),
-            })
+        let _ = self
+            .link
+            .send_attach_lease_for_generation(
+                self.generation,
+                &AttachLeaseNotice::RevokeGrant {
+                    page_id: self.remote_pid.clone(),
+                    grant_id: Some(self.grant_id),
+                },
+            )
             .await;
     }
 }
@@ -254,16 +266,103 @@ impl Drop for PendingAttachGrant {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.link
-                .try_send_attach_lease(&AttachLeaseNotice::RevokeGrant {
+            self.link.try_send_attach_lease_for_generation(
+                self.generation,
+                &AttachLeaseNotice::RevokeGrant {
                     page_id: self.remote_pid.clone(),
                     grant_id: Some(self.grant_id),
-                });
+                },
+            );
         }
     }
 }
 
-pub(super) fn remote_attach_ended_error(
+impl RemoteSessions {
+    pub(in crate::browser_host) async fn reserve_remote_lend(
+        &self,
+        link: &Arc<BrowserHostLink>,
+        pid: &PageId,
+        context: &CallContext,
+    ) -> Result<Option<ReservedRemoteLend>, CallError> {
+        let (lease, remote_pid) = {
+            let state = self.lock_state();
+            let Some(lease) = state.page_leases.get(pid).cloned() else {
+                return Ok(None);
+            };
+            let remote_pid = state
+                .pages
+                .get(pid)
+                .map_or_else(|| pid.0.clone(), |(_, r)| r.0.clone());
+            (lease, remote_pid)
+        };
+        if let Err(ended) = lease.check() {
+            return Err(remote_attach_ended_error(&lease, ended, None));
+        }
+        let sid = link
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(String::new, |s| s.0.clone());
+        let Some(res) = lease.reserve_session_for_attach(&sid).await? else {
+            return Ok(None);
+        };
+        if context.is_cancelled() {
+            return Err(cancelled_by_client());
+        }
+        if let Err(ended) = lease.check() {
+            return Err(remote_attach_ended_error(
+                &lease,
+                ended,
+                Some(&res.work_item_id),
+            ));
+        }
+        let mut signal_rx = res.signal.clone();
+        let remaining_ms = match *signal_rx.borrow_and_update() {
+            AttachLeaseSignal::Active { remaining } => {
+                u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+            }
+            AttachLeaseSignal::Ended(end_reason) => {
+                return Err(remote_attach_ended_from_signal(
+                    &lease,
+                    end_reason,
+                    &res.work_item_id,
+                ));
+            }
+        };
+        let generation = link.active_generation().ok_or_else(|| {
+            unreachable_error(
+                "the Browser host connection closed before granting raw CDP attach lease",
+            )
+        })?;
+        let grant_id = link.next_attach_grant_id();
+        let mut pending_grant =
+            PendingAttachGrant::new(Arc::clone(link), generation, remote_pid.clone(), grant_id);
+        if !link
+            .send_attach_lease_for_generation(
+                generation,
+                &AttachLeaseNotice::Grant {
+                    page_id: remote_pid,
+                    work_item_id: res.work_item_id.clone(),
+                    remaining_ms,
+                    grant_id: Some(grant_id),
+                },
+            )
+            .await
+        {
+            pending_grant.disarm();
+            return Err(unreachable_error(
+                "the Browser host connection closed before granting raw CDP attach lease",
+            ));
+        }
+        Ok(Some(ReservedRemoteLend {
+            reservation: res,
+            signal_rx,
+            pending_grant,
+        }))
+    }
+}
+
+fn remote_attach_ended_error(
     lease: &Arc<dyn LeaseCheck>,
     ended: LeaseEnded,
     work_item_id: Option<&str>,
@@ -285,7 +384,7 @@ pub(super) fn remote_attach_ended_error(
     )
 }
 
-pub(super) fn remote_attach_ended_from_signal(
+fn remote_attach_ended_from_signal(
     lease: &Arc<dyn LeaseCheck>,
     end_reason: AttachEndReason,
     work_item_id: &str,

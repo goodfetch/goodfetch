@@ -63,7 +63,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Closed, closed};
 use crate::page_value::PageOpening;
-use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
 pub(crate) use link::BrowserHostLink;
@@ -315,11 +314,11 @@ impl RemoteSessions {
             }
             registered
         } else {
-            link.is_generation_active(generation)
+            false
         };
         if registered {
             link.tracker
-                .set_lifecycle_if(SessionState::Lent, || {
+                .begin_lent_if(|| {
                     let calls = link.calls.lock();
                     let lends = link.lends.lock();
                     !link.shutdown.is_cancelled()

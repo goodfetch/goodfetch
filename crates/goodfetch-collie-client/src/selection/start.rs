@@ -24,7 +24,7 @@ use crate::connection_type::Connection;
 use crate::error::Error;
 use crate::generated::handles::Run;
 use crate::handlerless::HandlerlessStart;
-use crate::run::{DispatchFlag, Start};
+use crate::run::{DispatchEvidence, Start};
 use crate::selection::{SelectionCancel, is_cancelled, race_cancel};
 
 /// Why a planned Run was never sent to the engine; its planned [`RunId`] is
@@ -424,7 +424,7 @@ impl PlannedEntry for PlannedRun {
 ///
 /// Owns the empty-selection fast path, `max_concurrency` semaphore bounding,
 /// biased [`SelectionCancel`] racing on semaphore waits and in-flight opens,
-/// post-slot pre-dispatch authorization rechecks, [`DispatchFlag`] tracking,
+/// post-slot pre-dispatch authorization rechecks, [`DispatchEvidence`] tracking,
 /// and [`StartOutcome`] classification.
 ///
 /// # Cancel safety
@@ -445,7 +445,7 @@ where
     P: PlannedEntry,
     Fut: IntoFuture<Output = Result<R, Error>>,
     Auth: Fn(&P) -> DispatchDecision,
-    Open: Fn(&P, DispatchFlag) -> Fut,
+    Open: Fn(&P, DispatchEvidence) -> Fut,
 {
     if planned.is_empty() {
         return Vec::new();
@@ -497,7 +497,7 @@ where
     P: PlannedEntry,
     Fut: IntoFuture<Output = Result<R, Error>>,
     Auth: Fn(&P) -> DispatchDecision,
-    Open: Fn(&P, DispatchFlag) -> Fut,
+    Open: Fn(&P, DispatchEvidence) -> Fut,
 {
     if is_cancelled(cancel) {
         return StartOutcome::Unsent {
@@ -516,14 +516,14 @@ where
         };
     }
 
-    let dispatched = DispatchFlag::new();
+    let dispatched = DispatchEvidence::new();
     let result = race_cancel(cancel, open(planned, dispatched.clone())).await;
 
     StartOutcome::from_result(
         planned.position(),
         planned.run_id().clone(),
         result,
-        dispatched.is_marked(),
+        dispatched.is_dispatched(),
     )
 }
 
@@ -602,7 +602,7 @@ macro_rules! apply_common_start_fields {
             .limits($planned.spec.limits.clone())
             .settings($planned.spec.settings.clone())
             .no_resend()
-            .on_dispatch($dispatched);
+            .dispatch_evidence($dispatched);
         if let Some(recording) = &$planned.spec.recording {
             builder = builder.recording(recording.clone());
         }
@@ -625,7 +625,7 @@ fn configure_start(
     builder: Start,
     planned: &PlannedRun,
     dispatch_timeout: Option<Duration>,
-    dispatched: DispatchFlag,
+    dispatched: DispatchEvidence,
 ) -> Start {
     let mut builder = apply_common_start_fields!(builder, planned, dispatch_timeout, dispatched);
     if let SelectedRunKind::Run {
@@ -648,7 +648,7 @@ fn configure_handlerless(
     planned: &PlannedRun,
     detached: bool,
     dispatch_timeout: Option<Duration>,
-    dispatched: DispatchFlag,
+    dispatched: DispatchEvidence,
 ) -> HandlerlessStart {
     let mut builder = apply_common_start_fields!(builder, planned, dispatch_timeout, dispatched);
     if detached {
@@ -717,13 +717,330 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashSet};
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use tokio::sync::Barrier;
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+    use goodfetch_protocol::connection::HelloParams;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+    use tokio::sync::{Barrier, Notify};
 
+    use super::super::SelectionCancel;
     use super::super::plan::{RunSelection, SelectedRunKind, SelectedRunSpec, new_planned_run_id};
-    use super::{DispatchDecision, StartOutcome, UnsentReason, dispatch_planned_starts};
+    use super::{
+        DispatchDecision, StartOutcome, StartRunOutcome, StartSelectionOptions, UnsentReason,
+        dispatch_planned_starts,
+    };
+    use crate::connection::{ClientConnection, ConnectionRuntime};
+    use crate::logging::engine_log_level;
+    use crate::sync::Mutex;
+    use crate::transport::{Dial, Endpoint, Link, Network};
+
+    struct OnceDial(Mutex<Option<DuplexStream>>);
+
+    impl Dial for OnceDial {
+        fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
+            let stream = self.0.lock().take();
+            Box::pin(async move {
+                let stream = stream.ok_or_else(|| io::Error::other("dialed more than once"))?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok(Link::new(reader, writer))
+            })
+        }
+    }
+
+    async fn write_line(writer: &mut tokio::io::WriteHalf<DuplexStream>, reply: &Value) {
+        let mut raw = serde_json::to_vec(reply).unwrap();
+        raw.push(b'\n');
+        let _ = writer.write_all(&raw).await;
+        let _ = writer.flush().await;
+    }
+
+    fn hello_reply(id: &Value, max_calls_in_flight: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocol_version": PROTOCOL_VERSION,
+                "product": "collie",
+                "product_version": "0.1.0",
+                "engine_instance": "test-engine",
+                "max_calls_in_flight": max_calls_in_flight,
+            }
+        })
+    }
+
+    fn run_started_reply(id: &Value, run_id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "run_id": run_id,
+                "lifecycle": "running",
+                "started_as": "new",
+                "needs": "collie",
+            }
+        })
+    }
+
+    async fn open_in_memory_connection(client_end: DuplexStream) -> ClientConnection {
+        let dial = OnceDial(Mutex::new(Some(client_end)));
+        let mut hello: HelloParams = serde_json::from_value(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "surface": "rust",
+            "product_version": "0.1.0",
+            "needs": "collie",
+        }))
+        .unwrap();
+        hello.log_level = Some(engine_log_level());
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::in_memory(dial),
+            &Endpoint::InMemory,
+            hello,
+        )
+        .await
+        .expect("connect over in-memory duplex");
+        connection
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns an in-memory JSON-RPC peer task"
+    )]
+    async fn assert_cancelled_unpolled_start_is_uncertain<F, Fut>(
+        label: &str,
+        message: &str,
+        answer_start_immediately: bool,
+        before_cancel: F,
+    ) where
+        F: FnOnce(ClientConnection, Arc<Notify>) -> Fut,
+        Fut: Future<Output = ClientConnection>,
+    {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let start_arrived = Arc::new(Notify::new());
+        let peer_arrived = Arc::clone(&start_arrived);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
+                    "run.start" => {
+                        if answer_start_immediately {
+                            let run_id = msg["params"]["run_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            write_line(&mut writer, &run_started_reply(&id, &run_id)).await;
+                        } else {
+                            peer_arrived.notify_one();
+                        }
+                    }
+                    "engine.info" => {
+                        write_line(
+                            &mut writer,
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let connection = open_in_memory_connection(client_end).await;
+        let mut selection = RunSelection::new();
+        selection.add(SelectedRunSpec::run().label(label));
+        let review = selection.review();
+        let cancel = SelectionCancel::new();
+
+        let mut start_fut = Box::pin(selection.start_on_client(
+            &review,
+            &connection,
+            StartSelectionOptions::new().cancel(cancel.clone()),
+        ));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
+            "first poll submits run.start and suspends"
+        );
+
+        let connection = before_cancel(connection.clone(), start_arrived).await;
+        cancel.cancel();
+
+        let outcomes = start_fut.await.expect("valid review");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(&outcomes[0], StartRunOutcome::Uncertain { position: 0, .. }),
+            "{message}, got {:?}",
+            outcomes[0]
+        );
+
+        drop(connection);
+        peer.abort();
+    }
+
+    #[test]
+    fn cancel_after_dispatch_without_caller_poll_and_after_reply_yields_uncertain() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            // Case 1: cancel after RPC actor dispatches `run.start` onto the wire
+            // without polling the caller future in between (reply held open).
+            assert_cancelled_unpolled_start_is_uncertain(
+                "unpolled-in-flight",
+                "dispatched start cancelled without caller poll must be Uncertain",
+                false,
+                |connection, start_arrived| async move {
+                    start_arrived.notified().await;
+                    connection
+                },
+            )
+            .await;
+
+            // Case 2: engine already replied (and RPC actor removed Pending/Permit) before
+            // biased `SelectionCancel::race` drops the unpolled caller future.
+            assert_cancelled_unpolled_start_is_uncertain(
+                "already-answered",
+                "already-answered start dropped by biased cancel must be Uncertain",
+                true,
+                |connection, _| async move {
+                    connection
+                        .call::<Value>("engine.info", &json!({}))
+                        .await
+                        .expect("sync barrier call succeeds");
+                    connection
+                },
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns an in-memory JSON-RPC peer and cancellation trigger task"
+    )]
+    fn cancel_before_dispatch_on_semaphore_and_calls_in_flight_writes_zero_frames_and_yields_unsent()
+     {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let run_starts_sent: Arc<Mutex<Vec<String>>> = Arc::default();
+            let second_arrived = Arc::new(Notify::new());
+
+            let peer_sent = Arc::clone(&run_starts_sent);
+            let peer_notify = Arc::clone(&second_arrived);
+            let peer = tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(server_end);
+                let mut lines = BufReader::new(reader).lines();
+                let mut start_count = 0usize;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match method {
+                        "hello" => write_line(&mut writer, &hello_reply(&id, 1)).await,
+                        "run.start" => {
+                            let run_id = msg["params"]["run_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            peer_sent.lock().push(run_id.clone());
+                            start_count += 1;
+                            if start_count == 1 {
+                                write_line(&mut writer, &run_started_reply(&id, &run_id)).await;
+                            } else {
+                                // Hold the single max_calls_in_flight=1 slot open.
+                                peer_notify.notify_one();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let connection = open_in_memory_connection(client_end).await;
+
+            let mut selection = RunSelection::new();
+            for _ in 0..4 {
+                selection.add(SelectedRunSpec::run());
+            }
+            let review = selection.review();
+            let cancel = SelectionCancel::new();
+            let third_authorized = Arc::new(Notify::new());
+            let auth_count = Arc::new(Mutex::new(0usize));
+
+            let cancel_trigger = cancel.clone();
+            let wait_second = Arc::clone(&second_arrived);
+            let wait_third = Arc::clone(&third_authorized);
+            let trigger = tokio::spawn(async move {
+                // Wait deterministically until entry 2 is in-flight on the wire and entry 3
+                // has acquired the freed semaphore slot (submitting synchronously into the
+                // max_calls_in_flight=1 queue while entry 4 waits on max_concurrency=2).
+                tokio::join!(wait_second.notified(), wait_third.notified());
+                cancel_trigger.cancel();
+            });
+
+            let auth_notify = Arc::clone(&third_authorized);
+            let outcomes = selection
+                .start_on_client(
+                    &review,
+                    &connection,
+                    StartSelectionOptions::new()
+                        .max_concurrency(2)
+                        .cancel(cancel)
+                        .authorize(move |_| {
+                            let mut count = auth_count.lock();
+                            *count += 1;
+                            if *count == 3 {
+                                auth_notify.notify_one();
+                            }
+                            DispatchDecision::allow()
+                        }),
+                )
+                .await
+                .expect("valid review");
+            trigger.await.unwrap();
+
+            assert_eq!(outcomes.len(), 4);
+            let started = outcomes
+                .iter()
+                .filter(|o| matches!(o, StartRunOutcome::Started { .. }))
+                .count();
+            let uncertain = outcomes
+                .iter()
+                .filter(|o| matches!(o, StartRunOutcome::Uncertain { .. }))
+                .count();
+            let unsent_cancelled = outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        StartRunOutcome::Unsent {
+                            reason: UnsentReason::Cancelled,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                (started, uncertain, unsent_cancelled),
+                (1, 1, 2),
+                "expected 1 started, 1 uncertain in-flight, 2 unsent cancelled; got {outcomes:?}"
+            );
+            assert_eq!(run_starts_sent.lock().len(), 2);
+
+            drop(connection);
+            peer.abort();
+        });
+    }
 
     #[test]
     fn dispatch_planned_starts_clamps_usize_max_concurrency_without_panicking() {
@@ -742,7 +1059,7 @@ mod tests {
                     None,
                     |_| DispatchDecision::allow(),
                     |entry, dispatched| {
-                        dispatched.mark();
+                        dispatched.mark_dispatched();
                         let run_id = entry.run_id.clone();
                         let barrier = Arc::clone(&barrier);
                         async move {
@@ -778,7 +1095,7 @@ mod tests {
                 None,
                 |_| DispatchDecision::allow(),
                 |entry, dispatched| {
-                    dispatched.mark();
+                    dispatched.mark_dispatched();
                     let run_id = entry.run_id.clone();
                     async move { Ok(run_id) }
                 },

@@ -31,7 +31,6 @@ mod again;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::io;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
@@ -39,13 +38,14 @@ use std::time::Duration;
 
 use goodfetch_protocol::connection::{CANCEL, EngineExitedDetails, EngineInstance};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId, Version};
 use goodfetch_protocol::log::LOG;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
 pub(crate) use goodfetch_rpc_client::deadline::Deadline;
 use goodfetch_rpc_client::deadline::{
-    ActiveDeadline, Deadlines, KeptBy, apply_queued_wire_timeout, elapsed_millis, now,
+    ActiveDeadline, Deadlines, KeptBy, SubmittedDeadline, apply_queued_wire_timeout,
+    elapsed_millis, now,
 };
 use goodfetch_rpc_client::in_flight::InFlightCap;
 pub(crate) use goodfetch_rpc_client::wire::WIRE_TIMEOUT;
@@ -69,8 +69,9 @@ use crate::relink::Relinking;
 use crate::trace_context::{self, TraceContext, TraceContextSource};
 use crate::transport::{Exit, Link};
 
+pub use self::admission::DispatchEvidence;
 use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
-use self::again::Again;
+use self::again::{Again, Ended};
 
 /// How long a Connection whose engine ended it waits to hear how, before
 /// its calls fail without that evidence, as the other SDKs wait.
@@ -125,6 +126,10 @@ pub(crate) struct Outgoing {
     /// calls that do not need a post-send hook. Kept separate from `notified`
     /// so non-streaming calls never take on streaming relink or error semantics.
     pub(crate) on_sent: Option<oneshot::Sender<()>>,
+    /// Authoritative dispatch evidence updated synchronously under the RPC
+    /// admission mutex when `Admission::dispatch` transitions this call from
+    /// queued to sent (`None` for ordinary calls).
+    pub(crate) dispatched: Option<DispatchEvidence>,
     /// Whether its items come on the call itself, as a page's listener's,
     /// not on the event stream: a new link resumes it only as `relink` says.
     pub(crate) streams_itself: bool,
@@ -169,7 +174,7 @@ impl CallId {
 /// What the Connection's correlating task acts on.
 enum Command {
     /// An admitted call and the deadline to arm when taken.
-    Call(Held, Option<Deadline>),
+    Call(Box<Held>, Option<SubmittedDeadline>),
     /// A notification, its call's id and the credits it grants, if any.
     Notify(Frame, Option<i64>, Option<u32>),
     /// A caller left after the correlator took its call.
@@ -187,49 +192,6 @@ enum Command {
     /// Ends the Connection: no more calls, the output closed, every call
     /// in flight or queued failed as cancelled by the close.
     Close,
-}
-
-/// How a Connection ended, which fails each call left waiting and every
-/// later one alike.
-#[derive(Debug)]
-enum Ended {
-    /// The Client closed it.
-    Closed,
-    /// The engine's side ended it, with nothing to tell how its engine
-    /// ended.
-    Dropped,
-    /// Its engine ended, as `details` tell.
-    Exited(EngineExitedDetails),
-    /// The engine, reached again, refused its greeting with this error.
-    Refused(ErrorObject),
-    /// The engine, reached again, answered its greeting unreadably so.
-    Unreadable(String),
-    /// Reaching the engine again failed within `timeout.connect`, the last
-    /// attempt for this cause.
-    GaveUp(String),
-}
-
-impl Ended {
-    fn error(&self) -> Error {
-        match self {
-            Self::Closed => Error::closed(),
-            Self::Dropped => Error::dropped(),
-            Self::Exited(details) => Error::engine_exited(details),
-            Self::Refused(error) => Error::answered(error.clone()),
-            Self::Unreadable(cause) => Error::shape(serde::de::Error::custom(cause)),
-            Self::GaveUp(cause) => Error::gave_up(io::Error::other(cause.clone())),
-        }
-    }
-
-    /// The error a call still in flight or queued when the Connection
-    /// ended fails with: the Client's close cancelled it (ADR 0078), and
-    /// any other end fails it as it fails a later call.
-    fn in_flight_error(&self) -> Error {
-        match self {
-            Self::Closed => Error::cancelled_by_close(),
-            ended => ended.error(),
-        }
-    }
 }
 
 /// The handle every call goes through: cheap to clone, `Send + Sync`.
@@ -411,7 +373,7 @@ pub(crate) fn start_from_id(
     let writing = tracker.spawn_on(run_writer(queued_lines, writer, None), runtime);
     let ended = Arc::new(OnceLock::new());
     let admission = Admission::new_with_last_id(bounds, &queue, last_id);
-    let (commands, commands_in) = admission.mailbox(Arc::clone(&ended));
+    let (commands, commands_in) = admission.mailbox(Arc::clone(&ended), runtime.clone());
     let calls = Calls::new(queue, admission);
     let ending = Ending { exit, ended };
     logging::spawn_under_opener(
@@ -447,14 +409,16 @@ struct Waiting {
     permit: Permit,
     method: Arc<str>,
     reply: oneshot::Sender<Result<Value, Error>>,
-    /// Its timer on the Client, if any, and the deadline it keeps.
-    deadline: Option<(Key, ActiveDeadline)>,
+    /// Its resolved local deadline, if any.
+    deadline: Option<ActiveDeadline>,
+    /// Armed timer handle in `Calls.deadlines`, if currently armed.
+    timer_key: Option<Key>,
     notified: Option<mpsc::Sender<Heard>>,
 }
 
 impl Waiting {
     fn timer_key(&self) -> Option<Key> {
-        self.deadline.as_ref().map(|(key, _)| *key)
+        self.timer_key
     }
 
     fn resolve(self, outcome: Result<Value, Error>) {
@@ -521,7 +485,7 @@ impl Calls {
     /// Acts on `command`: false once the Connection is to end.
     fn command(&mut self, command: Option<Command>) -> bool {
         match command {
-            Some(Command::Call(call, timeout)) => self.take(call, timeout),
+            Some(Command::Call(call, timeout)) => self.take(*call, timeout),
             Some(Command::Notify(frame, id, credits)) => self.notify(frame, id, credits),
             Some(Command::Cancel(ticket, frame)) => self.cancel_call(ticket, frame),
             Some(Command::Greeted { cap, timeouts }) => {
@@ -539,21 +503,35 @@ impl Calls {
 
     /// The Connection's runtime owns timers even for callers running
     /// outside Tokio.
-    fn take(&mut self, mut held: Held, timeout: Option<Deadline>) {
+    fn take(&mut self, mut held: Held, timeout: Option<SubmittedDeadline>) {
         let ticket = held.waiting.permit.ticket;
-        let started_at = now();
         held.waiting.deadline =
-            timeout.and_then(|deadline| self.deadlines.arm(ticket, deadline, started_at));
+            timeout.and_then(|submitted| self.deadlines.resolve_submitted(submitted));
         if self.queued.is_empty() && self.in_flight.has_place() {
-            self.dispatch(held, false);
+            self.dispatch(held);
         } else {
+            if let Some(deadline) = held.waiting.deadline.as_ref() {
+                let current = now();
+                if deadline.is_expired(current) {
+                    self.fail_queued_deadline(
+                        held,
+                        current,
+                        "a call timed out before entering the queue",
+                    );
+                    return;
+                }
+                held.waiting.timer_key = self.deadlines.arm_resolved(ticket, deadline);
+                if held.waiting.timer_key.is_none() {
+                    held.waiting.deadline = None;
+                }
+            }
             self.queued.insert(ticket, held);
         }
     }
 
     /// Transfer the call to the writer unless its caller already left or its
-    /// queued deadline already passed.
-    fn dispatch(&mut self, held: Held, was_queued: bool) {
+    /// deadline already passed in the inbox or queue.
+    fn dispatch(&mut self, held: Held) {
         let id = held.waiting.permit.ticket.id;
         if held
             .waiting
@@ -564,16 +542,12 @@ impl Calls {
             self.deadlines.stop(held.waiting.timer_key());
             return;
         }
-        let dispatched_at = now();
-        if was_queued
-            && let Some((_, deadline)) = held.waiting.deadline.as_ref()
-            && dispatched_at >= deadline.expires_at
+        let dispatched_at = held.waiting.deadline.as_ref().map(|_| now());
+        if let (Some(deadline), Some(dispatched_at)) =
+            (held.waiting.deadline.as_ref(), dispatched_at)
+            && deadline.is_expired(dispatched_at)
         {
-            self.fail_queued_deadline(
-                held,
-                dispatched_at,
-                "a queued call timed out before dispatch",
-            );
+            self.fail_queued_deadline(held, dispatched_at, "a call timed out before dispatch");
             return;
         }
         let Some(Frames {
@@ -586,12 +560,8 @@ impl Calls {
             return;
         };
         let id_heard = again.is_some();
-        if !id_heard && was_queued {
-            apply_queued_wire_timeout(
-                &mut line,
-                held.waiting.deadline.as_ref().map(|(_, deadline)| deadline),
-                dispatched_at,
-            );
+        if !id_heard && let Some(dispatched_at) = dispatched_at {
+            apply_queued_wire_timeout(&mut line, held.waiting.deadline.as_ref(), dispatched_at);
         }
         if !id_heard && self.relinking.is_some() {
             again = Again::of(
@@ -615,13 +585,21 @@ impl Calls {
         } = held;
         self.in_flight.sent(id);
         let mut engine_keeps = None;
+        let timer_key = waiting.timer_key.take();
         waiting.deadline = waiting
             .deadline
-            .and_then(|(key, deadline)| match deadline.kept_by {
-                KeptBy::Client => Some((key, deadline)),
+            .and_then(|deadline| match deadline.kept_by {
+                KeptBy::Client => {
+                    let key = timer_key.or_else(|| {
+                        self.deadlines
+                            .arm_resolved(waiting.permit.ticket, &deadline)
+                    });
+                    waiting.timer_key = key;
+                    key.map(|_| deadline)
+                }
                 KeptBy::Engine => {
                     engine_keeps = Some(deadline);
-                    self.deadlines.stop(Some(key));
+                    self.deadlines.stop(timer_key);
                     None
                 }
             });
@@ -651,10 +629,10 @@ impl Calls {
     /// the current link state (`relink_timed_out` while `Holding`, else
     /// `queue_timed_out`).
     fn fail_queued_deadline(&mut self, mut held: Held, expired_at: Instant, message: &'static str) {
-        let Some((key, deadline)) = held.waiting.deadline.take() else {
+        let Some(deadline) = held.waiting.deadline.take() else {
             return;
         };
-        self.deadlines.stop(Some(key));
+        self.deadlines.stop(held.waiting.timer_key.take());
         let id = held.waiting.permit.ticket.id;
         let elapsed_ms = elapsed_millis(deadline.started_at, expired_at);
         tracing::debug!(target: logging::CLIENT, id, "{message}");
@@ -672,7 +650,7 @@ impl Calls {
             let Some((_, held)) = self.queued.pop_first() else {
                 return;
             };
-            self.dispatch(held, true);
+            self.dispatch(held);
         }
     }
 
@@ -685,8 +663,8 @@ impl Calls {
             .queued
             .iter()
             .filter_map(|(&ticket, held)| {
-                let (_, deadline) = held.waiting.deadline.as_ref()?;
-                (current >= deadline.expires_at).then_some(ticket)
+                let deadline = held.waiting.deadline.as_ref()?;
+                deadline.is_expired(current).then_some(ticket)
             })
             .collect();
         for ticket in expired {
@@ -709,7 +687,8 @@ impl Calls {
         let id = ticket.id;
         if let Some(mut held) = self.queued.remove(&ticket) {
             tracing::debug!(target: logging::CLIENT, id, "a queued call timed out");
-            let (_, deadline) = held
+            held.waiting.timer_key = None;
+            let deadline = held
                 .waiting
                 .deadline
                 .take()

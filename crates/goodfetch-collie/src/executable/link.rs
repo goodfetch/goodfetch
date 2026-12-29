@@ -32,7 +32,7 @@ use super::wire_record::{RECEIVED, SENT, record_wire};
 /// [`DaemonEndpoint`], or a TLS-wrapped newline-delimited JSON-RPC connection
 /// (`wss://` or a local TLS foreground Daemon, ADR 0049).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum DaemonTarget {
+pub(crate) enum DaemonTarget {
     Plain(DaemonEndpoint),
     Tls {
         host: String,

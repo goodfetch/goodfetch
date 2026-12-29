@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
+pub use crate::rpc::DispatchEvidence;
 use crate::rpc::{CallId, Deadline, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
@@ -247,6 +248,14 @@ impl<T, P> Call<T, P> {
         self
     }
 
+    /// Attaches authoritative Connection dispatch evidence updated
+    /// synchronously when RPC admission transitions this call from queued to
+    /// sent (ADR 0081).
+    pub(crate) fn record_dispatch(mut self, evidence: DispatchEvidence) -> Self {
+        self.request.set_dispatch_evidence(evidence);
+        self
+    }
+
     /// Polls the future returned by `start` once the request has been written
     /// to the connection, stopping as soon as the call's reply arrives or the
     /// call is dropped. Nothing runs unless the call is awaited.
@@ -435,6 +444,7 @@ struct Request<P> {
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
+    dispatched: Option<DispatchEvidence>,
     resend: bool,
 }
 
@@ -447,12 +457,17 @@ impl<P> Request<P> {
             params,
             note: None,
             settled: None,
+            dispatched: None,
             resend: true,
         }
     }
 
     fn set_no_resend(&mut self) {
         self.resend = false;
+    }
+
+    fn set_dispatch_evidence(&mut self, evidence: DispatchEvidence) {
+        self.dispatched = Some(evidence);
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut P)) {
@@ -544,6 +559,7 @@ impl<P: Serialize> Request<P> {
             reply,
             notified: None,
             on_sent,
+            dispatched: self.dispatched,
             streams_itself: false,
             resend: self.resend,
         };

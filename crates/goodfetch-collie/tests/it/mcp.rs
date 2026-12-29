@@ -16,6 +16,7 @@ use goodfetch_test_support::{MESSAGE_DEADLINE, StrictStdout, TestEnv, Tool, reco
 use rmcp::ServiceExt as _;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::TokioChildProcess;
+use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
@@ -3348,4 +3349,776 @@ fn mcp_daemon_follows_run_moved_over_tls_websocket_honoring_ca_and_connect_timeo
     target_thread.join().unwrap();
     primary_thread.join().unwrap();
     silent_thread.join().unwrap();
+}
+
+/// Writes one newline-delimited JSON-RPC object onto `stream`.
+fn write_json_line(stream: &mut impl std::io::Write, value: &Value) {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+}
+
+/// Runs `goodfetch-collie mcp` stdio `initialize` + `run_start` and returns
+/// `(run_id, stderr_text)` after closing stdin cleanly.
+fn run_stdio_init_and_start(
+    env: &TestEnv,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: Option<&std::path::Path>,
+) -> (String, String) {
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = StrictStdout::of(&process)
+        .unwrap()
+        .within(Duration::from_secs(15));
+    let mut stdin = process.child().stdin.take().unwrap();
+
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-discovery-it", "version": "1.0.0" }
+            }
+        }),
+    );
+    let init = stdout.try_next().unwrap().expect("initialize reply");
+    assert_eq!(init["id"], 1);
+    write_json_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let started = stdout.try_next().unwrap().expect("run_start reply");
+    assert_eq!(started["id"], 2);
+    assert_ne!(started["result"]["isError"], Value::Bool(true), "{started}");
+    let run_id = started["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id returned")
+        .to_owned();
+
+    drop(stdin);
+    let _ = stdout.try_next().unwrap();
+    let stderr = stdout.stderr_to_end();
+    let status = process.child().wait().unwrap();
+    assert!(
+        status.success(),
+        "mcp stdio exited cleanly: {status}\n{stderr}"
+    );
+    (run_id, stderr)
+}
+
+/// Runs `goodfetch-collie mcp --http 127.0.0.1:0 ...`, executes one `rmcp`
+/// `run_start` call, shuts down gracefully, and returns `(run_id, stderr)`.
+fn run_http_start_and_stop(
+    env: &TestEnv,
+    args: &[&str],
+    cwd: Option<&std::path::Path>,
+) -> (String, String) {
+    use std::io::Read as _;
+
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = BufReader::new(process.child().stdout.take().unwrap());
+    let stderr = process.child().stderr.take().unwrap();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+    let mut line = String::new();
+    let read = stdout.read_line(&mut line).unwrap();
+    assert!(
+        read > 0,
+        "mcp --http must print startup record (stderr: {})",
+        stderr_thread.join().unwrap_or_default()
+    );
+    let startup: Value = serde_json::from_str(line.trim()).unwrap();
+    let url = startup["address"].as_str().unwrap().to_owned();
+    let token = startup["token"].as_str().unwrap().to_owned();
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_id = rt.block_on(async {
+        let client = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                reqwest_client(&[]),
+                StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+            ))
+            .await
+            .expect("rmcp http initialized");
+        let started = client
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("run_start over HTTP");
+        assert_ne!(started.is_error, Some(true), "{started:?}");
+        let run_id = started
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["run_id"].as_str())
+            .expect("run_id")
+            .to_owned();
+        let _ = client.cancel().await;
+        run_id
+    });
+
+    #[cfg(unix)]
+    process.terminate().expect("signal mcp --http with SIGTERM");
+    #[cfg(windows)]
+    process
+        .interrupt()
+        .expect("signal mcp --http with CTRL_BREAK_EVENT");
+    let status = process
+        .wait_within(Duration::from_secs(15))
+        .expect("wait for mcp --http shutdown")
+        .expect("mcp --http exited within 15s");
+    let stderr_text = stderr_thread.join().unwrap_or_default();
+    assert!(
+        status.success(),
+        "mcp --http exited cleanly: {status}\n{stderr_text}"
+    );
+    (run_id, stderr_text)
+}
+
+#[rstest]
+#[case::unreadable_utf8("unreadable-utf8", &[0xff, 0xfe, 0x00], "setting_invalid")]
+#[case::malformed_toml("malformed-toml", b"not = [valid toml", "setting_invalid")]
+#[case::unsupported_format_version(
+    "unsupported-format-version",
+    b"version = \"99.0\"\n\n[settings.timeout]\nconnect = 500\n",
+    "format_version_unsupported"
+)]
+#[case::zero_connect_timeout(
+    "zero-connect-timeout",
+    b"version = \"0.1\"\n\n[settings.timeout]\nconnect = 0\n",
+    "setting_invalid"
+)]
+#[case::non_integer_connect_timeout(
+    "non-integer-connect-timeout",
+    b"version = \"0.1\"\n\n[settings.timeout]\nconnect = \"fast\"\n",
+    "setting_invalid"
+)]
+fn mcp_stdio_rejects_invalid_project_goodfetch_toml_and_connect_timeout(
+    #[case] label: &str,
+    #[case] contents: &[u8],
+    #[case] expected_code: &str,
+) {
+    let env = TestEnv::new();
+    let project_dir = env.folder().join(label);
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("goodfetch.toml"), contents).unwrap();
+
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .current_dir(&project_dir)
+        .args(["mcp", "--attached"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "stdio case {label} must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdio case {label} must write nothing to stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(expected_code),
+        "stdio case {label} expected {expected_code} in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn mcp_http_rejects_invalid_project_connect_timeout_before_binding() {
+    let env = TestEnv::new();
+    let project_dir = env.folder().join("http-zero-timeout");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join("goodfetch.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nconnect = 0\n",
+    )
+    .unwrap();
+    let http_out = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .current_dir(&project_dir)
+        .args(["mcp", "--http", "127.0.0.1:0", "--attached"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!http_out.status.success());
+    assert_eq!(http_out.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&http_out.stderr).contains("setting_invalid"),
+        "stderr: {}",
+        String::from_utf8_lossy(&http_out.stderr)
+    );
+}
+
+#[rstest]
+#[case::stdio(&["mcp"])]
+#[case::http(&["mcp", "--http", "127.0.0.1:0"])]
+fn mcp_auto_fails_closed_on_malformed_goodfetch_url(#[case] args: &[&str]) {
+    let env = TestEnv::new();
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .env("GOODFETCH_URL", "http://127.0.0.1:7878")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "args={args:?}");
+    assert!(output.stdout.is_empty(), "args={args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("setting_invalid"),
+        "args={args:?} stderr={stderr}"
+    );
+}
+
+#[test]
+fn mcp_auto_fails_closed_on_missing_goodfetch_token() {
+    let env = TestEnv::new();
+    let missing_token = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .env("GOODFETCH_URL", "ws://127.0.0.1:7878")
+        .args(["mcp"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!missing_token.status.success());
+    assert_eq!(missing_token.stdout, b"");
+    let stderr = String::from_utf8_lossy(&missing_token.stderr);
+    assert!(
+        stderr.contains("setting_invalid") && stderr.contains("GOODFETCH_TOKEN"),
+        "stderr={stderr}"
+    );
+}
+
+#[rstest]
+#[case::stdio(&["mcp"])]
+#[case::http(&["mcp", "--http", "127.0.0.1:0"])]
+fn mcp_auto_fails_closed_on_unreadable_local_daemon_runtime_file(#[case] args: &[&str]) {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(crate::daemon::runtime_file(&env)).unwrap();
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "args={args:?}");
+    assert!(output.stdout.is_empty(), "args={args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("daemon_unreachable"),
+        "args={args:?} stderr={stderr}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TCP listener reserves a closed port to test unreachable remote Daemon"
+)]
+#[test]
+fn mcp_auto_fails_closed_on_unreachable_remote_daemon() {
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let env = TestEnv::new();
+    let unreachable_out = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .env("GOODFETCH_URL", format!("ws://127.0.0.1:{closed_port}"))
+        .env("GOODFETCH_TOKEN", "remote-unreachable-tok")
+        .args(["mcp"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(unreachable_out.status.code(), Some(8));
+    assert_eq!(unreachable_out.stdout, b"");
+    let stderr = String::from_utf8_lossy(&unreachable_out.stderr);
+    assert!(stderr.contains("daemon_unreachable"), "stderr={stderr}");
+}
+
+#[rstest]
+#[case::stdio(&["mcp"])]
+#[case::http(&["mcp", "--http", "127.0.0.1:0"])]
+fn mcp_auto_fails_closed_on_refusing_remote_daemon(#[case] args: &[&str]) {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP listener simulates a refusing remote Daemon"
+    )]
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_port = listener.local_addr().unwrap().port();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(msg["method"], "hello");
+        assert_eq!(msg["params"]["token"], "remote-refuse-tok");
+        write_json_line(
+            &mut stream,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "remote Daemon refused protocol version",
+                    "data": {
+                        "code": "protocol_version_unsupported",
+                        "retryable": false,
+                        "handover": false,
+                        "fix": "Upgrade the remote Daemon."
+                    }
+                }
+            }),
+        );
+    });
+
+    let env = TestEnv::new();
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .env("GOODFETCH_URL", format!("ws://127.0.0.1:{remote_port}"))
+        .env("GOODFETCH_TOKEN", "remote-refuse-tok")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    server_thread.join().unwrap();
+    assert!(!output.status.success(), "args={args:?}");
+    assert!(output.stdout.is_empty(), "args={args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("protocol_version_unsupported"),
+        "args={args:?} stderr={stderr}"
+    );
+}
+
+#[rstest]
+#[case::stdio(&["mcp"])]
+#[case::http(&["mcp", "--http", "127.0.0.1:0"])]
+fn mcp_auto_fails_closed_when_active_local_daemon_drops_hello(#[case] args: &[&str]) {
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonToken};
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+    let _serving_lock = files.serving_lock().unwrap();
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP listener simulates an active local Daemon that drops hello"
+    )]
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            version,
+            pid: 10_099,
+            endpoint: DaemonEndpoint::Tcp(addr),
+            token: DaemonToken::new("active-drop-tok"),
+        })
+        .unwrap();
+
+    let dropper = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        // Close immediately without answering hello while serving_lock remains held.
+    });
+
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    dropper.join().unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(8),
+        "active local Daemon dropping hello under Auto must fail closed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "args={args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("daemon_unreachable") && stderr.contains("daemon restart"),
+        "args={args:?} stderr={stderr}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TCP listener acts as a scripted refusing local Daemon"
+)]
+fn spawn_local_refusing_daemon(
+    env: &TestEnv,
+) -> (
+    goodfetch_engine::daemon::files::FileLock,
+    std::thread::JoinHandle<()>,
+) {
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonToken};
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+    let serving_lock = files.serving_lock().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            version,
+            pid: 10_001,
+            endpoint: DaemonEndpoint::Tcp(addr),
+            token: DaemonToken::new("local-refuse-tok"),
+        })
+        .unwrap();
+
+    let refuser = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(msg["method"], "hello");
+        assert_eq!(msg["params"]["token"], "local-refuse-tok");
+        write_json_line(
+            &mut stream,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "local Daemon refused protocol version",
+                    "data": {
+                        "code": "protocol_version_unsupported",
+                        "retryable": false,
+                        "handover": false,
+                        "fix": "Upgrade the Daemon."
+                    }
+                }
+            }),
+        );
+    });
+    (serving_lock, refuser)
+}
+
+#[rstest]
+#[case::stdio(&["mcp", "--daemon"])]
+#[case::http(&["mcp", "--http", "127.0.0.1:0", "--daemon"])]
+fn mcp_daemon_refusal_exits_daemon_refused_with_restart_fix(#[case] args: &[&str]) {
+    let env = TestEnv::new();
+    let (_serving_lock, refuser) = spawn_local_refusing_daemon(&env);
+
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    refuser.join().unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(11),
+        "args={args:?} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "args={args:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("protocol_version_unsupported") && stderr.contains("daemon restart"),
+        "args={args:?} stderr={stderr}"
+    );
+}
+
+#[rstest]
+#[case::stdio(false)]
+#[case::http(true)]
+fn mcp_auto_local_non_handover_refusal_warns_with_fix_and_falls_back_in_process(
+    #[case] is_http: bool,
+) {
+    let env = TestEnv::new();
+    let (_serving_lock, refuser) = spawn_local_refusing_daemon(&env);
+
+    let (run_id, stderr) = if is_http {
+        run_http_start_and_stop(&env, &["mcp", "--http", "127.0.0.1:0"], None)
+    } else {
+        run_stdio_init_and_start(&env, &["mcp"], &[], None)
+    };
+    refuser.join().unwrap();
+
+    assert_ne!(run_id, "");
+    assert!(
+        stderr.contains("protocol_version_unsupported") && stderr.contains("daemon restart"),
+        "Auto fallback must warn with cause and fix: {stderr}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TCP listener simulates a hanging Daemon for connect_timeout verification"
+)]
+#[test]
+fn mcp_http_daemon_probe_times_out_within_project_connect_timeout() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonToken};
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let env = TestEnv::new();
+    let project_dir = env.folder().join("probe-timeout");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join("goodfetch.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nconnect = 250\n",
+    )
+    .unwrap();
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+    let _serving_lock = files.serving_lock().unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            version,
+            pid: 10_002,
+            endpoint: DaemonEndpoint::Tcp(addr),
+            token: DaemonToken::new("silent-tok"),
+        })
+        .unwrap();
+    let stop_silent = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_silent);
+    silent.set_nonblocking(true).unwrap();
+    let silent_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = silent.accept() {
+                held.push(stream);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop(held);
+    });
+
+    let output = std::process::Command::new(COLLIE)
+        .env_clear()
+        .envs(env.env_os())
+        .current_dir(&project_dir)
+        .args(["mcp", "--http", "127.0.0.1:0", "--daemon"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    stop_silent.store(true, Ordering::Release);
+    silent_thread.join().unwrap();
+
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("deadline_exceeded"), "stderr={stderr}");
+}
+
+#[rstest]
+#[case::stdio(false, 11_111_u32, 22_222_u32, "run-after-stdio-handover")]
+#[case::http(true, 33_333_u32, 44_444_u32, "run-after-http-handover")]
+fn mcp_follows_local_adr_0098_handover_to_replacement_pick(
+    #[case] is_http: bool,
+    #[case] old_pid: u32,
+    #[case] new_pid: u32,
+    #[case] expected_run_id: &str,
+) {
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonToken};
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+    let _serving_lock = files.serving_lock().unwrap();
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP listeners simulate handing-over and replacement Daemons for ADR 0098"
+    )]
+    let (old_listener, new_listener) = (
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let old_addr = old_listener.local_addr().unwrap();
+    let new_addr = new_listener.local_addr().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            version: version.clone(),
+            pid: old_pid,
+            endpoint: DaemonEndpoint::Tcp(old_addr),
+            token: DaemonToken::new("old-handover-tok"),
+        })
+        .unwrap();
+
+    let handover_home = home.clone();
+    let handover_version = version;
+    let run_id_reply = expected_run_id.to_owned();
+    let daemon_thread = std::thread::spawn(move || {
+        let (mut old_stream, _) = old_listener.accept().unwrap();
+        let mut old_reader = BufReader::new(old_stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(old_reader.read_line(&mut line).unwrap() > 0);
+        let hello: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(hello["params"]["token"], "old-handover-tok");
+        write_json_line(
+            &mut old_stream,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "idle Daemon handing over to pick",
+                    "data": {
+                        "code": "protocol_version_unsupported",
+                        "retryable": false,
+                        "handover": true,
+                        "fix": "Wait for replacement."
+                    }
+                }
+            }),
+        );
+        drop(old_stream);
+
+        DaemonFiles::of(&handover_home, &handover_version)
+            .publish(&DaemonRuntimeFile {
+                version: handover_version.clone(),
+                pid: new_pid,
+                endpoint: DaemonEndpoint::Tcp(new_addr),
+                token: DaemonToken::new("new-handover-tok"),
+            })
+            .unwrap();
+
+        let (mut new_stream, _) = new_listener.accept().unwrap();
+        let mut new_reader = BufReader::new(new_stream.try_clone().unwrap());
+        let mut next = String::new();
+        loop {
+            next.clear();
+            let n = new_reader.read_line(&mut next).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let msg: Value = serde_json::from_str(next.trim()).unwrap();
+            match msg["method"].as_str().unwrap_or_default() {
+                "hello" => {
+                    assert_eq!(msg["params"]["token"], "new-handover-tok");
+                    write_json_line(
+                        &mut new_stream,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocol_version": "0.1",
+                                "product": "collie",
+                                "product_version": env!("CARGO_PKG_VERSION"),
+                                "engine_instance": "replacement-handover-pick",
+                                "max_calls_in_flight": 8,
+                                "timeouts": []
+                            }
+                        }),
+                    );
+                }
+                "run.start" => {
+                    write_json_line(
+                        &mut new_stream,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "run_id": run_id_reply }
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let run_id = if is_http {
+        let (id, _) =
+            run_http_start_and_stop(&env, &["mcp", "--http", "127.0.0.1:0", "--daemon"], None);
+        id
+    } else {
+        let (id, _) = run_stdio_init_and_start(&env, &["mcp", "--daemon"], &[], None);
+        id
+    };
+    daemon_thread.join().unwrap();
+    assert_eq!(run_id, expected_run_id);
 }

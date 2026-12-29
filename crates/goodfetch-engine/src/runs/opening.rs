@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::audit::RUN_ROLLED_BACK;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::checkpoint::{RunBinding, RunStatePosition};
+use goodfetch_protocol::checkpoint::RunStatePosition;
 use goodfetch_protocol::run::{
     Lifecycle, LimitScope, Presence, ProgressMessage, RedoneReport, RunId, RunIndexRow, RunKind,
     RunStarted, Tags,
@@ -42,6 +42,7 @@ use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::governor::{Filesystem, Governor};
 use crate::ledger::{Charging, Refusal};
+use crate::plugin_kinds::SdkHandlers;
 use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
 use crate::run_state::install::InstallDatabase;
@@ -52,23 +53,58 @@ use crate::secrets::RunSecrets;
 use crate::settings::RunSettings;
 use crate::tasks::TaskOwner;
 
-/// What the registry's loop checks to decide whether a Run may resume.
-pub(super) struct MayResumeRequest {
+/// What the registry's loop checks and gathers in one claim round trip before
+/// a resume opens its run file or Checkpoint.
+pub(super) struct ClaimResumeRequest {
     pub(super) run_id: RunId,
     pub(super) held: checkpoint::Held,
     pub(super) machine: Option<String>,
     pub(super) critical: Option<(PathBuf, Filesystem)>,
     pub(super) fixed: FixedSettings,
     pub(super) event: RunEvent,
+    pub(super) connection: Option<ConnectionId>,
+    pub(super) discarded: bool,
 }
 
-/// Disk-opened state of a new Run ready to go live in the registry.
-pub(super) struct StartedActivation {
+/// Registry state gathered in the claim phase of a resume, used off-loop to
+/// validate reopen before commit without extra actor round trips.
+pub(super) struct ClaimedResume {
+    pub(super) lifecycle: Lifecycle,
+    pub(super) held: checkpoint::Held,
+    pub(super) sdk_handlers: Option<SdkHandlers>,
+    pub(super) reopen_check: Option<ReopenCheck>,
+    pub(super) prior_redone: Option<RedoneReport>,
+}
+
+/// Outcome of the resume claim phase.
+pub(super) enum ResumeClaim {
+    /// The transition table leaves the Run as it is.
+    Unchanged(checkpoint::Held),
+    /// The Run may reopen using these registry facts; ended/unrecorded entries
+    /// stay intact in the registry until commit.
+    Claimed(Box<ClaimedResume>),
+}
+
+/// Start-versus-resume specifics for [`Activation`].
+pub(super) enum ActivationMode {
+    Started {
+        charging: Charging,
+        ended_by: EndedBy,
+    },
+    Resumed {
+        lifecycle: Lifecycle,
+        progress_message: Option<ProgressMessage>,
+        changed: Vec<ChangedSetting>,
+        was_running: bool,
+    },
+}
+
+/// Disk-opened state of a new or resumed Run ready to go live in the registry.
+pub(super) struct Activation {
     pub(super) run_id: RunId,
     pub(super) run_instance: Option<goodfetch_protocol::run::RunInstance>,
     pub(super) folder: PathBuf,
     pub(super) state: RunState,
-    pub(super) charging: Charging,
     pub(super) connection: Option<ConnectionId>,
     pub(super) behind_gateway: bool,
     pub(super) settings: Option<RunSettings>,
@@ -79,7 +115,6 @@ pub(super) struct StartedActivation {
     pub(super) tags: Tags,
     pub(super) inputs: String,
     pub(super) fixed_settings: String,
-    pub(super) ended_by: EndedBy,
     pub(super) started_at: SystemTime,
     pub(super) policy_version: Option<String>,
     pub(super) weakened: Vec<WeakenedSetting>,
@@ -88,30 +123,17 @@ pub(super) struct StartedActivation {
     pub(super) detached: bool,
     pub(super) timeout: Option<Duration>,
     pub(super) checkpoint_interval: Option<Duration>,
+    pub(super) mode: ActivationMode,
 }
 
-/// Disk-opened state of a resumed Run ready to go live in the registry.
-pub(super) struct ResumedActivation {
-    pub(super) run_id: RunId,
-    pub(super) folder: PathBuf,
-    pub(super) state: RunState,
-    pub(super) connection: Option<ConnectionId>,
-    pub(super) behind_gateway: bool,
-    pub(super) settings: Option<RunSettings>,
-    pub(super) keys: Keys,
-    pub(super) extra_limit_scopes: Vec<LimitScope>,
-    pub(super) recorded: Recorded,
-    pub(super) fixed_settings: String,
-    pub(super) weakened: Vec<WeakenedSetting>,
-    pub(super) changed: Vec<ChangedSetting>,
-    pub(super) was_running: bool,
-    pub(super) lifecycle: Lifecycle,
-    pub(super) progress_message: Option<ProgressMessage>,
-    pub(super) writer: Arc<TaskOwner>,
-    pub(super) lock: File,
-    pub(super) detached: bool,
-    pub(super) timeout: Option<Duration>,
-    pub(super) checkpoint_interval: Option<Duration>,
+/// Off-loop inputs gathered before reopening a Run from its run file or
+/// Checkpoint.
+struct ReopenContext<'a> {
+    redeclared: ReopenRedeclared,
+    accept_plugin_change: &'a [String],
+    accepted_by: Option<&'a super::RollbackBy>,
+    sdk_handlers: Option<&'a SdkHandlers>,
+    reopen_check: Option<ReopenCheck>,
 }
 
 /// Inputs that build a [`Disk`].
@@ -898,12 +920,11 @@ impl Opening {
             .await?;
         let run = self
             .host
-            .activate_started(StartedActivation {
+            .activate(Activation {
                 run_id,
                 run_instance,
                 folder: self.folder.clone(),
                 state,
-                charging,
                 connection: self.connection,
                 behind_gateway: self.behind_gateway,
                 settings,
@@ -914,7 +935,6 @@ impl Opening {
                 tags,
                 inputs,
                 fixed_settings,
-                ended_by,
                 started_at,
                 policy_version,
                 weakened,
@@ -923,49 +943,10 @@ impl Opening {
                 detached,
                 timeout,
                 checkpoint_interval,
+                mode: ActivationMode::Started { charging, ended_by },
             })
             .await?;
         Ok(Started::New(run))
-    }
-
-    /// The Lifecycle for `event` given the state read during preflight, or
-    /// none when the Run stays as it is. A crash at `off` discards the
-    /// local run file first (ADR 0138). A Checkpoint can still replace it.
-    async fn may_resume(
-        &mut self,
-        checkpoint: Option<&FromCheckpoint>,
-        held: checkpoint::Held,
-        fixed: FixedSettings,
-        durability: Durability,
-        event: RunEvent,
-    ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
-        let run_id = self.run_id.clone();
-        if self
-            .disk
-            .discard_unclean(&mut self.entropy, durability)
-            .await?
-        {
-            self.host.forget(run_id.clone()).await?;
-            if checkpoint.is_none() {
-                return Err(RunError::NotFound(run_id));
-            }
-        }
-        let machine = match &held.binding {
-            Some(RunBinding::Machine { .. }) => Some(self.host.machine().await?),
-            _ => None,
-        };
-        let essential = std::mem::take(&mut self.essential);
-        let critical = self.disk.critical_among(&self.governor, essential).await;
-        self.host
-            .may_resume(MayResumeRequest {
-                run_id,
-                held,
-                machine,
-                critical,
-                fixed,
-                event,
-            })
-            .await
     }
 
     /// Takes the writer role of the Run, `held` as its state, or the
@@ -981,6 +962,7 @@ impl Opening {
         checkpoint: Option<FromCheckpoint>,
         settings: Result<Option<crate::settings::Resolved>, crate::CallError>,
         redeclared: ReopenRedeclared,
+        reopen_check: Option<ReopenCheck>,
     ) -> Result<(File, RunState), RunError> {
         let run_id = self.run_id.clone();
         let lock = self
@@ -989,8 +971,7 @@ impl Opening {
             .await
             .map_err(|error| writer_found(&run_id, error, held.lifecycle))?;
         let settings = settings.map_err(|error| RunError::ReopenRefused(Box::new(error)))?;
-        let check = self.host.reopen_check(held.kind).await?;
-        if let Some(check) = check {
+        if let Some(check) = reopen_check {
             self.disk
                 .may_reopen(
                     check,
@@ -1119,31 +1100,56 @@ impl Opening {
             accept_plugin_change,
             accepted_by,
         } = resume;
-        let (decided, held) = self
-            .may_resume(
-                checkpoint.as_ref(),
-                expected,
-                fixed,
-                durability_of(settings.as_ref()),
-                Resume::event(retry_failed),
-            )
+        let discarded = self
+            .disk
+            .discard_unclean(&mut self.entropy, durability_of(settings.as_ref()))
             .await?;
-        let Some(lifecycle) = decided else {
-            return Ok(Resumed::unchanged(run_id, &held));
+        if discarded && checkpoint.is_none() {
+            self.host.forget(run_id.clone()).await?;
+            return Err(RunError::NotFound(run_id));
+        }
+        let essential = std::mem::take(&mut self.essential);
+        let critical = self.disk.critical_among(&self.governor, essential).await;
+        let claim = match self
+            .host
+            .claim_resume(ClaimResumeRequest {
+                run_id: run_id.clone(),
+                held: expected,
+                machine: None,
+                critical,
+                fixed,
+                event: Resume::event(retry_failed),
+                connection: self.connection,
+                discarded,
+            })
+            .await?
+        {
+            ResumeClaim::Unchanged(held) => return Ok(Resumed::unchanged(run_id, &held)),
+            ResumeClaim::Claimed(claimed) => *claimed,
         };
-        let acceptance = (&accept_plugin_change[..], accepted_by.as_ref());
+        let ClaimedResume {
+            lifecycle,
+            held,
+            sdk_handlers,
+            reopen_check,
+            prior_redone,
+        } = claim;
         let (lock, state) = self
             .reopen_checked(
                 &held,
                 checkpoint,
                 ready.map(|()| settings.as_ref().map(|s| s.resolved().clone())),
-                redeclared,
-                acceptance,
+                ReopenContext {
+                    redeclared,
+                    accept_plugin_change: &accept_plugin_change[..],
+                    accepted_by: accepted_by.as_ref(),
+                    sdk_handlers: sdk_handlers.as_ref(),
+                    reopen_check,
+                },
             )
             .await?;
         let recorded = self.disk.recorded().await?;
         let folder = self.folder.clone();
-        self.record_prior_redone(&state, &run_id, &folder).await?;
         let progress_message = recorded
             .progress_message
             .as_deref()
@@ -1156,11 +1162,13 @@ impl Opening {
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)
             .await?;
+        record_prior_redone(&state, prior_redone, &run_id, &folder).await?;
         let (kind, needs) = (recorded.kind, recorded.needs);
         let run = self
             .host
-            .activate_resumed(ResumedActivation {
+            .activate(Activation {
                 run_id,
+                run_instance: recorded.run_instance,
                 folder,
                 state,
                 connection: self.connection,
@@ -1168,18 +1176,25 @@ impl Opening {
                 settings,
                 keys,
                 extra_limit_scopes,
-                recorded,
+                kind,
+                needs,
+                tags: recorded.tags,
+                inputs: recorded.inputs,
                 fixed_settings: held.fixed_settings,
+                started_at: recorded.started_at,
+                policy_version: recorded.policy_version,
                 weakened,
-                changed,
-                was_running: held.lifecycle == Lifecycle::Running,
-                lifecycle,
-                progress_message,
                 writer: Arc::clone(&self.writer),
                 lock,
                 detached,
                 timeout,
                 checkpoint_interval,
+                mode: ActivationMode::Resumed {
+                    lifecycle,
+                    progress_message,
+                    changed,
+                    was_running: held.lifecycle == Lifecycle::Running,
+                },
             })
             .await?;
         Ok(Resumed::New {
@@ -1188,21 +1203,6 @@ impl Opening {
             needs,
             listed,
         })
-    }
-
-    async fn record_prior_redone(
-        &self,
-        state: &RunState,
-        run_id: &RunId,
-        folder: &Path,
-    ) -> Result<(), RunError> {
-        if let Some(redone) = self.forget_ended(run_id).await? {
-            state
-                .write(move |connection| crate::run_warnings::add_redone(connection, redone))
-                .await
-                .map_err(|error| RunError::of_state(run_id, folder, error))?;
-        }
-        Ok(())
     }
 
     async fn write_initial_rows(
@@ -1229,11 +1229,6 @@ impl Opening {
             })
             .await
             .map_err(|error| self.disk.unavailable(error.to_string()))
-    }
-
-    async fn forget_ended(&self, run_id: &RunId) -> Result<Option<RedoneReport>, RunError> {
-        let redone = self.host.forget_ended(run_id.clone()).await?;
-        Ok(redone)
     }
 
     async fn read_extra_limit_scopes(
@@ -1266,17 +1261,25 @@ impl Opening {
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
         settings: Result<Option<crate::settings::Resolved>, crate::CallError>,
-        redeclared: ReopenRedeclared,
-        (accept_plugin_change, accepted_by): (&[String], Option<&super::RollbackBy>),
+        context: ReopenContext<'_>,
     ) -> Result<(File, RunState), RunError> {
         let accepted = self
             .check_recorded_plugins(
                 checkpoint.as_ref().map(|from| from.path.as_path()),
-                accept_plugin_change,
+                context.accept_plugin_change,
+                context.sdk_handlers,
             )
             .await?;
-        let (lock, state) = self.reopen(held, checkpoint, settings, redeclared).await?;
-        self.record_accepted_plugin_changes(&state, &accepted, accepted_by)
+        let (lock, state) = self
+            .reopen(
+                held,
+                checkpoint,
+                settings,
+                context.redeclared,
+                context.reopen_check,
+            )
+            .await?;
+        self.record_accepted_plugin_changes(&state, &accepted, context.accepted_by)
             .await?;
         Ok((lock, state))
     }
@@ -1292,6 +1295,7 @@ impl Opening {
         &self,
         checkpoint: Option<&Path>,
         accept_plugin_change: &[String],
+        registered: Option<&SdkHandlers>,
     ) -> Result<Vec<AcceptedPluginChange>, RunError> {
         let recorded = self.disk.read_recorded_plugins(checkpoint).await?;
         if recorded.is_empty() {
@@ -1306,9 +1310,8 @@ impl Opening {
             .map(|plugin| (plugin.name.clone(), plugin.kind.clone()))
             .collect();
         if !recorded_sdk.is_empty() {
-            let registered = self.host.sdk_handlers(self.connection).await?;
             for (handler, kind) in recorded_sdk {
-                let is_registered = registered.as_ref().is_some_and(|handlers| match &kind {
+                let is_registered = registered.is_some_and(|handlers| match &kind {
                     Some(kind) => handlers.has(kind, &handler),
                     None => handlers
                         .declared()
@@ -1402,4 +1405,21 @@ struct AcceptedPluginChange {
     plugin: String,
     previous_digest: String,
     new_digest: Option<String>,
+}
+
+/// Persists any unrecorded `redone` counters peeked during the resume claim
+/// into the reopened run state before commit.
+async fn record_prior_redone(
+    state: &RunState,
+    prior_redone: Option<RedoneReport>,
+    run_id: &RunId,
+    folder: &Path,
+) -> Result<(), RunError> {
+    if let Some(redone) = prior_redone {
+        state
+            .write(move |connection| crate::run_warnings::add_redone(connection, redone))
+            .await
+            .map_err(|error| RunError::of_state(run_id, folder, error))?;
+    }
+    Ok(())
 }

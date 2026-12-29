@@ -177,6 +177,18 @@ const CANCELLED_RELAYED_OPEN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const MT_OPEN_RELAYED_SESSION_RACE: Operation = Operation {
+    name: "test.mt_open_relayed_session_race",
+    description: "Verifies multi-threaded opener abort and open.seat.open error remove Opening Session from Index before waking parked joiners.",
+    ..STOPPED_OPEN
+};
+
+const CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES: Operation = Operation {
+    name: "test.close_stopped_relayed_zero_zombies",
+    description: "Verifies close_if_borrowed_stopped leaves sibling-backed Sessions open and leaves zero zombie Sessions in entries.sessions across repeated cancel cycles.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -902,6 +914,14 @@ fn engine() -> Engine {
                     cancelled_relayed_open,
                 ))
                 .with_handler(Handler::new(
+                    &MT_OPEN_RELAYED_SESSION_RACE,
+                    mt_open_relayed_session_race,
+                ))
+                .with_handler(Handler::new(
+                    &CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES,
+                    close_stopped_relayed_zero_zombies,
+                ))
+                .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
                     teardown_flushes_late_failed,
                 ))
@@ -998,6 +1018,28 @@ fn call(env: &TestEnv, method: &str, params: Value) -> Value {
 /// tests that connect to a loopback [`CertifiedFakeCdp`] WebSocket server.
 fn call_live(env: &TestEnv, method: &str, params: Value) -> Value {
     let [answer] = calls_on(env, [(method, params)], false);
+    answer
+}
+
+/// Like [`call_live`], but runs on a 4-thread Tokio runtime so concurrent tasks
+/// execute in parallel across OS worker threads.
+fn call_multi_thread(env: &TestEnv, method: &str, params: Value) -> Value {
+    let engine = engine();
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("invariant: multi-thread runtime starts");
+    let [answer] = rt.block_on(async {
+        let deps = dependencies(env, false);
+        let (network, dialer) = transport::in_memory();
+        let (served, answers) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            send_calls(dialer, "1.4.0", None, [(method, params)])
+        );
+        served.unwrap();
+        answers
+    });
     answer
 }
 
@@ -3305,6 +3347,328 @@ fn cancelled_open_relayed_session_cleans_up_opening_state_and_unblocks_joiner() 
         reply["result"]["session_id"].is_string(),
         "concurrent joiner must recover after abandoned Opening relayed session: {reply}"
     );
+}
+
+async fn mt_open_relayed_session_race(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let rounds = usize::try_from(params["rounds"].as_u64().unwrap_or(150)).unwrap_or(150);
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    let mut drop_fails = 0usize;
+    let mut err_fails = 0usize;
+    let mut sample_err: Option<String> = None;
+
+    for round in 0..rounds {
+        let abort_mode = round % 2 == 0;
+        let ctx_id = format!("CTX-MT-RACE-{round}");
+
+        // Browser 1: stalled relay that never answers `Browser.getVersion`.
+        let owner_1 = browser_run.identity.owner().child();
+        let on_1 = browser_run.identity.starting_on(&owner_1);
+        let (conn_1, out_1, in_1) =
+            crate::cdp::borrowed::connect_relayed((&browser_run, &on_1), "client_browser").await?;
+        let browser_1 = Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+            Arc::clone(&browser_run),
+            crate::cdp::driver::BorrowedSource::Relayed {
+                owner: owner_1,
+                connection: conn_1,
+                label: "client_browser".to_owned(),
+            },
+        ));
+
+        // Browser 2: responsive relay backed by CertifiedFakeCdp for the concurrent joiner.
+        let owner_2 = browser_run.identity.owner().child();
+        let on_2 = browser_run.identity.starting_on(&owner_2);
+        let (conn_2, mut out_2, mut in_2) =
+            crate::cdp::borrowed::connect_relayed((&browser_run, &on_2), "client_browser").await?;
+        let pump_stop = owner_2.child_token();
+        on_2.spawn(async move {
+            let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
+            loop {
+                let frame = tokio::select! {
+                    () = pump_stop.cancelled() => break,
+                    frame = out_2.next_frame() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                let exchange = fake.handle_raw(&frame);
+                for msg in exchange.messages {
+                    if in_2.write_frame(&msg.to_string()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let browser_2 = Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+            Arc::clone(&browser_run),
+            crate::cdp::driver::BorrowedSource::Relayed {
+                owner: owner_2,
+                connection: conn_2,
+                label: "client_browser".to_owned(),
+            },
+        ));
+
+        // Spawn opener on a worker thread.
+        let opener = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let browser_1 = Arc::clone(&browser_1);
+            let ctx_id = ctx_id.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, browser_1, ctx_id, true, &context)
+                    .await
+            })
+        };
+
+        // Wait until opener has registered the `Opening` Session in `index`.
+        while sessions
+            .index
+            .borrowed_context_session(&run_id, &ctx_id)
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+
+        // Spawn joiner on another worker thread and give it a brief beat to park
+        // inside `open.life.call().await`.
+        let joiner = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let browser_2 = Arc::clone(&browser_2);
+            let ctx_id = ctx_id.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, browser_2, ctx_id, true, &context)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_micros(200)).await;
+
+        if abort_mode {
+            // Exercise OpeningRelayedSession::drop racing joiner wakeup.
+            opener.abort();
+            let _ = opener.await;
+            drop((out_1, in_1));
+        } else {
+            // Close the stalled relay pipe so `open.seat.open().await` returns
+            // Err(...) and exercises the explicit Err arm racing joiner wakeup.
+            drop((out_1, in_1));
+            let opener_res = opener.await.expect("opener task did not panic");
+            assert!(
+                opener_res.is_err(),
+                "round {round}: closed stalled relay must fail open.seat.open()"
+            );
+        }
+
+        match joiner.await.expect("joiner task did not panic") {
+            Ok(joined_id) => {
+                sessions.release_relayed_browser(&joined_id, &browser_2);
+                sessions.close_if_borrowed_stopped(&joined_id).await;
+            }
+            Err(error) => {
+                if abort_mode {
+                    drop_fails += 1;
+                } else {
+                    err_fails += 1;
+                }
+                if sample_err.is_none() {
+                    sample_err = Some(format!("{}: {}", error.code(), error.message()));
+                }
+            }
+        }
+
+        browser_1.stop().await;
+        browser_2.stop().await;
+    }
+
+    let leaked = sessions.index.sessions_of(&run_id).len();
+    let_go(&run).await;
+    Ok(json!({
+        "drop_fails": drop_fails,
+        "err_fails": err_fails,
+        "leaked": leaked,
+        "sample_err": sample_err,
+    }))
+}
+
+/// Multi-threaded Tokio regression for #1329 R3 blocker 2: cancelling
+/// `open_relayed_session` (triggering `OpeningRelayedSession::drop`) or failing
+/// `open.seat.open()` must remove the abandoned `Opening` Session from `Index`
+/// strictly before waking parked joiners via `open.life.open_failed(...)`, so
+/// an uncancelled concurrent joiner on another worker thread never observes
+/// `removed == false` and fails with `call_cancelled`.
+///
+/// Covers: `story:5-70`
+#[test]
+fn multi_thread_open_relayed_session_drop_and_error_always_unblock_joiner() {
+    let env = TestEnv::new();
+    let reply = call_multi_thread(
+        &env,
+        "test.mt_open_relayed_session_race",
+        json!({ "run": "mt-relayed-open-race", "rounds": 200 }),
+    );
+    assert_eq!(
+        reply["result"]["drop_fails"],
+        json!(0),
+        "joiner must never spuriously fail on opener drop: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["err_fails"],
+        json!(0),
+        "joiner must never spuriously fail on opener error: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["leaked"],
+        json!(0),
+        "no relayed Session should leak: {reply}"
+    );
+}
+
+async fn spawn_fake_relayed_browser(
+    browser_run: &Arc<BrowserRun>,
+) -> Result<Arc<crate::cdp::driver::BorrowedBrowser>, CallError> {
+    let owner = browser_run.identity.owner().child();
+    let on = browser_run.identity.starting_on(&owner);
+    let (conn, mut out, mut incoming) =
+        crate::cdp::borrowed::connect_relayed((browser_run, &on), "client_browser").await?;
+    let pump_stop = owner.child_token();
+    on.spawn(async move {
+        let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
+        loop {
+            let frame = tokio::select! {
+                () = pump_stop.cancelled() => break,
+                frame = out.next_frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let exchange = fake.handle_raw(&frame);
+            for msg in exchange.messages {
+                if incoming.write_frame(&msg.to_string()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+        Arc::clone(browser_run),
+        crate::cdp::driver::BorrowedSource::Relayed {
+            owner,
+            connection: conn,
+            label: "client_browser".to_owned(),
+        },
+    )))
+}
+
+async fn close_stopped_relayed_zero_zombies(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let cycles = usize::try_from(params["cycles"].as_u64().unwrap_or(25)).unwrap_or(25);
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    let ctx_id = "CTX-ZOMBIE-CHECK".to_owned();
+
+    // 1. Two sibling relays share one Session: releasing relay 1 + calling
+    //    `close_if_borrowed_stopped` must keep the Session open while relay 2
+    //    stays live; releasing relay 2 + calling `close_if_borrowed_stopped`
+    //    must remove the Session from `entries.sessions` and `borrowed_contexts`.
+    let b1 = spawn_fake_relayed_browser(&browser_run).await?;
+    let b2 = spawn_fake_relayed_browser(&browser_run).await?;
+    let s1 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b1), ctx_id.clone(), true, &context)
+        .await?;
+    let s2 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b2), ctx_id.clone(), true, &context)
+        .await?;
+    assert_eq!(s1, s2);
+
+    sessions.release_relayed_browser(&s1, &b1);
+    sessions.close_if_borrowed_stopped(&s1).await;
+    b1.stop().await;
+    let sibling_still_open = sessions
+        .index
+        .session(&s1)
+        .is_some_and(|open| open.life.state() == super::SessionState::Open);
+
+    sessions.release_relayed_browser(&s1, &b2);
+    sessions.close_if_borrowed_stopped(&s1).await;
+    b2.stop().await;
+    let after_last_sessions = sessions.index.sessions_of(&run_id).len();
+    let after_last_ctx = sessions
+        .index
+        .borrowed_context_session(&run_id, &ctx_id)
+        .is_some();
+
+    // 2. Repeated single-relay open + cancel-close cycles must leave zero
+    //    zombie Sessions in `entries.sessions` or `borrowed_contexts`.
+    let mut max_after_cycle = 0usize;
+    for _ in 0..cycles {
+        let browser = spawn_fake_relayed_browser(&browser_run).await?;
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&browser),
+                ctx_id.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        sessions.release_relayed_browser(&sid, &browser);
+        sessions.close_if_borrowed_stopped(&sid).await;
+        browser.stop().await;
+        let remaining = sessions.index.sessions_of(&run_id).len();
+        max_after_cycle = max_after_cycle.max(remaining);
+    }
+    let leaked_sessions = sessions.index.sessions_of(&run_id).len();
+    let_go(&run).await;
+
+    Ok(json!({
+        "sibling_still_open": sibling_still_open,
+        "after_last_sessions": after_last_sessions,
+        "after_last_ctx": after_last_ctx,
+        "max_after_cycle": max_after_cycle,
+        "leaked_sessions": leaked_sessions,
+    }))
+}
+
+/// Regression for #1329 R3 blocker 1: `close_if_borrowed_stopped` must leave
+/// sibling-backed Sessions open while a sibling relay remains, and across
+/// repeated last-borrow cancel cycles must remove every Session from
+/// `entries.sessions` and `borrowed_contexts` leaving zero zombie Sessions.
+///
+/// Covers: `story:5-70`
+#[test]
+fn closing_last_relayed_borrow_by_cancel_leaves_zero_zombie_sessions() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.close_stopped_relayed_zero_zombies",
+        json!({ "run": "zero-zombie-relayed-cancel", "cycles": 25 }),
+    );
+    assert_eq!(
+        reply["result"]["sibling_still_open"],
+        json!(true),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["after_last_sessions"], json!(0), "{reply}");
+    assert_eq!(reply["result"]["after_last_ctx"], json!(false), "{reply}");
+    assert_eq!(reply["result"]["max_after_cycle"], json!(0), "{reply}");
+    assert_eq!(reply["result"]["leaked_sessions"], json!(0), "{reply}");
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

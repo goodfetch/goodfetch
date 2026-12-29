@@ -18,7 +18,7 @@ use std::sync::Arc;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_protocol::connection::ENGINE_PANICKED;
+use goodfetch_protocol::connection::{ClosedValue, ENGINE_PANICKED};
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::events::{PAGE_CLOSE, PAGE_CRASH, PAGE_EVENTS_LOST, PageEventName};
 use goodfetch_protocol::run::RunId;
@@ -259,6 +259,41 @@ impl Sessions {
         }
         if self.session_lost(&open, 0, &Lost::BrowserQuit).await {
             self.session_quit(open, session).await;
+        }
+    }
+
+    /// Cleanly closes a relayed borrowed Session when its last active relay
+    /// ended via `$/cancel` and no sibling relay remains, leaving sibling-backed
+    /// Sessions untouched, closing any Collie-opened tabs with
+    /// `ClosedValue::Session`, and removing the Session from `entries.sessions`
+    /// and `borrowed_contexts` so zero zombie Sessions leak.
+    pub(crate) async fn close_if_borrowed_stopped(&self, session: &SessionId) {
+        let Some(open) = self.index.session(session) else {
+            return;
+        };
+        if !open.seat.is_borrowed_stopped() {
+            return;
+        }
+        let ended = match open.life.apply(SessionEvent::Close, None) {
+            Ok(effect) => {
+                self.end_session_with(
+                    &open,
+                    session,
+                    effect,
+                    &Ending::Closed(ClosedValue::Session),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match ended {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "a borrowed Session closed by cancel is not recorded closed");
+            }
+            Err(error) => {
+                tracing::error!(%error, "a borrowed Session's close after cancel was refused");
+            }
         }
     }
 

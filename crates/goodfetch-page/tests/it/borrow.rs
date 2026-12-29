@@ -2022,3 +2022,119 @@ fn cancelling_run_borrow_during_setup_allows_clean_subsequent_borrow() {
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
 }
+
+/// Regression for #1329 R3 blocker 1: cancelling the last/only `run.borrow()`
+/// via `$/cancel` (`page.close()` / scoped borrow exit) must cleanly close the
+/// Session (never leaving a zombie Session in `entries.sessions`), close any
+/// Collie-opened sibling tabs (`session.new_page`), and make subsequent
+/// `session.cookies` / `session.new_page` calls fail immediately with `closed`
+/// rather than stalling 5s in `ENDING_WAIT` and raising `page_crashed`.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.cookies`, `operation:session.new_page`
+#[test]
+fn cancelling_last_borrowed_page_closes_session_immediately_with_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(1, 0);
+            let target_1 = browser.target(0).await;
+
+            let mut prior_session_id: Option<String> = None;
+            for round in 0..3 {
+                let (borrow_id, ready) = client
+                    .start_borrow(
+                        json!({ "run_id": RUN, "target_id": target_1 }),
+                        browser.clone(),
+                    )
+                    .await;
+                let session_id = ready["session_id"].as_str().unwrap().to_owned();
+                let page_id = ready["page_id"].as_str().unwrap().to_owned();
+                if let Some(prev) = &prior_session_id {
+                    assert_ne!(
+                        &session_id, prev,
+                        "round {round}: closed borrowed Session must not be reused"
+                    );
+                }
+
+                let eval = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": page_id, "function": "() => 42" }),
+                    )
+                    .await;
+                assert!(eval.get("result").is_some(), "round {round}: {eval}");
+
+                let extra = client
+                    .call("session.new_page", json!({ "session_id": session_id }))
+                    .await;
+                assert!(extra.get("result").is_some(), "round {round}: {extra}");
+                let extra_page_id = extra["result"]["page_id"].as_str().unwrap().to_owned();
+
+                client.cancel(borrow_id).await;
+                let ended = tokio::time::timeout(Duration::from_secs(5), client.wait_reply(borrow_id))
+                    .await
+                    .expect("cancelled last borrow must reply promptly");
+                assert!(
+                    ended.get("result").is_some()
+                        || ended["error"]["data"]["code"] == json!("call_cancelled"),
+                    "round {round}: expected BorrowEnded or call_cancelled: {ended}"
+                );
+
+                // Both `session.cookies` and `session.new_page` must fail
+                // immediately with `closed` (never 5s stall / `page_crashed`).
+                let cookies_after = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.call("session.cookies", json!({ "session_id": session_id })),
+                )
+                .await
+                .expect("round: session.cookies after last-borrow cancel must not stall");
+                assert_eq!(
+                    cookies_after["error"]["data"]["code"],
+                    json!("closed"),
+                    "round {round}: session.cookies must raise closed, not page_crashed: {cookies_after}"
+                );
+
+                let new_page_after = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.call("session.new_page", json!({ "session_id": session_id })),
+                )
+                .await
+                .expect("round: session.new_page after last-borrow cancel must not stall 5s");
+                assert_eq!(
+                    new_page_after["error"]["data"]["code"],
+                    json!("closed"),
+                    "round {round}: session.new_page must raise closed, not page_crashed: {new_page_after}"
+                );
+
+                let extra_after = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": extra_page_id, "function": "() => 42" }),
+                    )
+                    .await;
+                assert_eq!(
+                    extra_after["error"]["data"]["code"],
+                    json!("closed"),
+                    "round {round}: Collie-opened tab must close cleanly with its Session: {extra_after}"
+                );
+
+                prior_session_id = Some(session_id);
+            }
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}

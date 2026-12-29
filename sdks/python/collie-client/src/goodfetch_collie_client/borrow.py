@@ -1151,8 +1151,15 @@ async def start_borrow(
                             if sid is not None:
                                 attached_targets.pop(sid, None)
                                 parent_sessions.pop(sid, None)
+                            if (
+                                not borrowed_page_session_confirmed
+                                and sid is not None
+                                and sid == borrowed_page_session_id
+                            ):
+                                borrowed_page_session_id = None
                             detached_borrowed = opened.target_info is not None and (
-                                sid == borrowed_page_session_id
+                                borrowed_page_session_confirmed
+                                and sid == borrowed_page_session_id
                                 if sid is not None
                                 else (
                                     tid is not None

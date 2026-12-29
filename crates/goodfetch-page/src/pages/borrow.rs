@@ -237,6 +237,8 @@ impl Pages {
         browser_registration.release();
         if reason == "browser_closed" {
             self.sessions.quit_if_borrowed_stopped(&session_id).await;
+        } else if reason == "cancelled" {
+            self.sessions.close_if_borrowed_stopped(&session_id).await;
         }
         borrowed_browser.stop().await;
         browser_claim.release();
@@ -325,16 +327,23 @@ impl Pages {
             released: false,
         };
         let page_id = match &params.target_id {
-            Some(target_id) => Some(
-                self.sessions
-                    .attach_relayed_page(
-                        &session_id,
-                        Arc::clone(borrowed_browser),
-                        target_id.clone(),
-                        context,
-                    )
-                    .await?,
-            ),
+            Some(target_id) => match self
+                .sessions
+                .attach_relayed_page(
+                    &session_id,
+                    Arc::clone(borrowed_browser),
+                    target_id.clone(),
+                    context,
+                )
+                .await
+            {
+                Ok(pid) => Some(pid),
+                Err(error) => {
+                    browser_registration.release();
+                    self.sessions.close_if_borrowed_stopped(&session_id).await;
+                    return Err(error);
+                }
+            },
             None => None,
         };
         Ok(SetupBorrow {

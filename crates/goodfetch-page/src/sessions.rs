@@ -3144,15 +3144,18 @@ impl Sessions {
                 if !self.armed {
                     return;
                 }
-                let _ = self
-                    .open
-                    .life
-                    .open_failed(cancelled(CancelledBy::Program, ClosedValue::Session));
+                // Remove from `self.index` strictly before waking parked
+                // joiners via `open_failed` so a woken joiner on another
+                // worker thread deterministically observes `removed == true`.
                 self.index.session_ended_on_drop(
                     &self.session,
                     &self.open,
                     &self.browser_context_id,
                 );
+                let _ = self
+                    .open
+                    .life
+                    .open_failed(cancelled(CancelledBy::Program, ClosedValue::Session));
                 self.open.interception.close();
                 let open = Arc::clone(&self.open);
                 self.open.run.identity.spawn(async move {
@@ -3334,8 +3337,11 @@ impl Sessions {
         self.watch_session(session.clone(), &open);
         if let Err(error) = open.seat.open().await {
             opening_guard.disarm();
-            let _ = open.life.open_failed(error.clone());
+            // Remove from `self.index` strictly before waking parked joiners
+            // via `open_failed` so a woken joiner on another worker thread
+            // deterministically observes `removed == true`.
             self.index.session_ended(&session, &open, None, false);
+            let _ = open.life.open_failed(error.clone());
             open.interception.close();
             open.owner.stop().await;
             return Err(error);
@@ -3400,7 +3406,8 @@ impl Sessions {
     }
 
     /// Unregisters one `run.borrow()` relayed browser from `session` from
-    /// `Drop` using `lock_on_drop` (ADR 0148).
+    /// `Drop` using `lock_on_drop` (ADR 0148) and spawns clean closure if no
+    /// sibling relay remains.
     pub(crate) fn release_relayed_browser_on_drop(
         &self,
         session: &SessionId,
@@ -3408,6 +3415,11 @@ impl Sessions {
     ) {
         if let Some(open) = self.index.session_on_drop(session) {
             open.seat.release_relayed_browser_on_drop(browser);
+            let sessions = self.clone();
+            let session_id = session.clone();
+            open.run.identity.spawn(async move {
+                sessions.close_if_borrowed_stopped(&session_id).await;
+            });
         }
     }
 

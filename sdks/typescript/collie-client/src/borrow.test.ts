@@ -1090,6 +1090,118 @@ describe("run.borrow() unit relay", () => {
     expect(await failure(page.content())).toBeInstanceOf(ClosedError);
   });
 
+  test("ignores early unrelated Target.detachedFromTarget before engine Target.attachToTarget confirms sessionId", async () => {
+    const { engine, connection } = await openPlayedConnection();
+    const run = await startPlayedRun(engine, connection);
+
+    const lookupSession = new FakeCdpSession(() => ({
+      targetInfo: { targetId: "T-MAIN", browserContextId: "CTX-1" },
+    }));
+    const browserSession = new FakeCdpSession((method) => {
+      if (method === "Target.attachToTarget") {
+        return { sessionId: "SID-MAIN" };
+      }
+      return {};
+    });
+    const pwPage = {
+      context: () => ({
+        newCDPSession: async () => lookupSession,
+        browser: () => ({
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => browserSession,
+        }),
+      }),
+    };
+
+    const borrowing = run.borrow(pwPage);
+    const req = await engine.next();
+    const borrowId = req["id"];
+    expect((await engine.next())["method"]).toBe("$/credit");
+    engine.send({ method: "$/credit", params: { id: borrowId, credits: 64 } });
+
+    // Early unrelated third-party session attaches AND detaches on T-MAIN
+    // BEFORE the engine sends its first Target.attachToTarget.
+    browserSession.emit("Target.attachedToTarget", {
+      sessionId: "SID-EARLY",
+      targetInfo: { targetId: "T-MAIN" },
+    });
+    browserSession.emit("Target.detachedFromTarget", {
+      sessionId: "SID-EARLY",
+      targetId: "T-MAIN",
+    });
+    browserSession.emit("Target.targetInfoChanged", {
+      targetInfo: { targetId: "T-MARKER-EARLY" },
+    });
+
+    let sawUnexpectedEnd = false;
+    for (;;) {
+      const fwd = await engine.next();
+      if (fwd["method"] === "$/borrow_frame") {
+        if (paramsOf(fwd)["end"] === true) {
+          sawUnexpectedEnd = true;
+          break;
+        }
+        const frame = parseJsonRecord(String(paramsOf(fwd)["frame"]));
+        const info = isRecord(frame["params"]) ? frame["params"]["targetInfo"] : undefined;
+        if (
+          frame["method"] === "Target.targetInfoChanged" &&
+          isRecord(info) &&
+          info["targetId"] === "T-MARKER-EARLY"
+        ) {
+          break;
+        }
+      }
+    }
+    expect(sawUnexpectedEnd).toBe(false);
+
+    // Engine now attaches authoritatively -> SID-MAIN, and completes borrow.
+    engine.send({
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({
+          id: 1,
+          method: "Target.attachToTarget",
+          params: { targetId: "T-MAIN", flatten: true },
+        }),
+      },
+    });
+    const reply = await engine.next();
+    expect(reply["method"]).toBe("$/borrow_frame");
+    expect(parseJsonRecord(String(paramsOf(reply)["frame"]))).toEqual({
+      id: 1,
+      result: { sessionId: "SID-MAIN" },
+    });
+    expect((await engine.next())["method"]).toBe("$/credit");
+
+    engine.send({
+      method: "$/borrow_ready",
+      params: {
+        id: borrowId,
+        session_id: "sess-1",
+        page_id: "page-main",
+        browser_context_id: "CTX-1",
+      },
+    });
+    const page = await borrowing;
+
+    // Detaching confirmed SID-MAIN MUST send end:true.
+    browserSession.emit("Target.detachedFromTarget", {
+      sessionId: "SID-MAIN",
+      targetId: "T-MAIN",
+    });
+    let sawEnd = false;
+    while (!sawEnd) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/borrow_frame" && paramsOf(msg)["end"] === true) {
+        sawEnd = true;
+      }
+    }
+    engine.send({ id: borrowId, result: { reason: "browser_closed" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await failure(page.content())).toBeInstanceOf(ClosedError);
+  });
+
   test("fails fast with ClosedError when crawler closes page while run.borrow is queued", async () => {
     const engine = playedEngine();
     const opening = ClientConnection.open({

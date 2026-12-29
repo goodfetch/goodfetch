@@ -972,10 +972,13 @@ export async function startBorrow(
             attachedTargets.delete(sid);
             parentSessions.delete(sid);
           }
+          if (!borrowedPageSessionConfirmed && sid !== undefined && sid === borrowedPageSessionId) {
+            borrowedPageSessionId = undefined;
+          }
           const detachedBorrowed =
             opened.targetInfo !== undefined &&
             (sid !== undefined
-              ? sid === borrowedPageSessionId
+              ? borrowedPageSessionConfirmed && sid === borrowedPageSessionId
               : tid !== undefined && tid === opened.targetInfo.targetId);
           if (detachedBorrowed) {
             borrowedPageSessionId = undefined;

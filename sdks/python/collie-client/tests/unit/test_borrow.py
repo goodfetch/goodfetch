@@ -1646,6 +1646,157 @@ async def test_second_attach_to_target_keeps_borrowed_page_session_id() -> None:
 
 
 @pytest.mark.anyio
+async def test_early_unrelated_detach_before_engine_attach_does_not_end_borrow() -> (
+    None
+):
+    """R3 Nit 1: unconfirmed early attach+detach must not prematurely end borrow."""
+    engine, connection = await _open_played_connection()
+    try:
+        run = await _start_played_run(engine, connection)
+        lookup_cdp = _FakeCdpSession(
+            lambda _m, _p, _s: {
+                "targetInfo": {"targetId": "T-MAIN", "browserContextId": "CTX-1"}
+            }
+        )
+        browser_cdp = _FakeCdpSession(
+            lambda m, _p, _s: (
+                {"sessionId": "SID-MAIN"} if m == "Target.attachToTarget" else {}
+            )
+        )
+
+        class _Browser:
+            async def new_browser_cdp_session(self) -> _FakeCdpSession:
+                return browser_cdp
+
+        class _Ctx:
+            @property
+            def browser(self) -> _Browser:
+                return _Browser()
+
+            async def new_cdp_session(self, page: object) -> _FakeCdpSession:
+                del page
+                return lookup_cdp
+
+        class _Page:
+            @property
+            def context(self) -> _Ctx:
+                return _Ctx()
+
+        bid_box: list[Any] = []
+        saw_unexpected_end = False
+
+        async def _drive() -> None:
+            nonlocal saw_unexpected_end
+            req = await engine.next_msg()
+            assert req["method"] == "run.borrow"
+            bid = req["id"]
+            bid_box.append(bid)
+            await engine.next_msg()  # initial $/credit
+            engine.send_json(
+                {"method": "$/credit", "params": {"id": bid, "credits": 64}}
+            )
+
+            # Unrelated third-party session attaches AND detaches on T-MAIN
+            # BEFORE the engine sends its first Target.attachToTarget.
+            browser_cdp.emit(
+                "Target.attachedToTarget",
+                {
+                    "sessionId": "SID-EARLY",
+                    "targetInfo": {"targetId": "T-MAIN"},
+                },
+            )
+            browser_cdp.emit(
+                "Target.detachedFromTarget",
+                {"sessionId": "SID-EARLY", "targetId": "T-MAIN"},
+            )
+            browser_cdp.emit(
+                "Target.targetInfoChanged",
+                {"targetInfo": {"targetId": "T-MARKER-EARLY"}},
+            )
+            while True:
+                msg = await engine.next_msg()
+                if msg["method"] == "$/borrow_frame":
+                    if msg["params"].get("end") is True:
+                        saw_unexpected_end = True
+                        engine.send_json(
+                            {"id": bid, "result": {"reason": "browser_closed"}}
+                        )
+                        return
+                    frame = json.loads(msg["params"]["frame"])
+                    info = frame.get("params", {}).get("targetInfo", {})
+                    if (
+                        frame.get("method") == "Target.targetInfoChanged"
+                        and info.get("targetId") == "T-MARKER-EARLY"
+                    ):
+                        break
+
+            # Engine attaches authoritatively -> SID-MAIN, then signals ready.
+            engine.send_json(
+                {
+                    "method": "$/borrow_command",
+                    "params": {
+                        "id": bid,
+                        "frame": json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Target.attachToTarget",
+                                "params": {"targetId": "T-MAIN", "flatten": True},
+                            }
+                        ),
+                    },
+                }
+            )
+            while True:
+                msg = await engine.next_msg()
+                if msg["method"] == "$/borrow_frame":
+                    assert json.loads(msg["params"]["frame"]) == {
+                        "id": 1,
+                        "result": {"sessionId": "SID-MAIN"},
+                    }
+                    break
+            engine.send_json(
+                {
+                    "method": "$/borrow_ready",
+                    "params": {
+                        "id": bid,
+                        "session_id": "sess-1",
+                        "page_id": "page-main",
+                        "browser_context_id": "CTX-1",
+                    },
+                }
+            )
+
+        borrowed: Any = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_drive)
+            with contextlib.suppress(ClosedError):
+                borrowed = await run.borrow(_Page())
+        assert saw_unexpected_end is False
+        assert borrowed is not None
+        bid = bid_box[0]
+
+        # Detaching confirmed SID-MAIN MUST enqueue end=True.
+        browser_cdp.emit(
+            "Target.detachedFromTarget",
+            {"sessionId": "SID-MAIN", "targetId": "T-MAIN"},
+        )
+        saw_end = False
+        while not saw_end:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame" and msg["params"].get("end") is True:
+                saw_end = True
+        engine.send_json({"id": bid, "result": {"reason": "browser_closed"}})
+        for _ in range(5):
+            await anyio.lowlevel.checkpoint()
+        with pytest.raises(ClosedError):
+            await borrowed.content()
+    finally:
+        await engine.aclose()
+        with contextlib.suppress(Exception):
+            await connection.close()
+
+
+@pytest.mark.anyio
 async def test_crawler_page_close_while_queued_fails_fast_with_closed_error() -> None:
     """Hardening Nit 3: page close while queued fails fast with ClosedError."""
     engine = _PlayedEngine()

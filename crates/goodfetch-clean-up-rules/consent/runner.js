@@ -263,7 +263,6 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     const ownedEntry = owner
       ? {
           token,
-          rolledBack: false,
           prevRule: priorOwned ? priorOwned.prevRule : prevRule,
           prevToken: priorOwned ? priorOwned.prevToken : prevToken,
         }
@@ -283,7 +282,6 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
             if (priorOwned && priorOwned.token === prevToken) {
               owner.ownedRules.set(key, {
                 token: prevToken,
-                rolledBack: ownedEntry.rolledBack,
                 prevRule: ownedEntry.prevRule,
                 prevToken: ownedEntry.prevToken,
               });
@@ -310,7 +308,6 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     if (!state || state.ownedRules.size === 0) return false;
     let reverted = false;
     for (const [key, entry] of state.ownedRules) {
-      entry.rolledBack = true;
       if (hiding.ruleTokens.get(key) === entry.token) {
         if (entry.prevRule !== undefined) {
           hiding.rules.set(key, entry.prevRule);

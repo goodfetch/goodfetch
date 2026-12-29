@@ -146,6 +146,7 @@ function makeEnv({ asyncHeuristic = false } = {}) {
   class BaseDomActions {
     elementSelector() { return []; }
     elementExists() { return false; }
+    elementVisible() { return false; }
     setStyle() { return true; }
   }
   class FakeAutoConsent {
@@ -635,6 +636,14 @@ function makeHarness({ readable = false, top = true, withReject = false, inputRe
       return [];
     }
     elementExists(sel) { return sel !== "#missing"; }
+    elementVisible(sel, check = "all") {
+      const elems = this.elementSelector(sel);
+      const visible = elems.map((e) => Boolean(e.isConnected && e.checkVisibility()));
+      if (check === "none") return visible.every((v) => !v);
+      if (visible.length === 0) return false;
+      if (check === "any") return visible.some(Boolean);
+      return visible.every(Boolean);
+    }
     setStyle(sel, css) {
       domMutations.push(["setStyle", sel, css]);
       return true;
@@ -767,6 +776,14 @@ function assertEq(actual, expected, label) {
     throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }
+
+let finished = false;
+process.on("beforeExit", (code) => {
+  if (!finished) {
+    console.error(`CONTROL_SEQ_HARNESS exited prematurely before completing (code=${code})`);
+    process.exit(1);
+  }
+});
 
 (async () => {
   // 1. setControl(true, 2) then stale start("__bind", true, false, 1):
@@ -2464,12 +2481,16 @@ function assertEq(actual, expected, label) {
     assertEq(dom.removeClass("#cmp", "open"), false, "case34 removeClass gated on isPassPaused");
     assertEq(await dom.wait(5000), false, "case34 wait gated on isPassPaused");
     assertEq(await dom.waitForElement(".multi", 5000), false, "case34 waitForElement gated on isPassPaused");
+    assertEq(dom.elementVisible(".multi", "any"), true, "case34 .multi visible before waitForVisible");
     assertEq(await dom.waitForVisible(".multi", 5000), false, "case34 waitForVisible gated on isPassPaused");
     assertEq(await dom.waitForThenClick(".multi", 5000), false, "case34 waitForThenClick gated on isPassPaused");
     assertEq(h.sent.filter((m) => m.kind === "click").length, 0, "case34 0 clicks emitted");
     assertEq(h.sent.filter((m) => m.kind === "sheet").length, 0, "case34 0 sheets emitted");
     assertEq(h.domMutations.length, 0, "case34 0 DOM mutations");
   }
+
+  finished = true;
+  process.stdout.write("CONTROL_SEQ_HARNESS_OK\n");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -2505,11 +2526,16 @@ fn runner_control_seq_blocks_stale_start_and_advances_seq_before_unchanged_short
         .write_all(runner_src.as_bytes())
         .expect("write runner.js to node stdin");
     let output = child.wait_with_output().expect("node finishes");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "runner.js control_seq test failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        "runner.js control_seq test failed:\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    assert_eq!(
+        stdout.trim(),
+        "CONTROL_SEQ_HARNESS_OK",
+        "runner.js control_seq test exited without completion sentinel:\nstdout: {stdout}\nstderr: {stderr}",
     );
 }
 
@@ -3068,6 +3094,14 @@ function assertEq(actual, expected, label) {
     throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }
+
+let finished = false;
+process.on("beforeExit", (code) => {
+  if (!finished) {
+    console.error(`REAL_BUNDLE_E2E_HARNESS exited prematurely before completing (code=${code})`);
+    process.exit(1);
+  }
+});
 
 (async () => {
   // E2E 1: real compact-rules.json `cookieyes` (non-cosmetic hide branch) — prehide(true) ->
@@ -4187,6 +4221,14 @@ function assertEq(actual, expected, label) {
       clearInterval(pump14b);
     }
   }
+
+  assertEq(
+    unhandledRejections.length,
+    0,
+    `real-bundle E2E zero unhandled rejections: ${JSON.stringify(unhandledRejections)}`,
+  );
+  finished = true;
+  process.stdout.write("REAL_BUNDLE_E2E_HARNESS_OK\n");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -4218,10 +4260,15 @@ fn runner_embedded_bundle_enforces_control_and_prehide_invariants() {
         .write_all(runner.source().as_bytes())
         .expect("write embedded bundle to node stdin");
     let output = child.wait_with_output().expect("node finishes");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "real-bundle E2E test failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        "real-bundle E2E test failed:\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    assert_eq!(
+        stdout.trim(),
+        "REAL_BUNDLE_E2E_HARNESS_OK",
+        "real-bundle E2E test exited without completion sentinel:\nstdout: {stdout}\nstderr: {stderr}",
     );
 }

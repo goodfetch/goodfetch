@@ -43,6 +43,7 @@
 
 mod charset_refetch;
 mod ends;
+mod held_pages;
 mod hop;
 mod index;
 mod life;
@@ -126,7 +127,8 @@ use tracing::Instrument as _;
 
 use crate::sync::AsyncMutex as Mutex;
 
-use self::index::{HeldPages, Index, RelayedOpen};
+use self::held_pages::HeldPages;
+use self::index::{Index, RelayedOpen};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
 pub(crate) use self::lifecycle::PageEvent;
 use self::lifecycle::{

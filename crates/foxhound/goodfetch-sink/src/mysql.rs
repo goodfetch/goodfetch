@@ -13,19 +13,25 @@ use std::fmt::{self, Write as _};
 
 use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 use mysql_async::prelude::Queryable as _;
-use mysql_async::{Opts, Pool, TxOpts, Value as MySqlValue};
+use mysql_async::{Opts, OptsBuilder, Pool, TxOpts, Value as MySqlValue};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::contract::{
     Batch, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written, block_on_current,
 };
 use crate::row_store::{
-    PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, plan_admitted_rows,
+    PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, conflict_key_digest,
+    plan_admitted_rows,
 };
 use crate::schema::{self, ColumnType, ColumnValue, PreparedBatch, SchemaChange, TableSchema};
 
 /// Default MySQL/MariaDB target table when `target` is omitted.
 pub const DEFAULT_MYSQL_TARGET: &str = "records";
+
+/// Maximum `_goodfetch_delivery_id` character length accepted by MySQL/MariaDB
+/// (`VARCHAR(512)` primary key; ADR 0026). Checked in Rust before writing so
+/// non-strict servers never silently truncate oversized delivery IDs.
+const MAX_MYSQL_DELIVERY_ID_CHARS: usize = 512;
 
 /// Errors returned by [`MySqlSink`] before translation.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +52,27 @@ pub enum MySqlError {
 
 fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
+}
+
+fn build_mysql_opts(dsn: &str) -> Result<Opts, MySqlError> {
+    let parsed = Opts::from_url(dsn)
+        .map_err(|_| MySqlError::Config("invalid MySQL destination DSN".into()))?;
+    // Enforce `client_found_rows(false)` regardless of DSN query parameters so
+    // `INSERT ... ON DUPLICATE KEY UPDATE` no-ops always report `affected_rows() == 0`
+    // on duplicates and `1` on newly inserted rows across MySQL 8.0/8.4 and MariaDB 11.
+    Ok(Opts::from(
+        OptsBuilder::from_opts(parsed).client_found_rows(false),
+    ))
+}
+
+fn validate_mysql_delivery_id(delivery_id: &str) -> Result<(), MySqlError> {
+    let chars = delivery_id.chars().count();
+    if chars > MAX_MYSQL_DELIVERY_ID_CHARS {
+        return Err(MySqlError::RejectedRecord(format!(
+            "delivery_id length ({chars} chars) exceeds MySQL VARCHAR({MAX_MYSQL_DELIVERY_ID_CHARS}) limit"
+        )));
+    }
+    Ok(())
 }
 
 fn mysql_type(ty: ColumnType) -> &'static str {
@@ -130,8 +157,7 @@ impl MySqlSink {
         if table.trim().is_empty() {
             return Err(MySqlError::Config("target table must not be empty".into()));
         }
-        let _ = Opts::from_url(dsn.expose_secret())
-            .map_err(|_| MySqlError::Config("invalid MySQL destination DSN".into()))?;
+        let _ = build_mysql_opts(dsn.expose_secret())?;
         Ok(Self::from_dialect(
             MySqlDialect {
                 dsn,
@@ -168,8 +194,7 @@ impl MySqlDialect {
         if let Some(pool) = &self.pool {
             return Ok(pool.clone());
         }
-        let opts = Opts::from_url(self.dsn.expose_secret())
-            .map_err(|_| MySqlError::Config("invalid MySQL destination DSN".into()))?;
+        let opts = build_mysql_opts(self.dsn.expose_secret())?;
         let pool = Pool::new(opts);
         self.pool = Some(pool.clone());
         self.tables_ensured = false;
@@ -197,10 +222,10 @@ impl MySqlDialect {
                 `delivery_id` VARCHAR(512) NOT NULL,
                 `run_id` VARCHAR(191) NOT NULL,
                 `run_epoch` BIGINT NOT NULL,
-                `dataset` VARCHAR(191) NOT NULL,
+                `dataset` LONGTEXT NOT NULL,
                 `record_number` BIGINT NOT NULL,
                 PRIMARY KEY (`target`, `delivery_id`),
-                INDEX `idx_gf_log_run` (`target`, `run_id`, `run_epoch`, `dataset`, `record_number`)
+                INDEX `idx_gf_log_run` (`target`, `run_id`, `run_epoch`, `record_number`)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
         )
         .await?;
@@ -339,6 +364,10 @@ impl MySqlDialect {
         schema: &TableSchema,
         prepared: &PreparedBatch<'_>,
     ) -> Result<Written, MySqlError> {
+        for (record, _) in &prepared.rows {
+            validate_mysql_delivery_id(record.delivery_id.as_str())?;
+        }
+
         let write_table = schema::write_table(config.target, config.mode);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
@@ -379,8 +408,9 @@ impl MySqlDialect {
         for (record, row_opt) in &prepared.rows {
             let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
             tx.exec_drop(
-                "INSERT IGNORE INTO `_goodfetch_delivery_log` (`target`, `delivery_id`, `run_id`, `run_epoch`, `dataset`, `record_number`)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO `_goodfetch_delivery_log` (`target`, `delivery_id`, `run_id`, `run_epoch`, `dataset`, `record_number`)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE `target` = `target`",
                 (
                     config.target,
                     record.delivery_id.as_str(),
@@ -411,16 +441,14 @@ impl MySqlDialect {
         let planned = plan_admitted_rows(config.mode, &prepared.rows, |id| admitted.contains(id));
 
         if config.mode == WriteMode::History && !planned.history_closes.is_empty() {
-            let close_sql = format!(
-                "UPDATE {table_q} SET `_goodfetch_valid_to` = ?
-                 WHERE `_goodfetch_dataset` = ?
-                   AND `_goodfetch_key` = ?
-                   AND `_goodfetch_valid_to` IS NULL"
-            );
-            for (key_text, first_committed_at) in &planned.history_closes {
-                tx.exec_drop(&close_sql, (*first_committed_at, &batch.dataset, key_text))
-                    .await?;
-            }
+            close_mysql_history_keys(
+                &mut tx,
+                &table_q,
+                &batch.run.run_id,
+                &batch.dataset,
+                &planned.history_closes,
+            )
+            .await?;
         }
 
         let user_cols = schema.columns();
@@ -663,14 +691,11 @@ fn mysql_table_index_clause(mode: WriteMode, keyed: bool) -> &'static str {
         return "";
     }
     match mode {
-        WriteMode::Upsert | WriteMode::InsertOnly => {
-            ", UNIQUE KEY `uq_gf_key` (`_goodfetch_dataset`(128), `_goodfetch_key`(255))"
-        }
-        WriteMode::Replace => {
-            ", UNIQUE KEY `uq_gf_key` (`_goodfetch_run_id`(191), `_goodfetch_dataset`(191), `_goodfetch_key`(255))"
+        WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::Replace => {
+            ", UNIQUE KEY `uq_gf_key` (`_goodfetch_key_hash`)"
         }
         WriteMode::History => {
-            ", INDEX `idx_gf_history` (`_goodfetch_dataset`(128), `_goodfetch_key`(255), `_goodfetch_valid_to`)"
+            ", INDEX `idx_gf_history` (`_goodfetch_key_hash`, `_goodfetch_valid_to`)"
         }
         WriteMode::Append => "",
     }
@@ -687,16 +712,17 @@ async fn create_mysql_table(
     conn.query_drop(format!(
         "CREATE TABLE IF NOT EXISTS {table_q} (
             `_goodfetch_delivery_id` VARCHAR(512) PRIMARY KEY,
-            `_goodfetch_dataset` VARCHAR(255) NOT NULL,
+            `_goodfetch_dataset` LONGTEXT NOT NULL,
             `_goodfetch_record_number` BIGINT NOT NULL,
             `_goodfetch_run_id` VARCHAR(255) NOT NULL,
             `_goodfetch_run_epoch` BIGINT NOT NULL,
             `_goodfetch_committed_at` VARCHAR(64) NOT NULL,
             `_goodfetch_meta` LONGTEXT,
-            `_goodfetch_key` VARCHAR(512),
+            `_goodfetch_key` LONGTEXT,
             `_goodfetch_deleted` TINYINT(1) NOT NULL DEFAULT 0,
             `_goodfetch_valid_from` VARCHAR(64),
-            `_goodfetch_valid_to` VARCHAR(64){index_clause}
+            `_goodfetch_valid_to` VARCHAR(64),
+            `_goodfetch_key_hash` BINARY(32){index_clause}
         ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
     ))
     .await?;
@@ -771,6 +797,34 @@ async fn check_and_bump_mysql_fence(
     }
 }
 
+/// Closes pre-existing open `history` versions for each `(key_text, valid_to)`
+/// in `history_closes`, combining indexed `_goodfetch_key_hash` lookup with
+/// exact `_goodfetch_dataset` and `_goodfetch_key` equality.
+async fn close_mysql_history_keys(
+    tx: &mut mysql_async::Transaction<'_>,
+    table_q: &str,
+    run_id: &str,
+    dataset: &str,
+    history_closes: &[(String, &str)],
+) -> Result<(), MySqlError> {
+    let close_sql = format!(
+        "UPDATE {table_q} SET `_goodfetch_valid_to` = ?
+         WHERE `_goodfetch_key_hash` = ?
+           AND `_goodfetch_dataset` = ?
+           AND `_goodfetch_key` = ?
+           AND `_goodfetch_valid_to` IS NULL"
+    );
+    for (key_text, first_committed_at) in history_closes {
+        let key_hash = conflict_key_digest(WriteMode::History, run_id, dataset, key_text);
+        tx.exec_drop(
+            &close_sql,
+            (*first_committed_at, key_hash.as_slice(), dataset, key_text),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// For each `(dataset, key)` whose stale-epoch rows were deleted on takeover,
 /// reopens its single latest remaining version in portable order only when no
 /// open version (`_goodfetch_valid_to IS NULL`) remains.
@@ -781,14 +835,16 @@ async fn reopen_mysql_history_keys(
 ) -> Result<(), MySqlError> {
     let open_sql = format!(
         "SELECT 1 FROM {write_q}
-         WHERE `_goodfetch_dataset` = ?
+         WHERE `_goodfetch_key_hash` = ?
+           AND `_goodfetch_dataset` = ?
            AND `_goodfetch_key` = ?
            AND `_goodfetch_valid_to` IS NULL
          LIMIT 1"
     );
     let latest_sql = format!(
         "SELECT `_goodfetch_delivery_id` FROM {write_q}
-         WHERE `_goodfetch_dataset` = ?
+         WHERE `_goodfetch_key_hash` = ?
+           AND `_goodfetch_dataset` = ?
            AND `_goodfetch_key` = ?
          ORDER BY `_goodfetch_valid_to` DESC,
                   `_goodfetch_valid_from` DESC,
@@ -802,11 +858,16 @@ async fn reopen_mysql_history_keys(
          WHERE `_goodfetch_delivery_id` = ?"
     );
     for (dataset, key) in affected_keys {
-        let open_exists: Option<i64> = tx.exec_first(&open_sql, (dataset, key)).await?;
+        let key_hash = conflict_key_digest(WriteMode::History, "", dataset, key);
+        let open_exists: Option<i64> = tx
+            .exec_first(&open_sql, (key_hash.as_slice(), dataset, key))
+            .await?;
         if open_exists.is_some() {
             continue;
         }
-        let winner: Option<String> = tx.exec_first(&latest_sql, (dataset, key)).await?;
+        let winner: Option<String> = tx
+            .exec_first(&latest_sql, (key_hash.as_slice(), dataset, key))
+            .await?;
         if let Some(delivery_id) = winner {
             tx.exec_drop(&reopen_sql, (delivery_id,)).await?;
         }
@@ -881,6 +942,61 @@ fn to_mysql_value(val: Option<&ColumnValue>, target_ty: ColumnType) -> MySqlValu
     }
 }
 
+fn build_mysql_insert_sql(
+    table_q: &str,
+    mode: WriteMode,
+    user_cols: &[(&str, ColumnType)],
+) -> String {
+    let mut cols: Vec<String> = vec![
+        "`_goodfetch_delivery_id`".into(),
+        "`_goodfetch_dataset`".into(),
+        "`_goodfetch_record_number`".into(),
+        "`_goodfetch_run_id`".into(),
+        "`_goodfetch_run_epoch`".into(),
+        "`_goodfetch_committed_at`".into(),
+        "`_goodfetch_meta`".into(),
+        "`_goodfetch_key`".into(),
+        "`_goodfetch_deleted`".into(),
+        "`_goodfetch_valid_from`".into(),
+        "`_goodfetch_valid_to`".into(),
+        "`_goodfetch_key_hash`".into(),
+    ];
+    for &(col, _) in user_cols {
+        cols.push(quote_ident(col));
+    }
+    let placeholders = vec!["?"; cols.len()].join(", ");
+    let mut sql = format!(
+        "INSERT INTO {table_q} ({}) VALUES ({placeholders})",
+        cols.join(", ")
+    );
+    match mode {
+        WriteMode::Upsert | WriteMode::Replace => {
+            let mut updates = vec![
+                "`_goodfetch_delivery_id` = VALUES(`_goodfetch_delivery_id`)".to_owned(),
+                "`_goodfetch_dataset` = VALUES(`_goodfetch_dataset`)".to_owned(),
+                "`_goodfetch_record_number` = VALUES(`_goodfetch_record_number`)".to_owned(),
+                "`_goodfetch_run_id` = VALUES(`_goodfetch_run_id`)".to_owned(),
+                "`_goodfetch_run_epoch` = VALUES(`_goodfetch_run_epoch`)".to_owned(),
+                "`_goodfetch_committed_at` = VALUES(`_goodfetch_committed_at`)".to_owned(),
+                "`_goodfetch_meta` = VALUES(`_goodfetch_meta`)".to_owned(),
+                "`_goodfetch_key` = VALUES(`_goodfetch_key`)".to_owned(),
+                "`_goodfetch_deleted` = VALUES(`_goodfetch_deleted`)".to_owned(),
+            ];
+            for &(u, _) in user_cols {
+                let q = quote_ident(u);
+                updates.push(format!("{q} = VALUES({q})"));
+            }
+            let _ = write!(sql, " ON DUPLICATE KEY UPDATE {}", updates.join(", "));
+        }
+        WriteMode::InsertOnly | WriteMode::Append | WriteMode::History => {
+            sql.push_str(
+                " ON DUPLICATE KEY UPDATE `_goodfetch_delivery_id` = `_goodfetch_delivery_id`",
+            );
+        }
+    }
+    sql
+}
+
 async fn insert_mysql_row(
     tx: &mut mysql_async::Transaction<'_>,
     table: &str,
@@ -892,20 +1008,16 @@ async fn insert_mysql_row(
 ) -> Result<(), MySqlError> {
     let table_q = quote_ident(table);
     let record = planned.record;
+    let key_hash = if mode == WriteMode::Append {
+        MySqlValue::NULL
+    } else {
+        planned.key_text.as_deref().map_or(MySqlValue::NULL, |key| {
+            MySqlValue::Bytes(conflict_key_digest(mode, &run.run_id, dataset, key).to_vec())
+        })
+    };
 
-    let mut cols: Vec<String> = vec![
-        "_goodfetch_delivery_id".into(),
-        "_goodfetch_dataset".into(),
-        "_goodfetch_record_number".into(),
-        "_goodfetch_run_id".into(),
-        "_goodfetch_run_epoch".into(),
-        "_goodfetch_committed_at".into(),
-        "_goodfetch_meta".into(),
-        "_goodfetch_key".into(),
-        "_goodfetch_valid_from".into(),
-        "_goodfetch_valid_to".into(),
-    ];
-    let mut vals: Vec<MySqlValue> = vec![
+    let mut vals: Vec<MySqlValue> = Vec::with_capacity(12 + user_cols.len());
+    vals.extend([
         MySqlValue::from(record.delivery_id.as_str()),
         MySqlValue::from(dataset),
         MySqlValue::from(i64::try_from(record.number).unwrap_or(i64::MAX)),
@@ -921,42 +1033,19 @@ async fn insert_mysql_row(
             .key_text
             .as_deref()
             .map_or(MySqlValue::NULL, MySqlValue::from),
+        MySqlValue::from(0_i8),
         if mode == WriteMode::History {
             MySqlValue::from(record.committed_at.as_str())
         } else {
             MySqlValue::NULL
         },
         planned.valid_to.map_or(MySqlValue::NULL, MySqlValue::from),
-    ];
+        key_hash,
+    ]);
     for &(col, col_ty) in user_cols {
-        cols.push(col.to_owned());
         vals.push(to_mysql_value(planned.row.columns.get(col), col_ty));
     }
-    let col_list: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
-    let placeholders = vec!["?"; vals.len()].join(", ");
-    let verb = match mode {
-        WriteMode::InsertOnly | WriteMode::Append | WriteMode::History => "INSERT IGNORE",
-        WriteMode::Upsert | WriteMode::Replace => "INSERT",
-    };
-    let mut sql = format!(
-        "{verb} INTO {table_q} ({}) VALUES ({placeholders})",
-        col_list.join(", ")
-    );
-    if matches!(mode, WriteMode::Upsert | WriteMode::Replace) {
-        let mut updates = vec![
-            "`_goodfetch_delivery_id` = VALUES(`_goodfetch_delivery_id`)".to_owned(),
-            "`_goodfetch_record_number` = VALUES(`_goodfetch_record_number`)".to_owned(),
-            "`_goodfetch_run_id` = VALUES(`_goodfetch_run_id`)".to_owned(),
-            "`_goodfetch_run_epoch` = VALUES(`_goodfetch_run_epoch`)".to_owned(),
-            "`_goodfetch_committed_at` = VALUES(`_goodfetch_committed_at`)".to_owned(),
-            "`_goodfetch_meta` = VALUES(`_goodfetch_meta`)".to_owned(),
-        ];
-        for &(u, _) in user_cols {
-            let q = quote_ident(u);
-            updates.push(format!("{q} = VALUES({q})"));
-        }
-        let _ = write!(sql, " ON DUPLICATE KEY UPDATE {}", updates.join(", "));
-    }
+    let sql = build_mysql_insert_sql(&table_q, mode, user_cols);
     tx.exec_drop(sql, mysql_async::Params::Positional(vals))
         .await?;
     Ok(())
@@ -1063,15 +1152,126 @@ mod tests {
     #[test]
     fn mysql_replace_staging_unique_key_includes_run_id_dataset_and_key() {
         let clause = mysql_table_index_clause(WriteMode::Replace, true);
-        assert!(
-            clause.contains("`_goodfetch_run_id`")
-                && clause.contains("`_goodfetch_dataset`")
-                && clause.contains("`_goodfetch_key`"),
-            "Replace staging unique key must isolate by run_id + dataset + key: {clause}"
+        assert_eq!(
+            clause, ", UNIQUE KEY `uq_gf_key` (`_goodfetch_key_hash`)",
+            "Replace staging unique key must index complete-key digest _goodfetch_key_hash: {clause}"
         );
         assert!(
             mysql_table_index_clause(WriteMode::Replace, false).is_empty(),
             "Replace target table must not carry staging unique key"
         );
+        // Complete-key digest for Replace isolates by run_id, dataset, and key.
+        assert_ne!(
+            conflict_key_digest(WriteMode::Replace, "r1", "ds", "k"),
+            conflict_key_digest(WriteMode::Replace, "r2", "ds", "k"),
+        );
+        assert_ne!(
+            conflict_key_digest(WriteMode::Replace, "r1", "ds1", "k"),
+            conflict_key_digest(WriteMode::Replace, "r1", "ds2", "k"),
+        );
+        assert_ne!(
+            conflict_key_digest(WriteMode::Replace, "r1", "ds", "k1"),
+            conflict_key_digest(WriteMode::Replace, "r1", "ds", "k2"),
+        );
+    }
+
+    #[rstest]
+    #[case::upsert(
+        WriteMode::Upsert,
+        true,
+        ", UNIQUE KEY `uq_gf_key` (`_goodfetch_key_hash`)"
+    )]
+    #[case::insert_only(
+        WriteMode::InsertOnly,
+        true,
+        ", UNIQUE KEY `uq_gf_key` (`_goodfetch_key_hash`)"
+    )]
+    #[case::replace_staging(
+        WriteMode::Replace,
+        true,
+        ", UNIQUE KEY `uq_gf_key` (`_goodfetch_key_hash`)"
+    )]
+    #[case::replace_target(WriteMode::Replace, false, "")]
+    #[case::history(
+        WriteMode::History,
+        true,
+        ", INDEX `idx_gf_history` (`_goodfetch_key_hash`, `_goodfetch_valid_to`)"
+    )]
+    #[case::append(WriteMode::Append, false, "")]
+    #[case::append_keyed_flag(WriteMode::Append, true, "")]
+    fn mysql_table_index_clause_uses_key_hash_without_prefix_truncation(
+        #[case] mode: WriteMode,
+        #[case] keyed: bool,
+        #[case] expected: &str,
+    ) {
+        let clause = mysql_table_index_clause(mode, keyed);
+        assert_eq!(clause, expected);
+        assert!(!clause.contains("(128)"));
+        assert!(!clause.contains("(191)"));
+        assert!(!clause.contains("(255)"));
+    }
+
+    #[test]
+    fn mysql_pool_opts_forces_client_found_rows_false() {
+        let opts =
+            build_mysql_opts("mysql://alice:pw@localhost:3306/db?client_found_rows=true").unwrap();
+        assert!(
+            !opts.client_found_rows(),
+            "MySqlDialect::pool must enforce client_found_rows(false) regardless of DSN query"
+        );
+    }
+
+    #[test]
+    fn mysql_delivery_id_validation_rejects_over_512_chars_and_allows_512() {
+        let exact_ascii = "a".repeat(512);
+        assert!(validate_mysql_delivery_id(&exact_ascii).is_ok());
+
+        let exact_multibyte = "é".repeat(512);
+        assert!(
+            validate_mysql_delivery_id(&exact_multibyte).is_ok(),
+            "VARCHAR(512) counts characters, not UTF-8 bytes"
+        );
+
+        let over_512 = "a".repeat(513);
+        let err = validate_mysql_delivery_id(&over_512).unwrap_err();
+        assert_eq!(map_mysql_error(err).kind(), FailureKind::RejectedRecords);
+    }
+
+    #[rstest]
+    #[case::append(WriteMode::Append, false)]
+    #[case::history(WriteMode::History, false)]
+    #[case::insert_only(WriteMode::InsertOnly, false)]
+    #[case::upsert(WriteMode::Upsert, true)]
+    #[case::replace(WriteMode::Replace, true)]
+    fn mysql_insert_sql_uses_strict_on_duplicate_key_and_includes_key_hash_and_deleted(
+        #[case] mode: WriteMode,
+        #[case] updates_row: bool,
+    ) {
+        let sql = build_mysql_insert_sql("`records`", mode, &[("sku", ColumnType::Text)]);
+        assert!(
+            !sql.contains("INSERT IGNORE"),
+            "mode {mode:?} must not use INSERT IGNORE: {sql}"
+        );
+        assert!(
+            sql.contains("`_goodfetch_deleted`"),
+            "missing _goodfetch_deleted: {sql}"
+        );
+        assert!(
+            sql.contains("`_goodfetch_key_hash`"),
+            "missing _goodfetch_key_hash: {sql}"
+        );
+        assert!(
+            sql.contains("ON DUPLICATE KEY UPDATE"),
+            "mode {mode:?} must use strict ON DUPLICATE KEY UPDATE: {sql}"
+        );
+        if updates_row {
+            assert!(sql.contains("`_goodfetch_key` = VALUES(`_goodfetch_key`)"));
+            assert!(sql.contains("`_goodfetch_deleted` = VALUES(`_goodfetch_deleted`)"));
+            assert!(sql.contains("`sku` = VALUES(`sku`)"));
+        } else {
+            assert!(sql.contains(
+                "ON DUPLICATE KEY UPDATE `_goodfetch_delivery_id` = `_goodfetch_delivery_id`"
+            ));
+        }
     }
 }

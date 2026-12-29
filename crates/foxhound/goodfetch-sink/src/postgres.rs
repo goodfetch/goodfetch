@@ -1331,6 +1331,41 @@ fn append_on_conflict_clause(sql: &mut String, mode: WriteMode, user_cols: &[(&s
     }
 }
 
+fn classify_postgres_sqlstate(code: &SqlState) -> Option<FailureKind> {
+    if *code == SqlState::INVALID_PASSWORD
+        || *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+        || *code == SqlState::INSUFFICIENT_PRIVILEGE
+    {
+        return Some(FailureKind::Auth);
+    }
+    if *code == SqlState::CHECK_VIOLATION
+        || *code == SqlState::NOT_NULL_VIOLATION
+        || *code == SqlState::UNIQUE_VIOLATION
+        || *code == SqlState::INVALID_TEXT_REPRESENTATION
+        || *code == SqlState::STRING_DATA_RIGHT_TRUNCATION
+        || *code == SqlState::PROGRAM_LIMIT_EXCEEDED
+    {
+        return Some(FailureKind::RejectedRecords);
+    }
+    if *code == SqlState::T_R_SERIALIZATION_FAILURE
+        || *code == SqlState::T_R_DEADLOCK_DETECTED
+        || *code == SqlState::TOO_MANY_CONNECTIONS
+        || *code == SqlState::ADMIN_SHUTDOWN
+        || *code == SqlState::CRASH_SHUTDOWN
+        || *code == SqlState::CANNOT_CONNECT_NOW
+        || code.code().starts_with("08")
+    {
+        return Some(FailureKind::Transient);
+    }
+    if *code == SqlState::UNDEFINED_TABLE
+        || *code == SqlState::SYNTAX_ERROR
+        || *code == SqlState::UNDEFINED_COLUMN
+    {
+        return Some(FailureKind::Permanent);
+    }
+    None
+}
+
 /// Translates [`PostgresError`] into the driver's [`Failure`] (ADR 0127).
 pub fn map_postgres_error(error: PostgresError) -> Failure {
     match error {
@@ -1342,37 +1377,8 @@ pub fn map_postgres_error(error: PostgresError) -> Failure {
         PostgresError::RejectedRecord(msg) => Failure::new(FailureKind::RejectedRecords, msg),
         PostgresError::Db(err) => {
             let text = err.to_string();
-            if let Some(code) = err.code() {
-                if *code == SqlState::INVALID_PASSWORD
-                    || *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION
-                    || *code == SqlState::INSUFFICIENT_PRIVILEGE
-                {
-                    return Failure::new(FailureKind::Auth, text);
-                }
-                if *code == SqlState::CHECK_VIOLATION
-                    || *code == SqlState::NOT_NULL_VIOLATION
-                    || *code == SqlState::UNIQUE_VIOLATION
-                    || *code == SqlState::INVALID_TEXT_REPRESENTATION
-                    || *code == SqlState::STRING_DATA_RIGHT_TRUNCATION
-                {
-                    return Failure::new(FailureKind::RejectedRecords, text);
-                }
-                if *code == SqlState::T_R_SERIALIZATION_FAILURE
-                    || *code == SqlState::T_R_DEADLOCK_DETECTED
-                    || *code == SqlState::TOO_MANY_CONNECTIONS
-                    || *code == SqlState::ADMIN_SHUTDOWN
-                    || *code == SqlState::CRASH_SHUTDOWN
-                    || *code == SqlState::CANNOT_CONNECT_NOW
-                    || code.code().starts_with("08")
-                {
-                    return Failure::new(FailureKind::Transient, text);
-                }
-                if *code == SqlState::UNDEFINED_TABLE
-                    || *code == SqlState::SYNTAX_ERROR
-                    || *code == SqlState::UNDEFINED_COLUMN
-                {
-                    return Failure::new(FailureKind::Permanent, text);
-                }
+            if let Some(kind) = err.code().and_then(classify_postgres_sqlstate) {
+                return Failure::new(kind, text);
             }
             if err.is_closed() {
                 return Failure::new(FailureKind::Transient, text);
@@ -1398,6 +1404,30 @@ mod tests {
         #[case] expected: FailureKind,
     ) {
         assert_eq!(map_postgres_error(err).kind(), expected);
+    }
+
+    #[rstest]
+    #[case::auth_password(SqlState::INVALID_PASSWORD, Some(FailureKind::Auth))]
+    #[case::auth_privilege(SqlState::INSUFFICIENT_PRIVILEGE, Some(FailureKind::Auth))]
+    #[case::rejected_check(SqlState::CHECK_VIOLATION, Some(FailureKind::RejectedRecords))]
+    #[case::rejected_unique(SqlState::UNIQUE_VIOLATION, Some(FailureKind::RejectedRecords))]
+    #[case::rejected_truncation(
+        SqlState::STRING_DATA_RIGHT_TRUNCATION,
+        Some(FailureKind::RejectedRecords)
+    )]
+    #[case::rejected_program_limit_54000(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        Some(FailureKind::RejectedRecords)
+    )]
+    #[case::transient_deadlock(SqlState::T_R_DEADLOCK_DETECTED, Some(FailureKind::Transient))]
+    #[case::transient_connection(SqlState::CONNECTION_FAILURE, Some(FailureKind::Transient))]
+    #[case::permanent_undefined_table(SqlState::UNDEFINED_TABLE, Some(FailureKind::Permanent))]
+    #[case::unrecognized(SqlState::INTERNAL_ERROR, None)]
+    fn classify_postgres_sqlstate_maps_54000_to_rejected_records(
+        #[case] state: SqlState,
+        #[case] expected: Option<FailureKind>,
+    ) {
+        assert_eq!(classify_postgres_sqlstate(&state), expected);
     }
 
     #[test]

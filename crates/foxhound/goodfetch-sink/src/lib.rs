@@ -63,7 +63,9 @@ pub use postgres::{
     DEFAULT_POSTGRES_TARGET, PostgresDialect, PostgresError, PostgresSink, map_postgres_error,
 };
 pub use report::{SinkReportPart, SinkStateRow};
-pub use row_store::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink};
+pub use row_store::{
+    ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, conflict_key_digest,
+};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};
 pub use schedule::{
     PAUSE_AFTER, PauseReason, RetryDecision, RetryState, SCHEDULE, SinkNotification,

@@ -986,7 +986,7 @@ impl crate::write_modes::row_store_parity::RowStoreParityBackend for PostgresPar
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_row_store_parity_history_replace_and_probe_fencing() {
     use crate::write_modes::row_store_parity::{
-        assert_canonical_sql_schema, run_full_row_store_parity,
+        RowStoreParityBackend as _, assert_canonical_sql_schema, run_full_row_store_parity,
     };
 
     let pg = PostgresContainer::start("parity-pg-pass").await;
@@ -1017,12 +1017,73 @@ async fn postgres_row_store_parity_history_replace_and_probe_fencing() {
                     .collect()
             })
         };
+        let pg_history_cols = cols_of("pg_parity_history");
         assert_canonical_sql_schema(
             "postgres",
-            &cols_of("pg_parity_history"),
+            &pg_history_cols,
             &cols_of("_goodfetch_deliveries"),
             &cols_of("_goodfetch_delivery_log"),
             &cols_of("_goodfetch_swaps"),
+        );
+        assert!(
+            !pg_history_cols.iter().any(|c| c == "_goodfetch_key_hash"),
+            "PostgreSQL must retain 11-column schema without dialect-internal _goodfetch_key_hash"
+        );
+
+        // Verify PostgreSQL B-tree index limit (SQLSTATE 54000 / PROGRAM_LIMIT_EXCEEDED)
+        // isolates oversized indexed keys immediately into dead letters while
+        // delivering healthy siblings cleanly.
+        let mut incompressible = String::with_capacity(4096);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..512 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let _ = std::fmt::Write::write_fmt(&mut incompressible, format_args!("{state:016x}"));
+        }
+        let r_limit = run_file(&[]);
+        crate::run_files::commit_at(
+            &r_limit,
+            "products",
+            1,
+            &[
+                json!({ "sku": "ok-before", "owner": "good" }),
+                json!({ "sku": incompressible, "owner": "oversized" }),
+                json!({ "sku": "ok-after", "owner": "good" }),
+            ],
+            crate::write_modes::row_store_parity::T1,
+        );
+        let mut drv_limit = Driver::new(
+            "pg_limit",
+            PostgresSink::new(
+                &backend.dsn,
+                "pg_btree_limit",
+                WriteMode::Upsert,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            crate::write_modes::row_store_parity::copy("run-pg-54000", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(
+            drv_limit.deliver(&r_limit).unwrap(),
+            Status::CompleteWithRejections
+        );
+        let dead = drv_limit.drain_side_effects().dead_letters;
+        assert_eq!(
+            dead.len(),
+            1,
+            "SQLSTATE 54000 key exceeding B-tree tuple limit must isolate as 1 dead letter"
+        );
+        assert_eq!(dead[0].number, 2);
+        assert_eq!(
+            backend.read_replace_rows("pg_btree_limit"),
+            vec![
+                ("ok-after".into(), "good".into()),
+                ("ok-before".into(), "good".into()),
+            ]
         );
     })
     .await

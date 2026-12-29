@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
+use sha2::{Digest as _, Sha256};
 
 use crate::contract::{
     Batch, Delivered, Failure, Primitives, Probe, ProbeOutcome, RunCopy, SwappedRecords, Written,
@@ -41,6 +42,43 @@ pub(crate) const fn conflict_key_columns(mode: WriteMode) -> &'static [&'static 
             &["_goodfetch_dataset", "_goodfetch_key"]
         }
     }
+}
+
+/// Domain tag prefixed to every [`conflict_key_digest`] hash input so digests
+/// never collide with unframed or differently versioned SHA-256 values
+/// (ADR 0026).
+const CONFLICT_KEY_DIGEST_DOMAIN: &[u8] = b"gf-key-v1";
+
+/// Computes the canonical 32-byte SHA-256 complete-key identity digest for a
+/// keyed Record under `mode` (ADR 0026):
+/// - `WriteMode::Replace` (staging): 3-segment length-prefixed framing over
+///   `(run_id, dataset, key)` so concurrent Runs stay isolated in staging.
+/// - `WriteMode::Upsert`, `WriteMode::InsertOnly`, `WriteMode::History` (and
+///   `WriteMode::Append`): 2-segment length-prefixed framing over
+///   `(dataset, key)` independent of `run_id`.
+///
+/// Every digest feeds domain tag `"gf-key-v1"`, the segment count as `u64`
+/// little-endian bytes, and each segment as its UTF-8 byte length (`u64`
+/// little-endian) followed by its raw bytes, eliminating concatenation
+/// collisions such as `("a", "bc")` vs `("ab", "c")`.
+#[must_use]
+pub fn conflict_key_digest(mode: WriteMode, run_id: &str, dataset: &str, key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CONFLICT_KEY_DIGEST_DOMAIN);
+    let segments: &[&str] = match mode {
+        WriteMode::Replace => &[run_id, dataset, key],
+        WriteMode::Append | WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::History => {
+            &[dataset, key]
+        }
+    };
+    let segment_count = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+    hasher.update(segment_count.to_le_bytes());
+    for segment in segments {
+        let len = u64::try_from(segment.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(segment.as_bytes());
+    }
+    hasher.finalize().into()
 }
 
 /// Immutable target and mode context passed to [`RowStoreDialect`] primitives.

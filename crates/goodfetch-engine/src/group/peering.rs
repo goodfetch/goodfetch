@@ -651,23 +651,7 @@ pub(super) async fn start_with_startup(
     )?);
     peering.set_self_peer(Arc::downgrade(&peering));
     peering.hydrate_control_state().await;
-    engine.set_group_member(Some(kept.name.clone()));
-    engine
-        .ledger()
-        .set_own_redirect_member(Some(kept.name.clone()));
-    engine
-        .ledger()
-        .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
-            Arc::clone(&peering),
-            tokio::runtime::Handle::current(),
-        ))));
-    engine.set_erasure_broadcaster(Some(Arc::new(erasure::GroupErasureBroadcaster::new(
-        Arc::clone(&peering),
-    ))));
-    engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(&peering)))));
-    engine
-        .set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(&peering)))))
-        .await;
+    attach_engine_peer_handles(&engine, &peering, &kept.name).await;
     let erasure_sync_hold = if kept.is_lead() {
         None
     } else {
@@ -737,6 +721,30 @@ pub(super) async fn start_with_startup(
         group_starter.part("headroom push"),
     ));
     Ok(peering)
+}
+
+async fn attach_engine_peer_handles(
+    engine: &EngineContext,
+    peering: &Arc<Peering>,
+    member_name: &str,
+) {
+    engine.set_group_member(Some(member_name.to_owned()));
+    engine
+        .ledger()
+        .set_own_redirect_member(Some(member_name.to_owned()));
+    engine
+        .ledger()
+        .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
+            Arc::clone(peering),
+            tokio::runtime::Handle::current(),
+        ))));
+    engine.set_erasure_broadcaster(Some(Arc::new(erasure::GroupErasureBroadcaster::new(
+        Arc::clone(peering),
+    ))));
+    engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(peering)))));
+    engine
+        .set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(peering)))))
+        .await;
 }
 
 fn spawn_lead_role_tasks(

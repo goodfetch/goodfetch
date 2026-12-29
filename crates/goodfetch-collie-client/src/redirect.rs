@@ -6,22 +6,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use goodfetch_protocol::connection::HelloParams;
+use goodfetch_protocol::connection::{EngineInstance, HelloParams};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::{now_on, redirect_engine_deadline, remaining_client_budget};
 use goodfetch_rpc_client::error::RedirectDialError;
 use goodfetch_rpc_client::redirect::{
     DialFuture, HELLO_ID, RedirectDialer, RedirectOrchestrator, SharedRedirectDialer,
 };
+use goodfetch_rpc_client::wire::patch_params_timeout;
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
 use crate::error::Error;
 use crate::handler::Streams;
 use crate::logging;
-use crate::rpc::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start_from_id};
+use crate::rpc::{
+    CallFailure, CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start_from_id,
+};
 use crate::transport::{self, AdvertiseDialError, Link, Network};
 
 /// Shared, once-initialised slot holding a Connection's [`Redirector`] once
@@ -45,52 +50,63 @@ impl RedirectSlot {
         self.0.get().is_some()
     }
 
+    /// Returns the primary Connection's latest observed [`EngineInstance`], if any.
+    pub(crate) fn primary_engine_instance(&self) -> Option<EngineInstance> {
+        self.0
+            .get()
+            .and_then(|redirector| (redirector.engine_instance)())
+    }
+
     /// Opens a temporary WebSocket channel to `advertise_url` when a redirector
-    /// is attached, or returns `original`.
-    pub(crate) async fn open_channel(
+    /// is attached, returning the guarded temporary sender and the target
+    /// member's [`EngineInstance`], or returns `original`.
+    pub(crate) async fn open_channel_with_instance(
         &self,
         advertise_url: &str,
-        timeout: Option<Deadline>,
+        handshake_timeout: Option<Duration>,
         original: Error,
-    ) -> Result<CloseOnDrop, Error> {
+    ) -> Result<(CloseOnDrop, EngineInstance), Error> {
         let Some(redirector) = self.0.get() else {
             return Err(original);
         };
         redirector
-            .open_channel(advertise_url, timeout, original)
+            .open_channel(advertise_url, handshake_timeout, original)
+            .await
+    }
+
+    /// Opens a temporary WebSocket channel for a `KeptBy::Client` file/folder
+    /// save redirect, enforcing remaining wall budget (`expires_at - now`,
+    /// floored at 1 ms) before dialing and after `hello` so already-expired
+    /// saves fail closed with `deadline_exceeded` without dialing (ADR 0038).
+    pub(crate) async fn open_channel_for_save(
+        &self,
+        advertise_url: &str,
+        client_expires_at: Option<Instant>,
+        fallback_timeout: Option<Duration>,
+        method: &str,
+        original: Error,
+    ) -> Result<(CloseOnDrop, Option<Deadline>), Error> {
+        let Some(redirector) = self.0.get() else {
+            return Err(original);
+        };
+        redirector
+            .open_channel_for_save(
+                advertise_url,
+                client_expires_at,
+                fallback_timeout,
+                method,
+                original,
+            )
             .await
     }
 
     /// Follows a `run_moved` redirect once when a redirector is attached, or
-    /// returns `original`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
-    )]
-    pub(crate) async fn follow_once(
-        &self,
-        advertise_url: &str,
-        method: Arc<str>,
-        params: OutgoingParams,
-        timeout: Option<Deadline>,
-        engine_cancels: bool,
-        resend: bool,
-        original: Error,
-    ) -> Result<Value, Error> {
+    /// returns `request.original`.
+    pub(crate) async fn follow_once(&self, request: FollowOnceRequest<'_>) -> Result<Value, Error> {
         let Some(redirector) = self.0.get() else {
-            return Err(original);
+            return Err(request.original);
         };
-        redirector
-            .follow_once(
-                advertise_url,
-                method,
-                params,
-                timeout,
-                engine_cancels,
-                resend,
-                original,
-            )
-            .await
+        redirector.follow_once(request).await
     }
 
     /// Spawns a single-hop streaming redirect when a redirector is attached, or
@@ -119,11 +135,29 @@ impl RedirectSlot {
 /// Reads the current engine log level without coupling `redirect` to `sync`.
 pub(crate) type ReadLogLevel = Arc<dyn Fn() -> LogLevel + Send + Sync>;
 
+/// Reads the primary link's latest observed [`EngineInstance`] without
+/// coupling `redirect` to `sync`.
+pub(crate) type ReadEngineInstance = Arc<dyn Fn() -> Option<EngineInstance> + Send + Sync>;
+
+/// Metadata for a single-hop unary `run_moved` redirect follow.
+pub(crate) struct FollowOnceRequest<'a> {
+    pub(crate) advertise_url: &'a str,
+    pub(crate) method: Arc<str>,
+    pub(crate) params: OutgoingParams,
+    pub(crate) timeout: Option<Deadline>,
+    pub(crate) first_dispatched_timeout_ms: Option<u64>,
+    pub(crate) client_expires_at: Option<Instant>,
+    pub(crate) engine_cancels: bool,
+    pub(crate) resend: bool,
+    pub(crate) original: Error,
+}
+
 /// Parameters needed to construct a [`Redirector`].
 pub(crate) struct RedirectConfig {
     pub(crate) network: Network,
     pub(crate) hello: HelloParams,
     pub(crate) log_level: ReadLogLevel,
+    pub(crate) engine_instance: ReadEngineInstance,
     pub(crate) streams: Streams,
     pub(crate) bounds: CallBounds,
     pub(crate) ca_file: Option<PathBuf>,
@@ -137,7 +171,8 @@ pub(crate) struct RedirectedStream {
     pub(crate) sender: Sender,
     pub(crate) call: CallId,
     pub(crate) heard: mpsc::Receiver<Heard>,
-    pub(crate) reply: oneshot::Receiver<Result<Value, Error>>,
+    pub(crate) reply: oneshot::Receiver<Result<Value, CallFailure>>,
+    pub(crate) engine_instance: EngineInstance,
 }
 
 /// Closes a temporary redirected [`Sender`] on drop unless ownership was
@@ -218,6 +253,7 @@ struct Redirector {
     orchestrator: RedirectOrchestrator,
     hello: HelloParams,
     log_level: ReadLogLevel,
+    engine_instance: ReadEngineInstance,
     streams: Streams,
     bounds: CallBounds,
     runtime: Handle,
@@ -240,6 +276,7 @@ impl Redirector {
             orchestrator: RedirectOrchestrator::new(dialer, config.connect_timeout),
             hello: config.hello,
             log_level: config.log_level,
+            engine_instance: config.engine_instance,
             streams: config.streams,
             bounds: config.bounds,
             runtime: config.runtime,
@@ -248,17 +285,17 @@ impl Redirector {
     }
 
     /// Opens a WebSocket to `advertise_url` over the Connection's `network`,
-    /// greets with `hello` (`id = 1`) within the handshake budget via
-    /// [`RedirectOrchestrator::open_greeted`], and starts a temporary
-    /// correlation actor with subsequent request IDs starting at `2`. The
-    /// returned [`CloseOnDrop`] closes the temporary connection on every exit
-    /// or cancellation path.
+    /// greets with `hello` (`id = 1`) within `handshake_timeout` clamped
+    /// against `timeout.connect` via [`RedirectOrchestrator::open_greeted`],
+    /// and starts a temporary correlation actor with subsequent request IDs
+    /// starting at `2`. The returned [`CloseOnDrop`] closes the temporary
+    /// connection on every exit or cancellation path.
     async fn open_channel(
         &self,
         advertise_url: &str,
-        timeout: Option<Deadline>,
+        handshake_timeout: Option<Duration>,
         original: Error,
-    ) -> Result<CloseOnDrop, Error> {
+    ) -> Result<(CloseOnDrop, EngineInstance), Error> {
         let mut hello = self.hello.clone();
         let told = (self.log_level)();
         if told != hello.log_level.unwrap_or_default() {
@@ -269,7 +306,7 @@ impl Redirector {
             .open_greeted(
                 advertise_url,
                 &hello,
-                timeout.and_then(Deadline::explicit_after),
+                handshake_timeout,
                 &self.runtime,
                 &self.tracker,
                 Some(logging::relay),
@@ -277,6 +314,7 @@ impl Redirector {
             .await
             .map_err(|err| Error::from_redirect_error(err, original))?;
 
+        let engine_instance = greeted.hello.engine_instance;
         let sender = start_from_id(
             Link::new(greeted.reader, greeted.writer),
             &self.runtime,
@@ -287,25 +325,85 @@ impl Redirector {
             HELLO_ID,
         );
         sender.greeted(greeted.hello.max_calls_in_flight, greeted.hello.timeouts);
-        Ok(CloseOnDrop::new(sender))
+        Ok((CloseOnDrop::new(sender), engine_instance))
     }
 
-    /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
-    )]
-    async fn follow_once(
+    async fn open_channel_for_save(
         &self,
         advertise_url: &str,
-        method: Arc<str>,
-        params: OutgoingParams,
-        timeout: Option<Deadline>,
-        engine_cancels: bool,
-        resend: bool,
+        client_expires_at: Option<Instant>,
+        fallback_timeout: Option<Duration>,
+        method: &str,
         original: Error,
-    ) -> Result<Value, Error> {
-        let guard = self.open_channel(advertise_url, timeout, original).await?;
+    ) -> Result<(CloseOnDrop, Option<Deadline>), Error> {
+        if let Some(expires_at) = client_expires_at {
+            let Some(remaining_before) = remaining_client_budget(expires_at, now_on(&self.runtime))
+            else {
+                return Err(Error::timed_out().in_call(method));
+            };
+            let (guard, _) = self
+                .open_channel(advertise_url, Some(remaining_before), original)
+                .await?;
+            let Some(remaining_after) = remaining_client_budget(expires_at, now_on(&self.runtime))
+            else {
+                return Err(Error::timed_out().in_call(method));
+            };
+            Ok((guard, Some(Deadline::Client(remaining_after))))
+        } else {
+            let (guard, _) = self
+                .open_channel(advertise_url, fallback_timeout, original)
+                .await?;
+            Ok((guard, fallback_timeout.map(Deadline::Client)))
+        }
+    }
+
+    /// Follows a `run_moved` redirect to `request.advertise_url` once for
+    /// `(request.method, request.params)`.
+    async fn follow_once(&self, request: FollowOnceRequest<'_>) -> Result<Value, Error> {
+        let FollowOnceRequest {
+            advertise_url,
+            method,
+            params,
+            timeout,
+            first_dispatched_timeout_ms,
+            client_expires_at,
+            engine_cancels,
+            resend,
+            original,
+        } = request;
+        let (guard, redirect_timeout, call_params) = if matches!(timeout, Some(Deadline::Client(_)))
+            && let Some(expires_at) = client_expires_at
+        {
+            let Some(remaining_before) = remaining_client_budget(expires_at, now_on(&self.runtime))
+            else {
+                return Err(Error::timed_out().in_call(&method));
+            };
+            let (guard, _) = self
+                .open_channel(advertise_url, Some(remaining_before), original)
+                .await?;
+            let Some(remaining_after) = remaining_client_budget(expires_at, now_on(&self.runtime))
+            else {
+                return Err(Error::timed_out().in_call(&method));
+            };
+            (guard, Some(Deadline::Client(remaining_after)), params)
+        } else {
+            let (redirect_timeout, handshake_timeout) =
+                redirect_engine_deadline(timeout, first_dispatched_timeout_ms);
+            let call_params = if let Some(reduced_ms) = first_dispatched_timeout_ms {
+                let mut owned = match params {
+                    OutgoingParams::Owned(value) => value,
+                    OutgoingParams::Shared(shared) => Arc::unwrap_or_clone(shared),
+                };
+                patch_params_timeout(&mut owned, reduced_ms);
+                OutgoingParams::Owned(owned)
+            } else {
+                params
+            };
+            let (guard, _) = self
+                .open_channel(advertise_url, handshake_timeout, original)
+                .await?;
+            (guard, redirect_timeout, call_params)
+        };
         let sender = guard.sender();
         let (reply_tx, reply_rx) = oneshot::channel();
         // Declared after `guard` so dropping the future mid-redirect sends
@@ -314,8 +412,8 @@ impl Redirector {
             call: sender.call_noted(
                 Outgoing {
                     method,
-                    params,
-                    timeout,
+                    params: call_params,
+                    timeout: redirect_timeout,
                     reply: reply_tx,
                     notified: None,
                     on_sent: None,
@@ -328,7 +426,10 @@ impl Redirector {
             sender: sender.clone(),
             replied: false,
         };
-        let answered = reply_rx.await.map_err(|_| Error::closed())?;
+        let answered = reply_rx
+            .await
+            .map_err(|_| Error::closed())?
+            .map_err(|failure| failure.error);
         waiting.replied = true;
         answered
     }
@@ -343,7 +444,7 @@ impl Redirector {
         queue_capacity: usize,
         original: Error,
     ) -> Result<RedirectedStream, Error> {
-        let guard = self.open_channel(advertise_url, None, original).await?;
+        let (guard, engine_instance) = self.open_channel(advertise_url, None, original).await?;
         let (notified, heard) = mpsc::channel(queue_capacity);
         let (reply_tx, reply_rx) = oneshot::channel();
         let call = guard.sender().stream(Outgoing {
@@ -362,6 +463,7 @@ impl Redirector {
             call,
             heard,
             reply: reply_rx,
+            engine_instance,
         })
     }
 

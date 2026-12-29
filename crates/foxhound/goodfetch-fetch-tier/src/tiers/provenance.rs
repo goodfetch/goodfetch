@@ -301,7 +301,7 @@ impl SecretHop {
         serve_transport: &Arc<dyn Transport>,
         first_url: &Url,
     ) -> Result<Option<Self>, Unfollowed> {
-        if hand_over.secret_headers.is_empty() {
+        if !hand_over.has_secret_headers() {
             return Ok(None);
         }
         let effective = run
@@ -313,14 +313,14 @@ impl SecretHop {
         let Some(placeholders) = HeaderPlaceholders::bind(
             (&run.identity, &run.keys),
             effective.as_ref(),
-            &hand_over.secret_headers,
+            hand_over.secret_headers(),
         )
         .map_err(|error| Unfollowed::from(Stop::failed(error)))?
         else {
             return Ok(None);
         };
         let bound_headers: Arc<[(String, String, SecretReference)]> = Arc::from(
-            bound_headers_meta(effective.as_ref(), &hand_over.secret_headers),
+            bound_headers_meta(effective.as_ref(), hand_over.secret_headers()),
         );
         let transport = tier.secret_hop_transport(serve_transport);
         Ok(Some(Self {

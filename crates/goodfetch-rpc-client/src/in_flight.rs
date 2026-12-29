@@ -51,10 +51,18 @@ impl InFlightCap {
     /// Returns `true` when at least one in-flight slot is currently available.
     #[must_use]
     pub fn has_place(&self) -> bool {
+        self.has_places(1)
+    }
+
+    /// Returns `true` when at least `count` in-flight slots are currently
+    /// available (used to ensure opening an auxiliary `events.subscribe` never
+    /// starves the call waiting at the front of the queue).
+    #[must_use]
+    pub fn has_places(&self, count: usize) -> bool {
         match self {
             Self::Holding => false,
             Self::Uncapped => true,
-            Self::Capped { limit, unanswered } => unanswered.len() < *limit,
+            Self::Capped { limit, unanswered } => limit.saturating_sub(unanswered.len()) >= count,
         }
     }
 

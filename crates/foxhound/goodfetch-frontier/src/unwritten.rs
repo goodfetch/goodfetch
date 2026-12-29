@@ -81,6 +81,7 @@ pub(crate) use self::rules::{HeldRule, LearnedRules};
 mod budget;
 mod counts;
 mod entries;
+mod handoff;
 mod learned;
 mod lookups;
 mod marks;
@@ -906,39 +907,6 @@ impl UnwrittenVisits {
             .lock()
             .widened
             .is_some_and(|widened| widened >= committed)
-    }
-
-    /// Notes transferred `identities` (from a Partition handoff or `runs adopt`,
-    /// ADR 0054) in memory alongside the run file's `visited` table so in-memory
-    /// duplicate checks never miss a handed-off seen fingerprint.
-    pub fn note_transferred_visits(&self, identities: &[String]) {
-        if identities.is_empty() {
-            return;
-        }
-        let mut holding = self.lock();
-        let tag = holding.committed;
-        for identity in identities {
-            holding
-                .held
-                .write(Space::Visited, (identity.as_str(), 0), "handoff", tag);
-        }
-        holding.held.report();
-    }
-
-    /// Evicts `identities` (pending visits removed when their domain was handed
-    /// off to another Partition, ADR 0054) from memory so returning domains are
-    /// not falsely deduplicated against deleted pending rows.
-    pub fn forget_visited(&self, identities: &[String]) {
-        if identities.is_empty() {
-            return;
-        }
-        let mut holding = self.lock();
-        for identity in identities {
-            if let Some(id) = holding.held.entries.find(Space::Visited, identity.as_str()) {
-                holding.held.entries.remove(id);
-            }
-        }
-        holding.held.report();
     }
 }
 

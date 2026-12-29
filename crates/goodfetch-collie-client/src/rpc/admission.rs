@@ -316,6 +316,10 @@ impl Admission {
 }
 
 impl Commands {
+    pub(super) fn is_closed(&self) -> bool {
+        self.admission.0.lock().closed
+    }
+
     fn ended(&self) -> Error {
         self.ended.get().map_or_else(Error::closed, Ended::error)
     }
@@ -402,6 +406,7 @@ impl Commands {
                     },
                     on_sent: call.on_sent,
                     credits,
+                    first_dispatched_timeout_ms: None,
                     streams_itself: call.streams_itself,
                     resend: call.resend,
                 }),

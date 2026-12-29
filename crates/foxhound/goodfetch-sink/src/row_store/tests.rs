@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use goodfetch_protocol::foxhound::sink::{SinkSchema, WriteMode};
 use rstest::rstest;
 
-use super::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink};
+use super::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, conflict_key_digest};
 use crate::contract::{
     Batch, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
 };
@@ -24,7 +24,7 @@ struct FakeDialect {
     load_schema_calls: usize,
     apply_batch_calls: usize,
     finish_replace_calls: usize,
-    drift_once: bool,
+    drift_remaining: usize,
     superseded_by: Option<u64>,
     loaded_columns: Vec<(String, crate::schema::ColumnType)>,
     outcomes: Vec<ReplaceOutcome>,
@@ -37,7 +37,7 @@ impl FakeDialect {
             load_schema_calls: 0,
             apply_batch_calls: 0,
             finish_replace_calls: 0,
-            drift_once: false,
+            drift_remaining: 0,
             superseded_by: None,
             loaded_columns: Vec::new(),
             outcomes,
@@ -78,8 +78,8 @@ impl RowStoreDialect for FakeDialect {
         _prepared: &PreparedBatch<'_>,
     ) -> Result<Written, Self::Error> {
         self.apply_batch_calls += 1;
-        if self.drift_once {
-            self.drift_once = false;
+        if self.drift_remaining > 0 {
+            self.drift_remaining -= 1;
             return Err(FakeError {
                 reason: "schema drifted".to_owned(),
                 schema_drift: true,
@@ -201,7 +201,7 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
     use serde_json::json;
 
     let mut dialect = FakeDialect::with_outcomes(vec![]);
-    dialect.drift_once = true;
+    dialect.drift_remaining = 1;
     let mut sink = RowStoreSink::from_dialect(
         dialect,
         "items".to_owned(),
@@ -251,4 +251,145 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
     assert_eq!(sink.write(&batch).unwrap(), Written::Delivered);
     assert_eq!(sink.dialect().apply_batch_calls, 2);
     assert_eq!(sink.dialect().load_schema_calls, 3);
+}
+
+#[test]
+fn conflict_key_digest_enforces_domain_tag_length_framing_and_mode_separation() {
+    use sha2::{Digest as _, Sha256};
+
+    // 1. Domain tag `"gf-key-v1"` separates digests from untagged or differently tagged SHA-256.
+    let d_upsert = conflict_key_digest(WriteMode::Upsert, "run-1", "products", r#"["sku-1"]"#);
+    let untagged: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(2_u64.to_le_bytes());
+        h.update((b"products".len() as u64).to_le_bytes());
+        h.update(b"products");
+        h.update((br#"["sku-1"]"#.len() as u64).to_le_bytes());
+        h.update(br#"["sku-1"]"#);
+        h.finalize().into()
+    };
+    assert_ne!(
+        d_upsert, untagged,
+        "conflict_key_digest must include explicit domain tag"
+    );
+    let other_domain: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(b"gf-key-v2");
+        h.update(2_u64.to_le_bytes());
+        h.update((b"products".len() as u64).to_le_bytes());
+        h.update(b"products");
+        h.update((br#"["sku-1"]"#.len() as u64).to_le_bytes());
+        h.update(br#"["sku-1"]"#);
+        h.finalize().into()
+    };
+    assert_ne!(
+        d_upsert, other_domain,
+        "conflict_key_digest must pin domain tag gf-key-v1"
+    );
+
+    // 2. Length-prefixed framing prevents concatenation collisions across segments.
+    assert_ne!(
+        conflict_key_digest(WriteMode::Upsert, "run-1", "a", "bc"),
+        conflict_key_digest(WriteMode::Upsert, "run-1", "ab", "c"),
+        "2-tuple framing must distinguish (\"a\", \"bc\") from (\"ab\", \"c\")"
+    );
+    assert_ne!(
+        conflict_key_digest(WriteMode::Replace, "a", "b", "cd"),
+        conflict_key_digest(WriteMode::Replace, "a", "bc", "d"),
+        "3-tuple framing must distinguish (\"a\", \"b\", \"cd\") from (\"a\", \"bc\", \"d\")"
+    );
+    assert_ne!(
+        conflict_key_digest(WriteMode::Replace, "a", "bc", "d"),
+        conflict_key_digest(WriteMode::Replace, "ab", "c", "d"),
+        "3-tuple framing must distinguish (\"a\", \"bc\", \"d\") from (\"ab\", \"c\", \"d\")"
+    );
+
+    // 3. 2-tuple modes (Upsert/InsertOnly/History) share identity independent of run_id,
+    //    while 3-tuple Replace staging separates by run_id and never collides with 2-tuple modes.
+    assert_eq!(
+        d_upsert,
+        conflict_key_digest(WriteMode::Upsert, "run-2", "products", r#"["sku-1"]"#),
+        "Upsert digest must be independent of run_id"
+    );
+    assert_eq!(
+        d_upsert,
+        conflict_key_digest(WriteMode::InsertOnly, "run-2", "products", r#"["sku-1"]"#),
+        "InsertOnly digest must match Upsert 2-tuple identity"
+    );
+    assert_eq!(
+        d_upsert,
+        conflict_key_digest(WriteMode::History, "run-2", "products", r#"["sku-1"]"#),
+        "History digest must match Upsert 2-tuple identity"
+    );
+    let d_replace_r1 = conflict_key_digest(WriteMode::Replace, "run-1", "products", r#"["sku-1"]"#);
+    let d_replace_r2 = conflict_key_digest(WriteMode::Replace, "run-2", "products", r#"["sku-1"]"#);
+    assert_ne!(
+        d_replace_r1, d_upsert,
+        "Replace 3-tuple digest must separate from 2-tuple keyed modes"
+    );
+    assert_ne!(
+        conflict_key_digest(WriteMode::Replace, "", "products", r#"["sku-1"]"#),
+        conflict_key_digest(WriteMode::Upsert, "", "products", r#"["sku-1"]"#),
+        "Replace 3-tuple digest must separate from 2-tuple modes even with empty run_id"
+    );
+    assert_ne!(
+        d_replace_r1, d_replace_r2,
+        "Replace staging digest must isolate distinct run_ids"
+    );
+
+    // 4. Long keys sharing >512-byte common prefix yield distinct digests.
+    let shared_prefix = "p".repeat(600);
+    let key_a = format!(r#"["{shared_prefix}-a"]"#);
+    let key_b = format!(r#"["{shared_prefix}-b"]"#);
+    assert_ne!(
+        conflict_key_digest(WriteMode::Upsert, "run-1", "products", &key_a),
+        conflict_key_digest(WriteMode::Upsert, "run-1", "products", &key_b),
+    );
+}
+
+#[test]
+fn row_store_primitives_return_failure_directly_after_schema_drift_retry_budget() {
+    use crate::contract::Delivered;
+    use serde_json::json;
+
+    // 1. Keyless Record in Upsert mode fails directly with Failure(RejectedRecords).
+    let mut keyed_sink = RowStoreSink::from_dialect(
+        FakeDialect::with_outcomes(vec![]),
+        "items".to_owned(),
+        WriteMode::Upsert,
+        SinkSchema::default(),
+    );
+    let run = copy("run-direct-failure", 1);
+    let keyless_batch = Batch {
+        run: run.clone(),
+        dataset: "products".to_owned(),
+        declared_schema: None,
+        records: [Delivered::new(
+            "run-direct-failure",
+            "out",
+            "products",
+            1,
+            std::time::SystemTime::UNIX_EPOCH,
+            json!({ "sku": "no-key" }),
+        )]
+        .into(),
+    };
+    let failure: Failure = keyed_sink.write(&keyless_batch).unwrap_err();
+    assert_eq!(failure.kind(), FailureKind::RejectedRecords);
+
+    // 2. Two consecutive schema drifts exhaust the single reload-and-retry budget
+    //    and translate through `RowStoreDialect::map_failure` into `FailureKind::Transient`.
+    let mut drifting_dialect = FakeDialect::with_outcomes(vec![]);
+    drifting_dialect.drift_remaining = 2;
+    let mut drifting_sink = RowStoreSink::from_dialect(
+        drifting_dialect,
+        "items".to_owned(),
+        WriteMode::Append,
+        SinkSchema::default(),
+    );
+    let _ = drifting_sink.probe(&run).unwrap();
+    let drift_failure: Failure = drifting_sink.write(&keyless_batch).unwrap_err();
+    assert_eq!(drift_failure.kind(), FailureKind::Transient);
+    assert_eq!(drifting_sink.dialect().apply_batch_calls, 2);
+    assert_eq!(drifting_sink.dialect().load_schema_calls, 2);
 }

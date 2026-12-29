@@ -8,9 +8,7 @@ use rstest::rstest;
 
 use std::net::SocketAddr;
 
-use super::{
-    Authorities, Hosts, Origins, Refusal, bearer, names_an_address, new_token, refusal, same_token,
-};
+use super::{Authorities, Hosts, Origins, Refusal, bearer_token, new_token, refusal, same_token};
 
 /// A token is 64 lowercase hex digits, 256 bits, and no two are alike.
 ///
@@ -45,7 +43,7 @@ fn bearer_requires_non_empty_token(#[case] header: &str, #[case] expected: Optio
         hyper::header::AUTHORIZATION,
         hyper::header::HeaderValue::from_str(header).unwrap(),
     );
-    assert_eq!(bearer(&headers), expected);
+    assert_eq!(bearer_token(&headers), expected);
 }
 
 /// Only the token itself is the same token: not one differing in its first
@@ -77,7 +75,10 @@ fn only_the_same_token_is_the_same(#[case] given: &str, #[case] same: bool) {
 #[case::localhost_as_a_subdomain(Some("localhost.attacker.example"), false)]
 #[case::none(None, false)]
 fn a_host_naming_an_address_passes(#[case] host: Option<&str>, #[case] passes: bool) {
-    assert_eq!(names_an_address(host), passes);
+    assert_eq!(
+        refusal(host, None, Hosts::Address, Origins::Forbidden).is_none(),
+        passes
+    );
 }
 
 /// An Exposed Daemon's names.

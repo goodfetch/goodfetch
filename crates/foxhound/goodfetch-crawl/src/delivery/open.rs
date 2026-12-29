@@ -667,14 +667,15 @@ async fn open(
     let pool = pool
         .with_ladder(ladder)
         .with_exempt_pools(labels.exempt_pools(resolved));
-    let mut state = RunState::owned(
+    let mut state = RunState::try_owned(
         admission,
         pool,
         choices,
         opening,
         stored,
         run.identity().owner().state_owner(),
-    );
+    )
+    .map_err(str::to_owned)?;
     // As the crawl opens it has claimed nothing: the run file holds every
     // pending work item. Keep durably `draining_out` domains fenced and out of
     // Admission so a resumed source never concurrently fetches a domain that

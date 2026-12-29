@@ -23,6 +23,7 @@ const HTTP_CLIENT: &str = "http_client";
 enum Destination {
     PinnedDownload,
     Configured(ConfiguredKind),
+    ConfiguredMany(&'static [ConfiguredKind]),
 }
 
 impl Destination {
@@ -32,13 +33,19 @@ impl Destination {
         match self {
             Self::PinnedDownload => true,
             Self::Configured(kind) => CONFIGURED_KINDS.iter().any(|row| row.kind == kind),
+            Self::ConfiguredMany(kinds) => {
+                !kinds.is_empty()
+                    && kinds
+                        .iter()
+                        .all(|kind| CONFIGURED_KINDS.iter().any(|row| row.kind == *kind))
+            }
         }
     }
 }
 
 /// Each module that calls the HTTP client, with the kind of destination it
 /// connects to. A module that starts calling it joins here, with its kind.
-const CALLERS: [(&str, Destination); 8] = [
+const CALLERS: [(&str, Destination); 9] = [
     ("pinned_download", Destination::PinnedDownload),
     // A Plugin's OCI artifact, every byte pinned by its index's digest.
     ("plugin_install", Destination::PinnedDownload),
@@ -56,8 +63,12 @@ const CALLERS: [(&str, Destination); 8] = [
         Destination::Configured(ConfiguredKind::SecretProvider),
     ),
     (
-        "checkpoint_storage",
-        Destination::Configured(ConfiguredKind::CheckpointStorage),
+        "object_storage",
+        Destination::ConfiguredMany(&[ConfiguredKind::CheckpointStorage, ConfiguredKind::Sink]),
+    ),
+    (
+        "code_source_endpoint",
+        Destination::Configured(ConfiguredKind::CodeSource),
     ),
     // A Plugin's `net.fetch` (ADR 0033): a Plugin endpoint, or a destination
     // judged as a page's under the run's own egress policy.
@@ -156,4 +167,161 @@ fn a_system_lookup_never_waits_for_a_blocking_thread() {
 
     let loopback = found.is_ok_and(|found| found.iter().any(|address| address.ip().is_loopback()));
     assert_eq!((loopback, held_throughout), (true, true));
+}
+
+/// `EndpointSettings` pre-loads and caches `tls.trusted_cas` once across
+/// repeated calls and cloned handles so subsequent requests perform zero CA
+/// file opens (ADR 0140 `F6.opens`).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test writes and removes a temporary PEM file to prove CA caching"
+)]
+fn endpoint_settings_caches_trusted_cas_across_clones_and_repeated_calls() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::clock::Clock;
+    use crate::settings::{Layers, Values, resolve};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let cert = rcgen::generate_simple_self_signed(vec!["sink.proving.test".to_owned()]).unwrap();
+    std::fs::write(&ca_path, cert.cert.pem()).unwrap();
+
+    let serde_json::Value::Object(user_obj) = json!({
+        "tls": {
+            "trusted_cas": {
+                "sink.proving.test": [ca_path.to_str().unwrap()]
+            }
+        }
+    }) else {
+        unreachable!("json object");
+    };
+    let layers = Layers {
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            &user_obj,
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
+    let endpoint = super::EndpointSettings::of(&resolved, Clock::system(), blocking);
+
+    goodfetch_test_support::runtime().block_on(async {
+        endpoint.preload_trust().await;
+        let cloned = endpoint.clone();
+        std::fs::remove_file(&ca_path).unwrap();
+
+        let first = endpoint.trust().await.scopes();
+        let second = cloned.trust().await.scopes();
+        assert_eq!(first, second);
+        let scope = first
+            .iter()
+            .find(|scope| scope.domain.as_deref() == Some("sink.proving.test"))
+            .expect("cached trusted_cas scope must remain after file removal");
+        assert_eq!(scope.authorities.len(), 1);
+    });
+}
+
+/// `race_addresses` dials pre-judged socket addresses via RFC 8305 Happy
+/// Eyeballs, applies `DialOptions::nodelay`, enforces single-family
+/// `LocalBinding` restrictions (`FamilyUnavailable`), and preserves the last
+/// failed attempt's `io::Error` (ADR 0118, #5218).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "unit test binds loopback TCP listeners on the paused test clock"
+)]
+fn race_addresses_honors_nodelay_single_family_and_last_error() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::SystemTime;
+
+    use crate::clock::Clock;
+    use crate::dns::IpFamily;
+    use crate::happy_eyeballs::{Delays, FamilyUnavailable};
+    use crate::local_addresses::SessionAddresses;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let live = listener.local_addr().unwrap();
+
+        let closed_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let closed = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let nodelay_opts = super::DialOptions {
+            nodelay: true,
+            ..super::DialOptions::default()
+        };
+        let targets = [closed, live];
+        let (raced, accepted) = tokio::join!(
+            super::race_addresses(
+                "live.test",
+                &targets,
+                clock,
+                Delays::default(),
+                &nodelay_opts
+            ),
+            listener.accept()
+        );
+        let _ = accepted.unwrap();
+        let won = raced.expect("second address must connect after first refuses");
+        assert_eq!(won.address, live);
+        assert!(won.connection.nodelay().unwrap());
+
+        let ipv6_only = super::DialOptions {
+            local: Some(SessionAddresses {
+                ipv4: None,
+                ipv6: Some(Ipv6Addr::LOCALHOST),
+            }),
+            ..super::DialOptions::default()
+        };
+        let unavailable = super::race_addresses(
+            "v4-only.test",
+            &[SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                live.port(),
+            )],
+            clock,
+            Delays::default(),
+            &ipv6_only,
+        )
+        .await;
+        assert!(matches!(
+            unavailable,
+            Err(super::DialError::FamilyUnavailable(FamilyUnavailable {
+                ref name,
+                held: IpFamily::Ipv6,
+            })) if name == "v4-only.test"
+        ));
+
+        let unreachable = super::race_addresses(
+            "closed.test",
+            &[closed],
+            clock,
+            Delays::default(),
+            &super::DialOptions::default(),
+        )
+        .await;
+        match unreachable {
+            Err(super::DialError::Unreachable { tried, last_error }) => {
+                assert_eq!(tried, vec![closed]);
+                let error = last_error.expect("last failed attempt's io::Error must be preserved");
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected Unreachable with last io::Error, got {other:?}"),
+        }
+    });
 }

@@ -41,68 +41,65 @@ impl<S> Faulty<S> {
     }
 }
 
-/// What the faulty link answers.
-#[derive(Debug)]
-pub(crate) enum LinkError<E> {
-    Destination(E),
-    Lost,
-    Killed,
-}
-
 impl<S: Primitives> Primitives for Faulty<S> {
-    type Error = LinkError<S::Error>;
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         if self.killed {
-            return Err(LinkError::Killed);
+            return Err(Failure::new(
+                FailureKind::Transient,
+                "the engine was killed",
+            ));
         }
-        self.sink.probe(run).map_err(LinkError::Destination)
+        self.sink.probe(run)
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         if self.killed {
-            return Err(LinkError::Killed);
+            return Err(Failure::new(
+                FailureKind::Transient,
+                "the engine was killed",
+            ));
         }
         self.writes += 1;
         match self.fault {
             Fault::AnswerLost(write) if write == self.writes => {
-                self.sink.write(batch).map_err(LinkError::Destination)?;
-                Err(LinkError::Lost)
+                self.sink.write(batch)?;
+                Err(Failure::new(FailureKind::Transient, "the answer was lost"))
             }
             Fault::Killed { write, landed } if write == self.writes => {
                 if landed {
-                    self.sink.write(batch).map_err(LinkError::Destination)?;
+                    self.sink.write(batch)?;
                 }
                 self.killed = true;
-                Err(LinkError::Killed)
+                Err(Failure::new(
+                    FailureKind::Transient,
+                    "the engine was killed",
+                ))
             }
-            _ => self.sink.write(batch).map_err(LinkError::Destination),
+            _ => self.sink.write(batch),
         }
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         if self.killed {
-            return Err(LinkError::Killed);
+            return Err(Failure::new(
+                FailureKind::Transient,
+                "the engine was killed",
+            ));
         }
-        self.sink.finish(run).map_err(LinkError::Destination)
+        self.sink.finish(run)
     }
 
-    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         if self.killed {
-            return Err(LinkError::Killed);
+            return Err(Failure::new(
+                FailureKind::Transient,
+                "the engine was killed",
+            ));
         }
-        self.sink.flush_expired(run).map_err(LinkError::Destination)
+        self.sink.flush_expired(run)
     }
 
     fn next_flush_after(&self) -> Option<std::time::Duration> {
         self.sink.next_flush_after()
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        match error {
-            LinkError::Destination(error) => self.sink.map_failure(error),
-            LinkError::Lost => Failure::new(FailureKind::Transient, "the answer was lost"),
-            LinkError::Killed => Failure::new(FailureKind::Transient, "the engine was killed"),
-        }
     }
 }

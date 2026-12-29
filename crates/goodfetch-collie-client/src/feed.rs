@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Error;
-use crate::rpc::{CallId, Heard, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{CallFailure, CallId, Heard, Outgoing, OutgoingParams, Sender};
 
 /// How many unread notifications a [`Feed`] holds before backpressure applies:
 /// enough for a full credit window of `$/credit` + `$/enqueued` notifications.
@@ -47,7 +47,7 @@ pub struct Feed {
     sender: Sender,
     call_id: CallId,
     heard: mpsc::Receiver<Heard>,
-    replied: Option<oneshot::Receiver<Result<Value, Error>>>,
+    replied: Option<oneshot::Receiver<Result<Value, CallFailure>>>,
     pending_reply: Option<Result<Value, Error>>,
     answered: bool,
 }
@@ -83,7 +83,7 @@ impl Feed {
                 }
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(CallFailure::plain(error)));
                 Self {
                     sender,
                     call_id: CallId::default(),
@@ -132,7 +132,7 @@ impl Feed {
 
 fn poll_channels(
     heard: &mut mpsc::Receiver<Heard>,
-    replied: &mut Option<oneshot::Receiver<Result<Value, Error>>>,
+    replied: &mut Option<oneshot::Receiver<Result<Value, CallFailure>>>,
     pending_reply: &mut Option<Result<Value, Error>>,
     answered: &mut bool,
     context: &mut Context<'_>,
@@ -156,9 +156,9 @@ fn poll_channels(
                     *answered = true;
                     Ok(value)
                 }
-                Ok(Err(error)) => {
-                    *answered = error.is_answer();
-                    Err(error)
+                Ok(Err(failure)) => {
+                    *answered = failure.error.is_answer();
+                    Err(failure.error)
                 }
                 Err(_) => Err(Error::closed()),
             };
@@ -212,7 +212,7 @@ mod tests {
 
         let mut poll = |heard: &mut mpsc::Receiver<Heard>,
                         replied: &mut Option<
-            oneshot::Receiver<Result<serde_json::Value, crate::error::Error>>,
+            oneshot::Receiver<Result<serde_json::Value, crate::rpc::CallFailure>>,
         >,
                         pending: &mut Option<Result<serde_json::Value, crate::error::Error>>,
                         answered: &mut bool| {

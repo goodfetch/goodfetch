@@ -221,6 +221,7 @@ export function subscribePublished<Payload>(
   shared: SharedSubscription,
   mine: (data: unknown) => boolean,
   listening: Listening<Payload>,
+  runId?: string,
 ): Subscription {
   const cancel = new AbortController();
   const delivery = new Delivery(listening, close);
@@ -237,45 +238,48 @@ export function subscribePublished<Payload>(
   let endError: { readonly error: unknown } | undefined;
 
   // First, so that the Subscription is in flight before the engine arms the listener.
-  const leave = shared.join({
-    takes: (event) => event.event === listening.event && mine(event.data),
-    take: (event) => {
-      if (closed || drainingEnd) {
-        return;
-      }
-      if (lost > 0 || held >= bound) {
-        lost += 1;
-        return;
-      }
-      held += 1;
-      delivery.take(event, () => {
-        held -= 1;
+  const leave = shared.join(
+    {
+      takes: (event) => event.event === listening.event && mine(event.data),
+      take: (event) => {
+        if (closed || drainingEnd) {
+          return;
+        }
+        if (lost > 0 || held >= bound) {
+          lost += 1;
+          return;
+        }
+        held += 1;
+        delivery.take(event, () => {
+          held -= 1;
+          if (held === 0) {
+            if (lost > 0) {
+              lostEvents();
+            } else if (drainingEnd) {
+              finishDrain();
+            }
+          }
+        });
+      },
+      ended: (failure) => {
+        if (closed || drainingEnd) {
+          return;
+        }
+        drainingEnd = true;
+        endError = failure;
+        leave();
+        cancel.abort();
         if (held === 0) {
           if (lost > 0) {
             lostEvents();
-          } else if (drainingEnd) {
+          } else {
             finishDrain();
           }
         }
-      });
+      },
     },
-    ended: (failure) => {
-      if (closed || drainingEnd) {
-        return;
-      }
-      drainingEnd = true;
-      endError = failure;
-      leave();
-      cancel.abort();
-      if (held === 0) {
-        if (lost > 0) {
-          lostEvents();
-        } else {
-          finishDrain();
-        }
-      }
-    },
-  });
+    runId,
+  );
   open({ signal: cancel.signal }).result.then(
     // An `on` that answered, as when its Session closed, arms nothing more;
     // what the listener already took still reaches it.

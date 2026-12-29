@@ -122,7 +122,11 @@ how = "masked: the DuckDB Sink's target and staging tables hold committed Record
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/mysql.rs"
-how = "masked: the MySQL/MariaDB Sink's target and staging tables hold committed Records masked as `Scope::Kept` by `goodfetch-dataset`; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target/dataset names, Run ID, run epoch, delivery ID and record number"
+how = "masked: the MySQL/MariaDB Sink's `_goodfetch_deliveries`, `_goodfetch_delivery_log`, `_goodfetch_swaps` and target/staging writes hold only target/dataset names, Run ID, run epoch, delivery ID, record number, and committed Records masked as `Scope::Kept` by `goodfetch-dataset`"
+
+[[writer]]
+path = "crates/foxhound/goodfetch-sink/src/mysql/sql.rs"
+how = "masked: the MySQL/MariaDB SQL helper writes target and staging tables holding committed Records masked as `Scope::Kept` by `goodfetch-dataset` alongside system columns (`_goodfetch_*`) carrying only target/dataset names, Run ID, run epoch, delivery ID, record number, key, and SHA-256 key hash"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/postgres.rs"
@@ -486,4 +490,4 @@ how = "holds no value: Partitioned crawl ID, Partition map (member names, peer a
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder/outbox/store.rs"
-how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardedLink` entries (URLs, Labels, domain keys, scheduling flags, and the program's own Payloads and request bodies — never `headers`, `secret_headers`, resolved Secret values, or handler failure text), matching `work_items.rs` and `payload.rs`"
+how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardEnvelope` entries carrying `TransferredCrawlRequest` (URLs, Labels, domain keys, scheduling flags, plain `headers`, `secret_headers` as unresolved Secret placeholder references, and the program's own Payloads and request bodies — never resolved Secret values or handler failure text), matching `work_items.rs` and `payload.rs`"

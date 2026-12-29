@@ -23,13 +23,16 @@
 //! before it reopens (ADR 0104's note of #2912).
 
 use std::future::Future;
+use std::sync::Arc;
 
+use goodfetch_engine::ResumePurpose;
 use goodfetch_engine::run::{
     ReopenOptions, Reopened, prepare_resume, prepare_resumed_driver, run_error, through_owner,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::{Resumed, RunError};
+use goodfetch_engine::runs::{Resumed, RunError, RunParts};
+use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::catalog::Operation;
@@ -37,7 +40,7 @@ use goodfetch_protocol::foxhound::outcomes::{
     RUN_RETRY_FAILED, RetriedFailed, RunRetryFailedParams,
 };
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId,
+    Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId, RunKind,
 };
 use goodfetch_protocol::settings::{ProjectSettings, RunOrigin};
 use rusqlite::Connection;
@@ -45,10 +48,54 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::redeclare::Redeclared;
+use crate::redeclare::{BoundDelivery, PendingDelivery, Redeclared};
 use crate::run_state::{Asking, StateError};
 use crate::serving::{Crawls, LiveCrawl};
 use crate::work_items::{self, Changed};
+
+type ResumedCrawlSpawner =
+    Arc<dyn Fn(RunParts, CallContext, RunSettings, Option<BoundDelivery>) + Send + Sync>;
+
+/// Narrow runtime handle passed from `start` into `retry` and `batch` so both
+/// reopen and spawn resumed crawls without importing `crate::start` (ADR 0126).
+#[derive(Clone)]
+pub(crate) struct RetryRuntime {
+    crawls: Crawls,
+    redeclared: Redeclared,
+    spawn_resumed_crawl: ResumedCrawlSpawner,
+}
+
+impl RetryRuntime {
+    pub(crate) fn new(
+        crawls: Crawls,
+        redeclared: Redeclared,
+        spawn_resumed_crawl: ResumedCrawlSpawner,
+    ) -> Self {
+        Self {
+            crawls,
+            redeclared,
+            spawn_resumed_crawl,
+        }
+    }
+
+    pub(crate) fn crawls(&self) -> &Crawls {
+        &self.crawls
+    }
+
+    pub(crate) fn redeclared(&self) -> &Redeclared {
+        &self.redeclared
+    }
+
+    pub(crate) fn spawn_resumed_crawl(
+        &self,
+        run: RunParts,
+        context: CallContext,
+        settings: RunSettings,
+        bound: Option<BoundDelivery>,
+    ) {
+        (self.spawn_resumed_crawl)(run, context, settings, bound);
+    }
+}
 
 /// Common routing and ownership context shared by `run.retry_failed` and
 /// `batch.retry`.
@@ -56,8 +103,7 @@ pub(crate) struct RetryContext<'a> {
     pub(crate) operation: &'static Operation,
     pub(crate) run_id: RunId,
     pub(crate) context: CallContext,
-    pub(crate) crawls: &'a Crawls,
-    pub(crate) redeclared: &'a Redeclared,
+    pub(crate) runtime: &'a RetryRuntime,
 }
 
 /// Operation-specific hooks executed by [`retry_or_reopen`].
@@ -69,11 +115,10 @@ pub(crate) struct RetrySteps<Live, Authorize, PlanCheck, Readmit, Empty> {
     pub(crate) empty: Empty,
 }
 
-/// The handler of `run.retry_failed` on the crawls of `crawls`, the
-/// declarations a start kept in `redeclared`.
-pub(crate) fn handler(crawls: Crawls, redeclared: Redeclared) -> Handler {
+/// The handler of `run.retry_failed` on `runtime`.
+pub(crate) fn handler(runtime: RetryRuntime) -> Handler {
     Handler::new(&RUN_RETRY_FAILED, move |params, context| {
-        retry_failed(params, context, crawls.clone(), redeclared.clone())
+        retry_failed(params, context, runtime.clone())
     })
 }
 
@@ -113,7 +158,8 @@ where
     ReadmitFut: Future<Output = Result<R, CallError>>,
     Empty: FnOnce() -> R,
 {
-    if let Some(LiveCrawl { run, asking, .. }) = target.crawls.live(&target.run_id).await {
+    if let Some(LiveCrawl { run, asking, .. }) = target.runtime.crawls().live(&target.run_id).await
+    {
         match (steps.ask_live)(asking).await {
             Ok(Some(result)) => return result,
             // Its intake closed, or it ended since.
@@ -171,7 +217,7 @@ where
         settings,
         project,
         target.context,
-        target.redeclared,
+        target.runtime,
         |identity, state| (steps.readmit_reopened)(identity, state, plan),
     )
     .await?
@@ -181,8 +227,7 @@ where
 async fn retry_failed(
     params: RunRetryFailedParams,
     context: CallContext,
-    crawls: Crawls,
-    redeclared: Redeclared,
+    runtime: RetryRuntime,
 ) -> Result<RetriedFailed, CallError> {
     let run_id = params.run_id.clone();
     let blocked = params.blocked;
@@ -191,8 +236,7 @@ async fn retry_failed(
             operation: &RUN_RETRY_FAILED,
             run_id,
             context,
-            crawls: &crawls,
-            redeclared: &redeclared,
+            runtime: &runtime,
         },
         params,
         |p| (p.settings, p.project),
@@ -244,13 +288,14 @@ async fn reopen_with_readmit<T, F, Fut>(
     settings: Map<String, Value>,
     project: Option<ProjectSettings>,
     context: CallContext,
-    redeclared: &Redeclared,
+    runtime: &RetryRuntime,
     readmit_fn: F,
 ) -> Result<Option<T>, CallError>
 where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
+    let redeclared = runtime.redeclared();
     let reopen_own_sinks = crate::redeclare::run_own_sinks(&settings);
     let checked = prepare_resume(
         &context,
@@ -297,8 +342,14 @@ where
         Resumed::New { run, kind, .. } => {
             let identity = &run.identity;
             // Until delivery the claim restores its declarations on drop.
-            let driver =
-                prepare_resumed_driver(&context, identity.id(), kind, settings.resolved()).await?;
+            let driver = prepare_resumed_driver(
+                &context,
+                identity.id(),
+                kind,
+                settings.resolved(),
+                ResumePurpose::Standalone,
+            )
+            .await?;
             let result = readmit_fn(identity.clone(), run.state.clone()).await;
             if let Some(driver) = driver {
                 let pending = match claim {
@@ -308,12 +359,14 @@ where
                     }
                     None => None,
                 };
-                if let Some(pending) = &pending {
-                    pending.attach_call(context.clone());
-                }
-                identity.spawn(driver(*run.clone(), context.clone(), settings));
-                if let Some(pending) = pending {
-                    pending.commit();
+                if kind == RunKind::Crawl {
+                    let bound = pending.and_then(PendingDelivery::bind);
+                    runtime.spawn_resumed_crawl(*run.clone(), context.clone(), settings, bound);
+                } else {
+                    if let Some(pending) = pending {
+                        pending.cancel();
+                    }
+                    identity.spawn(driver(*run.clone(), context.clone(), settings));
                 }
             } else if let Some(claim) = claim {
                 claim.restore();

@@ -13,11 +13,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
-use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
+use goodfetch_crawl::partition::TransferredCrawlRequest;
 use goodfetch_protocol::run::RunId;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::rendezvous::PartitionMap;
 
@@ -35,59 +33,18 @@ pub const MAX_BATCH_LINKS: usize = 64;
 /// backpressure (`STYLE.md` bounded queues).
 pub const MAX_PENDING_LINKS: usize = 4096;
 
-/// One discovered link forwarded from its discovering Partition to its owning
-/// Partition (ADR 0054).
+/// One transferred Crawl request paired with its pre-computed domain key for
+/// peer-link forwarding and outbox storage (ADRs 0054 and 0093).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForwardedLink {
-    /// Absolute URL to admit.
-    pub url: String,
-    /// Target Label declared by the crawl.
-    pub label: String,
-    /// Optional Payload JSON.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-    /// HTTP method (`GET` by default).
-    #[serde(default = "HttpMethod::get")]
-    pub method: HttpMethod,
-    /// Optional HTTP request body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<HttpBody>,
-    /// Optional user-declared Frontier key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// Priority within its domain queue.
-    #[serde(default)]
-    pub priority: i64,
-    /// Whether queued at the forefront of its domain queue.
-    #[serde(default)]
-    pub forefront: bool,
+pub struct ForwardEnvelope {
+    /// Complete transferred Crawl request to admit on the owning Partition.
+    pub request: TransferredCrawlRequest,
     /// Pre-computed domain key (ADR 0004).
     pub domain_key: String,
 }
 
-impl ForwardedLink {
-    /// Converts this forwarded link into a [`Seed`] so the receiving Partition
-    /// admits it through its own Run-state admission with its Run invariants
-    /// (ADR 0140, F3).
-    #[must_use]
-    pub fn into_seed(self) -> Seed {
-        Seed::Request(RequestSeed {
-            url: self.url,
-            label: self.label,
-            payload: self.payload,
-            priority: self.priority,
-            forefront: self.forefront,
-            method: self.method,
-            headers: BTreeMap::default(),
-            secret_headers: BTreeMap::default(),
-            body: self.body,
-            key: self.key,
-        })
-    }
-}
-
-/// Authenticated peer-link batch of links forwarded to `target_partition`
-/// (ADR 0054).
+/// Authenticated peer-link batch of transferred Crawl requests forwarded to
+/// `target_partition` (ADR 0054).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardLinksRequest {
     /// The Partitioned crawl ID.
@@ -104,8 +61,8 @@ pub struct ForwardLinksRequest {
     pub partition_map_epoch: u64,
     /// How many credits the sender requests in return for flow control (ADR 0024).
     pub credits_requested: u32,
-    /// The links being forwarded.
-    pub links: Vec<ForwardedLink>,
+    /// The transferred Crawl requests being forwarded.
+    pub links: Vec<ForwardEnvelope>,
 }
 
 /// Receiver's acknowledgement to [`ForwardLinksRequest`].
@@ -130,10 +87,10 @@ pub struct CreditWindow {
     /// Hard upper bound on buffered pending links for backpressure.
     max_pending: usize,
     /// Pending outbound links awaiting credits or acknowledgement.
-    pending: VecDeque<ForwardedLink>,
+    pending: VecDeque<ForwardEnvelope>,
     /// Links currently in flight (awaiting ack; requeued on failure for
     /// at-least-once delivery).
-    in_flight: Vec<ForwardedLink>,
+    in_flight: Vec<ForwardEnvelope>,
     /// Total links acknowledged by the receiver.
     acked: u64,
 }
@@ -172,7 +129,7 @@ impl CreditWindow {
     /// # Errors
     ///
     /// Returns `Err(Box::new(link))` when `self.pending.len() >= self.max_pending`.
-    pub fn push(&mut self, link: ForwardedLink) -> Result<(), Box<ForwardedLink>> {
+    pub fn push(&mut self, link: ForwardEnvelope) -> Result<(), Box<ForwardEnvelope>> {
         if self.pending.len() >= self.max_pending {
             return Err(Box::new(link));
         }
@@ -218,7 +175,7 @@ impl CreditWindow {
 
     /// Pops up to `min(credits, MAX_BATCH_LINKS)` links as the next in-flight
     /// batch if no batch is currently in flight and credits > 0.
-    pub fn take_batch(&mut self) -> Option<Vec<ForwardedLink>> {
+    pub fn take_batch(&mut self) -> Option<Vec<ForwardEnvelope>> {
         if !self.in_flight.is_empty() || self.pending.is_empty() || self.credits == 0 {
             return None;
         }
@@ -266,10 +223,10 @@ impl CreditWindow {
 pub fn classify_incoming(
     current_map: &PartitionMap,
     local_partition: u32,
-    links: Vec<ForwardedLink>,
-) -> (Vec<ForwardedLink>, BTreeMap<u32, Vec<ForwardedLink>>) {
+    links: Vec<ForwardEnvelope>,
+) -> (Vec<ForwardEnvelope>, BTreeMap<u32, Vec<ForwardEnvelope>>) {
     let mut local = Vec::new();
-    let mut reroute: BTreeMap<u32, Vec<ForwardedLink>> = BTreeMap::new();
+    let mut reroute: BTreeMap<u32, Vec<ForwardEnvelope>> = BTreeMap::new();
     for link in links {
         let owner = current_map.owner_of(&link.domain_key);
         if owner.partition == local_partition {
@@ -283,22 +240,34 @@ pub fn classify_incoming(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use goodfetch_crawl::partition::TransferredCrawlRequest;
     use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::request::SecretHeader;
     use goodfetch_protocol::run::RunId;
 
-    use super::{CreditWindow, ForwardedLink, classify_incoming};
+    use super::{CreditWindow, ForwardEnvelope, classify_incoming};
     use crate::rendezvous::{PartitionMap, PartitionSlot};
 
-    fn link(url: &str, domain_key: &str) -> ForwardedLink {
-        ForwardedLink {
-            url: url.to_owned(),
-            label: "page".to_owned(),
-            payload: None,
-            method: HttpMethod::get(),
-            body: None,
-            key: None,
-            priority: 0,
-            forefront: false,
+    fn link(url: &str, domain_key: &str) -> ForwardEnvelope {
+        ForwardEnvelope {
+            request: TransferredCrawlRequest {
+                url: url.to_owned(),
+                label: "page".to_owned(),
+                payload: None,
+                method: HttpMethod::get(),
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                body: None,
+                key: None,
+                priority: 0,
+                forefront: false,
+                depth: 1,
+                is_seed: false,
+                attempts: 0,
+                retried_from: 0,
+            },
             domain_key: domain_key.to_owned(),
         }
     }
@@ -332,10 +301,48 @@ mod tests {
         assert_eq!(window.acked(), 2);
         let second = window.take_batch().expect("second batch");
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].url, "https://a.test/3");
+        assert_eq!(second[0].request.url, "https://a.test/3");
         window.acknowledge(1);
         assert!(!window.has_unacked());
         assert_eq!(window.acked(), 3);
+    }
+
+    #[test]
+    fn forward_envelope_preserves_complete_request_across_json_roundtrip() {
+        let mut headers = BTreeMap::new();
+        headers.insert("x-trace".to_owned(), "v1".to_owned());
+        let mut secret_headers = BTreeMap::new();
+        secret_headers.insert(
+            "Authorization".to_owned(),
+            SecretHeader::Value {
+                prefix: Some("Bearer ".to_owned()),
+                placeholder: "${secret:tok}".to_owned(),
+            },
+        );
+        let original = ForwardEnvelope {
+            request: TransferredCrawlRequest {
+                url: "https://a.test/p".to_owned(),
+                label: "detail".to_owned(),
+                payload: Some(serde_json::json!({ "id": 7 })),
+                method: HttpMethod::parse("POST").unwrap(),
+                headers,
+                secret_headers,
+                body: Some(goodfetch_protocol::foxhound::frontier::HttpBody::new(
+                    b"abc".to_vec(),
+                )),
+                key: Some("custom-key".to_owned()),
+                priority: 9,
+                forefront: true,
+                depth: 3,
+                is_seed: false,
+                attempts: 2,
+                retried_from: 1,
+            },
+            domain_key: "a.test".to_owned(),
+        };
+        let encoded = serde_json::to_string(&original).unwrap();
+        let decoded: ForwardEnvelope = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, original);
     }
 
     /// Covers: story:3-117

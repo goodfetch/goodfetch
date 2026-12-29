@@ -80,7 +80,9 @@ pub use politeness::{
 pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE, Place};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
 pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals};
-pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};
+pub use scope::{
+    Narrowing, Patterns, Scope, ScopeSeed, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES,
+};
 pub use staged::{Admitting, Refused, Staged};
 pub use unwritten::{BudgetGuard, BudgetHolder, Lookup, SharedBudget, UnwrittenVisits};
 pub use url::{document_base, document_base_url, resolve_link};

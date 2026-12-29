@@ -487,7 +487,7 @@ impl Sessions {
             injections: open.injections.clone(),
             human_input,
             browser_family: open.browser_family,
-            accepted_consent: Arc::clone(&open.accepted_consent),
+            accepted_consent: Arc::clone(&open.persistence.accepted_consent),
             proxy: open.proxy.clone(),
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
@@ -497,9 +497,8 @@ impl Sessions {
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
-            lend_teardown: open.lend_teardown.clone(),
-            session_quarantine: Arc::clone(&open.lend_quarantine),
-            page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+            lend_teardown: open.lend.lend_teardown.clone(),
+            session_quarantine: Arc::clone(&open.lend.lend_quarantine),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
@@ -543,7 +542,9 @@ impl Sessions {
                 page_id: page.clone(),
                 session_id: session.clone(),
             };
-            stream.publish(&SESSION_PAGE, Some(&session.0), &ev).await;
+            stream
+                .publish_for_run(&SESSION_PAGE, open.run.identity.id(), Some(&session.0), &ev)
+                .await;
         }
         page
     }
@@ -704,7 +705,7 @@ impl Sessions {
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
                     session_id: session.clone(),
-                    accepted_consent: Arc::clone(&open.accepted_consent),
+                    accepted_consent: Arc::clone(&open.persistence.accepted_consent),
                     on_source_changed: Some(self.source_persist_hook(
                         open,
                         goodfetch_protocol::settings::CONSENT_DOMAINS.name,
@@ -843,7 +844,7 @@ impl Sessions {
         // A crashed Session raises `page_crashed` again, and a closing one
         // `closed` (S21, R). Wait for any in-flight lend restoration first.
         let open = self.session(session, context).await?;
-        open.lend_teardown.wait().await;
+        open.lend.lend_teardown.wait().await;
         open.life.call().await?;
         let mut pages = open.pages.ids();
         pages.sort_by_key(opening_number);

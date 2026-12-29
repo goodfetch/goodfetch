@@ -402,19 +402,17 @@ impl SwappedRecords {
 }
 
 /// The steps that differ between Sinks, which the delivery driver calls
-/// (ADR 0129). Each does one step; the order, the retries and the fencing
-/// rule above them are the driver's.
+/// (ADR 0129). Each does one step and translates destination failures into
+/// [`Failure`] at its own boundary (ADR 0127); the order, the retries and the
+/// fencing rule above them are the driver's.
 pub trait Primitives {
-    /// The destination's own failure, before translation.
-    type Error;
-
     /// Readies the destination for `run` and reads its guarantee class and
     /// how far it holds this copy's Records.
     ///
     /// # Errors
     ///
-    /// The destination's, when it cannot be reached or readied.
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error>;
+    /// Classified [`Failure`] when the destination cannot be reached or readied.
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure>;
 
     /// Checks destination reachability, guarantee class, and Run-epoch fence
     /// during a periodic Continuous-crawl reprobe (`sink.reprobe_interval`,
@@ -423,8 +421,8 @@ pub trait Primitives {
     ///
     /// # Errors
     ///
-    /// The destination's, when it cannot be reached or readied.
-    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
+    /// Classified [`Failure`] when the destination cannot be reached or readied.
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
         self.probe(run).map(|probe| probe.outcome())
     }
 
@@ -448,9 +446,9 @@ pub trait Primitives {
     ///
     /// # Errors
     ///
-    /// The destination's, when the batch did not land or its answer was
+    /// Classified [`Failure`] when the batch did not land or its answer was
     /// lost.
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error>;
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure>;
 
     /// Writes `batch` bounded by `timeout` (`timeout.sink_write`, ADRs 0026
     /// and 0080). Sinks whose underlying client or connection accepts a
@@ -458,12 +456,8 @@ pub trait Primitives {
     ///
     /// # Errors
     ///
-    /// The destination's, when the batch did not land or timed out.
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, Self::Error> {
+    /// Classified [`Failure`] when the batch did not land or timed out.
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
         let _ = timeout;
         self.write(batch)
     }
@@ -475,9 +469,9 @@ pub trait Primitives {
     ///
     /// # Errors
     ///
-    /// The destination's, when the swap did not land or its answer was
+    /// Classified [`Failure`] when the swap did not land or its answer was
     /// lost.
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         let _ = run;
         Ok(Written::Delivered)
     }
@@ -487,8 +481,8 @@ pub trait Primitives {
     ///
     /// # Errors
     ///
-    /// The destination's, when the flush did not land.
-    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    /// Classified [`Failure`] when the flush did not land.
+    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         let _ = run;
         Ok(Written::Delivered)
     }
@@ -507,9 +501,6 @@ pub trait Primitives {
     fn dedup_window(&self) -> Option<Duration> {
         None
     }
-
-    /// The Sink's translation point (ADR 0127): `error` as a [`Failure`].
-    fn map_failure(&self, error: Self::Error) -> Failure;
 }
 
 /// Percent-decodes an RFC 3986 percent-encoded URL component (such as a

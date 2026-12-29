@@ -5,6 +5,8 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use serde_json::Map;
+
 use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
 use super::test_support::{test_ext_ctx, test_ext_ctx_with_peer};
 use super::{STORE, UserStore, try_join_all_slots};
@@ -1123,7 +1125,7 @@ fn domain_keys_for_prefers_explicit_and_cached_over_record_and_sync_preserves_ca
     assert_eq!(from_explicit.key("https://a.test/1"), "group-a");
     assert_eq!(from_explicit.key("https://b.test/1"), "group-b");
 
-    // Subsequent empty-settings lookup (e.g. `register_resume_context_observer`)
+    // Subsequent empty-settings lookup (e.g. `prepare_resume_partition`)
     // must preserve the cached explicit override even though `record.domain_keys`
     // is non-empty.
     let from_cached = state.domain_keys_for(&record_e1, &part_id, &Map::new());
@@ -1247,7 +1249,6 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
-    register_resume_context_observer(&state);
 
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
         "lead",
@@ -1333,7 +1334,7 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         );
 
         // 2. Start a real Partition Run, pause it, then resume it:
-        // `register_resume_context_observer` spawns once and `attach_forwarder`
+        // `prepare_resume_partition` attaches once and `attach_forwarder`
         // cancels the prior forwarder handle cleanly.
         let live_crawl = RunId::parse("resume-live").unwrap();
         let live_part = RunId::parse("resume-live-p0").unwrap();
@@ -2817,7 +2818,6 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
-    register_resume_context_observer(&state);
 
     let allow_delivery = Arc::new(Mutex::new(false));
     let allow_delivery_peer = Arc::clone(&allow_delivery);
@@ -2842,7 +2842,7 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 return Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,

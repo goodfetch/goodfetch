@@ -143,6 +143,24 @@ impl Entries {
         }
     }
 
+    /// Records `session` closed when `record_closed`, releases `borrowed_key`
+    /// if held, and removes `session` and its pages from this table.
+    fn finish_session(
+        &mut self,
+        session: &SessionId,
+        open: &Session,
+        borrowed_key: Option<String>,
+        record_closed: bool,
+    ) -> (Option<Arc<Session>>, Vec<Arc<Session>>) {
+        if record_closed && let Some(runs) = self.runs.get_mut(open.run.identity.id()) {
+            runs.closed.insert(open.position);
+        }
+        if let Some(key) = borrowed_key {
+            self.release_borrowed_browser(open.run.identity.id(), &key);
+        }
+        self.remove_session_entries(session, open)
+    }
+
     /// Removes `session` (when pointer-equal to `open`) and all page entries
     /// pointing to `open`, returning removed `Arc<Session>` handles so the
     /// caller drops them strictly outside the lock.
@@ -404,13 +422,13 @@ impl Index {
             for mut open in reopened {
                 let mut claimed_for_external_driver = false;
                 if open.reopen_failed.get().is_none()
-                    && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+                    && let Some(target) = open.persistence.recorded_source_base.borrowed.as_ref()
                 {
                     match entries.claim_borrowed_browser(run_id, target) {
                         Ok(Some(key)) => {
-                            open.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
+                            open.borrowed.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
                             if target.cdp_url.exclusive {
-                                let _ = open.borrowed_browser_verified.set(());
+                                let _ = open.borrowed.borrowed_browser_verified.set(());
                             } else {
                                 claimed_for_external_driver = true;
                             }
@@ -475,16 +493,34 @@ impl Index {
     ) {
         let (removed_session, removed_holders) = {
             let mut entries = self.entries();
-            if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
-                runs.closed.insert(open.position);
-            }
-            if let Some(key) = borrowed_key {
-                entries.release_borrowed_browser(open.run.identity.id(), &key);
-            }
-            entries.remove_session_entries(session, open)
+            entries.finish_session(session, open, borrowed_key, record_closed)
         };
         if removed_session.is_some() {
             self.watched.session_closed(session);
+        }
+        // Dropped strictly outside the lock.
+        drop(removed_holders);
+        drop(removed_session);
+    }
+
+    /// Like [`Self::session_ended`], for `Drop` clean-up guards: skips table
+    /// mutation when the mutex was interrupted by an earlier panic so
+    /// unwinding never aborts (ADR 0148).
+    pub(super) fn session_ended_on_drop(
+        &self,
+        session: &SessionId,
+        open: &Session,
+        borrowed_key: Option<String>,
+        record_closed: bool,
+    ) {
+        let (removed_session, removed_holders) = {
+            let Some(mut entries) = self.entries.lock_on_drop() else {
+                return;
+            };
+            entries.finish_session(session, open, borrowed_key, record_closed)
+        };
+        if removed_session.is_some() {
+            self.watched.session_closed_on_drop(session);
         }
         // Dropped strictly outside the lock.
         drop(removed_holders);

@@ -76,7 +76,10 @@ impl Prefixed {
 
     /// Whether the bytes already read open a TLS handshake record.
     pub(super) fn opens_a_tls_handshake(&self) -> bool {
-        self.read.first() == Some(&TLS_HANDSHAKE_RECORD)
+        self.read
+            .first()
+            .copied()
+            .is_some_and(endpoint::is_tls_client_hello)
     }
 
     /// Whether the Connection closed before sending a byte.
@@ -84,10 +87,6 @@ impl Prefixed {
         self.read.is_empty()
     }
 }
-
-/// The content type of a TLS handshake record, which a `ClientHello` opens
-/// with (RFC 8446, section 5.1).
-const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 impl AsyncRead for Prefixed {
     fn poll_read(

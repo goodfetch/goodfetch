@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{CallCancelledDetails, CancelledBy, ClosedValue};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::events::EVENTS;
+use goodfetch_protocol::run::RunId;
 use goodfetch_rpc_client::call_bounds::CallBounds;
 use serde_json::{Map, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, duplex};
@@ -22,7 +24,9 @@ use super::{Interest, Membership, Published, Received, Taken, copied};
 use crate::error::Error;
 use crate::handler::Streams;
 use crate::listener_queue::ListenerQueue;
+use crate::redirect::RedirectSlot;
 use crate::rpc;
+use crate::sync::Mutex;
 use crate::transport::Link;
 
 #[test]
@@ -92,21 +96,30 @@ fn subscription_end_during_drain_delivers_held_events_then_lost_once() {
         );
         let published = Published::new(
             sender.clone(),
+            RedirectSlot::new(),
+            Arc::new(Mutex::new(None)),
             handle,
             tasks.clone(),
             ListenerQueue::new(2).expect("bound of 2"),
         );
 
-        let (_mem_a, mut stalled_a) = published.join(Interest {
-            event: "session.page",
-            field: "session_id",
-            id: json!("session-a"),
-        });
-        let (_mem_b, mut fast_b) = published.join(Interest {
-            event: "session.page",
-            field: "session_id",
-            id: json!("session-b"),
-        });
+        let run_1 = RunId::parse("01ke6p4ym0j8x3v5wq2rtbn7hc").unwrap();
+        let (_mem_a, mut stalled_a) = published.join(
+            Some(run_1.clone()),
+            Interest {
+                event: "session.page",
+                field: "session_id",
+                id: json!("session-a"),
+            },
+        );
+        let (_mem_b, mut fast_b) = published.join(
+            Some(run_1),
+            Interest {
+                event: "session.page",
+                field: "session_id",
+                id: json!("session-b"),
+            },
+        );
 
         let subscribe_line = engine_lines
             .next_line()
@@ -181,6 +194,92 @@ fn subscription_end_during_drain_delivers_held_events_then_lost_once() {
     });
 }
 
+#[test]
+fn published_keys_subscriptions_by_optional_run_id() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (client, engine) = duplex(16_384);
+        let (engine_read, _engine_write) = tokio::io::split(engine);
+        let mut engine_lines = BufReader::new(engine_read).lines();
+
+        let (reader, writer) = tokio::io::split(client);
+        let (handle, tasks) = (Handle::current(), TaskTracker::new());
+        let sender = rpc::start(
+            Link::new(reader, writer),
+            &handle,
+            &tasks,
+            Streams::new(None, BTreeMap::new()),
+            CallBounds::from_settings_map(&Map::new()).expect("the default bounds"),
+            None,
+        );
+        let published = Published::new(
+            sender.clone(),
+            RedirectSlot::new(),
+            Arc::new(Mutex::new(None)),
+            handle,
+            tasks.clone(),
+            ListenerQueue::DEFAULT,
+        );
+
+        let (_m_global, _) = published.join(
+            None,
+            Interest {
+                event: "needs_you.changed",
+                field: "kind",
+                id: json!("approval"),
+            },
+        );
+        let run_a = RunId::parse("01ke6p4ym0j8x3v5wq2rtbn7ha").unwrap();
+        let run_b = RunId::parse("01ke6p4ym0j8x3v5wq2rtbn7hb").unwrap();
+        let (_m_run_a1, _) = published.join(
+            Some(run_a.clone()),
+            Interest {
+                event: "session.page",
+                field: "session_id",
+                id: json!("s1"),
+            },
+        );
+        // Second reader on the same Run shares run-a's Subscription (no extra events.subscribe).
+        let (_m_run_a2, _) = published.join(
+            Some(run_a.clone()),
+            Interest {
+                event: "session.page",
+                field: "session_id",
+                id: json!("s2"),
+            },
+        );
+        let (_m_run_b, _) = published.join(
+            Some(run_b.clone()),
+            Interest {
+                event: "session.page",
+                field: "session_id",
+                id: json!("s3"),
+            },
+        );
+
+        let mut subscribes = Vec::new();
+        while subscribes.len() < 3 {
+            let line = engine_lines.next_line().await.unwrap().unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "events.subscribe" {
+                subscribes.push(msg["params"].clone());
+            }
+        }
+        assert_eq!(
+            subscribes,
+            vec![
+                json!({}),
+                json!({"run_id": run_a.as_str()}),
+                json!({"run_id": run_b.as_str()})
+            ]
+        );
+
+        published.close();
+        sender.close();
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
 /// The published events of a Connection over `io`, whose engine says nothing.
 fn published_over(io: tokio::io::DuplexStream) -> Published {
     let (reader, writer) = tokio::io::split(io);
@@ -193,14 +292,24 @@ fn published_over(io: tokio::io::DuplexStream) -> Published {
         CallBounds::from_settings_map(&Map::new()).expect("the default bounds"),
         None,
     );
-    Published::new(sender, handle, tasks, ListenerQueue::DEFAULT)
+    Published::new(
+        sender,
+        RedirectSlot::new(),
+        Arc::new(Mutex::new(None)),
+        handle,
+        tasks,
+        ListenerQueue::DEFAULT,
+    )
 }
 
 /// Joins a reader of one Session's pages.
 fn join(published: &Published) -> (Membership, Received) {
-    published.join(Interest {
-        event: "session.page",
-        field: "session_id",
-        id: json!("session-1"),
-    })
+    published.join(
+        Some(RunId::parse("01ke6p4ym0j8x3v5wq2rtbn7hc").unwrap()),
+        Interest {
+            event: "session.page",
+            field: "session_id",
+            id: json!("session-1"),
+        },
+    )
 }

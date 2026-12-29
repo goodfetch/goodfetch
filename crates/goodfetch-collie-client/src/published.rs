@@ -13,13 +13,18 @@
 //! `events.resync` rather than wait, and the events in between are gone,
 //! which is logged.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use goodfetch_protocol::connection::EngineInstance;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::events::{
-    EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams, RESYNC,
+    EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams, LastRead, RESYNC, StreamRedirect,
+    SubscriptionEnded,
 };
+use goodfetch_protocol::run::RunId;
+use goodfetch_rpc_client::redirect::stream_redirect_error_object;
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -28,7 +33,8 @@ use tokio_util::task::TaskTracker;
 use crate::error::Error;
 use crate::listener_queue::ListenerQueue;
 use crate::logging;
-use crate::rpc::{CallId, Heard, Outgoing, OutgoingParams, Sender};
+use crate::redirect::{CloseOnDrop, RedirectSlot};
+use crate::rpc::{CallFailure, CallId, Heard, Outgoing, OutgoingParams, Sender};
 use crate::sync::{Mutex, MutexGuard};
 
 /// The credits a stream of events grants when its call is sent, the
@@ -63,28 +69,32 @@ pub(crate) struct Interest {
     pub(crate) id: Value,
 }
 
-/// The Connection's Subscription, shared by the readers that join it.
+/// The Connection's shared Subscriptions, keyed by optional `Run ID`
+/// (`None` = local global, `Some(run_id)` = per-Run with single-hop
+/// `StreamRedirect` support; ADR 0055).
 #[derive(Clone, Debug)]
 pub(crate) struct Published(Arc<Core>);
 
 #[derive(Debug)]
 struct Core {
     sender: Sender,
+    redirect: RedirectSlot,
+    engine_instance: Arc<Mutex<Option<EngineInstance>>>,
     /// How many events each reader's queue holds.
     bound: ListenerQueue,
     /// The runtime its task runs on, and the tracker it is spawned on.
     handle: Handle,
     tasks: TaskTracker,
-    /// The Subscription in flight, if any.
-    current: Mutex<Option<Arc<Subscription>>>,
+    /// Active Subscriptions keyed by optional `Run ID` (`None` = global).
+    current: Mutex<BTreeMap<Option<String>, Arc<Subscription>>>,
 }
 
-/// One `events.subscribe` in flight.
+/// One `events.subscribe` in flight (either on the main Connection or on a
+/// single-hop redirected temporary WebSocket).
 #[derive(Debug)]
 struct Subscription {
-    sender: Sender,
-    /// Its call's id, once sent.
-    call: CallId,
+    /// Map key in `Core.current` (`None` for global, `Some(run_id)` per Run).
+    key: Option<String>,
     /// Wakes its task to let go the readers marked [`Reader::finished`].
     finishing: Notify,
     /// How many events each reader's queue holds.
@@ -94,6 +104,13 @@ struct Subscription {
 
 #[derive(Debug)]
 struct State {
+    /// Active link carrying this Subscription's `events.subscribe` call.
+    active_sender: Sender,
+    /// Active `events.subscribe` call's id, once admitted.
+    active_call: CallId,
+    /// Whether `active_sender` is a temporary redirected sender that must be
+    /// closed when the last reader leaves or the Connection closes.
+    owns_sender: bool,
     readers: Vec<Reader>,
     /// The key the next reader gets.
     next_key: u64,
@@ -101,7 +118,8 @@ struct State {
     settled: u32,
     /// Whether its last reader left, or it ended: it grants nothing more.
     stopped: bool,
-    /// Dropped when its last reader leaves, which stops its task.
+    /// Dropped when its last reader leaves or the Connection closes, which
+    /// stops its task immediately.
     stop: Option<oneshot::Sender<()>>,
 }
 
@@ -201,20 +219,24 @@ impl Drop for Membership {
 }
 
 impl Published {
-    /// The Subscription of the Connection whose calls go through `sender`,
-    /// whose task runs on `handle`, tracked by `tasks`.
+    /// The shared Subscriptions of the Connection whose calls go through
+    /// `sender`, whose tasks run on `handle`, tracked by `tasks`.
     pub(crate) fn new(
         sender: Sender,
+        redirect: RedirectSlot,
+        engine_instance: Arc<Mutex<Option<EngineInstance>>>,
         handle: Handle,
         tasks: TaskTracker,
         bound: ListenerQueue,
     ) -> Self {
         Self(Arc::new(Core {
             sender,
+            redirect,
+            engine_instance,
             bound,
             handle,
             tasks,
-            current: Mutex::new(None),
+            current: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -223,11 +245,24 @@ impl Published {
         self.0.sender.clone()
     }
 
-    /// Joins the reader of `interest`, sending the Subscription with its
-    /// credits when none is in flight, before anything sent after this
-    /// call. It hears what it takes through the [`Received`] it gets, until
-    /// its membership is dropped.
-    pub(crate) fn join(&self, interest: Interest) -> (Membership, Received) {
+    /// Stops every active Subscription (including closing any temporary
+    /// redirected `WebSockets`) when the Connection closes or drops.
+    pub(crate) fn close(&self) {
+        let Some(mut current) = self.0.current.lock_on_drop() else {
+            return;
+        };
+        let active: Vec<Arc<Subscription>> = std::mem::take(&mut *current).into_values().collect();
+        drop(current);
+        for subscription in active {
+            subscription.stop_for_close();
+        }
+    }
+
+    /// Joins the reader of `interest` under `run_id` (`None` = local global
+    /// Subscription; `Some(run_id)` = per-Run `events.subscribe { run_id }`),
+    /// sending the Subscription with its credits when none is in flight for
+    /// that key, before anything sent after this call.
+    pub(crate) fn join(&self, run_id: Option<RunId>, interest: Interest) -> (Membership, Received) {
         // Unbounded, yet it holds at most `bound` events, which
         // [`Reader::take`] counts, and the end of the Subscription.
         #[expect(
@@ -236,8 +271,13 @@ impl Published {
         )]
         let (taken, receiver) = mpsc::unbounded_channel();
         let queue = Arc::new(Mutex::new(Queue::default()));
+        let map_key = run_id.as_ref().map(|id| id.as_str().to_owned());
         let mut current = lock(&self.0.current);
-        let subscription = Arc::clone(current.get_or_insert_with(|| self.subscribe()));
+        let subscription = Arc::clone(
+            current
+                .entry(map_key.clone())
+                .or_insert_with(|| self.subscribe(map_key, run_id)),
+        );
         let mut state = subscription.lock();
         let key = state.next_key;
         state.next_key += 1;
@@ -266,33 +306,17 @@ impl Published {
 
     /// Sends `events.subscribe` with its credits and starts the task that
     /// reads it.
-    fn subscribe(&self) -> Arc<Subscription> {
-        // The call's id, then at most a batch for each credit granted.
-        let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
-        let (reply, replied) = oneshot::channel();
+    fn subscribe(&self, key: Option<String>, run_id: Option<RunId>) -> Arc<Subscription> {
+        let (call, heard, replied) = open_subscribe_call(&self.0.sender, run_id.clone(), None);
         let (stop, stopped) = oneshot::channel();
-        let params = serde_json::to_value(EventsSubscribeParams::default())
-            .expect("invariant: `events.subscribe`'s params serialize");
-        let call = self.0.sender.call_granting(
-            Outgoing {
-                method: Arc::from(EVENTS_SUBSCRIBE.name),
-                params: OutgoingParams::Owned(params),
-                timeout: None,
-                reply,
-                notified: Some(notified),
-                on_sent: None,
-                dispatched: None,
-                streams_itself: true,
-                resend: true,
-            },
-            CREDITS,
-        );
         let subscription = Arc::new(Subscription {
-            sender: self.0.sender.clone(),
-            call,
+            key,
             finishing: Notify::new(),
             bound: self.0.bound,
             state: Mutex::new(State {
+                active_sender: self.0.sender.clone(),
+                active_call: call,
+                owns_sender: false,
                 readers: Vec::new(),
                 next_key: 0,
                 settled: 0,
@@ -303,6 +327,7 @@ impl Published {
         let reading = read(
             Arc::clone(&self.0),
             Arc::clone(&subscription),
+            run_id,
             heard,
             replied,
             stopped,
@@ -312,39 +337,293 @@ impl Published {
     }
 }
 
+/// Sends `events.subscribe` on `sender` with optional `run_id` and `after`,
+/// immediately granting [`CREDITS`].
+fn open_subscribe_call(
+    sender: &Sender,
+    run_id: Option<RunId>,
+    after: Option<LastRead>,
+) -> (
+    CallId,
+    mpsc::Receiver<Heard>,
+    oneshot::Receiver<Result<Value, CallFailure>>,
+) {
+    // The call's id, then at most a batch for each credit granted.
+    let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
+    let (reply, replied) = oneshot::channel();
+    let params = serde_json::to_value(EventsSubscribeParams {
+        after,
+        system_info: false,
+        run_id,
+    })
+    .expect("invariant: `events.subscribe`'s params serialize");
+    let call = sender.call_granting(
+        Outgoing {
+            method: Arc::from(EVENTS_SUBSCRIBE.name),
+            params: OutgoingParams::Owned(params),
+            timeout: None,
+            reply,
+            notified: Some(notified),
+            on_sent: None,
+            dispatched: None,
+            streams_itself: true,
+            resend: true,
+        },
+        CREDITS,
+    );
+    (call, heard, replied)
+}
+
+/// Outcome of attempting to re-issue a dropped redirected Subscription on the
+/// primary Connection.
+enum ReissueOutcome {
+    NotApplicable,
+    SubscriptionGone,
+    Reissued(
+        mpsc::Receiver<Heard>,
+        oneshot::Receiver<Result<Value, CallFailure>>,
+    ),
+}
+
+enum RedirectOutcome {
+    Stopped,
+    Ended(Error),
+    Followed(
+        mpsc::Receiver<Heard>,
+        oneshot::Receiver<Result<Value, CallFailure>>,
+    ),
+}
+
+/// Mutable state owned by a [`Subscription`]'s reader task across redirects
+/// and mid-stream re-issues.
+struct ReadState {
+    temp_guard: Option<CloseOnDrop>,
+    on_redirected_link: bool,
+    received_on_redirect: bool,
+    reissued_without_event: bool,
+    active_instance: Option<EngineInstance>,
+    last_read: Option<LastRead>,
+}
+
+impl ReadState {
+    fn new(core: &Core) -> Self {
+        Self {
+            temp_guard: None,
+            on_redirected_link: false,
+            received_on_redirect: false,
+            reissued_without_event: false,
+            active_instance: lock(&core.engine_instance).clone(),
+            last_read: None,
+        }
+    }
+
+    fn record_heard(&mut self, core: &Core, subscription: &Subscription, heard_item: Heard) {
+        if !self.on_redirected_link {
+            self.active_instance
+                .clone_from(&lock(&core.engine_instance));
+        }
+        if let Some(position) = subscription.hear(heard_item) {
+            if self.on_redirected_link {
+                self.received_on_redirect = true;
+                self.reissued_without_event = false;
+            }
+            if let Some(instance) = self.active_instance.as_ref() {
+                self.last_read = Some(LastRead {
+                    engine_instance: instance.clone(),
+                    position,
+                });
+            }
+        }
+    }
+
+    fn try_reissue_on_primary(
+        &mut self,
+        core: &Core,
+        subscription: &Subscription,
+        run_id: Option<&RunId>,
+    ) -> ReissueOutcome {
+        if !self.on_redirected_link
+            || run_id.is_none()
+            || core.sender.is_closed()
+            || (!self.received_on_redirect && self.reissued_without_event)
+        {
+            return ReissueOutcome::NotApplicable;
+        }
+        self.temp_guard = None;
+        self.reissued_without_event = !self.received_on_redirect;
+        self.on_redirected_link = false;
+        self.received_on_redirect = false;
+        self.active_instance
+            .clone_from(&lock(&core.engine_instance));
+        let (new_call, new_heard, new_replied) =
+            open_subscribe_call(&core.sender, run_id.cloned(), self.last_read.clone());
+        if !subscription.switch_link(core.sender.clone(), new_call.clone(), false) {
+            core.sender.cancel_call(&new_call);
+            return ReissueOutcome::SubscriptionGone;
+        }
+        ReissueOutcome::Reissued(new_heard, new_replied)
+    }
+
+    async fn follow_stream_redirect(
+        &mut self,
+        core: &Core,
+        subscription: &Subscription,
+        run_id: Option<&RunId>,
+        redirect: StreamRedirect,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> RedirectOutcome {
+        let StreamRedirect { url, owner } = redirect;
+        let redirect_err = Error::answered(stream_redirect_error_object(
+            run_id.map(RunId::as_str),
+            &owner,
+            &url,
+            format!("the event Subscription redirected to Group member `{owner}`"),
+        ));
+        if self.on_redirected_link || run_id.is_none() {
+            return RedirectOutcome::Ended(redirect_err);
+        }
+        let opened = tokio::select! {
+            biased;
+            _ = stopped => {
+                return RedirectOutcome::Stopped;
+            }
+            opened = core.redirect.open_channel_with_instance(
+                &url,
+                None,
+                redirect_err,
+            ) => opened,
+        };
+        match opened {
+            Ok((guard, target_instance)) => {
+                let (new_call, new_heard, new_replied) =
+                    open_subscribe_call(guard.sender(), run_id.cloned(), self.last_read.clone());
+                if !subscription.switch_link(guard.sender().clone(), new_call, true) {
+                    drop(guard);
+                    return RedirectOutcome::Stopped;
+                }
+                self.temp_guard = Some(guard);
+                self.on_redirected_link = true;
+                self.received_on_redirect = false;
+                self.active_instance = Some(target_instance);
+                RedirectOutcome::Followed(new_heard, new_replied)
+            }
+            Err(error) => RedirectOutcome::Ended(error),
+        }
+    }
+}
+
 /// Reads `subscription` until its last reader leaves, or it ends: hands
-/// each batch's events to their readers, lets a finished reader go once
-/// it handed what was heard before, and tells them it ended.
+/// each batch's events to their readers, follows a single-hop
+/// `StreamRedirect` for Run-scoped Subscriptions carrying `after`, re-issues
+/// on the main Connection if a redirected Subscription drops mid-stream,
+/// lets a finished reader go once it handed what was heard before, and tells
+/// them it ended.
 async fn read(
     core: Arc<Core>,
     subscription: Arc<Subscription>,
+    run_id: Option<RunId>,
     mut heard: mpsc::Receiver<Heard>,
-    mut replied: oneshot::Receiver<Result<Value, Error>>,
+    mut replied: oneshot::Receiver<Result<Value, CallFailure>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
+    let mut state = ReadState::new(&core);
+
     loop {
         tokio::select! {
             biased;
-            _ = &mut stopped => return,
-            Some(heard) = heard.recv() => subscription.hear(heard),
+            _ = &mut stopped => {
+                drop(state.temp_guard);
+                return;
+            }
+            Some(heard_item) = heard.recv() => {
+                state.record_heard(&core, &subscription, heard_item);
+            }
             () = subscription.finishing.notified() => {
                 let finished = subscription.finished();
                 // Their calls' answers came after these on the Connection.
-                while let Ok(heard) = heard.try_recv() {
-                    subscription.hear(heard);
+                while let Ok(heard_item) = heard.try_recv() {
+                    state.record_heard(&core, &subscription, heard_item);
                 }
                 for key in finished {
                     subscription.leave(&core, key);
                 }
             }
             reply = &mut replied => {
-                let failure = match reply {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(error),
-                    Err(_) => Some(Error::closed()),
-                };
-                subscription.ended(&core, failure);
-                return;
+                // Drain any event notifications buffered ahead of the final reply.
+                while let Ok(heard_item) = heard.try_recv() {
+                    state.record_heard(&core, &subscription, heard_item);
+                }
+                match reply {
+                    Ok(Ok(value)) => {
+                        if let Ok(SubscriptionEnded {
+                            redirect: Some(redirect),
+                        }) = serde_json::from_value::<SubscriptionEnded>(value)
+                        {
+                            match state
+                                .follow_stream_redirect(
+                                    &core,
+                                    &subscription,
+                                    run_id.as_ref(),
+                                    redirect,
+                                    &mut stopped,
+                                )
+                                .await
+                            {
+                                RedirectOutcome::Followed(new_heard, new_replied) => {
+                                    heard = new_heard;
+                                    replied = new_replied;
+                                    continue;
+                                }
+                                RedirectOutcome::Ended(error) => {
+                                    drop(state.temp_guard);
+                                    subscription.ended(&core, Some(error));
+                                    return;
+                                }
+                                RedirectOutcome::Stopped => {
+                                    drop(state.temp_guard);
+                                    return;
+                                }
+                            }
+                        }
+                        drop(state.temp_guard);
+                        subscription.ended(&core, None);
+                        return;
+                    }
+                    Ok(Err(failure)) => {
+                        let error = failure.error;
+                        if !error.is_answer()
+                            && matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
+                        {
+                            match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref())
+                            {
+                                ReissueOutcome::Reissued(new_heard, new_replied) => {
+                                    heard = new_heard;
+                                    replied = new_replied;
+                                    continue;
+                                }
+                                ReissueOutcome::SubscriptionGone => return,
+                                ReissueOutcome::NotApplicable => {}
+                            }
+                        }
+                        drop(state.temp_guard);
+                        subscription.ended(&core, Some(error));
+                        return;
+                    }
+                    Err(_) => {
+                        match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref()) {
+                            ReissueOutcome::Reissued(new_heard, new_replied) => {
+                                heard = new_heard;
+                                replied = new_replied;
+                                continue;
+                            }
+                            ReissueOutcome::SubscriptionGone => return,
+                            ReissueOutcome::NotApplicable => {}
+                        }
+                        drop(state.temp_guard);
+                        subscription.ended(&core, Some(Error::closed()));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -353,6 +632,36 @@ async fn read(
 impl Subscription {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Switches the Subscription's active link/call (on `StreamRedirect` or
+    /// mid-stream re-issue on primary), returning `false` if already stopped.
+    fn switch_link(&self, sender: Sender, call: CallId, owns_sender: bool) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        state.active_sender = sender;
+        state.active_call = call;
+        state.owns_sender = owns_sender;
+        state.settled = 0;
+        true
+    }
+
+    /// Stops this Subscription when the owning Connection closes or drops.
+    fn stop_for_close(&self) {
+        let Some(mut state) = self.state.lock_on_drop() else {
+            return;
+        };
+        if state.stopped {
+            return;
+        }
+        state.stopped = true;
+        state.active_sender.cancel_call(&state.active_call);
+        if state.owns_sender {
+            state.active_sender.close();
+        }
+        state.stop = None;
     }
 
     /// Marks the reader `key` finished, and wakes the task to let it go.
@@ -373,8 +682,9 @@ impl Subscription {
     }
 
     /// Lets the reader `key` go, if it has not left yet; the last to leave
-    /// cancels it and stops its task. Safe to call from `Drop`: skips
-    /// interrupted state without double-panicking when unwinding (ADR 0148).
+    /// cancels it, closes any temporary redirected link, and stops its task.
+    /// Safe to call from `Drop`: skips interrupted state without
+    /// double-panicking when unwinding (ADR 0148).
     fn leave(&self, core: &Core, key: u64) {
         let Some(mut current) = core.current.lock_on_drop() else {
             return;
@@ -396,31 +706,42 @@ impl Subscription {
         // the leave, such as its last reader's own, and before anything sent
         // after it, such as the next reader's Subscription, even while its
         // id is not heard yet.
-        self.sender.cancel_call(&self.call);
+        state.active_sender.cancel_call(&state.active_call);
+        if state.owns_sender {
+            state.active_sender.close();
+        }
         state.stop = None;
         drop(state);
         if current
-            .as_ref()
+            .get(&self.key)
             .is_some_and(|held| std::ptr::eq(Arc::as_ptr(held), self))
         {
-            *current = None;
+            current.remove(&self.key);
         }
     }
 
-    /// Hands a batch's events to their readers.
-    fn hear(&self, heard: Heard) {
+    /// Hands a batch's events to their readers, returning the position of the
+    /// last event in the batch (if any) for `after: LastRead` tracking.
+    fn hear(&self, heard: Heard) -> Option<goodfetch_protocol::events::Position> {
         match heard {
             Heard::Notified { method, params } if method == EVENTS => {
                 match serde_json::from_value::<EventBatch>(params) {
-                    Ok(batch) => self.hand(batch),
-                    Err(error) => tracing::debug!(
-                        target: logging::CLIENT,
-                        %error,
-                        "a batch of events that is no batch"
-                    ),
+                    Ok(batch) => {
+                        let last_pos = batch.events.last().map(|envelope| envelope.position);
+                        self.hand(batch);
+                        last_pos
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            target: logging::CLIENT,
+                            %error,
+                            "a batch of events that is no batch"
+                        );
+                        None
+                    }
                 }
             }
-            Heard::Sent(_) | Heard::Notified { .. } => {}
+            Heard::Sent(_) | Heard::Notified { .. } => None,
         }
     }
 
@@ -457,8 +778,8 @@ impl Subscription {
         state.settled = state.settled.saturating_add(events);
         while state.settled >= REGRANT {
             state.settled -= REGRANT;
-            if let Some(id) = self.call.get() {
-                self.sender.credit(id, REGRANT);
+            if let Some(id) = state.active_call.get() {
+                state.active_sender.credit(id, REGRANT);
             }
         }
     }
@@ -468,10 +789,10 @@ impl Subscription {
     fn ended(&self, core: &Core, failure: Option<Error>) {
         let mut current = lock(&core.current);
         if current
-            .as_ref()
+            .get(&self.key)
             .is_some_and(|held| std::ptr::eq(Arc::as_ptr(held), self))
         {
-            *current = None;
+            current.remove(&self.key);
         }
         drop(current);
         let readers = {

@@ -585,7 +585,7 @@ impl<'a> PageTier for NavigatedTier<'a> {
             }
             NavigatedKind::Browser { .. } => {
                 if matches!(answer, Answer::Handled(_)) {
-                    note_redirects(ctx, &page.hand_over.browser_chain.redirects(), self.how);
+                    note_redirects(ctx, &page.hand_over.browser_redirects(), self.how);
                 }
                 if let Some(final_url) = ended_at
                     .as_deref()
@@ -811,7 +811,7 @@ async fn open_light_page(
         product: identity.product,
         product_version: identity.product_version.clone(),
     };
-    let _ = hand_over.browser_stop.take();
+    let _ = hand_over.take_browser_stop();
     let has_before_nav = ctx.hooks.has_code_hook(
         &CrawlHookStage::BeforeNavigation,
         ctx.leased.crawl_request.label.as_str(),
@@ -873,7 +873,7 @@ pub(in super::super) async fn open_browser_page(
     ensure_browser_session_open(ctx, session, tiers, hand_over)
         .await
         .map_err(Unserved::from)?;
-    let _ = hand_over.browser_stop.take();
+    let _ = hand_over.take_browser_stop();
     let has_before_nav = ctx.hooks.has_code_hook(
         &CrawlHookStage::BeforeNavigation,
         ctx.leased.crawl_request.label.as_str(),

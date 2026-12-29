@@ -56,6 +56,8 @@ use std::time::Duration;
 use data_encoding::BASE64;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::endpoint::{Refusals, new_token, same_token};
+use goodfetch_engine::happy_eyeballs::Delays;
+use goodfetch_engine::http_client::{self, DialError, DialOptions};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -158,45 +160,52 @@ struct Upstream {
     refusal: Option<ByAuthority<ProviderAnswer>>,
     /// The Run's clock, which its deadlines run on.
     clock: Clock,
+    /// The Happy Eyeballs race delays (`resolver.attempt_delay`).
+    delays: Delays,
     /// How long a connection to the proxy may take to open.
     connect_deadline: Duration,
 }
 
 impl Upstream {
-    /// A connection to the first of the proxy's addresses that opens (and, for
-    /// an `https://` HTTP proxy, completes its verified TLS handshake), each
-    /// within the connect deadline; none when none opened.
+    /// Races pre-judged proxy addresses under RFC 8305 (and, for an `https://`
+    /// HTTP proxy, completes its verified TLS handshake on the winning stream)
+    /// under one shared connect deadline; none when none opened.
     async fn connect(&self) -> Option<Leg> {
         let tls = match &self.mode {
             Mode::Http { tls, .. } => tls.as_ref(),
             Mode::Socks5 { .. } => None,
         };
-        for address in &self.addresses {
-            let connecting = async {
-                #[expect(
-                    clippy::disallowed_types,
-                    reason = "the per-Session proxy relay dials the upstream proxy over TCP (ADR 0060)"
-                )]
-                let tcp = tokio::net::TcpStream::connect(*address).await?;
-                enable_nodelay(&tcp);
-                match tls {
-                    Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config))
-                        .await
-                        .inspect_err(|error| {
-                            tracing::warn!(
-                                %error,
-                                proxy = %tls.host,
-                                "the proxy relay could not open TLS to the upstream proxy"
-                            );
-                        }),
-                    None => Ok(Leg::Plain(tcp)),
-                }
-            };
-            if let Ok(leg) = within(&self.clock, self.connect_deadline, connecting).await {
-                return Some(leg);
+        let options = DialOptions {
+            nodelay: true,
+            ..DialOptions::default()
+        };
+        let connecting = async {
+            let won =
+                http_client::race_addresses("", &self.addresses, self.clock, self.delays, &options)
+                    .await
+                    .map_err(|error| match error {
+                        DialError::FamilyUnavailable(_) => {
+                            std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)
+                        }
+                        DialError::Unreachable { last_error, .. } => last_error
+                            .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)),
+                    })?;
+            match tls {
+                Some(tls) => Leg::tls(won.connection, &tls.host, Arc::clone(&tls.config))
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            %error,
+                            proxy = %tls.host,
+                            "the proxy relay could not open TLS to the upstream proxy"
+                        );
+                    }),
+                None => Ok(Leg::Plain(won.connection)),
             }
-        }
-        None
+        };
+        within(&self.clock, self.connect_deadline, connecting)
+            .await
+            .ok()
     }
 }
 
@@ -244,6 +253,11 @@ impl Relay {
             usage,
             refusal: keeps_refusals.then(ByAuthority::default),
             clock: run.identity.clock(),
+            delays: run
+                .identity
+                .settings()
+                .map(|settings| Delays::of(settings.resolved()))
+                .unwrap_or_default(),
             connect_deadline: connect_deadline(&run.identity),
         });
         let stop = CancellationToken::new();

@@ -31,6 +31,7 @@ mod metrics;
 mod model;
 mod needs_you;
 mod panics;
+mod partition_fences;
 mod progress;
 mod quality_compare;
 mod report;

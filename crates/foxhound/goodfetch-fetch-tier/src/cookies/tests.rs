@@ -492,3 +492,133 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         server.await.unwrap();
     });
 }
+
+/// Value-keyed [`super::Jars`] reuses cached [`super::WithJar`] chains for
+/// equal descriptor keys, invalidates and rebuilds when any key field changes
+/// while preserving the Session's [`Jar`], leaves the cached chain intact on
+/// [`super::Jars::jar_and_caching`], isolates Sessions, and drops entries on
+/// [`super::Jars::forget`] (spec #5181 / #5183).
+#[test]
+fn jars_cache_by_value_key_invalidate_on_change_and_release_on_forget() {
+    use std::sync::Arc;
+
+    use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
+    use crate::sync::{AtomicU64, Ordering};
+    use goodfetch_protocol::page::SessionId;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DescriptorKey {
+        locale: Option<&'static str>,
+        use_backend: bool,
+        caching_enabled: bool,
+    }
+
+    struct StubBody;
+    impl Body for StubBody {
+        fn chunk(&mut self) -> Sending<'_, Option<bytes::Bytes>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    struct StubTransport {
+        locale: &'static str,
+    }
+
+    impl Transport for StubTransport {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            let mut headers = Headers::new();
+            headers.push("set-cookie", "sid=kept; Path=/");
+            Box::pin(async move {
+                Ok(Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(StubBody),
+                    reused: false,
+                    decoded: false,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+
+        fn presents(&self, _url: &Url) -> Headers {
+            let mut headers = Headers::new();
+            headers.push("accept-language", self.locale);
+            headers
+        }
+    }
+
+    let jars: super::Jars<DescriptorKey> = super::Jars::new(Clock::system());
+    let s1 = SessionId("s-val-1".to_owned());
+    let s2 = SessionId("s-val-2".to_owned());
+    let builds = Arc::new(AtomicU64::new(0));
+    let url = Url::parse("https://example.com/").unwrap();
+
+    let key_en = DescriptorKey {
+        locale: None,
+        use_backend: false,
+        caching_enabled: false,
+    };
+    let key_fr = DescriptorKey {
+        locale: Some("fr-FR"),
+        use_backend: false,
+        caching_enabled: false,
+    };
+    let key_backend = DescriptorKey {
+        locale: Some("fr-FR"),
+        use_backend: true,
+        caching_enabled: false,
+    };
+
+    let build = |locale: &'static str| {
+        let builds = Arc::clone(&builds);
+        move |_caching: Option<&Arc<goodfetch_engine::response_cache::Caching>>| -> Arc<dyn Transport> {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Arc::new(StubTransport { locale })
+        }
+    };
+
+    // Equal value keys reuse the exact cached WithJar without rebuilding.
+    let t1 = jars.with_jar(&s1, &key_en, None, build("en-US"));
+    let t1_repeat = jars.with_jar(&s1, &key_en.clone(), None, build("en-US"));
+    assert!(Arc::ptr_eq(&t1, &t1_repeat));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // Distinct Sessions receive separate jars and cached transports.
+    let t2 = jars.with_jar(&s2, &key_en, None, build("en-US"));
+    assert!(!Arc::ptr_eq(&t1, &t2));
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+    // Seed s1's jar via `jar_and_caching` and confirm it does not evict `t1`.
+    let (jar_s1, caching_none) = jars.jar_and_caching(&s1, None);
+    assert!(caching_none.is_none());
+    jar_s1.keep(
+        &url,
+        &[("set-cookie", "sid=kept; Path=/")].into_iter().collect(),
+    );
+    let t1_still = jars.with_jar(&s1, &key_en, None, build("en-US"));
+    assert!(Arc::ptr_eq(&t1, &t1_still));
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+    // Changing any descriptor field invalidates the cached transport while
+    // keeping s1's cookies intact.
+    let t1_fr = jars.with_jar(&s1, &key_fr, None, build("fr-FR"));
+    assert!(!Arc::ptr_eq(&t1, &t1_fr));
+    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    assert_eq!(t1_fr.presents(&url).get("accept-language"), Some("fr-FR"));
+    assert_eq!(t1_fr.presents(&url).get("cookie"), Some("sid=kept"));
+
+    let t1_backend = jars.with_jar(&s1, &key_backend, None, build("fr-FR"));
+    assert!(!Arc::ptr_eq(&t1_fr, &t1_backend));
+    assert_eq!(builds.load(Ordering::SeqCst), 4);
+    assert_eq!(t1_backend.presents(&url).get("cookie"), Some("sid=kept"));
+
+    // Forgetting the Session releases both its cached transport and its jar.
+    jars.forget(&s1);
+    let t1_after = jars.with_jar(&s1, &key_backend, None, build("fr-FR"));
+    assert!(!Arc::ptr_eq(&t1_backend, &t1_after));
+    assert_eq!(builds.load(Ordering::SeqCst), 5);
+    assert_eq!(t1_after.presents(&url).get("cookie"), None);
+}

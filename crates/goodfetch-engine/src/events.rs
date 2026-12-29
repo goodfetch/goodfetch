@@ -272,6 +272,10 @@ impl EventScope {
 struct Publish {
     event: &'static Event,
     scope: Option<EventScope>,
+    /// Explicit owning Run ID when an event's `scope` is a child entity
+    /// (such as a `SessionId` or `PageId`) rather than the Run ID itself.
+    /// `None` inherits `scope` for Run-filtered subscription matching.
+    run: Option<Box<str>>,
     data: EventData,
     fold: Option<Fold>,
     accepted: oneshot::Sender<()>,
@@ -446,6 +450,37 @@ impl Events {
     ///
     /// Dropping the future after the event was sent still publishes it.
     pub async fn publish(&self, event: &'static Event, scope: Option<&str>, data: &impl Serialize) {
+        self.publish_inner(event, scope, None, data).await;
+    }
+
+    /// Publishes `event` attributed to owning `run_id` while keeping `scope`
+    /// (such as a `SessionId` or `PageId`) for telemetry coalescing and
+    /// ADR 0092 `hold_scope_from_models` isolation.
+    ///
+    /// Run-filtered subscriptions (`events.subscribe { run_id }`) match
+    /// against `run_id` live and on `after` replay, without changing `scope`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the event was sent still publishes it.
+    pub async fn publish_for_run(
+        &self,
+        event: &'static Event,
+        run_id: &RunId,
+        scope: Option<&str>,
+        data: &impl Serialize,
+    ) {
+        self.publish_inner(event, scope, Some(Box::from(run_id.as_str())), data)
+            .await;
+    }
+
+    async fn publish_inner(
+        &self,
+        event: &'static Event,
+        scope: Option<&str>,
+        run: Option<Box<str>>,
+        data: &impl Serialize,
+    ) {
         if event.class == EventClass::Telemetry
             && let Some(scope) = scope
             && self.held_from_models.is_held(scope)
@@ -460,7 +495,7 @@ impl Events {
             EventClass::Lossless => EventScope::Owned(Box::from(scope)),
             EventClass::Telemetry => EventScope::Shared(Arc::from(scope)),
         });
-        self.send(event, scope, EventData::encode(data, &self.work), None)
+        self.send(event, scope, run, EventData::encode(data, &self.work), None)
             .await;
     }
 
@@ -473,7 +508,7 @@ impl Events {
     pub(crate) async fn publish_axes(&self, axes: RunAxes) {
         let data = EventData::encode(&axes, &self.work);
         let scope = Some(EventScope::Owned(Box::from(axes.run_id.as_str())));
-        self.send(&RUN_AXES_CHANGED, scope, data, Some(Fold::Axes(axes)))
+        self.send(&RUN_AXES_CHANGED, scope, None, data, Some(Fold::Axes(axes)))
             .await;
     }
 
@@ -488,6 +523,7 @@ impl Events {
         self.send(
             &NEEDS_YOU_CHANGED,
             None,
+            None,
             data,
             Some(Fold::NeedsYou(Box::new(change))),
         )
@@ -498,6 +534,7 @@ impl Events {
         &self,
         event: &'static Event,
         scope: Option<EventScope>,
+        run: Option<Box<str>>,
         data: EventData,
         fold: Option<Fold>,
     ) {
@@ -505,6 +542,7 @@ impl Events {
         let publish = Publish {
             event,
             scope,
+            run,
             data,
             fold,
             accepted,
@@ -685,9 +723,9 @@ struct Queue {
 }
 
 impl Queue {
-    fn matches(&self, scope: Option<&str>) -> bool {
+    fn matches(&self, run_id: Option<&str>) -> bool {
         match &self.run {
-            Some(wanted) => scope == Some(wanted.as_ref()),
+            Some(wanted) => run_id == Some(wanted.as_ref()),
             None => true,
         }
     }
@@ -735,17 +773,28 @@ impl Queue {
     }
 }
 
-/// One retained lossless event and its scope (such as a Run ID) for
-/// Run-filtered resume (`GET /v1/events?run=<id>&after=<position>`).
+/// A lossless event being dispatched to subscriber queues and the retained window.
+struct LosslessItem {
+    position: Position,
+    event: &'static Event,
+    data: EventData,
+    hold_scope: Option<Box<str>>,
+    run: Option<Box<str>>,
+    fold: Option<Fold>,
+    withheld: bool,
+}
+
+/// One retained lossless event and its owning Run ID for Run-filtered resume
+/// (`events.subscribe { run_id, after }` / `GET /v1/events?run=<id>&after=<position>`).
 ///
 /// Kept compact — without [`Envelope`]'s telemetry-only `dropped` count, with
-/// a thin [`Event`] pointer and a uniquely owned scope — so the Daemon's full
+/// a thin [`Event`] pointer and a uniquely owned Run ID — so the Daemon's full
 /// 4,096-event window holds well under 1 MB (#1782).
 struct Retained {
     position: Position,
     event: &'static Event,
     data: EventData,
-    scope: Option<Box<str>>,
+    run: Option<Box<str>>,
     /// Whether this event was published while its scope was held from model
     /// Clients (ADR 0092).
     withheld_from_models: bool,
@@ -842,6 +891,7 @@ impl Stream {
         let Publish {
             event,
             scope,
+            run,
             data,
             fold,
             accepted,
@@ -871,14 +921,20 @@ impl Stream {
         let position = next_position(&mut self.last);
         match event.class {
             EventClass::Lossless => {
-                self.accept_lossless(
+                let scope_owned = effective_scope.map(EventScope::into_owned);
+                let (hold_scope, effective_run) = match run {
+                    Some(explicit_run) => (scope_owned, Some(explicit_run)),
+                    None => (None, scope_owned),
+                };
+                self.accept_lossless(LosslessItem {
                     position,
                     event,
                     data,
-                    effective_scope.map(EventScope::into_owned),
+                    hold_scope,
+                    run: effective_run,
                     fold,
                     withheld,
-                );
+                });
             }
             EventClass::Telemetry => {
                 let envelope = Envelope {
@@ -888,28 +944,37 @@ impl Stream {
                     dropped: 0,
                 };
                 let shared_scope = effective_scope.map(EventScope::into_shared);
-                self.accept_telemetry(event, &envelope, shared_scope.as_ref(), opted_in, withheld);
+                let run_for_match = run.as_deref().or(shared_scope.as_deref());
+                self.accept_telemetry(
+                    event,
+                    &envelope,
+                    shared_scope.as_ref(),
+                    run_for_match,
+                    opted_in,
+                    withheld,
+                );
             }
         }
         let _ = accepted.send(());
     }
 
-    fn accept_lossless(
-        &mut self,
-        position: Position,
-        event: &'static Event,
-        data: EventData,
-        effective_scope: Option<Box<str>>,
-        fold: Option<Fold>,
-        withheld: bool,
-    ) {
+    fn accept_lossless(&mut self, item: LosslessItem) {
+        let LosslessItem {
+            position,
+            event,
+            data,
+            hold_scope,
+            run: effective_run,
+            fold,
+            withheld,
+        } = item;
         if let Some(fold) = fold {
             self.snapshot.fold(fold);
         }
         let mut withheld_from_any_model = false;
-        let scope_str = effective_scope.as_deref();
+        let run_str = effective_run.as_deref();
         for (id, queue) in &mut self.subscriptions {
-            if queue.behind || !queue.matches(scope_str) {
+            if queue.behind || !queue.matches(run_str) {
                 continue;
             }
             if withheld && queue.for_model {
@@ -933,7 +998,7 @@ impl Stream {
             });
             serve(queue, &mut self.last, &self.snapshot, &self.work);
         }
-        if withheld_from_any_model && let Some(scope) = scope_str {
+        if withheld_from_any_model && let Some(scope) = hold_scope.as_deref().or(run_str) {
             self.held_from_models.record_withheld(scope);
         }
         // The oldest goes before the newest is kept, so the window
@@ -951,7 +1016,7 @@ impl Stream {
                 position,
                 event,
                 data,
-                scope: effective_scope,
+                run: effective_run,
                 withheld_from_models: withheld,
             });
         }
@@ -962,15 +1027,15 @@ impl Stream {
         event: &'static Event,
         envelope: &Envelope,
         effective_scope: Option<&Arc<str>>,
+        run_for_match: Option<&str>,
         opted_in: bool,
         withheld: bool,
     ) {
         let mut withheld_from_any_model = false;
-        let scope_str = effective_scope.map(Arc::as_ref);
         for queue in self
             .subscriptions
             .values_mut()
-            .filter(|queue| (!opted_in || queue.system_info) && queue.matches(scope_str))
+            .filter(|queue| (!opted_in || queue.system_info) && queue.matches(run_for_match))
         {
             if withheld && queue.for_model {
                 withheld_from_any_model = true;
@@ -990,7 +1055,7 @@ impl Stream {
             );
             serve(queue, &mut self.last, &self.snapshot, &self.work);
         }
-        if withheld_from_any_model && let Some(scope) = scope_str {
+        if withheld_from_any_model && let Some(scope) = effective_scope.map(Arc::as_ref) {
             self.held_from_models.record_withheld(scope);
         }
     }
@@ -1026,7 +1091,7 @@ impl Stream {
                     .iter()
                     .filter(|item| {
                         item.position.0 > after
-                            && queue.matches(item.scope.as_deref())
+                            && queue.matches(item.run.as_deref())
                             && !(queue.for_model && item.withheld_from_models)
                     })
                     .map(Retained::to_envelope)

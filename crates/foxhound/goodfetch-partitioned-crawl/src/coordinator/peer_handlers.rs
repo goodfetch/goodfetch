@@ -6,7 +6,6 @@ use std::sync::Arc;
 use goodfetch_engine::{
     CallError, GroupPeer, PeerExtensionAnswer, PeerExtensionContext, PeerExtensionHandler,
 };
-use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde_json::{Value, json};
@@ -18,7 +17,8 @@ use super::{
     partition_in_use, start_conflict,
 };
 use crate::forwarding::{
-    ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS, classify_incoming,
+    ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
+    classify_incoming,
 };
 use crate::handoff::{read_partition_dataset_records_page_offline, trace_reroute_forward};
 use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
@@ -98,14 +98,7 @@ impl PeerExtensionHandler for PrepareMemberHandler {
             let id = &request.prepared.run_id;
             let previous = state.admitted_ticket(id);
             if let Some(path) = state.live_folder(id).await {
-                if ticket.is_some()
-                    && state
-                        .registry
-                        .read()
-                        .prepared
-                        .get(id)
-                        .is_some_and(|entry| entry.admission == ticket)
-                {
+                if ticket.is_some() && state.has_prepared_ticket(id, ticket.as_ref()) {
                     return Ok(answer);
                 }
                 return Err(partition_in_use(id, &path));
@@ -178,7 +171,7 @@ async fn reroute_forwarded_links(
     peer: &Arc<dyn GroupPeer>,
     req: &ForwardLinksRequest,
     current_record: Option<&PartitionedCrawlRecord>,
-    reroute: BTreeMap<u32, Vec<ForwardedLink>>,
+    reroute: BTreeMap<u32, Vec<ForwardEnvelope>>,
 ) -> Result<usize, CallError> {
     if reroute.is_empty() {
         return Ok(0);
@@ -264,14 +257,14 @@ impl PeerExtensionHandler for ForwardLinksHandler {
                 (req.links.clone(), BTreeMap::new())
             };
 
-            let seeds: Vec<Seed> = local_links
+            let requests: Vec<goodfetch_crawl::partition::TransferredCrawlRequest> = local_links
                 .into_iter()
-                .map(ForwardedLink::into_seed)
+                .map(|envelope| envelope.request)
                 .collect();
-            let accepted = if seeds.is_empty() {
+            let accepted = if requests.is_empty() {
                 0
             } else {
-                state.admit_forwarded(&req.target_run_id, seeds).await?
+                state.admit_forwarded(&req.target_run_id, requests).await?
             };
             let rerouted =
                 reroute_forwarded_links(&context.peer, &req, current_record.as_ref(), reroute)

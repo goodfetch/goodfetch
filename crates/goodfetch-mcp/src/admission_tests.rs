@@ -675,19 +675,31 @@ fn uncapped_hello_dispatches_concurrent_tools_and_subscription_without_queueing(
         let mut call3 = harness.spawn_tool("run_report", &json!({ "run_id": "ru" }));
 
         let mut req_ids: BTreeMap<String, RequestId> = BTreeMap::new();
-        for _ in 0..5 {
+        let mut subscribe_params: Vec<Value> = Vec::new();
+        for _ in 0..10 {
             match harness.engine.read_message().await {
+                Message::Request(req) if req.method == "events.subscribe" => {
+                    subscribe_params.push(req.params.unwrap_or(Value::Null));
+                    req_ids.insert(req.method, req.id);
+                }
                 Message::Request(req) => {
                     req_ids.insert(req.method, req.id);
                 }
                 Message::Notification(notif) if notif.method == "$/credit" => {}
                 other => panic!("unexpected message: {other:?}"),
             }
-            if req_ids.len() == 4 {
+            if req_ids.len() == 4 && subscribe_params.len() == 2 {
                 break;
             }
         }
         assert!(req_ids.contains_key("events.subscribe"));
+        assert!(subscribe_params.contains(&json!({ "run_id": "ru" })));
+        assert!(subscribe_params.contains(&json!({})));
+        assert_eq!(
+            subscribe_params.len(),
+            2,
+            "run.finish and run.report for `ru` share one per-Run subscription while non-Run page.goto uses local global"
+        );
         assert!(req_ids.contains_key("run.finish"));
         assert!(req_ids.contains_key("page.goto"));
         assert!(req_ids.contains_key("run.report"));
@@ -1233,9 +1245,12 @@ fn pending_calls_overload_distinct_from_too_many_calls_without_retry() {
         )
         .await;
         let mut tmc_call = tmc_h.spawn_tool("run_report", &json!({ "run_id": "tmc" }));
+        let mut tmc_sub_id = None;
         let tmc_req = loop {
             match tmc_h.engine.read_message().await {
-                Message::Request(req) if req.method == "events.subscribe" => {}
+                Message::Request(req) if req.method == "events.subscribe" => {
+                    tmc_sub_id = Some(req.id);
+                }
                 Message::Notification(notif) if notif.method == "$/credit" => {}
                 Message::Request(req) => break req,
                 other => panic!("unexpected engine message: {other:?}"),
@@ -1256,6 +1271,9 @@ fn pending_calls_overload_distinct_from_too_many_calls_without_retry() {
         let tmc_out = await_handle(&mut tmc_call, "too_many_calls").await;
         let tmc_err = expect_error_code(&tmc_out, "too_many_calls");
         assert_eq!(tmc_err["max"], 1);
+        if let Some(sub_id) = tmc_sub_id {
+            tmc_h.engine.expect_cancel(&sub_id).await;
+        }
         tmc_h
             .engine
             .assert_no_message("too_many_calls must never be retried automatically")

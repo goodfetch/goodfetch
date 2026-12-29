@@ -23,8 +23,8 @@ use bytes::Bytes;
 use goodfetch_engine::CallContext;
 use goodfetch_engine::egress::{self, Policy, RequestKind};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchObservation, FetchedBody, PageValue, PooledSession,
-    ReleaseOptions,
+    BrowserPages, EngineFetch, FetchObservation, FetchedBody, FinishedBody, PageValue,
+    PooledSession, ReleaseOptions,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
@@ -133,21 +133,21 @@ struct Handed {
 impl Body for Handed {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
         Box::pin(async move {
-            let body = match self.body.take() {
+            let finished = match self.body.take() {
                 None => return Ok(None),
+                Some(FetchedBody::Whole(bytes)) => FinishedBody::Whole(bytes),
+                Some(FetchedBody::Cut { received, expected }) => {
+                    FinishedBody::Cut { received, expected }
+                }
                 Some(FetchedBody::Pending(pending)) => pending
                     .read()
                     .await
                     .map_err(|error| TransportFailure::Browser(CallFailure(error)))?,
-                Some(ready) => ready,
             };
-            match body {
-                FetchedBody::Whole(bytes) => Ok(Some(Bytes::from(bytes))),
+            match finished {
+                FinishedBody::Whole(bytes) => Ok(Some(Bytes::from(bytes))),
                 // The driver names the body cut (ADR 0118).
-                FetchedBody::Cut { .. } => Err(TransportFailure::ConnectionClosed),
-                FetchedBody::Pending(_) => {
-                    unreachable!("invariant: PendingBody::read returns a finished body")
-                }
+                FinishedBody::Cut { .. } => Err(TransportFailure::ConnectionClosed),
             }
         })
     }
@@ -169,6 +169,7 @@ impl Body for Handed {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
+    use bytes::Bytes;
     use goodfetch_engine::clock::Clock;
     use goodfetch_engine::deadline::Deadline;
     use goodfetch_engine::response_limits::Limits;
@@ -179,7 +180,9 @@ mod tests {
     use url::Url;
 
     use super::sent_from_engine_fetched;
-    use crate::driver::{FetchBounds, Hop, Reuse, Sending, Sent, Transport, fetch};
+    use crate::driver::{
+        FetchBounds, Hop, Reuse, Sending, Sent, Transport, TransportFailure, fetch,
+    };
 
     struct HandedTransport(FetchObservation);
 
@@ -272,5 +275,53 @@ mod tests {
             "live browser_fetch observation {live_observed:?} should be near {live_now:?}"
         );
         assert_eq!(live.origin, None);
+    }
+
+    fn engine_fetched(body: FetchedBody, observation: FetchObservation) -> EngineFetched {
+        EngineFetched {
+            url: "https://example.test/hop".to_owned(),
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+            body,
+            forwarded: false,
+            observation,
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory Handed body without I/O"
+    )]
+    #[tokio::test]
+    async fn handed_ready_whole_and_cut_bodies_map_to_bytes_and_connection_closed() {
+        let mut whole = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Whole(b"<p>ready</p>".to_vec()),
+            FetchObservation::Live,
+        ));
+        assert_eq!(
+            whole.body.chunk().await.expect("ready whole returns bytes"),
+            Some(Bytes::from_static(b"<p>ready</p>"))
+        );
+        assert_eq!(
+            whole.body.chunk().await.expect("second chunk ends stream"),
+            None
+        );
+        whole.body.abort().await;
+
+        let mut cut = sent_from_engine_fetched(engine_fetched(
+            FetchedBody::Cut {
+                received: 12,
+                expected: Some(100),
+            },
+            FetchObservation::Live,
+        ));
+        assert!(matches!(
+            cut.body.chunk().await,
+            Err(TransportFailure::ConnectionClosed)
+        ));
+        assert_eq!(
+            cut.body.chunk().await.expect("exhausted cut ends stream"),
+            None
+        );
     }
 }

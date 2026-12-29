@@ -576,14 +576,15 @@ fn a_cancel_waiting_to_be_written_counts_towards_the_byte_bound() {
     );
 }
 
-/// The first reader queues `events.subscribe` (65 bytes), its initial
-/// `$/credit` (69) and `session.on` for `session-1` (98), including each
-/// newline. No task runs between joining and polling the reader.
+/// The first reader queues `events.subscribe` with `run_id` (102 bytes),
+/// its initial `$/credit` (69) and `session.on` for `session-1` (98),
+/// including each newline. No task runs between joining and polling the
+/// reader.
 ///
 /// Covers: `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
 #[rstest::rstest]
-#[case::one_byte_short(231, Some(OverloadedBound::QueuedWriteBytes))]
-#[case::exact_fit(232, None)]
+#[case::one_byte_short(268, Some(OverloadedBound::QueuedWriteBytes))]
+#[case::exact_fit(269, None)]
 fn the_byte_bound_counts_a_subscriptions_initial_credit_before_dispatch(
     #[case] bound: u64,
     #[case] expected: Option<OverloadedBound>,

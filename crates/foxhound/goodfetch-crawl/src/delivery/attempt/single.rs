@@ -16,8 +16,8 @@ use goodfetch_engine::client::ClientRequestError;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
-    BrowserStop, FetchTiers, HandOver, HeldPlace, HttpTier, Judged, LabelSettings, PAGE_CHECK_CALL,
-    PageFacts, PooledSession, Stop, TierChoice,
+    FetchTiers, HandOver, HeldPlace, HttpTier, Judged, LabelSettings, PAGE_CHECK_CALL, PageFacts,
+    PooledSession, Stop, TierChoice,
 };
 use goodfetch_frontier::Url;
 use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
@@ -268,7 +268,9 @@ async fn open_single_handler_page<D: SingleAskDrain>(
                 facts: None,
                 is_browser: true,
             })),
-            Err(error) => single_browser_error_end(&args.hand_over.browser_stop, error).map(Err),
+            Err(error) => {
+                single_browser_error_end(args.hand_over.take_browser_stop(), error).map(Err)
+            }
         };
     }
     let page_id = match args
@@ -958,10 +960,10 @@ impl From<AttemptFailure> for AttemptEndError {
 /// Maps a browser-open error on a single-attempt call into [`AttemptEnd`],
 /// letting setup and cancellation errors propagate as [`CallError`] (ADR 0105).
 fn single_browser_error_end(
-    recorded: &BrowserStop,
+    recorded: Option<Stop>,
     error: CallError,
 ) -> Result<AttemptEnd, CallError> {
-    if let Some(stop) = recorded.take() {
+    if let Some(stop) = recorded {
         return Ok(single_stop_end(stop));
     }
 

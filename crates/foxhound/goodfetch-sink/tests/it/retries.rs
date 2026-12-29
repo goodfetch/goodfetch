@@ -81,17 +81,8 @@ impl ScriptedHttpSink {
     }
 }
 
-struct HttpReply {
-    status: u16,
-    retry_after: Option<String>,
-    date: Option<String>,
-    received: SystemTime,
-}
-
 impl Primitives for ScriptedHttpSink {
-    type Error = HttpReply;
-
-    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, HttpReply> {
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: self.delivered.clone(),
@@ -99,7 +90,7 @@ impl Primitives for ScriptedHttpSink {
         })
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, HttpReply> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         let index = self.calls.min(self.responses.len().saturating_sub(1));
         self.calls += 1;
         match &self.responses[index] {
@@ -113,23 +104,14 @@ impl Primitives for ScriptedHttpSink {
                 status,
                 retry_after,
                 date,
-            } => Err(HttpReply {
-                status: *status,
-                retry_after: retry_after.clone(),
-                date: date.clone(),
-                received: self.clock.wall(),
-            }),
+            } => Err(Failure::from_http_response(
+                *status,
+                retry_after.as_deref(),
+                date.as_deref(),
+                self.clock.wall(),
+                format!("HTTP {status}"),
+            )),
         }
-    }
-
-    fn map_failure(&self, error: HttpReply) -> Failure {
-        Failure::from_http_response(
-            error.status,
-            error.retry_after.as_deref(),
-            error.date.as_deref(),
-            error.received,
-            format!("HTTP {}", error.status),
-        )
     }
 }
 
@@ -465,9 +447,7 @@ struct DedupWindowSink {
 }
 
 impl Primitives for DedupWindowSink {
-    type Error = &'static str;
-
-    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, &'static str> {
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: self.delivered.clone(),
@@ -475,13 +455,13 @@ impl Primitives for DedupWindowSink {
         })
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, &'static str> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         if batch
             .records
             .iter()
             .any(|r| r.value.get("bad").and_then(serde_json::Value::as_bool) == Some(true))
         {
-            return Err("rejected");
+            return Err(Failure::new(FailureKind::RejectedRecords, "rejected"));
         }
         if let Some(last) = batch.records.last() {
             self.delivered.insert(batch.dataset.clone(), last.number);
@@ -491,10 +471,6 @@ impl Primitives for DedupWindowSink {
 
     fn dedup_window(&self) -> Option<Duration> {
         Some(self.window)
-    }
-
-    fn map_failure(&self, error: &'static str) -> Failure {
-        Failure::new(FailureKind::RejectedRecords, error)
     }
 }
 

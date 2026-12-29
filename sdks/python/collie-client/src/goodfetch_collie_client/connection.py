@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +54,7 @@ from goodfetch_collie_client.generated.connection import (
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
+    DeadlineExceededError,
     EngineExitedError,
     EngineOutputInvalidError,
     ProtocolVersionUnsupportedError,
@@ -66,6 +68,7 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
 from goodfetch_collie_client.goodfetch_error import (
+    BaseGoodfetchError,
     GoodfetchError,
     mark_local_validation,
     runtime_message,
@@ -329,6 +332,10 @@ class ClientConnection:
         """Credits granted while a stream is switching to a redirected channel."""
         self._redirected_streams: dict[int, tuple[Channel, int]] = {}
         """Active redirected `(channel, id)` keyed by original stream call id."""
+        self._events_stream_credits: dict[int, int] = {}
+        """Total credits granted for an `events.subscribe` stream by original id."""
+        self._active_redirect_scopes: set[anyio.CancelScope] = set()
+        """Cancel scopes of in-flight redirected streams aborted on `close()`."""
 
     def enable_empty_replay_by_default(self) -> None:
         """Marks this Connection as belonging to a `TestEngine` (ADR 0105)."""
@@ -592,21 +599,33 @@ class ClientConnection:
         on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends `operation` and follows a `run_moved` redirect once (ADR 0055)."""
-        try:
-            return await self._channel.call(
-                operation,
-                wire,
-                deadline=deadline,
-                resend=resend,
-                on_dispatch=on_dispatch,
-            )
-        except GoodfetchError as error:
-            advertise_url = _run_moved_advertise_url(error)
-            if advertise_url is None or self._hello_params is None:
-                raise
-            return await self._follow_run_moved(
-                advertise_url, operation, wire, deadline=deadline, original=error
-            )
+        outcome = await self._channel.call_outcome(
+            operation,
+            wire,
+            deadline=deadline,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
+        if outcome.ok:
+            return outcome.value
+        error = outcome.error
+        if error is None:
+            message = "invariant: failed CallOutcome always carries an error"
+            raise TypeError(message)
+        if not isinstance(error, GoodfetchError):
+            raise error
+        advertise_url = _run_moved_advertise_url(error)
+        if advertise_url is None or self._hello_params is None:
+            raise error
+        return await self._follow_run_moved(
+            advertise_url,
+            operation,
+            wire,
+            deadline=deadline,
+            first_dispatched_timeout_ms=outcome.first_dispatched_timeout_ms,
+            client_expires_at=outcome.client_expires_at,
+            original=error,
+        )
 
     async def _open_redirect_channel(
         self,
@@ -614,55 +633,91 @@ class ClientConnection:
         *,
         deadline: CallDeadline | None,
         original: GoodfetchError,
-    ) -> tuple[ByteStream, Channel]:
+        call_budget_ms: int | None = None,
+    ) -> tuple[ByteStream, Channel, _RedirectChannelOwner, str | None]:
         """Opens a temporary redirected WebSocket channel and completes `hello`.
 
         Validates `advertise_url` via `parse_redirect_address` (raising
         `original` if refused), preserves `SSL_CERT_FILE`, bounds open + `hello`
-        by the tighter of `timeout.connect` and `deadline`, and checks `speaks()`
-        on the redirected `hello` reply.
+        by the tighter of `timeout.connect` and `call_budget_ms` (or
+        `deadline.value`), registers the handshake scope with
+        `_active_redirect_scopes` so `close()` cancels in-flight dials,
+        refreshes target defaults, and checks `speaks()` on `hello`.
         """
         address = parse_redirect_address(advertise_url)
         if address is None or self._hello_params is None:
             raise original
-        bound_ms: int | None = _connect_timeout_ms(self._connect_timeout)
-        if (
-            deadline is not None
-            and deadline.value is not None
-            and (bound_ms is None or deadline.value < bound_ms)
-        ):
-            bound_ms = deadline.value
+        connect_ms = _connect_timeout_ms(self._connect_timeout)
+        call_ms = (
+            call_budget_ms
+            if call_budget_ms is not None
+            else (deadline.value if deadline is not None else None)
+        )
+        bound_ms: int | None = connect_ms
+        if call_ms is not None and (bound_ms is None or call_ms < bound_ms):
+            bound_ms = call_ms
         started_at = anyio.current_time()
         handshake_deadline = (
             float("inf") if bound_ms is None else started_at + bound_ms / 1000
         )
         stream: ByteStream | None = None
         channel: Channel | None = None
+        owner = _RedirectChannelOwner(self)
+        target_instance: str | None = None
         hello: dict[str, object] = {**self._hello_params, "log_level": self._log_level}
         with anyio.CancelScope(deadline=handshake_deadline) as handshake:
-            stream = await open_remote_transport(
-                address.ws_url, cafile=self._cafile, address=address
-            )
-            channel = Channel(
-                stream, _RedirectChannelOwner(self), self._error_classes, self._bounds
-            )
+            self._active_redirect_scopes.add(handshake)
             try:
-                answer = await channel.call("hello", hello)
-                _check_protocol_version(answer)
-            except BaseException:
-                with anyio.CancelScope(shield=True):
-                    with contextlib.suppress(OSError):
-                        await stream.send_eof()
-                    await stream.aclose()
-                raise
+                if self._closing.started:
+                    raise CallCancelledError(
+                        "the call's Connection was closed",
+                        details={"by": "program", "closed": "connection"},
+                    )
+                stream = await open_remote_transport(
+                    address.ws_url, cafile=self._cafile, address=address
+                )
+                channel = Channel(stream, owner, self._error_classes, self._bounds)
+                try:
+                    answer = await channel.call("hello", hello)
+                    fields, _ = _check_protocol_version(answer)
+                    cap = fields.get("max_calls_in_flight")
+                    channel.cap_calls_in_flight(
+                        cap
+                        if isinstance(cap, int)
+                        and not isinstance(cap, bool)
+                        and cap >= 1
+                        else None
+                    )
+                    channel.bound_by_timeout_settings(
+                        _timeout_settings_of(fields.get("timeouts"))
+                    )
+                    raw_instance = fields.get("engine_instance")
+                    target_instance = (
+                        raw_instance if isinstance(raw_instance, str) else None
+                    )
+                except BaseException:
+                    with anyio.CancelScope(shield=True):
+                        with contextlib.suppress(OSError):
+                            await stream.send_eof()
+                        await stream.aclose()
+                    raise
+            finally:
+                self._active_redirect_scopes.discard(handshake)
         if handshake.cancelled_caught:
             if stream is not None:
                 with anyio.CancelScope(shield=True):
                     with contextlib.suppress(OSError):
                         await stream.send_eof()
                     await stream.aclose()
+            if self._closing.started:
+                raise CallCancelledError(
+                    "the call's Connection was closed",
+                    details={"by": "program", "closed": "connection"},
+                )
             connect = connect_limit(self._connect_timeout)
-            if connect is None:
+            if connect is not None and bound_ms == connect[0]:
+                limit = connect[1]
+            else:
                 from goodfetch_collie_client.generated.models import (
                     RunOrigin,
                     SettingLimit,
@@ -670,19 +725,13 @@ class ClientConnection:
                 )
 
                 limit = SettingLimit(
-                    key=(
-                        "timeout.connect"
-                        if deadline is None or deadline.value is None
-                        else deadline.key
-                    ),
+                    key=("timeout.connect" if deadline is None else deadline.key),
                     value=bound_ms or 0,
                     layer=SettingsLayer.run,
                     origin=RunOrigin.argument,
                 )
-            else:
-                limit = connect[1]
             raise phase_exceeded(
-                f"timeout.connect ({bound_ms} ms) passed before the Group member at "
+                f"{limit.key} ({bound_ms} ms) passed before the Group member at "
                 f"{advertise_url} completed the redirected handshake",
                 fix=(
                     "Raise connect()'s timeout, or check why the target Group member "
@@ -692,8 +741,10 @@ class ClientConnection:
                 started_at=started_at,
                 waited_for="hello",
             )
-        assert stream is not None and channel is not None
-        return stream, channel
+        if stream is None or channel is None:
+            message = "invariant: completed redirect handshake has stream and channel"
+            raise TypeError(message)
+        return stream, channel, owner, target_instance
 
     async def _follow_run_moved(
         self,
@@ -702,19 +753,121 @@ class ClientConnection:
         wire: Mapping[str, object],
         *,
         deadline: CallDeadline | None,
+        first_dispatched_timeout_ms: int | None = None,
+        client_expires_at: float | None = None,
         original: GoodfetchError,
     ) -> object:
-        """Follows a `run_moved` redirect to `advertise_url` once (ADR 0055)."""
-        stream, channel = await self._open_redirect_channel(
-            advertise_url, deadline=deadline, original=original
+        """Follows a `run_moved` redirect to `advertise_url` once (ADR 0038, ADR 0055).
+
+        For engine-kept explicit timeouts, sends any reduced
+        `first_dispatched_timeout_ms` untouched as wire `params["timeout"]`
+        without subtracting redirect RTT or handshake duration; for Client-kept
+        deadlines (`rewrite_timeout_param=False`, e.g. `dispatch_timeout`),
+        fails closed when already expired and carries remaining wall budget
+        (1 ms floor) across handshake and redirected call without mutating wire
+        `params["timeout"]`.
+        """
+        client_deadline_value = (
+            deadline.value
+            if deadline is not None
+            and not deadline.rewrite_timeout_param
+            and deadline.value is not None
+            and client_expires_at is not None
+            else None
         )
+        handshake_budget_ms = first_dispatched_timeout_ms
+        if (
+            deadline is not None
+            and client_deadline_value is not None
+            and client_expires_at is not None
+        ):
+            remaining_before = client_expires_at - anyio.current_time()
+            if remaining_before <= 0:
+                raise self._client_deadline_exceeded(
+                    operation, deadline.key, client_deadline_value, client_expires_at
+                )
+            handshake_budget_ms = max(1, math.ceil(remaining_before * 1000))
+        stream, channel, _, _ = await self._open_redirect_channel(
+            advertise_url,
+            deadline=deadline,
+            call_budget_ms=handshake_budget_ms,
+            original=original,
+        )
+        if (
+            deadline is not None
+            and client_deadline_value is not None
+            and client_expires_at is not None
+        ):
+            remaining_after = client_expires_at - anyio.current_time()
+            if remaining_after <= 0:
+                with anyio.CancelScope(shield=True):
+                    with contextlib.suppress(OSError):
+                        await stream.send_eof()
+                    await stream.aclose()
+                raise self._client_deadline_exceeded(
+                    operation, deadline.key, client_deadline_value, client_expires_at
+                )
+            redirect_wire: Mapping[str, object] = wire
+            redirect_deadline: CallDeadline | None = CallDeadline(
+                key=deadline.key,
+                value=max(1, math.ceil(remaining_after * 1000)),
+                rewrite_timeout_param=False,
+            )
+        else:
+            redirect_wire = (
+                {**wire, "timeout": first_dispatched_timeout_ms}
+                if first_dispatched_timeout_ms is not None
+                else wire
+            )
+            redirect_deadline = (
+                CallDeadline(
+                    key=deadline.key,
+                    value=first_dispatched_timeout_ms,
+                    rewrite_timeout_param=deadline.rewrite_timeout_param,
+                )
+                if first_dispatched_timeout_ms is not None and deadline is not None
+                else deadline
+            )
         try:
-            return await channel.call(operation, wire, deadline=deadline)
+            return await channel.call(
+                operation, redirect_wire, deadline=redirect_deadline
+            )
         finally:
             with anyio.CancelScope(shield=True):
                 with contextlib.suppress(OSError):
                     await stream.send_eof()
                 await stream.aclose()
+
+    def _client_deadline_exceeded(
+        self,
+        operation: str,
+        key: str,
+        value: int,
+        client_expires_at: float,
+    ) -> DeadlineExceededError:
+        from goodfetch_collie_client.generated.models import (
+            RunOrigin,
+            SettingLimit,
+            SettingsLayer,
+        )
+
+        started_at = client_expires_at - value / 1000
+        elapsed = max(0, round((anyio.current_time() - started_at) * 1000))
+        return DeadlineExceededError(
+            f"the call waited {value} ms after dispatch without an answer",
+            code="deadline_exceeded",
+            group="deadline_exceeded",
+            retryable=True,
+            operation=operation,
+            fix="Inspect the Run through authorized reads before trying again.",
+            limit=SettingLimit(
+                key=key,
+                value=value,
+                layer=SettingsLayer.run,
+                origin=RunOrigin.argument,
+            ),
+            details={"elapsed": elapsed},
+        )
 
     async def stream(
         self,
@@ -732,17 +885,20 @@ class ClientConnection:
         that id once the call is written, for the credits `notify` grants. A
         call that hears none, `notified` `None`, is sent again as it was once
         a dropped link is reached again, when its operation may be;
-        `events.subscribe` is sent again after the last event it read, as
-        the engine instance that published it, with the credits it had left,
-        so its readers lose no event (spec 606). If a streaming call fails
-        with `run_moved` carrying an `advertise_url` before any item arrives,
-        it follows the redirect once on a temporary channel and routes
-        credits and cancellation to it until the stream ends (ADR 0055).
+        `events.subscribe` preserves `run_id` alongside `after` across relinks,
+        follows single-hop `StreamRedirect` for Run-scoped Subscriptions, and
+        re-issues on the primary Connection if a redirected Subscription drops
+        mid-stream (spec 606, ADR 0055). If another streaming call fails with
+        `run_moved` carrying an `advertise_url` before any item arrives, it
+        follows the redirect once on a temporary channel and routes credits
+        and cancellation to it until the stream ends (ADR 0055).
         It carries its caller's Trace context (ADR 0132).
         """
         self.ensure_owner(method)
         self.ensure_open(method)
         params = carry(params, current())
+        if method == _EVENTS_SUBSCRIBE and resume is None:
+            return await self._stream_events_subscribe(params, notified, sent=sent)
         received_any = False
         orig_id: int | None = None
 
@@ -761,27 +917,18 @@ class ClientConnection:
 
         wrapped_notified = None if notified is None else on_notified
         try:
-            if not self._channel.relinks:
-                return await self._channel.stream(
-                    method, params, wrapped_notified, sent=on_sent
-                )
-            resumed: ResumableStream | None = (
-                ResumedEvents(None, lambda: self._engine_instance)
-                if resume is None and method == _EVENTS_SUBSCRIBE
-                else resume
-            )
-            if resumed is None:
+            if not self._channel.relinks or resume is None:
                 return await self._channel.stream(
                     method, params, wrapped_notified, sent=on_sent
                 )
 
             def resumed_notified(note_method: str, note_params: object) -> None:
-                resumed.notified(note_method, note_params)
+                resume.notified(note_method, note_params)
                 if wrapped_notified is not None:
                     wrapped_notified(note_method, note_params)
 
             return await self._channel.stream(
-                method, params, resumed_notified, sent=on_sent, resume=resumed
+                method, params, resumed_notified, sent=on_sent, resume=resume
             )
         except GoodfetchError as error:
             initial_credits = (
@@ -803,6 +950,267 @@ class ClientConnection:
             if orig_id is not None:
                 self._pending_stream_credits.pop(orig_id, None)
 
+    async def _stream_events_subscribe(
+        self,
+        params: Mapping[str, object],
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+    ) -> object:
+        """Runs `events.subscribe` with Run-scoped `StreamRedirect` (ADR 0055).
+
+        Preserves `run_id` alongside `after` across relinks, enforces fail-closed
+        single-hop guardrails, and re-issues on primary after a mid-stream drop.
+        """
+        base_params: dict[str, object] = {
+            k: v for k, v in params.items() if k != "after"
+        }
+        raw_run_id = base_params.get("run_id")
+        run_id: str | None = (
+            raw_run_id if isinstance(raw_run_id, str) and raw_run_id else None
+        )
+        last_read: dict[str, object] | None = _last_read_of(params.get("after"))
+        active_instance: str | None = self._engine_instance
+        received = 0
+        on_redirected_link = False
+        received_on_redirect = False
+        reissued_without_event = False
+        orig_id: int | None = None
+        active_stream: ByteStream | None = None
+        active_channel: Channel = self._channel
+        active_owner: _RedirectChannelOwner | None = None
+
+        def handle_notified(note_method: str, note_params: object) -> None:
+            nonlocal active_instance, last_read, received, received_on_redirect
+            nonlocal reissued_without_event
+            if note_method == "$/events":
+                if not on_redirected_link:
+                    active_instance = self._engine_instance
+                positions = _event_positions(note_params)
+                if positions:
+                    received += len(positions)
+                    if on_redirected_link:
+                        received_on_redirect = True
+                        reissued_without_event = False
+                    if active_instance is not None:
+                        last_read = {
+                            "engine_instance": active_instance,
+                            "position": positions[-1],
+                        }
+            if notified is not None:
+                notified(note_method, note_params)
+
+        def call_params() -> dict[str, object]:
+            return (
+                {**base_params}
+                if last_read is None
+                else {**base_params, "after": last_read}
+            )
+
+        async def close_active_stream() -> None:
+            nonlocal active_stream
+            stream_to_close = active_stream
+            active_stream = None
+            if stream_to_close is not None:
+                with anyio.CancelScope(shield=True):
+                    with contextlib.suppress(OSError):
+                        await stream_to_close.send_eof()
+                    await stream_to_close.aclose()
+
+        async def run_on_channel(
+            channel: Channel, *, is_primary: bool, first_call: bool
+        ) -> object:
+            nonlocal orig_id
+            sent_event = anyio.Event()
+            call_id_holder: list[int] = []
+            initial_outstanding: list[int] = []
+
+            def on_call_sent(call_id: int) -> None:
+                nonlocal orig_id
+                call_id_holder.append(call_id)
+                if first_call:
+                    orig_id = call_id
+                    self._events_stream_credits[call_id] = 0
+                    if sent is not None:
+                        sent(call_id)
+                elif orig_id is not None:
+                    total_granted = self._events_stream_credits.get(orig_id, 0)
+                    initial_outstanding.append(max(0, total_granted - received))
+                    self._redirected_streams[orig_id] = (channel, call_id)
+                    self._redirecting_streams.pop(orig_id, None)
+                sent_event.set()
+
+            async def grant_outstanding() -> None:
+                await sent_event.wait()
+                if not call_id_holder or not initial_outstanding:
+                    return
+                outstanding = initial_outstanding[0]
+                if outstanding > 0:
+                    await channel.notify(
+                        "$/credit", {"id": call_id_holder[0], "credits": outstanding}
+                    )
+
+            req_params = call_params()
+            if is_primary and self._channel.relinks:
+                resumed = ResumedEvents(
+                    None,
+                    lambda: self._engine_instance,
+                    base_params=base_params,
+                    initial_after=last_read,
+                )
+
+                def primary_notified(note_method: str, note_params: object) -> None:
+                    resumed.notified(note_method, note_params)
+                    handle_notified(note_method, note_params)
+
+                if first_call:
+                    return await channel.stream(
+                        _EVENTS_SUBSCRIBE,
+                        req_params,
+                        primary_notified,
+                        sent=on_call_sent,
+                        resume=resumed,
+                    )
+                result: object = None
+                err: Exception | BaseGoodfetchError | None = None
+                async with anyio.create_task_group() as group:
+                    group.start_soon(grant_outstanding)
+                    try:
+                        result = await channel.stream(
+                            _EVENTS_SUBSCRIBE,
+                            req_params,
+                            primary_notified,
+                            sent=on_call_sent,
+                            resume=resumed,
+                        )
+                    except (Exception, BaseGoodfetchError) as exc:
+                        err = exc
+                    group.cancel_scope.cancel()
+                if err is not None:
+                    raise err
+                return result
+
+            if first_call:
+                return await channel.stream(
+                    _EVENTS_SUBSCRIBE, req_params, handle_notified, sent=on_call_sent
+                )
+            result = None
+            err = None
+            with anyio.CancelScope() as redirect_scope:
+                if not is_primary:
+                    self._active_redirect_scopes.add(redirect_scope)
+                try:
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(grant_outstanding)
+                        try:
+                            result = await channel.stream(
+                                _EVENTS_SUBSCRIBE,
+                                req_params,
+                                handle_notified,
+                                sent=on_call_sent,
+                            )
+                        except (Exception, BaseGoodfetchError) as exc:
+                            err = exc
+                        group.cancel_scope.cancel()
+                finally:
+                    self._active_redirect_scopes.discard(redirect_scope)
+            if redirect_scope.cancelled_caught and err is None:
+                raise CallCancelledError(
+                    "the call's Connection was closed",
+                    details={"by": "program", "closed": "connection"},
+                )
+            if err is not None:
+                raise err
+            return result
+
+        first_call = True
+        try:
+            while True:
+                try:
+                    value = await run_on_channel(
+                        active_channel,
+                        is_primary=not on_redirected_link,
+                        first_call=first_call,
+                    )
+                    first_call = False
+                    redirect = _stream_redirect_of(value)
+                    if redirect is None:
+                        return value
+                    url, owner_name = redirect
+                    redirect_err = _stream_redirect_error(run_id, owner_name, url)
+                    if (
+                        on_redirected_link
+                        or run_id is None
+                        or self._hello_params is None
+                    ):
+                        raise redirect_err
+                    if orig_id is not None:
+                        self._redirecting_streams[orig_id] = 0
+                        self._redirected_streams.pop(orig_id, None)
+                    (
+                        active_stream,
+                        active_channel,
+                        active_owner,
+                        target_instance,
+                    ) = await self._open_redirect_channel(
+                        url, deadline=None, original=redirect_err
+                    )
+                    on_redirected_link = True
+                    received_on_redirect = False
+                    active_instance = target_instance
+                except GoodfetchError as error:
+                    first_call = False
+                    if (
+                        on_redirected_link
+                        and run_id is not None
+                        and active_owner is not None
+                        and active_owner.transport_ended
+                        and not self._ended
+                        and not self._closing.started
+                        and (received_on_redirect or not reissued_without_event)
+                    ):
+                        if orig_id is not None:
+                            self._redirecting_streams[orig_id] = 0
+                            self._redirected_streams.pop(orig_id, None)
+                        await close_active_stream()
+                        active_owner = None
+                        reissued_without_event = not received_on_redirect
+                        on_redirected_link = False
+                        received_on_redirect = False
+                        active_channel = self._channel
+                        active_instance = self._engine_instance
+                        continue
+                    advertise_url = (
+                        None
+                        if on_redirected_link
+                        or run_id is None
+                        or self._hello_params is None
+                        else _run_moved_advertise_url(error)
+                    )
+                    if advertise_url is not None:
+                        if orig_id is not None:
+                            self._redirecting_streams[orig_id] = 0
+                            self._redirected_streams.pop(orig_id, None)
+                        (
+                            active_stream,
+                            active_channel,
+                            active_owner,
+                            target_instance,
+                        ) = await self._open_redirect_channel(
+                            advertise_url, deadline=None, original=error
+                        )
+                        on_redirected_link = True
+                        received_on_redirect = False
+                        active_instance = target_instance
+                        continue
+                    raise
+        finally:
+            if orig_id is not None:
+                self._redirected_streams.pop(orig_id, None)
+                self._redirecting_streams.pop(orig_id, None)
+                self._events_stream_credits.pop(orig_id, None)
+            await close_active_stream()
+
     async def _follow_stream_run_moved(
         self,
         advertise_url: str,
@@ -819,7 +1227,7 @@ class ClientConnection:
             self._redirecting_streams[orig_id] = initial_credits
         stream: ByteStream | None = None
         try:
-            stream, channel = await self._open_redirect_channel(
+            stream, channel, _, _ = await self._open_redirect_channel(
                 advertise_url, deadline=None, original=original
             )
             redir_sent = anyio.Event()
@@ -845,16 +1253,26 @@ class ClientConnection:
                     )
 
             result: object = None
-            stream_error: Exception | None = None
-            async with anyio.create_task_group() as group:
-                group.start_soon(grant_initial)
+            stream_error: Exception | BaseGoodfetchError | None = None
+            with anyio.CancelScope() as redirect_scope:
+                self._active_redirect_scopes.add(redirect_scope)
                 try:
-                    result = await channel.stream(
-                        method, params, notified, sent=on_redir_sent
-                    )
-                except Exception as error:
-                    stream_error = error
-                group.cancel_scope.cancel()
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(grant_initial)
+                        try:
+                            result = await channel.stream(
+                                method, params, notified, sent=on_redir_sent
+                            )
+                        except (Exception, BaseGoodfetchError) as error:
+                            stream_error = error
+                        group.cancel_scope.cancel()
+                finally:
+                    self._active_redirect_scopes.discard(redirect_scope)
+            if redirect_scope.cancelled_caught and stream_error is None:
+                raise CallCancelledError(
+                    "the call's Connection was closed",
+                    details={"by": "program", "closed": "connection"},
+                )
             if stream_error is not None:
                 raise stream_error
             return result
@@ -873,6 +1291,12 @@ class ClientConnection:
         self.ensure_owner(method)
         call_id = params.get("id")
         if isinstance(call_id, int) and not isinstance(call_id, bool):
+            if method == "$/credit" and call_id in self._events_stream_credits:
+                credits_given = params.get("credits")
+                if isinstance(credits_given, int) and not isinstance(
+                    credits_given, bool
+                ):
+                    self._events_stream_credits[call_id] += credits_given
             redirected = self._redirected_streams.get(call_id)
             if redirected is not None:
                 redir_channel, redir_id = redirected
@@ -1657,6 +2081,8 @@ class ClientConnection:
         Returns:
             The ids of the calls it cancelled, as `cancel_all` returns them.
         """
+        for scope in list(self._active_redirect_scopes):
+            scope.cancel()
         return self._channel.cancel_all(
             CallCancelledError(
                 "the call's Connection was closed",
@@ -1845,9 +2271,11 @@ class _RedirectChannelOwner:
 
     def __init__(self, parent: ClientConnection) -> None:
         self._parent = parent
+        self.transport_ended = False
 
     async def ended(self, end: TransportEnd) -> GoodfetchError:
         _ = end
+        self.transport_ended = True
         return ClosedError(
             runtime_message(
                 "the redirected Group member closed the connection",
@@ -1861,6 +2289,72 @@ class _RedirectChannelOwner:
 
     def serves(self, request: ServedRequest) -> bool:
         return self._parent.serves(request)
+
+
+def _last_read_of(value: object) -> dict[str, object] | None:
+    """Extracts a wire `LastRead` dict when valid."""
+    members = object_members(value)
+    if members is None:
+        return None
+    instance = members.get("engine_instance")
+    position = members.get("position")
+    if (
+        isinstance(instance, str)
+        and isinstance(position, int)
+        and not isinstance(position, bool)
+    ):
+        return {"engine_instance": instance, "position": position}
+    return None
+
+
+def _event_positions(params: object) -> list[int]:
+    """Extracts event positions from a `$/events` batch in order."""
+    members = object_members(params)
+    events = None if members is None else members.get("events")
+    if not isinstance(events, list):
+        return []
+    positions: list[int] = []
+    for item in cast("list[object]", events):
+        fields = object_members(item)
+        if fields is None or not isinstance(fields.get("event"), str):
+            continue
+        pos = fields.get("position")
+        if isinstance(pos, int) and not isinstance(pos, bool):
+            positions.append(pos)
+    return positions
+
+
+def _stream_redirect_of(result: object) -> tuple[str, str] | None:
+    """Extracts `(url, owner)` from a `SubscriptionEnded` `StreamRedirect`, if any."""
+    members = object_members(result)
+    if members is None:
+        return None
+    redirect = object_members(members.get("redirect"))
+    if redirect is None:
+        return None
+    url = redirect.get("url")
+    owner = redirect.get("owner")
+    if isinstance(url, str) and isinstance(owner, str):
+        return url, owner
+    return None
+
+
+def _stream_redirect_error(run_id: str | None, owner: str, url: str) -> GoodfetchError:
+    """Builds the canonical `RunMovedError` for an unfollowed `StreamRedirect`."""
+    from goodfetch_collie_client.generated.errors import RunMovedError
+
+    details: dict[str, object] = {}
+    if run_id is not None:
+        details["run_id"] = run_id
+    if owner:
+        details["owner"] = owner
+    if url:
+        details["advertise_url"] = url
+    return RunMovedError(
+        f"the event Subscription redirected to Group member `{owner}`",
+        fix="Reconnect to the owning Group member or check its `daemon.advertise_url`.",
+        details=details,
+    )
 
 
 def _check_protocol_version(answer: object) -> tuple[Mapping[str, object], str]:

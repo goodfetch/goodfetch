@@ -186,6 +186,14 @@ impl ActiveDeadline {
         elapsed_millis(self.started_at, at)
     }
 
+    /// Remaining wall budget (`expires_at - at`, floored at 1 ms) for a
+    /// [`KeptBy::Client`] deadline, or `None` once already expired
+    /// (`at >= expires_at`).
+    #[must_use]
+    pub fn remaining_client_budget(&self, at: Instant) -> Option<Duration> {
+        remaining_client_budget(self.expires_at, at)
+    }
+
     /// Builds a typed [`QueueDeadlineError`] for an unsent call expiring at `at`.
     #[must_use]
     pub fn expired_error(&self, at: Instant, waited_for: WaitedFor) -> QueueDeadlineError {
@@ -452,6 +460,57 @@ pub fn now() -> Instant {
 pub fn now_on(runtime: &tokio::runtime::Handle) -> Instant {
     let _entered = runtime.enter();
     now()
+}
+
+/// Computes remaining wall budget (`expires_at - at`) for a Client-kept
+/// deadline (`KeptBy::Client`), floored at 1 ms when positive, or `None` when
+/// already expired (`at >= expires_at`) so callers fail closed without dialing
+/// a `run_moved` redirect (ADR 0038, 2026-12-28).
+#[must_use]
+pub fn remaining_client_budget(expires_at: Instant, at: Instant) -> Option<Duration> {
+    if at >= expires_at {
+        return None;
+    }
+    Some(
+        expires_at
+            .saturating_duration_since(at)
+            .max(Duration::from_millis(1)),
+    )
+}
+
+/// Computes the redirect handshake timeout and wire/call [`Deadline`] for a
+/// `run_moved` redirect given an optional reduced first-dispatched explicit
+/// wire timeout (`first_dispatched_ms`) from [`apply_queued_wire_timeout`].
+///
+/// - Explicit engine-kept deadlines clamp the redirect handshake against
+///   `first_dispatched_ms` (when reduced) or the original explicit `after`,
+///   and carry that exact duration to the temporary link without subtracting
+///   redirect RTT or handshake duration.
+/// - Resolved setting defaults return `None` for the handshake call bound so
+///   only `timeout.connect` applies and the target Group member applies its
+///   defaults afresh.
+#[must_use]
+pub fn redirect_engine_deadline(
+    deadline: Option<Deadline>,
+    first_dispatched_ms: Option<u64>,
+) -> (Option<Deadline>, Option<Duration>) {
+    match (deadline, first_dispatched_ms) {
+        (Some(Deadline::ExplicitEngine { setting, .. }), Some(ms)) => {
+            let reduced = Duration::from_millis(ms);
+            (
+                Some(Deadline::ExplicitEngine {
+                    setting,
+                    after: reduced,
+                }),
+                Some(reduced),
+            )
+        }
+        (Some(Deadline::ExplicitEngine { setting, after }), None) => (
+            Some(Deadline::ExplicitEngine { setting, after }),
+            Some(after),
+        ),
+        (other, _) => (other, other.and_then(Deadline::explicit_after)),
+    }
 }
 
 /// Whole milliseconds elapsed between `started_at` and `ended_at`.
@@ -779,6 +838,60 @@ mod tests {
             assert_eq!(active_client.started_at, t0);
             tokio::time::advance(Duration::from_millis(100)).await;
             assert_eq!(deadlines.next_expired().await, Some(42));
+        });
+    }
+
+    #[test]
+    fn redirect_engine_deadline_and_remaining_client_budget_preserve_bounds_and_floor() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let started = now();
+            let expires_at = started + Duration::from_millis(200);
+            assert_eq!(
+                super::remaining_client_budget(expires_at, started + Duration::from_millis(50)),
+                Some(Duration::from_millis(150))
+            );
+            // Positive sub-millisecond remaining budget floors at 1 ms.
+            assert_eq!(
+                super::remaining_client_budget(
+                    expires_at,
+                    started + Duration::from_micros(199_600)
+                ),
+                Some(Duration::from_millis(1))
+            );
+            // At or past expiry -> None (fail closed without dialing).
+            assert_eq!(super::remaining_client_budget(expires_at, expires_at), None);
+            assert_eq!(
+                super::remaining_client_budget(expires_at, expires_at + Duration::from_millis(5)),
+                None
+            );
+
+            // Reduced first-dispatched wire timeout overrides ExplicitEngine duration.
+            let explicit = Deadline::ExplicitEngine {
+                setting: "timeout.navigation",
+                after: Duration::from_millis(1_000),
+            };
+            let (redir_deadline, handshake) =
+                super::redirect_engine_deadline(Some(explicit), Some(600));
+            assert_eq!(
+                redir_deadline,
+                Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_millis(600),
+                })
+            );
+            assert_eq!(handshake, Some(Duration::from_millis(600)));
+
+            // ResolvedSetting leaves handshake call timeout None (uses timeout.connect alone).
+            let resolved = Deadline::ResolvedSetting("timeout.navigation");
+            assert_eq!(
+                super::redirect_engine_deadline(Some(resolved), None),
+                (Some(resolved), None)
+            );
         });
     }
 }

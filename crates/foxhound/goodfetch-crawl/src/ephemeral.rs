@@ -930,6 +930,9 @@ pub(crate) async fn handle_ask(
             }
             let _ = answer.send(res);
         }
+        Ask::Forwarded { answer, .. } => {
+            let _ = answer.send(Ok(None));
+        }
         Ask::Readmit { answer, .. } => {
             let _ = answer.send(Ok(None));
         }

@@ -55,6 +55,7 @@ class _Engine:
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, object]] = []
+        self.subscribe_params: list[tuple[int, dict[str, object]]] = []
         self._next_id = 1
         self._subscription = 0
         self._pages = 0
@@ -71,11 +72,12 @@ class _Engine:
         sent: Callable[[int], None] | None = None,
         resume: ResumableStream | None = None,
     ) -> object:
-        del params, resume  # Each call is told apart by its id.
+        del resume
         call_id = self._next_id
         self._next_id += 1
         if method == "events.subscribe":
             self._subscription = call_id
+            self.subscribe_params.append((call_id, dict(params)))
         self.sent.append((method, call_id))
         if notified is not None:
             self._notified[call_id] = notified
@@ -110,10 +112,13 @@ class _Engine:
             events.append(("session.page", page))
         self.publish_events(*events)
 
-    def publish_events(self, *events: tuple[str, object]) -> None:
-        """Sends a batch on the latest `events.subscribe`."""
+    def publish_events(
+        self, *events: tuple[str, object], call_id: int | None = None
+    ) -> None:
+        """Sends a batch on the latest (or named) `events.subscribe`."""
         batch = [{"event": name, "data": data} for name, data in events]
-        self._notified[self._subscription](EVENTS, {"events": batch})
+        target_id = self._subscription if call_id is None else call_id
+        self._notified[target_id](EVENTS, {"events": batch})
 
     def credits(self) -> list[object]:
         """The credits granted so far, in order."""
@@ -133,7 +138,11 @@ class _Listeners:
         self.endings: list[BaseGoodfetchError] = []
 
     def listen(
-        self, session: str, listener: Callable[[_Opened], Awaitable[None] | None]
+        self,
+        session: str,
+        listener: Callable[[_Opened], Awaitable[None] | None],
+        *,
+        run_id: str | None = None,
     ) -> Subscription:
         def mine(data: object) -> bool:
             members = object_members(data)
@@ -153,6 +162,7 @@ class _Listeners:
                 self.endings.append,
             ),
             self._order,
+            run_id=run_id,
         ).subscription()
 
 
@@ -479,3 +489,81 @@ async def test_mid_drain_close_and_callback_error_do_not_fire_spurious_ended() -
 
     assert listeners2.failures == [boom]
     assert listeners2.endings == []
+
+
+@pytest.mark.anyio
+async def test_keys_shared_subscription_by_optional_run_id() -> None:
+    """Keeps global (`None`) local and isolates one Subscription per active Run ID."""
+    engine = _Engine()
+    listeners = _Listeners(engine)
+    global_pages: list[str] = []
+    run1_a_pages: list[str] = []
+    run1_b_pages: list[str] = []
+    run2_pages: list[str] = []
+
+    sub_global = listeners.listen(
+        "sess-global", lambda opened: global_pages.append(opened.page_id)
+    )
+    sub_run1_a = listeners.listen(
+        "sess-r1-a",
+        lambda opened: run1_a_pages.append(opened.page_id),
+        run_id="run-1",
+    )
+    sub_run1_b = listeners.listen(
+        "sess-r1-b",
+        lambda opened: run1_b_pages.append(opened.page_id),
+        run_id="run-1",
+    )
+    sub_run2 = listeners.listen(
+        "sess-r2",
+        lambda opened: run2_pages.append(opened.page_id),
+        run_id="run-2",
+    )
+    await anyio.wait_all_tasks_blocked()
+    await _settled()
+
+    assert [params for _, params in engine.subscribe_params] == [
+        {},
+        {"run_id": "run-1"},
+        {"run_id": "run-2"},
+    ]
+    global_id, run1_id, run2_id = (call_id for call_id, _ in engine.subscribe_params)
+
+    # Deliver on each entry independently.
+    engine.publish_events(
+        ("session.page", {"page_id": "p-global", "session_id": "sess-global"}),
+        ("session.page", {"page_id": "p-leaked", "session_id": "sess-r1-a"}),
+        call_id=global_id,
+    )
+    engine.publish_events(
+        ("session.page", {"page_id": "p-r1-a", "session_id": "sess-r1-a"}),
+        ("session.page", {"page_id": "p-r1-b", "session_id": "sess-r1-b"}),
+        call_id=run1_id,
+    )
+    engine.publish_events(
+        ("session.page", {"page_id": "p-r2", "session_id": "sess-r2"}),
+        call_id=run2_id,
+    )
+    await _settled()
+
+    assert global_pages == ["p-global"]
+    assert run1_a_pages == ["p-r1-a"]
+    assert run1_b_pages == ["p-r1-b"]
+    assert run2_pages == ["p-r2"]
+
+    # Closing one run-1 reader keeps run-1 open; closing the second cancels ONLY run-1.
+    sub_run1_a.close()
+    await _settled()
+    assert ("$/cancel", run1_id) not in engine.sent
+
+    sub_run1_b.close()
+    await _settled()
+    assert ("$/cancel", run1_id) in engine.sent
+    assert ("$/cancel", global_id) not in engine.sent
+    assert ("$/cancel", run2_id) not in engine.sent
+
+    sub_global.close()
+    sub_run2.close()
+    await _settled()
+    assert ("$/cancel", global_id) in engine.sent
+    assert ("$/cancel", run2_id) in engine.sent

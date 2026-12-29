@@ -433,6 +433,24 @@ impl SinkProcessSink {
         })
     }
 
+    /// Probes the Sink process asynchronously (`sink.probe`), reporting its
+    /// Guarantee class and per-Dataset watermarks while preserving the typed
+    /// [`PluginSinkError`] before [`Primitives`] translation (ADRs 0026 and
+    /// 0127).
+    ///
+    /// # Errors
+    ///
+    /// [`PluginSinkError::Call`] when the Sink process fails, times out under
+    /// `timeout.sink_write`, is unavailable, or refuses a tampered restart
+    /// with `PLUGIN_NOT_ALLOWED`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight `sink.probe` call.
+    pub async fn probe_async(&self, run: &RunCopy) -> Result<Probe, PluginSinkError> {
+        self.inner.probe_async(run).await
+    }
+
     /// Verified SHA-256 digest of the running Sink process executable.
     #[must_use]
     pub const fn digest(&self) -> &Sha256Digest {
@@ -843,38 +861,28 @@ fn build_sink_process_command(config: &SinkProcessRestartConfig, verified_file: 
 }
 
 impl Primitives for SinkProcessSink {
-    type Error = PluginSinkError;
-
     fn published_records(&self) -> Option<u64> {
         self.inner.published_records()
     }
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         self.inner.probe(run)
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         self.inner.write(batch)
     }
 
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, Self::Error> {
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
         self.inner.write_with_timeout(batch, timeout)
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         self.inner.finish(run)
     }
 
     fn dedup_window(&self) -> Option<Duration> {
         self.inner.dedup_window()
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        map_sink_process_failure(&self.name, error)
     }
 }
 
@@ -980,6 +988,14 @@ mod tests {
 
     #[test]
     fn mongodb_is_registered_as_first_party_sink_process() {
+        fn assert_probe_async_send<'a>(
+            sink: &'a SinkProcessSink,
+            run: &'a crate::contract::RunCopy,
+        ) -> impl std::future::Future<Output = Result<crate::contract::Probe, PluginSinkError>> + Send + 'a
+        {
+            sink.probe_async(run)
+        }
+        let _ = assert_probe_async_send;
         let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
         assert_eq!(spec.binary_name(), "goodfetch-plugin-sink-mongodb");
         assert_eq!(spec.default_target(), "records");
@@ -1630,7 +1646,6 @@ mod tests {
             // `child_owner.blocking`, detects tampering, and stops the instance with
             // `PLUGIN_NOT_ALLOWED` (Permanent).
             let err = sink
-                .inner
                 .probe_async(&RunCopy {
                     run_id: "r-tamper".into(),
                     run_epoch: 1,

@@ -24,9 +24,9 @@ use connector::{
     resolve_connect_timeout,
 };
 use goodfetch_collie_client::ConnectTimeout;
-use goodfetch_engine::audit::{AuditLog, Origin};
+use goodfetch_engine::audit::AuditLog;
 use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
-use goodfetch_engine::endpoint::{Refusals, Termination};
+use goodfetch_engine::endpoint::{Authorities, Exposure, Refusals, Termination};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::settings::{Resolved, SettingsError, get_or_default};
 use goodfetch_engine::tasks::TaskOwner;
@@ -45,7 +45,7 @@ use goodfetch_mcp::transports::{
     self, BoundHttpServer, DEFAULT_HTTP_BIND, HttpAuth, HttpOAuthFetcher, HttpRefusalRecorder,
     HttpServerConfig, HttpTls, HttpTlsAcceptor, SharedRefusalRecorder, SharedTlsAcceptor,
 };
-use goodfetch_protocol::audit::{Actor, Listener, RefusalReason, TLS_TERMINATED_UPSTREAM};
+use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
@@ -559,7 +559,14 @@ async fn activate_http_tls(
     clock: goodfetch_engine::clock::Clock,
     audit_owner: &TaskOwner,
 ) -> HttpTls {
-    match termination {
+    let exposure = Exposure {
+        authorities: Authorities::loopback(bind),
+        termination,
+    };
+    exposure
+        .record_upstream(audit, bind.to_string(), clock.timestamp())
+        .await;
+    match exposure.termination {
         Termination::Plain => HttpTls::Plain,
         Termination::Tls(certificate) => {
             HttpTls::Direct(SharedTlsAcceptor::new(ServingCertificateAcceptor {
@@ -567,34 +574,7 @@ async fn activate_http_tls(
                 owner: Arc::new(audit_owner.child()),
             }))
         }
-        Termination::Upstream(proxies) => {
-            let trusted: Vec<String> = proxies.iter().map(ToString::to_string).collect();
-            let origin = Origin {
-                actor: Actor::Engine,
-                surface: None,
-                layer: None,
-                run_id: None,
-            };
-            let details = serde_json::json!({
-                "address": bind.to_string(),
-                "trusted_proxies": trusted,
-            });
-            if let Err(error) = audit
-                .record(
-                    &origin,
-                    &TLS_TERMINATED_UPSTREAM,
-                    details,
-                    clock.timestamp(),
-                )
-                .await
-            {
-                tracing::error!(
-                    %error,
-                    "the Audit log did not record that MCP HTTP TLS is terminated upstream"
-                );
-            }
-            HttpTls::Upstream(proxies)
-        }
+        Termination::Upstream(proxies) => HttpTls::Upstream(proxies),
     }
 }
 
@@ -928,3 +908,6 @@ async fn serve_http_in_process(
     tracing::debug!(?engine_end, "in-process MCP engine stopped");
     http_res.map_err(|err| err.to_string())
 }
+
+#[cfg(test)]
+mod tests;

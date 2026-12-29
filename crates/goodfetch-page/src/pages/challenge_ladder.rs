@@ -32,7 +32,7 @@ use goodfetch_protocol::run::{EngineStep, PauseOrigin};
 use super::arrival;
 use super::blocked;
 use super::blocking_off::ChallengeRetryResult;
-use super::{ConsentObserved, DetectedNavigation, Pages};
+use super::{ConsentObserved, Pages};
 use crate::blocks::Block;
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{Arrived, ArrivedDocument};
@@ -577,11 +577,7 @@ impl Pages {
             received,
         } = document;
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
-        let DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = match self
+        let (block, consent_observed, read) = match self
             .detect_navigation(page, &judging, &mut new_response, loader, true)
             .await
         {
@@ -830,7 +826,9 @@ impl Pages {
                     }
                 };
                 let arrived_doc = match events {
-                    Some(events) => arrival::arrived(page_id, arrived, events).await,
+                    Some(events) => {
+                        arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+                    }
                     None => match arrived {
                         Arrived::Document(doc) => doc.map(|doc| *doc),
                         Arrived::Download { .. } => None,
@@ -864,11 +862,7 @@ impl Pages {
                 .or_else(|| Some(PageEvents::loader_of(&response.request_id))),
         );
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
-        let DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = match self
+        let (block, consent_observed, read) = match self
             .detect_navigation(
                 page,
                 &judging,

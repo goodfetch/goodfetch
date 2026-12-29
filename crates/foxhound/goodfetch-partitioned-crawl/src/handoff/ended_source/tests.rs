@@ -583,11 +583,15 @@ fn create_kept_partition_folder(
             id TEXT NOT NULL PRIMARY KEY,
             url TEXT NOT NULL,
             method TEXT NOT NULL,
+            headers TEXT,
+            secret_headers TEXT,
             body BLOB,
             label TEXT NOT NULL,
             depth INTEGER NOT NULL,
             priority INTEGER NOT NULL,
             forefront INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retried_from INTEGER NOT NULL DEFAULT 0,
             position INTEGER NOT NULL,
             domain_key TEXT,
             status TEXT NOT NULL
@@ -758,11 +762,15 @@ fn create_wal_visited_only_kept_partition(
                 id TEXT NOT NULL PRIMARY KEY,
                 url TEXT NOT NULL,
                 method TEXT NOT NULL,
+                headers TEXT,
+                secret_headers TEXT,
                 body BLOB,
                 label TEXT NOT NULL,
                 depth INTEGER NOT NULL,
                 priority INTEGER NOT NULL,
                 forefront INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retried_from INTEGER NOT NULL DEFAULT 0,
                 position INTEGER NOT NULL,
                 domain_key TEXT,
                 status TEXT NOT NULL
@@ -961,11 +969,15 @@ fn populate_archive_run_db(folder: &Path, crawl_id: &RunId, saved_map: &Partitio
             id TEXT NOT NULL PRIMARY KEY,
             url TEXT NOT NULL,
             method TEXT NOT NULL,
+            headers TEXT,
+            secret_headers TEXT,
             body BLOB,
             label TEXT NOT NULL,
             depth INTEGER NOT NULL,
             priority INTEGER NOT NULL,
             forefront INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retried_from INTEGER NOT NULL DEFAULT 0,
             position INTEGER NOT NULL,
             domain_key TEXT,
             status TEXT NOT NULL
@@ -1162,6 +1174,7 @@ fn an_ended_receiver_without_work_items_or_domain_state_keeps_transferred_visits
         seen_fingerprints: vec!["key:opaque".to_owned()],
         domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
 
     install_ended_domain_snapshot(&run_file, None, &snapshot).unwrap();
@@ -1183,6 +1196,7 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
         seen_fingerprints: vec!["https://alpha.test/1".to_owned(), "key:opaque-1".to_owned()],
         domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, None, &snapshot)
         .expect("offline install into finished Partition succeeds");
@@ -1226,17 +1240,21 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
     let mut with_pending = snapshot;
     with_pending
         .pending
-        .push(goodfetch_crawl::partition::DomainHandoffItem {
+        .push(goodfetch_crawl::partition::TransferredCrawlRequest {
             url: "https://alpha.test/pending".to_owned(),
             label: "page".to_owned(),
             payload: None,
             method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
             body: None,
             key: None,
             priority: 0,
             forefront: false,
             depth: 0,
-            domain_key: "alpha.test".to_owned(),
+            is_seed: false,
+            attempts: 0,
+            retried_from: 0,
         });
     assert!(matches!(
         install_ended_domain_snapshot(&run_file, None, &with_pending),
@@ -1305,6 +1323,7 @@ fn install_ended_domain_snapshot_purges_preexisting_pending_work_items_in_seen_f
         ],
         domain_state: BTreeMap::new(),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, None, &snapshot).expect(
         "offline install must purge matching pending work items before inserting handoff visits",
@@ -1489,11 +1508,15 @@ async fn adopt_archives_empty_kept_partition_once_when_not_yet_archived() {
                 id TEXT NOT NULL PRIMARY KEY,
                 url TEXT NOT NULL,
                 method TEXT NOT NULL,
+                headers TEXT,
+                secret_headers TEXT,
                 body BLOB,
                 label TEXT NOT NULL,
                 depth INTEGER NOT NULL,
                 priority INTEGER NOT NULL,
                 forefront INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retried_from INTEGER NOT NULL DEFAULT 0,
                 position INTEGER NOT NULL,
                 domain_key TEXT,
                 status TEXT NOT NULL
@@ -1585,11 +1608,15 @@ fn populate_partition_tables_on_conn(
             id TEXT NOT NULL PRIMARY KEY,
             url TEXT NOT NULL,
             method TEXT NOT NULL,
+            headers TEXT,
+            secret_headers TEXT,
             body BLOB,
             label TEXT NOT NULL,
             depth INTEGER NOT NULL,
             priority INTEGER NOT NULL,
             forefront INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retried_from INTEGER NOT NULL DEFAULT 0,
             position INTEGER NOT NULL,
             domain_key TEXT,
             status TEXT NOT NULL
@@ -1752,6 +1779,7 @@ fn per_install_live_vfs_supports_offline_reads_writes_and_dataset_records() {
         seen_fingerprints: vec!["https://beta.test/9".to_owned()],
         domain_state: BTreeMap::from([("politeness".to_owned(), json!({ "delay_ms": 100 }))]),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, Some(&per_major), &incoming)
         .expect("live per_install VFS must install adopted snapshot");
@@ -2137,6 +2165,7 @@ fn install_ended_domain_snapshot_rejects_live_writer_lock() {
         seen_fingerprints: vec!["GET https://raced.test/1".to_owned()],
         domain_state: BTreeMap::from([("wall_allowance".to_owned(), json!({ "stopped": true }))]),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     let err = install_ended_domain_snapshot(&run_file, None, &snapshot)
         .expect_err("live run.lock must reject offline snapshot install");
@@ -2229,6 +2258,7 @@ fn per_install_concurrent_scoped_access_and_missing_run_do_not_clobber_vfs() {
                             json!({ "worker": idx, "iter": iter }),
                         )]),
                         useful_identities: Vec::new(),
+                        scope_seeds: Vec::new(),
                     };
                     install_ended_domain_snapshot(&run_file, Some(&per_major), &snapshot)
                         .expect("concurrent scoped per_install write must succeed");

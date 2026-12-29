@@ -59,7 +59,9 @@
     {
       "expect": {
         "method": "events.subscribe",
-        "params": {}
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
       }
     },
     {
@@ -131,6 +133,7 @@
       "expect": {
         "method": "events.subscribe",
         "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
           "after": {
             "engine_instance": "0123456789abcdef",
             "position": 1

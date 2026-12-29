@@ -1,5 +1,5 @@
 use goodfetch_engine::CallError;
-use goodfetch_fetch_tier::{BrowserStop, Stop};
+use goodfetch_fetch_tier::Stop;
 use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
@@ -27,8 +27,7 @@ fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors
     #[case] error: CallError,
     #[case] expected: Result<AttemptEnd, &'static str>,
 ) {
-    let result =
-        single_browser_error_end(&BrowserStop::default(), error).map_err(|error| error.code());
+    let result = single_browser_error_end(None, error).map_err(|error| error.code());
     assert_eq!(result, expected);
 }
 
@@ -42,7 +41,7 @@ fn browser_refusal_skips_with_the_original_message(
     #[case] reason: SkipReason,
 ) {
     let error = CallError::new(code, "blocked by site", &details);
-    let ended = single_browser_error_end(&BrowserStop::default(), error).unwrap();
+    let ended = single_browser_error_end(None, error).unwrap();
     assert_eq!(
         ended,
         AttemptEnd::Skipped {
@@ -62,7 +61,7 @@ fn setup_and_cancellation_errors_keep_their_rpc_details(
     #[case] code: &'static ErrorCodeDefinition,
 ) {
     let error = CallError::new(code, "setup failed", &json!({ "path": "a.warc" }));
-    let returned = single_browser_error_end(&BrowserStop::default(), error).unwrap_err();
+    let returned = single_browser_error_end(None, error).unwrap_err();
     assert_eq!(returned.code(), code.name);
     assert_eq!(returned.details().unwrap()["path"], "a.warc");
 }
@@ -75,7 +74,7 @@ fn a_navigation_failure_preserves_its_attempt_error() {
         &json!({ "url": "https://example.test/" }),
     )
     .non_retryable();
-    let ended = single_browser_error_end(&BrowserStop::default(), nav).unwrap();
+    let ended = single_browser_error_end(None, nav).unwrap();
     let AttemptEnd::Failed { error } = ended else {
         panic!("expected a failed attempt");
     };
@@ -87,13 +86,12 @@ fn a_navigation_failure_preserves_its_attempt_error() {
 
 #[test]
 fn a_recorded_browser_stop_wins_over_a_later_error() {
-    let recorded = BrowserStop::default();
-    recorded.record(Stop::NotModified {
+    let recorded = Some(Stop::NotModified {
         headers: Vec::new(),
     });
     let later = CallError::protocol(ProtocolFailure::InvalidParams, "ignored");
 
-    let ended = single_browser_error_end(&recorded, later).unwrap();
+    let ended = single_browser_error_end(recorded, later).unwrap();
 
     assert_eq!(ended, AttemptEnd::Returned);
 }
@@ -108,7 +106,7 @@ fn classify_browser_open_error_maps_challenge_unsolved_to_blocked(
     #[case] expected: &str,
 ) {
     let error = CallError::new(&CHALLENGE_UNSOLVED, "challenge unsolved", &details);
-    let ended = single_browser_error_end(&BrowserStop::default(), error).unwrap();
+    let ended = single_browser_error_end(None, error).unwrap();
     let AttemptEnd::Blocked { cause } = ended else {
         panic!("expected a blocked attempt");
     };

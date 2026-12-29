@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
+use goodfetch_crawl::partition::{PartitionRouter, RoutedCrawlRequest};
 use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -23,7 +23,6 @@ use goodfetch_engine::run_state::{BatchSync, Durability};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_frontier::{DomainKeys, host_of};
-use goodfetch_protocol::connection::StoppedBy;
 use goodfetch_protocol::foxhound::crawl::DEFAULT_REPORT_DOMAIN_BYTES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::durability::{MEMORY_BUDGET, RUN_STATE_MEMORY_BUDGET};
@@ -32,13 +31,14 @@ use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
 
 use self::outbox::{DeleteFailure, ForwardOutbox, PriorOutbox, SpillFailure};
+use super::State;
 use super::balance::{
     self, IncompleteSettlementInput, PreviousBalance, PriorBalanceEvidence, ReportDomains,
     report_domain_bytes_from_resolved,
 };
-use super::{PREPARED_TTL, StartTicket, State};
+use super::start_gate::StartWaiter;
 use crate::forwarding::{
-    ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS,
+    ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
 };
 use crate::handoff::{
     ForwardStatusResponse, PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER,
@@ -131,61 +131,12 @@ pub(super) enum ForwarderStop {
 
 #[derive(Debug, Default)]
 struct ForwarderHandleState {
-    admission: Option<StartAdmission>,
     queued_items: usize,
     recovering: bool,
     closed: bool,
     failure: Option<ForwarderFailure>,
     settlement: Option<ForwardingSettlement>,
-    overflow_inbox: VecDeque<ForwardedItem>,
-}
-
-/// One decision per launch attempt. A resumed driver can replace its initial
-/// router before the coordinator receives the start reply.
-#[derive(Clone, Debug)]
-struct StartAdmission {
-    ticket: StartTicket,
-    deadline: tokio::time::Instant,
-    decision: watch::Sender<AdmissionDecision>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdmissionDecision {
-    Waiting,
-    Released,
-    Cancelled,
-}
-
-impl StartAdmission {
-    fn decide(&self, decision: AdmissionDecision) -> AdmissionDecision {
-        self.decision.send_if_modified(|current| {
-            if *current == AdmissionDecision::Waiting {
-                *current = decision;
-                true
-            } else {
-                false
-            }
-        });
-        *self.decision.borrow()
-    }
-
-    async fn wait(&self, run: &RunIdentity) -> Option<StopReason> {
-        let mut decision = self.decision.subscribe();
-        let clock = run.clock();
-        let abandoned = StopReason::Abort {
-            by: StoppedBy::Program,
-            person: None,
-        };
-        tokio::select! {
-            biased;
-            reason = run.stopping() => return Some(reason),
-            () = run.owner().cancelled() => return Some(run.stop_reason().unwrap_or(abandoned)),
-            _ = decision.wait_for(|&value| value != AdmissionDecision::Waiting) => {}
-            () = clock.sleep_until(self.deadline) => {}
-        }
-        (self.decide(AdmissionDecision::Cancelled) != AdmissionDecision::Released)
-            .then(|| run.stop_reason().unwrap_or(abandoned))
-    }
+    overflow_inbox: VecDeque<RoutedCrawlRequest>,
 }
 
 /// Only live routers, workers and their reports keep a source alive.
@@ -288,6 +239,7 @@ struct LateReporter {
 /// (#4478).
 pub(super) struct ForwarderHandle {
     state: Mutex<ForwarderHandleState>,
+    start_waiter: Mutex<Option<StartWaiter>>,
     attached_seq: AtomicU64,
     stop_tx: watch::Sender<ForwarderStop>,
     exit_tx: watch::Sender<bool>,
@@ -326,83 +278,16 @@ impl Drop for ForwarderExitGuard {
 }
 
 impl ForwarderHandle {
-    pub(super) fn blocks_start(
-        &self,
-        ticket: Option<&StartTicket>,
-        now: tokio::time::Instant,
-    ) -> bool {
-        self.state.lock().admission.as_ref().is_some_and(|start| {
-            // A cancelled opener may never have spawned the driver that
-            // would observe this deadline. A new attempt can take over then.
-            Some(&start.ticket) == ticket
-                || (now < start.deadline && *start.decision.borrow() == AdmissionDecision::Waiting)
-        })
+    pub(super) fn is_running(&self) -> bool {
+        !self.is_finished() && *self.stop_tx.borrow() == ForwarderStop::Running
     }
 
-    pub(super) fn blocks_failed_start_removal(
-        &self,
-        failed_token: Option<&str>,
-        now: tokio::time::Instant,
-    ) -> bool {
-        if self.is_finished() || *self.stop_tx.borrow() != ForwarderStop::Running {
-            return false;
-        }
-        let guard = self.state.lock();
-        if self.is_finished() || *self.stop_tx.borrow() != ForwarderStop::Running {
-            return false;
-        }
-        match guard.admission.as_ref() {
-            // Live released, resumed, or unticketed running forwarder.
-            None => true,
-            Some(start) => match *start.decision.borrow() {
-                AdmissionDecision::Released => true,
-                AdmissionDecision::Cancelled => false,
-                AdmissionDecision::Waiting => {
-                    now < start.deadline && Some(start.ticket.token.as_str()) != failed_token
-                }
-            },
-        }
+    pub(super) fn set_start_waiter(&self, waiter: StartWaiter) {
+        *self.start_waiter.lock() = Some(waiter);
     }
 
-    pub(super) fn hold_start(&self, ticket: StartTicket, clock: Clock) {
-        self.state.lock().admission = Some(StartAdmission {
-            ticket,
-            deadline: clock.now() + PREPARED_TTL,
-            decision: watch::channel(AdmissionDecision::Waiting).0,
-        });
-    }
-
-    pub(super) fn has_start_ticket(&self, ticket: &StartTicket) -> bool {
-        self.state
-            .lock()
-            .admission
-            .as_ref()
-            .is_some_and(|start| start.ticket == *ticket)
-    }
-
-    pub(super) fn clear_start_admission(&self) {
-        self.state.lock().admission = None;
-    }
-
-    pub(super) fn inherit_opening_start(
-        &self,
-        previous: &Self,
-        ticket: &StartTicket,
-        cancelled: bool,
-        now: tokio::time::Instant,
-    ) {
-        let pending = previous
-            .state
-            .lock()
-            .admission
-            .take()
-            .filter(|start| start.ticket == *ticket);
-        if let Some(start) = pending {
-            if cancelled || now >= start.deadline {
-                start.decide(AdmissionDecision::Cancelled);
-            }
-            self.state.lock().admission = Some(start);
-        }
+    pub(super) fn clear_start_waiter(&self) {
+        *self.start_waiter.lock() = None;
     }
 
     pub(super) fn attached_seq(&self) -> u64 {
@@ -411,45 +296,6 @@ impl ForwarderHandle {
 
     pub(super) fn set_attached_seq(&self, seq: u64) {
         self.attached_seq.store(seq, Ordering::Release);
-    }
-
-    pub(super) fn has_start_ticket_on_drop(&self, ticket: &StartTicket) -> bool {
-        self.state.lock_on_drop().is_some_and(|guard| {
-            guard
-                .admission
-                .as_ref()
-                .is_some_and(|s| s.ticket == *ticket)
-        })
-    }
-
-    pub(super) fn cancel_on_drop(&self) {
-        if let Some(guard) = self.state.lock_on_drop()
-            && let Some(start) = guard.admission.as_ref()
-        {
-            start.decide(AdmissionDecision::Cancelled);
-        }
-        self.stop_forwarding();
-    }
-
-    pub(super) fn cancel_start(&self, ticket: &StartTicket) -> bool {
-        self.state.lock().admission.as_ref().is_some_and(|start| {
-            start.ticket == *ticket
-                && start.decide(AdmissionDecision::Cancelled) == AdmissionDecision::Cancelled
-        })
-    }
-
-    pub(super) fn release_start(&self, ticket: &StartTicket, now: tokio::time::Instant) -> bool {
-        let Some(start) = self.state.lock().admission.clone() else {
-            return false;
-        };
-        // The timer may have expired without the driver having been polled.
-        // A confirmed decision stays idempotent even if the answer was lost.
-        let decision = if now < start.deadline {
-            AdmissionDecision::Released
-        } else {
-            AdmissionDecision::Cancelled
-        };
-        start.ticket == *ticket && start.decide(decision) == AdmissionDecision::Released
     }
 
     pub(super) fn for_target(
@@ -473,6 +319,7 @@ impl ForwarderHandle {
         (
             Arc::new(Self {
                 state: Mutex::new(ForwarderHandleState::default()),
+                start_waiter: Mutex::new(None),
                 attached_seq: AtomicU64::new(0),
                 stop_tx,
                 exit_tx,
@@ -548,8 +395,9 @@ impl ForwarderHandle {
     }
 
     pub(super) fn cancel(&self) {
-        if let Some(start) = &self.state.lock().admission {
-            start.decide(AdmissionDecision::Cancelled);
+        let waiter = self.start_waiter.lock().clone();
+        if let Some(waiter) = waiter {
+            waiter.cancel();
         }
         self.stop_forwarding();
     }
@@ -608,7 +456,7 @@ impl ForwarderHandle {
 
     /// Counts `items` as refused. Returns whether the caller has to start the
     /// task that reports the total: a running one picks the new total up.
-    fn note_rejected(&self, items: &[ForwardedItem]) -> bool {
+    fn note_rejected(&self, items: &[RoutedCrawlRequest]) -> bool {
         let mut rejected = self.source.lock();
         rejected.count = rejected.count.saturating_add(items.len());
         rejected
@@ -655,7 +503,7 @@ impl ForwarderHandle {
         });
     }
 
-    fn try_begin_enqueue(self: &Arc<Self>, items: &[ForwardedItem]) -> bool {
+    fn try_begin_enqueue(self: &Arc<Self>, items: &[RoutedCrawlRequest]) -> bool {
         let start_report = {
             let mut guard = self.state.lock();
             if !guard.closed {
@@ -698,7 +546,7 @@ impl ForwarderHandle {
         )
     }
 
-    fn push_overflow_inbox(self: &Arc<Self>, items: Vec<ForwardedItem>) {
+    fn push_overflow_inbox(self: &Arc<Self>, items: Vec<RoutedCrawlRequest>) {
         let mut guard = self.state.lock();
         if guard.closed {
             drop(guard);
@@ -731,7 +579,7 @@ impl ForwarderHandle {
         self.overflow_notify.notify_one();
     }
 
-    fn fail_closed_post_exit(self: &Arc<Self>, items: &[ForwardedItem]) {
+    fn fail_closed_post_exit(self: &Arc<Self>, items: &[RoutedCrawlRequest]) {
         let start_report = {
             let mut guard = self.state.lock();
             guard.closed = true;
@@ -745,7 +593,7 @@ impl ForwarderHandle {
         }
     }
 
-    fn take_overflow_inbox(&self) -> Vec<ForwardedItem> {
+    fn take_overflow_inbox(&self) -> Vec<RoutedCrawlRequest> {
         let mut guard = self.state.lock();
         guard.overflow_inbox.drain(..).collect()
     }
@@ -753,7 +601,7 @@ impl ForwarderHandle {
     /// Close admission and take the worker's last batch together. An existing
     /// overflow belongs to the worker. From here on a rejected sender reports
     /// its own failure, even while the worker is still writing the outbox.
-    fn close_inbox(&self) -> Vec<ForwardedItem> {
+    fn close_inbox(&self) -> Vec<RoutedCrawlRequest> {
         let mut guard = self.state.lock();
         guard.closed = true;
         // Pending links stay visible to run.report until the terminal record
@@ -804,7 +652,7 @@ pub(super) struct LivePartitionRouter {
     member_name: String,
     map: Arc<RwLock<Arc<PartitionMap>>>,
     domain_keys: Arc<DomainKeys>,
-    outbound: mpsc::Sender<Vec<ForwardedItem>>,
+    outbound: mpsc::Sender<Vec<RoutedCrawlRequest>>,
     handle: Arc<ForwarderHandle>,
     /// Per-domain active fetch count so `goodfetch::partition` `start_fetch` /
     /// `finish_fetch` transitions match `PartitionHandoff.tla`'s set-valued
@@ -824,17 +672,15 @@ impl PartitionRouter for LivePartitionRouter {
         run: &'a RunIdentity,
     ) -> std::pin::Pin<Box<dyn Future<Output = Option<StopReason>> + Send + 'a>> {
         Box::pin(async move {
-            let admission = self.handle.state.lock().admission.clone()?;
-            let reason = admission.wait(run).await;
-            // Cancel before clearing `admission` so `stop_tx` and the
-            // admission decision transition to `Cancelled` before `admission`
-            // becomes `None` (preventing a `blocks_failed_start_removal` TOCTOU).
+            let waiter = self.handle.start_waiter.lock().clone()?;
+            let reason = waiter.wait(run).await;
+            // `waiter.wait` already transitioned the gate's single watch to
+            // `Cancelled` before returning `Some(reason)`. Cancel the
+            // forwarder before forgetting the waiter handle.
             if reason.is_some() {
                 self.handle.cancel();
             }
-            // Routers can outlive their Runs. The bounded preparation table
-            // owns replay receipts, so the router can forget its watch here.
-            self.handle.state.lock().admission = None;
+            self.handle.clear_start_waiter();
             reason
         })
     }
@@ -858,7 +704,7 @@ impl PartitionRouter for LivePartitionRouter {
         }
     }
 
-    fn forward(&self, items: Vec<ForwardedItem>) {
+    fn forward(&self, items: Vec<RoutedCrawlRequest>) {
         if items.is_empty() {
             return;
         }
@@ -972,21 +818,20 @@ impl From<DeleteFailure> for DrainStop {
 
 async fn admit_local_reclassified(
     outbox: &mut ForwardOutbox,
-    local_items: Vec<(u64, ForwardedLink)>,
+    local_items: Vec<(u64, ForwardEnvelope)>,
     ctx: &ForwarderDrainContext<'_>,
 ) -> LocalAdmitOutcome {
     if local_items.is_empty() {
         return LocalAdmitOutcome::Admitted;
     }
     let seqs: Vec<u64> = local_items.iter().map(|(seq, _)| *seq).collect();
-    let seeds = local_items
+    let requests = local_items
         .iter()
-        .cloned()
-        .map(|(_, link)| link.into_seed())
+        .map(|(_, envelope)| envelope.request.clone())
         .collect();
     match ctx
         .runtime
-        .admit_forwarded(&ctx.target.local_run_id, seeds)
+        .admit_forwarded(&ctx.target.local_run_id, requests)
         .await
     {
         // The links stay pending for `run.report` until their rows are gone,
@@ -1026,7 +871,7 @@ async fn admit_local_reclassified(
 /// another live Partition (never reopening `local_partition`).
 async fn handle_local_items(
     outbox: &mut ForwardOutbox,
-    local_items: Vec<(u64, ForwardedLink)>,
+    local_items: Vec<(u64, ForwardEnvelope)>,
     map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
 ) -> Result<LocalHandled, DrainStop> {
@@ -1170,11 +1015,11 @@ async fn refresh_ownership_for_target(
 
 async fn absorb_ready_channels(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     map: &PartitionMap,
     local_partition: u32,
     handle: &ForwarderHandle,
-) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
+) -> Result<Vec<(u64, ForwardEnvelope)>, SpillFailure> {
     let mut local_items = Vec::new();
     let overflow = handle.take_overflow_inbox();
     if !overflow.is_empty() {
@@ -1409,7 +1254,7 @@ async fn report_terminal(
 /// must have finished by the time we build the terminal report.
 async fn settle_forwarder(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop: DrainStop,
     ctx: &ForwarderDrainContext<'_>,
 ) -> DrainOutcome {
@@ -1483,7 +1328,7 @@ async fn publish_incomplete(
     outbox: &ForwardOutbox,
     reason: ForwardingIncompleteReason,
     detail: String,
-    buffered: Vec<ForwardedItem>,
+    buffered: Vec<RoutedCrawlRequest>,
     dropped: usize,
     mut domains: ReportDomains,
 ) -> DrainOutcome {
@@ -1625,7 +1470,7 @@ async fn confirm_recovery(ctx: &ForwarderDrainContext<'_>) {
 
 pub(super) async fn drain_outbound_windows(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     ctx: &mut ForwarderDrainContext<'_>,
 ) -> DrainOutcome {
     match try_drain_outbound_windows(outbox, rx, ctx).await {
@@ -1640,7 +1485,7 @@ pub(super) async fn drain_outbound_windows(
 )]
 async fn try_drain_outbound_windows(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     ctx: &mut ForwarderDrainContext<'_>,
 ) -> Result<(), DrainStop> {
     let crawl_id = &ctx.target.crawl_id;
@@ -2016,7 +1861,7 @@ struct ForwarderTask {
 }
 
 enum NextForwardBatch {
-    Items(Vec<ForwardedItem>),
+    Items(Vec<RoutedCrawlRequest>),
     Replaced,
     Cancelled,
     Closed,
@@ -2024,7 +1869,7 @@ enum NextForwardBatch {
 
 async fn recv_next_forward_batch(
     task: &ForwarderTask,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop_rx: &mut watch::Receiver<ForwarderStop>,
 ) -> NextForwardBatch {
     loop {
@@ -2105,7 +1950,7 @@ async fn start_forwarding(
     outbox: &mut ForwardOutbox,
     map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
-) -> Result<Vec<(u64, ForwardedLink)>, DrainStop> {
+) -> Result<Vec<(u64, ForwardEnvelope)>, DrainStop> {
     outbox.recover_pending().await?;
     // A replacement must not create an empty outbox that a later worker
     // could mistake for proof of delivery.
@@ -2135,7 +1980,7 @@ async fn start_forwarding(
 
 async fn run_forwarder_task(
     task: ForwarderTask,
-    rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     mut stop_rx: watch::Receiver<ForwarderStop>,
     previous_exit: Option<watch::Receiver<bool>>,
 ) {
@@ -2238,7 +2083,7 @@ pub(super) struct PreparedForwarder {
     router: Arc<LivePartitionRouter>,
     handle: Arc<ForwarderHandle>,
     task: ForwarderTask,
-    rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop_rx: watch::Receiver<ForwarderStop>,
 }
 
@@ -2271,7 +2116,7 @@ pub(super) fn prepare_forwarder(
     starter: TaskStarter,
     clock: Clock,
 ) -> PreparedForwarder {
-    let (tx, rx) = mpsc::channel::<Vec<ForwardedItem>>(FORWARDER_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel::<Vec<RoutedCrawlRequest>>(FORWARDER_CHANNEL_CAPACITY);
     let (handle, stop_rx) = ForwarderHandle::for_target(
         target.crawl_id.clone(),
         target.local_partition,
@@ -2341,6 +2186,12 @@ mod tests {
     };
     use crate::rendezvous::PartitionSlot;
 
+    impl ForwarderHandle {
+        pub(crate) fn start_waiter(&self) -> Option<StartWaiter> {
+            self.start_waiter.lock().clone()
+        }
+    }
+
     fn test_handle() -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
         idle_forwarder(
             RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
@@ -2350,7 +2201,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_start_abandoned_before_the_driver_is_spawned_does_not_block_a_restart() {
-        let (handle, _stop) = test_handle();
+        use crate::coordinator::start_gate::{AttachOutcome, PartitionStartGate};
+        use crate::coordinator::{PREPARED_TTL, PreparedPartition, StartTicket};
+
         let clock = Clock::paused(std::time::UNIX_EPOCH);
         let old = StartTicket {
             sender: "lead".to_owned(),
@@ -2361,11 +2214,26 @@ mod tests {
             token: "fresh".to_owned(),
             ..old.clone()
         };
-        handle.hold_start(old.clone(), clock);
-        assert!(handle.blocks_start(Some(&fresh), clock.now()));
+        let crawl_id = RunId::parse("test-forwarder-crawl").unwrap();
+        let run_id = RunId::parse("test-forwarder-crawl-p0").unwrap();
+        let prepared = PreparedPartition {
+            crawl_id,
+            partition: 0,
+            run_id: run_id.clone(),
+            map: test_map(1, vec![slot(0, "lead", run_id.as_str())]),
+            initial_seeds: Vec::new(),
+            initial_held_domains: Vec::new(),
+        };
+        let gate = PartitionStartGate::new(prepared, Some(old.clone()), clock.now() + PREPARED_TTL);
+        assert!(gate.take_prepared().is_some());
+        assert!(matches!(
+            gate.attach_forwarder(clock.now()),
+            Some(AttachOutcome::Hold(_))
+        ));
+        assert!(gate.blocks_start(Some(&fresh), clock.now()));
         tokio::time::advance(PREPARED_TTL).await;
-        assert!(!handle.blocks_start(Some(&fresh), clock.now()));
-        assert!(!handle.release_start(&old, clock.now()));
+        assert!(!gate.blocks_start(Some(&fresh), clock.now()));
+        assert!(!gate.release(&old, clock.now()));
     }
 
     /// A forwarder task on a fresh coordinator state and the system clock.
@@ -2403,7 +2271,7 @@ mod tests {
         peer: Arc<dyn GroupPeer>,
         handle: Arc<ForwarderHandle>,
         mut stop_rx: watch::Receiver<ForwarderStop>,
-        enqueue_items: Option<Vec<ForwardedItem>>,
+        enqueue_items: Option<Vec<RoutedCrawlRequest>>,
     ) -> (DrainOutcome, ForwardOutbox) {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let map_handle = Arc::new(RwLock::new(Arc::new(fixture.map.clone())));
@@ -2472,7 +2340,7 @@ mod tests {
                 {
                     let mut set = delivered_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 let first = {
@@ -2571,7 +2439,7 @@ mod tests {
                 {
                     let mut set = delivered_to_p2_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 Ok(serde_json::to_value(ForwardLinksResponse {
@@ -2820,7 +2688,7 @@ mod tests {
                 {
                     let mut set = delivered_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 Ok(serde_json::to_value(ForwardLinksResponse {
@@ -5369,7 +5237,7 @@ mod tests {
         target: &ForwarderTarget,
         (outbox, rx, stop_rx): (
             &mut ForwardOutbox,
-            &mut mpsc::Receiver<Vec<ForwardedItem>>,
+            &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
             &mut watch::Receiver<ForwarderStop>,
         ),
         peer: &Arc<dyn GroupPeer>,
@@ -5552,7 +5420,7 @@ mod tests {
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -5640,7 +5508,7 @@ mod tests {
                 assert_eq!(req.target_partition, 1);
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6047,7 +5915,7 @@ mod tests {
             if let Some((_seqs, batch)) = outbox.take_batch(1) {
                 let n = u32::try_from(batch.len()).unwrap();
                 for link in batch {
-                    delivered_urls.insert(link.url);
+                    delivered_urls.insert(link.request.url);
                 }
                 let acked = outbox.acknowledge_batch(1, n).await.unwrap();
                 assert_eq!(acked, usize::try_from(n).unwrap());
@@ -6126,7 +5994,7 @@ mod tests {
                 let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6256,7 +6124,7 @@ mod tests {
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6415,7 +6283,7 @@ mod tests {
                     }
                     delivered
                         .lock()
-                        .extend(req.links.iter().map(|l| l.url.clone()));
+                        .extend(req.links.iter().map(|l| l.request.url.clone()));
                     return Ok(serde_json::to_value(ForwardLinksResponse {
                         accepted: req.links.len(),
                         rerouted: 0,
@@ -6549,13 +6417,14 @@ mod tests {
     /// Regression for R4c Defect 2: when a waiting Partition's `wait_for_start`
     /// exits with `Some(StopReason)` (e.g., cancelled or aborted before
     /// release), `LivePartitionRouter::wait_for_start` must call
-    /// `self.handle.cancel()` BEFORE clearing `admission = None` so both
-    /// `stop_tx` and `admission.decision` transition to `Cancelled` before
-    /// `admission` clears (eliminating the `blocks_failed_start_removal` TOCTOU).
+    /// `self.handle.cancel()` BEFORE clearing `start_waiter = None` so both
+    /// `stop_tx` and the gate decision transition to `Cancelled` before
+    /// `start_waiter` clears (eliminating the `blocks_failed_start_as_forwarder` TOCTOU).
     #[tokio::test(start_paused = true)]
     async fn wait_for_start_cancels_admission_and_forwarder_before_clearing_admission() {
         use super::super::handoff_tests::{admission_params, with_state_admission_client};
         use crate::coordinator::UnregisterOutcome;
+        use crate::coordinator::start_gate::GateDecision;
         use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
 
         with_state_admission_client(|mut client, state, map, _| async move {
@@ -6585,19 +6454,15 @@ mod tests {
                     .expect("waiting start forwarder must be attached"),
             );
             let decision_rx = handle
-                .state
-                .lock()
-                .admission
-                .as_ref()
-                .expect("waiting start admission must be present")
-                .decision
-                .subscribe();
+                .start_waiter()
+                .expect("waiting start waiter must be present")
+                .subscribe_decision();
             let mut stop_rx = handle.stop_tx.subscribe();
 
-            // Aborting the waiting Run wakes `StartAdmission::wait` via
-            // `run.stopping()` while `decision` is still `Waiting`, so only
-            // calling `self.handle.cancel()` BEFORE clearing `admission = None`
-            // transitions `decision` to `Cancelled`.
+            // Aborting the waiting Run wakes `StartWaiter::wait` via
+            // `run.stopping()` while `decision` is still `Waiting`, transitioning
+            // `PartitionStartGate` to `Cancelled` before `handle.cancel()` and
+            // `clear_start_waiter()`.
             let aborted = client
                 .call("run.abort", json!({ "run_id": id.as_str() }))
                 .await;
@@ -6611,11 +6476,15 @@ mod tests {
 
             assert_eq!(
                 *decision_rx.borrow(),
-                AdmissionDecision::Cancelled,
-                "wait_for_start must call handle.cancel() BEFORE clearing admission = None"
+                GateDecision::Cancelled,
+                "wait_for_start must transition PartitionStartGate to Cancelled before clearing waiter"
             );
             assert!(
-                !handle.blocks_failed_start_removal(Some("tok-e"), state.monotonic_now()),
+                state.registry.read().allows_live_failed_start_removal(
+                    &crawl_id,
+                    Some("tok-e"),
+                    state.monotonic_now()
+                ),
                 "cancelled 0-work forwarder must not block failed-start removal"
             );
             let outcome = state

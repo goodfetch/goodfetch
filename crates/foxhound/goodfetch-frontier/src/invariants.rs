@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::egress::Policy;
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
@@ -32,7 +32,7 @@ use crate::bounds::{Bounds, CompiledBudget, SoFar, count_refused, keep_counts};
 use crate::identity::{self, Fixed, Hop, HopRequest, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
-use crate::scope::{Asked, Narrowing, Scope, compile_link_pattern};
+use crate::scope::{Asked, Narrowing, Scope, ScopeSeed, compile_link_pattern};
 use crate::staged::{Admitting, Staged};
 use crate::unwritten::{self, Holding, SharedBudget, UnwrittenVisits};
 
@@ -404,6 +404,62 @@ impl Invariants {
                 .then(|| self.scope.seed_key(seed))
                 .flatten();
             holding.widened(measure.as_deref());
+        }
+        Ok(())
+    }
+
+    /// Installs transferred [`ScopeSeed`] rows into `scope_seeds` and notes
+    /// their measures in [`UnwrittenVisits`] so batched `Scope::reached` checks
+    /// immediately observe handed-off seeds (ADR 0054, ADR 0093).
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written.
+    pub fn install_scope_seeds(
+        &self,
+        connection: &Connection,
+        seeds: &[ScopeSeed],
+    ) -> rusqlite::Result<()> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let mut measures = Vec::new();
+        for seed in seeds {
+            Scope::insert_seed_row(connection, seed)?;
+            if let Some(measure) = self.scope.seed_key_for(seed) {
+                measures.push(measure);
+            }
+        }
+        if let Some(unwritten) = self.unwritten() {
+            unwritten.note_transferred_seeds(&measures);
+        }
+        Ok(())
+    }
+
+    /// Widens `scope_seeds` for one crawl-wide initial seed URL on a Partition
+    /// Run without enqueueing it locally (ADR 0054, ADR 0093): skips URLs that
+    /// fail Frontier URL parsing or are refused by `policy`.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written.
+    pub fn widen_initial_seed(
+        &self,
+        connection: &Connection,
+        policy: &Policy,
+        url: &str,
+    ) -> rusqlite::Result<()> {
+        let Ok(parsed) = crate::url::parse(url, None) else {
+            return Ok(());
+        };
+        if judge_url(&parsed, RequestKind::Fetch, policy).is_err() {
+            return Ok(());
+        }
+        Scope::widen(connection, &parsed)?;
+        if let Some(unwritten) = self.unwritten()
+            && let Some(measure) = self.scope.seed_key(&parsed)
+        {
+            unwritten.note_transferred_seeds(&[measure]);
         }
         Ok(())
     }

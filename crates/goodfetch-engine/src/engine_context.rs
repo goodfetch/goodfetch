@@ -210,6 +210,21 @@ impl GroupHostHandles {
     }
 }
 
+/// Why a Run is being resumed when [`GroupMembershipHook::prepare_resume`]
+/// runs, so Partition contributions distinguish a Partition `crawl.start`
+/// carrying its own explicit attachment from standalone `run.resume`,
+/// `run.retry_failed`, or startup auto-resume (#5205).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePurpose {
+    /// A Partition `crawl.start` resuming an interrupted Partition Run or
+    /// Checkpoint, which attaches its Partition forwarder explicitly when
+    /// spawning the resumed driver.
+    PartitionStart,
+    /// Standalone `run.resume`, `run.retry_failed`, `batch.retry`, raw
+    /// `crawl.start`, or Group member startup auto-resume.
+    Standalone,
+}
+
 /// Contribution callback invoked when Daemon group membership changes or when a
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
@@ -219,6 +234,7 @@ pub trait GroupMembershipHook: Send + Sync {
         &self,
         run_id: &RunId,
         settings: &Resolved,
+        purpose: ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
     /// Atomically bind the complete typed host bundle (contributed stores,
@@ -663,6 +679,16 @@ pub(crate) trait GroupRouter: Send + Sync {
         run_id: Option<RunId>,
         placement: Option<PlacementRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<RoutedCall, CallError>> + Send>>;
+
+    /// Verifies that this Group member owns `run_id` before starting a
+    /// Run-scoped streaming operation (other than `events.subscribe`).
+    /// Fast-paths locally owned Runs with zero network round trips and answers
+    /// `Err(run_moved)` carrying `advertise_url` when another Group member
+    /// owns `run_id` (ADR 0055).
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: RunId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
     /// Resolves how `events.subscribe` for `run_id` should be served: locally,
     /// redirected to `daemon.advertise_url`, or forwarded over the peer link.

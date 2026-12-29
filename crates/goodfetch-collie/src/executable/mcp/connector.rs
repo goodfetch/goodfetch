@@ -88,7 +88,7 @@ pub(super) fn redirect_ca_file(
 /// and redirects through the shared project-file reader and
 /// [`ConnectTimeout::with_project`] (ADRs 0080 and 0083).
 pub(super) fn resolve_connect_timeout(cwd: io::Result<PathBuf>) -> Result<ConnectTimeout, Error> {
-    discovery::resolve_mcp_connect_timeout(cwd)
+    discovery::resolve_project_connect_timeout(cwd)
 }
 
 /// Builds an [`EngineLinkConfig`] for a Daemon Connection with single-hop

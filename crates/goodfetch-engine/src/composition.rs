@@ -370,15 +370,6 @@ impl CallContext {
         self.id.clone()
     }
 
-    /// Whether `self` and `other` belong to the same RPC call invocation on
-    /// the same Connection.
-    #[must_use]
-    pub fn same_call(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.connection, &other.connection)
-            && self.id == other.id
-            && std::ptr::eq(self.operation, other.operation)
-    }
-
     /// The call's stream of input from its Client, which only a handler
     /// built with [`Handler::taking_input`] reads.
     ///
@@ -769,6 +760,12 @@ pub trait RunOfCall: Send + Sync {
     /// The Run of the Session `session_id`, if it is one of this
     /// contribution's.
     fn session_run(&self, session_id: &str) -> Option<RunId>;
+
+    /// The Run of the Export `export_id`, if this contribution owns Exports
+    /// (`export.stream`, `export.save_as`, `static_export.save_as`; ADR 0055).
+    fn export_run(&self, _export_id: &str) -> Option<RunId> {
+        None
+    }
 
     /// The live Session's Run, own `settings`, and optional own `source`
     /// argument for `config.explain` (ADR 0083; issue #3082). Returns `None`

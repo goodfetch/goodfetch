@@ -8,13 +8,14 @@
 //! the request with `certificate_invalid` before anything is sent. It adds
 //! no header of its own.
 //!
-//! Every connection it opens races the host's addresses under RFC 8305
-//! ([`happy_eyeballs`], ADR 0118). [`connect`] is that step for an HTTP
-//! transport that resolves through the engine's [`Dns`]: from the families
-//! the Session's local addresses hold, to its proxy's addresses when it has
-//! one, forgetting a name whose every address failed. No Product's
-//! transport takes it yet: Foxhound's HTTP tier hands the addresses its
-//! resolver judged to its own connectors.
+//! Every connection it opens races pre-judged addresses under RFC 8305
+//! ([`happy_eyeballs`], ADR 0118). [`race_addresses`] is the canonical
+//! pre-judged TCP dialer shared across the engine, Foxhound's HTTP fetch
+//! tier, the egress relay's upstream proxy dialer, and the per-Session
+//! proxy relay: it binds local addresses and interface devices, applies
+//! optional `TCP_NODELAY`, TCP keepalive, and Linux `TCP_USER_TIMEOUT`,
+//! honors single-family local-address restrictions, and preserves the last
+//! failed attempt's [`io::Error`].
 //!
 //! A Session with local addresses (ADR 0044) resolves names and connects
 //! through [`LocalBinding`], as the egress relay of a browser Session does:
@@ -39,11 +40,12 @@
 //! Size: one client, whose lookup, egress judgement, connection race, TLS
 //! and request all serve the same request on the same connection.
 
-use std::future::ready;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
@@ -54,9 +56,9 @@ use rustls::pki_types::ServerName;
 use url::Host;
 
 use crate::clock::Clock;
-use crate::dns::{Dns, HostMapping, IpFamily, LookupError, Resolution, Route, family_of};
+use crate::dns::{Dns, HostMapping, IpFamily, Resolution, Route, family_of};
 use crate::egress::{ConfiguredKind, EndpointPolicy, Gate, Refused, Stopped};
-use crate::happy_eyeballs::{Delays, Families, Race, RaceError};
+use crate::happy_eyeballs::{Delays, Families, FamilyUnavailable, Race, RaceError, Won};
 use crate::local_addresses::{Device, SessionAddresses};
 use crate::response_limits::Limits;
 use crate::settings::Resolved;
@@ -159,6 +161,38 @@ impl LocalBinding {
         self.addresses(&server, resolve).await
     }
 
+    /// Socket dial options carrying this Session's local addresses and bound
+    /// network interface device for [`race_addresses`].
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::clone_on_copy,
+            reason = "Device is Clone-only on Linux (Arc<str>) and Copy on macOS/Windows"
+        )
+    )]
+    pub fn dial_options(&self) -> DialOptions {
+        DialOptions {
+            local: Some(self.addresses),
+            device: self.device.clone(),
+            ..DialOptions::default()
+        }
+    }
+
+    /// The IP families this Session's local addresses may reach.
+    pub fn families(&self) -> Families {
+        self.dial_options().families()
+    }
+
+    /// Drops cached DNS entries for `host` from this Session's resolver when
+    /// every address failed to connect (RFC 8305 section 9).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before its first poll leaves the cache unchanged.
+    pub async fn forget(&self, host: &str) {
+        self.dns.forget(host).await;
+    }
+
     /// A TCP connection to `address`, bound to the Session's address of its
     /// family.
     ///
@@ -172,10 +206,10 @@ impl LocalBinding {
     ///
     /// Dropping the future closes a connection still being opened.
     pub async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        let Some(local) = self.of(family_of(address.ip())) else {
+        if self.of(family_of(address.ip())).is_none() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
-        };
-        attempt(address, Some(local), Some(&self.device)).await
+        }
+        dial_socket(address, &self.dial_options()).await
     }
 }
 
@@ -189,131 +223,104 @@ impl std::fmt::Debug for LocalBinding {
     }
 }
 
-/// Where a Session's connections leave from (ADR 0044): the local address
-/// of each family it holds, its network device when an interface gave them
-/// (resolved once on a blocking thread), and its proxy, which its connections
-/// reach in place of the site.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Egress {
-    /// The IPv4 address its connections bind, when it holds one.
-    pub local_ipv4: Option<Ipv4Addr>,
-    /// The IPv6 address its connections bind, when it holds one.
-    pub local_ipv6: Option<Ipv6Addr>,
+/// Socket and local-binding options applied to each TCP connection attempt
+/// opened by [`race_addresses`] (ADRs 0044 and 0118).
+#[derive(Clone, Debug, Default)]
+pub struct DialOptions {
+    /// The Session's local IPv4/IPv6 bind addresses, when configured.
+    pub local: Option<SessionAddresses>,
     /// The network device its sockets bind (`SO_BINDTODEVICE` on Linux,
     /// `IP_BOUND_IF` on macOS and illumos; ADR 0044), resolved once before
     /// connecting so async workers never block.
-    pub local_device: Device,
-    /// Its proxy's host and port.
-    pub proxy: Option<(String, u16)>,
+    pub device: Device,
+    /// Whether to enable `TCP_NODELAY` on the connected socket.
+    pub nodelay: bool,
+    /// Optional TCP keepalive parameters applied before connecting.
+    pub keepalive: Option<socket2::TcpKeepalive>,
+    /// Optional Linux `TCP_USER_TIMEOUT` applied before connecting.
+    #[cfg(target_os = "linux")]
+    pub user_timeout: Option<Duration>,
 }
 
-impl Egress {
-    fn families(&self) -> Families {
-        match (self.local_ipv4, self.local_ipv6) {
-            (Some(_), None) => Families::Only(IpFamily::Ipv4),
-            (None, Some(_)) => Families::Only(IpFamily::Ipv6),
+impl DialOptions {
+    /// The IP families connections under these options may reach: the single
+    /// family held when `local` binds only one family, else both.
+    pub fn families(&self) -> Families {
+        match self.local.map(|local| (local.ipv4, local.ipv6)) {
+            Some((Some(_), None)) => Families::Only(IpFamily::Ipv4),
+            Some((None, Some(_))) => Families::Only(IpFamily::Ipv6),
             _ => Families::Both,
         }
     }
 
-    fn route(&self) -> Route {
-        if self.local_ipv4.is_some() || self.local_ipv6.is_some() {
-            Route::LocalAddress
-        } else {
-            Route::Direct
-        }
-    }
-
     fn local_address(&self, family: IpFamily) -> Option<IpAddr> {
+        let local = self.local?;
         match family {
-            IpFamily::Ipv4 => self.local_ipv4.map(IpAddr::V4),
-            IpFamily::Ipv6 => self.local_ipv6.map(IpAddr::V6),
+            IpFamily::Ipv4 => local.ipv4.map(IpAddr::V4),
+            IpFamily::Ipv6 => local.ipv6.map(IpAddr::V6),
         }
     }
-
-    async fn attempt(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        attempt(
-            address,
-            self.local_address(family_of(address.ip())),
-            Some(&self.local_device),
-        )
-        .await
-    }
 }
 
-/// How [`connect`] resolves and races.
-#[derive(Clone)]
-pub struct Connecting {
-    /// The engine's name resolution.
-    pub dns: Dns,
-    /// What the race waits on.
-    pub clock: Clock,
-    /// The race's delays.
-    pub delays: Delays,
-}
-
-/// A connection [`connect`] opened.
+/// Why [`race_addresses`] connected nothing.
 #[derive(Debug)]
-pub struct Connected {
-    /// The connection.
-    pub stream: TcpStream,
-    /// The address it reached: the site's, or its proxy's.
-    pub peer: SocketAddr,
+pub enum DialError {
+    /// The host has addresses only in the family the Session lacks.
+    FamilyUnavailable(FamilyUnavailable),
+    /// Every address tried failed to connect (or none were supplied).
+    Unreachable {
+        /// The addresses tried, in the order they failed.
+        tried: Vec<SocketAddr>,
+        /// The last failed attempt's [`io::Error`], when at least one ran.
+        last_error: Option<io::Error>,
+    },
 }
 
-/// Opens a connection to `host` on `port` for a Session leaving through
-/// `egress`: to its proxy instead when it has one, which resolves `host`
-/// itself; else to the host's addresses that the Session's local addresses
-/// can reach, raced under RFC 8305. When every address tried failed, the
-/// resolver forgets the name, so the next connection asks again (RFC 8305
-/// section 9).
+/// Races TCP connection attempts to pre-judged `addresses` of `name` under
+/// RFC 8305 (ADR 0118) using `clock`, `delays`, and `options`.
+///
+/// Every address in `addresses` must have been judged under the caller's
+/// egress [`Gate`] before calling this function.
 ///
 /// # Errors
 ///
-/// [`RaceError`]: the name has no address, none in a family the Session
-/// holds, or none that connected.
+/// [`DialError::FamilyUnavailable`] when `options.local` binds a single IP
+/// family and `addresses` contains only addresses of the other family;
+/// [`DialError::Unreachable`] when every tried address failed (preserving
+/// the last attempt's [`io::Error`]) or `addresses` is empty.
 ///
 /// # Cancel safety
 ///
 /// Dropping the future closes every attempt in flight.
-pub async fn connect(
-    host: &str,
-    port: u16,
-    egress: &Egress,
-    connecting: &Connecting,
-) -> Result<Connected, RaceError> {
-    let (name, port) = match &egress.proxy {
-        Some((proxy, proxy_port)) => (proxy.as_str(), *proxy_port),
-        None => (host, port),
-    };
-    let route = egress.route();
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the winning outbound TCP stream opened by the engine's canonical pre-judged dialer (ADR 0060)"
+)]
+pub async fn race_addresses(
+    name: &str,
+    addresses: &[SocketAddr],
+    clock: Clock,
+    delays: Delays,
+    options: &DialOptions,
+) -> Result<Won<tokio::net::TcpStream>, DialError> {
     let race = Race {
-        clock: connecting.clock,
-        delays: connecting.delays,
-        families: egress.families(),
+        clock,
+        delays,
+        families: options.families(),
     };
-    let dns = &connecting.dns;
-    let raced = race
-        .connect(
-            name,
-            port,
-            dns.addresses(name, IpFamily::Ipv6, route),
-            dns.addresses(name, IpFamily::Ipv4, route),
-            |address| egress.attempt(address),
-        )
-        .await;
-    match raced {
-        Ok(won) => Ok(Connected {
-            stream: won.connection,
-            peer: won.address,
-        }),
-        Err(error) => {
-            if matches!(&error, RaceError::Unreachable { tried } if !tried.is_empty()) {
-                dns.forget(name).await;
-            }
-            Err(error)
-        }
-    }
+    race.connect_addresses(name, addresses, |address| dial_socket(address, options))
+        .await
+        .map_err(|failed| match failed.error {
+            RaceError::FamilyUnavailable(unavailable) => DialError::FamilyUnavailable(unavailable),
+            RaceError::Unreachable { tried } => DialError::Unreachable {
+                tried,
+                last_error: failed.last_io,
+            },
+            RaceError::Lookup(_) => DialError::Unreachable {
+                tried: Vec::new(),
+                last_error: failed.last_io,
+            },
+        })
 }
 
 /// Where a request goes: the server it connects to and names in TLS.
@@ -500,6 +507,7 @@ pub(crate) struct EndpointSettings {
     page_policy: Option<crate::egress::Policy>,
     resolve: HostMapping,
     trusted_cas: TrustedCas,
+    cached_trust: Arc<tokio::sync::OnceCell<Trust>>,
     client_certificates: ClientCertificates,
     blocking: BlockingThreads,
     clock: Clock,
@@ -549,11 +557,37 @@ impl EndpointSettings {
             page_policy: None,
             resolve: HostMapping::of(settings),
             trusted_cas: TrustedCas::of(settings),
+            cached_trust: Arc::new(tokio::sync::OnceCell::new()),
             client_certificates: ClientCertificates::default(),
             blocking,
             clock,
             delays: Delays::of(settings),
             max_body_size: Limits::of(settings).max_body_size,
+        }
+    }
+
+    /// Switches this endpoint to `policy` while staying under
+    /// [`Gate::Endpoint`] (never applying a page's `domain_policy`, ADR 0017).
+    pub(crate) fn with_policy(mut self, policy: EndpointPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Strict fail-closed settings without a resolved settings snapshot:
+    /// refuses all private/loopback/link-local/metadata endpoints and trusts
+    /// only default roots.
+    pub(crate) fn strict(clock: Clock, blocking: BlockingThreads) -> Self {
+        Self {
+            policy: EndpointPolicy::new(true),
+            page_policy: None,
+            resolve: HostMapping::default(),
+            trusted_cas: TrustedCas::default(),
+            cached_trust: Arc::new(tokio::sync::OnceCell::new()),
+            client_certificates: ClientCertificates::default(),
+            blocking,
+            clock,
+            delays: Delays::default(),
+            max_body_size: goodfetch_protocol::response_limits::DEFAULT_MAX_BODY_SIZE,
         }
     }
 
@@ -658,7 +692,7 @@ impl EndpointSettings {
             },
             None => Gate::Endpoint(self.policy),
         };
-        self.send_whole_through(kind, gate, &trust, &url, request, limit)
+        self.send_whole_through(kind, gate, trust, &url, request, limit)
             .await
     }
 
@@ -823,9 +857,16 @@ impl EndpointSettings {
             kind = kind.classed().name,
             "connecting to an Operator-configured endpoint"
         );
-        race_to(judged.host(), port, &found, self.clock, self.delays)
-            .await
-            .map_err(|_| WholeFailure::Network)
+        race_addresses(
+            judged.host(),
+            &found,
+            self.clock,
+            self.delays,
+            &DialOptions::default(),
+        )
+        .await
+        .map(|won| won.connection)
+        .map_err(|_| WholeFailure::Network)
     }
 
     /// TLS over `tcp`, a connection [`Self::connect`] opened to `host`,
@@ -851,7 +892,7 @@ impl EndpointSettings {
         let trust = self.trust().await;
         let network = Network {
             resolve: &self.resolve,
-            trust: &trust,
+            trust,
             presenting: Some(&self.client_certificates),
             clock: self.clock,
             delays: self.delays,
@@ -861,13 +902,23 @@ impl EndpointSettings {
             .map_err(WholeFailure::of)
     }
 
+    /// Pre-loads and caches `tls.trusted_cas` once on the blocking threads so
+    /// subsequent requests perform zero CA file opens (ADR 0140 `F6.opens`).
+    pub(crate) async fn preload_trust(&self) {
+        let _ = self.trust().await;
+    }
+
     /// The trust of the endpoint's certificate: the authorities
-    /// `tls.trusted_cas` lists for each domain, read now on its blocking
-    /// threads, as [`Trust::of`] reads them for a site; a file that cannot
-    /// be read is logged and trusts nothing.
-    pub(crate) async fn trust(&self) -> Trust {
-        let listed = self.trusted_cas.clone();
-        self.blocking.run(move || listed.read_files()).await
+    /// `tls.trusted_cas` lists for each domain, read at most once on its
+    /// blocking threads and shared across clones; a file that cannot be read
+    /// is logged and trusts nothing.
+    pub(crate) async fn trust(&self) -> &Trust {
+        self.cached_trust
+            .get_or_init(|| async {
+                let listed = self.trusted_cas.clone();
+                self.blocking.run(move || listed.read_files()).await
+            })
+            .await
     }
 }
 
@@ -1114,73 +1165,53 @@ async fn open(
     found: &[SocketAddr],
     network: &Network<'_>,
 ) -> Result<TcpStream, Failure> {
-    race_to(
+    race_addresses(
         server.host,
-        server.port,
         found,
         network.clock,
         network.delays,
-    )
-    .await
-    .map_err(|_| Failure::Network)
-}
-
-/// Connects to one of `found`, the addresses of `name` on `port`, both
-/// families answered at once, raced under RFC 8305 on `clock` with
-/// `delays`: it tries no other address.
-async fn race_to(
-    name: &str,
-    port: u16,
-    found: &[SocketAddr],
-    clock: Clock,
-    delays: Delays,
-) -> Result<TcpStream, RaceError> {
-    let of = |family: IpFamily| -> Result<Vec<IpAddr>, LookupError> {
-        Ok(found
-            .iter()
-            .map(SocketAddr::ip)
-            .filter(|address| family_of(*address) == family)
-            .collect())
-    };
-    let race = Race {
-        clock,
-        delays,
-        families: Families::Both,
-    };
-    race.connect(
-        name,
-        port,
-        ready(of(IpFamily::Ipv6)),
-        ready(of(IpFamily::Ipv4)),
-        |address| attempt(address, None, None),
+        &DialOptions::default(),
     )
     .await
     .map(|won| won.connection)
+    .map_err(|_| Failure::Network)
 }
 
-/// One connection attempt to `address`, bound to `device` (on Linux, macOS and
-/// illumos) and `local` when the Session holds a local address of its family.
+/// One TCP connection attempt to `address` applying `options` (keepalive,
+/// Linux user timeout, bound network device, local address, and `TCP_NODELAY`).
 #[expect(
     clippy::disallowed_types,
     reason = "the engine's own HTTP client opens its outbound sockets, which the Simulation never carries (ADR 0060)"
 )]
-async fn attempt(
-    address: SocketAddr,
-    local: Option<IpAddr>,
-    device: Option<&Device>,
-) -> io::Result<TcpStream> {
+async fn dial_socket(address: SocketAddr, options: &DialOptions) -> io::Result<TcpStream> {
     let socket = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
-    if let Some(device) = device {
-        device.bind(&socket2::SockRef::from(&socket), address)?;
+    let sock_ref = socket2::SockRef::from(&socket);
+    if let Some(keepalive) = &options.keepalive
+        && let Err(error) = sock_ref.set_tcp_keepalive(keepalive)
+    {
+        tracing::warn!(%error, "the connection's TCP keepalive could not be set");
     }
-    if let Some(local) = local {
+    #[cfg(target_os = "linux")]
+    if let Some(user_timeout) = options.user_timeout
+        && let Err(error) = sock_ref.set_tcp_user_timeout(Some(user_timeout))
+    {
+        tracing::warn!(%error, "the connection's TCP user timeout could not be set");
+    }
+    options.device.bind(&sock_ref, address)?;
+    if let Some(local) = options.local_address(family_of(address.ip())) {
         socket.bind(SocketAddr::new(local, 0))?;
     }
-    socket.connect(address).await
+    let stream = socket.connect(address).await?;
+    if options.nodelay
+        && let Err(error) = stream.set_nodelay(true)
+    {
+        tracing::debug!(%error, "could not enable TCP_NODELAY on outbound socket");
+    }
+    Ok(stream)
 }
 
 /// The addresses of `host` on `port`, as the engine itself resolves it

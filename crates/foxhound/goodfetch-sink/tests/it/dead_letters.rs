@@ -54,9 +54,7 @@ impl RejectingDestination {
 }
 
 impl Primitives for RejectingDestination {
-    type Error = (FailureKind, String);
-
-    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         Ok(Probe {
             class: GuaranteeClass::Fenced,
             delivered: self.delivered.clone(),
@@ -64,7 +62,7 @@ impl Primitives for RejectingDestination {
         })
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         self.batch_sizes.push(batch.records.len());
         if let Some(tag) = &self.reject_tag
             && batch
@@ -72,7 +70,10 @@ impl Primitives for RejectingDestination {
                 .iter()
                 .any(|record| record.value.get("bad").and_then(Value::as_str) == Some(tag.as_str()))
         {
-            return Err((FailureKind::RejectedRecords, self.reason.clone()));
+            return Err(Failure::new(
+                FailureKind::RejectedRecords,
+                self.reason.clone(),
+            ));
         }
         for record in batch.records.iter() {
             self.accepted
@@ -81,10 +82,6 @@ impl Primitives for RejectingDestination {
             *entry = (*entry).max(record.number);
         }
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, (kind, text): Self::Error) -> Failure {
-        Failure::new(kind, text)
     }
 }
 

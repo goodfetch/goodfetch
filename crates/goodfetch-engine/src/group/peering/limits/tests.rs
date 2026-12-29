@@ -2118,3 +2118,120 @@ fn member_re_report_rejected_on_self_fenced_k8s_and_unconfirmed_non_promoted_lea
         lead.owner.stop().await;
     });
 }
+
+/// Calling [`GroupMemberLedger`] on a Lead Daemon from inside a current-thread
+/// Tokio runtime (as [`BlockingPolicy::Inline`] in-process tests and the
+/// Simulation do) executes locally without nesting `Handle::block_on`, while
+/// still enforcing post-promotion re-reporting gates on `TakeSlice`.
+///
+/// Covers: `story:3-113`, `error:group_re_reporting`
+#[test]
+fn lead_group_member_ledger_runs_inline_on_current_thread_runtime_and_enforces_re_reporting() {
+    use std::collections::BTreeSet;
+
+    use crate::ledger::SliceAuthority as _;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let env = TestEnv::new();
+        let id = identity();
+        let home = Home::new(env.home().to_path_buf());
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let work = CountedWork::default();
+        let settings = Settings::new(
+            SettingsFiles::of(&home, &id.product_version),
+            Product::Collie,
+            owner.part("settings"),
+        );
+        let ledger = Ledger::at(home.usage_ledger(), None).counting(work.clone());
+        let response_cache = ResponseCache::of(
+            home.per_major(&id.product_version).join("response-cache"),
+            None,
+            Arc::clone(&owner),
+            work.clone(),
+        );
+        let events = Events::start(
+            EventsOptions::default(),
+            EngineInstance::new("lead-inline-inst"),
+            &owner,
+            work.clone(),
+        );
+        let store = UserStore::open(
+            home.per_major(&id.product_version).join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&owner),
+        );
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let kept = KeptIdentity::lead(
+            &mut authority,
+            &name("lead"),
+            "127.0.0.1:0".to_owned(),
+            now(),
+        )
+        .unwrap();
+        let epoch = store::form(&store, authority.kept(), kept.clone(), now())
+            .await
+            .unwrap()
+            .unwrap();
+        let members = vec!["lead".to_owned()];
+        let recovery = super::super::initial_promotion_recovery(
+            &kept,
+            epoch,
+            &members,
+            true,
+            ["worker-b".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+        );
+        let peering = Arc::new(
+            Peering::new_with_recovery(
+                id,
+                store,
+                &kept,
+                epoch,
+                members,
+                true,
+                recovery,
+                clock,
+                make_services(
+                    &home,
+                    &owner,
+                    &settings,
+                    &ledger,
+                    &response_cache,
+                    &events,
+                    &Metrics::none(),
+                ),
+            )
+            .unwrap(),
+        );
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let limit = make_limit(INSTALL, "", 100, None);
+        let _ = ledger.add_limit(&limit, t0).unwrap();
+        let stored_limit = ledger.non_redirect_limits().unwrap().pop().unwrap();
+
+        let member_ledger =
+            GroupMemberLedger::new(Arc::clone(&peering), tokio::runtime::Handle::current());
+
+        // Must execute inline on the current-thread runtime without panicking.
+        let limits = member_ledger
+            .limits(t0)
+            .expect("lead limits read succeeds inline");
+        assert_eq!(limits.len(), 1);
+
+        // Post-promotion re-reporting gate must still refuse TakeSlice inline.
+        let holder = Holder {
+            run_id: "run-inline".to_owned(),
+            epoch: 1,
+            folder: std::path::PathBuf::from("/tmp/run-inline"),
+        };
+        let err = member_ledger
+            .take_slice(&stored_limit, &holder, t0, SliceSizing::default(), 1)
+            .expect_err("TakeSlice during re-reporting must be refused inline");
+        assert!(
+            matches!(err, Refusal::LeadUnreachable(ref msg) if msg.contains("re-report")),
+            "expected re-report refusal, got {err:?}"
+        );
+
+        owner.stop().await;
+    });
+}

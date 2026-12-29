@@ -1413,6 +1413,12 @@ impl Peering {
         self.control_protection_notify.notify_waiters();
     }
 
+    /// Whether this `Peering` currently represents a Lead Daemon (confirmed,
+    /// unconfirmed, or fenced), rather than a non-lead Group member.
+    pub(super) fn is_lead_role(&self) -> bool {
+        self.leadership.lock().is_lead()
+    }
+
     /// Demotes this Lead Daemon's in-memory leadership and control-protection
     /// state and wakes any callers waiting for protected confirmation.
     pub(super) fn demote_leadership(&self) {

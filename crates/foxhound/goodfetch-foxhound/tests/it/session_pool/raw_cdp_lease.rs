@@ -654,7 +654,7 @@ fn raw_cdp_attach_fails_with_attach_ended_if_lease_expires_while_waiting_and_cut
     engine.finish();
 }
 
-/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `operation:run.progress`, `operation:run.abort`, `operation:audit.export`, `operation:audit.verify`
+/// Covers: `story:3-44`, `story:3-45`, `operation:run.progress`, `operation:run.abort`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,

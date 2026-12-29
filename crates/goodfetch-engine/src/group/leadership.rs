@@ -814,6 +814,12 @@ impl Leadership {
         Ok(epoch)
     }
 
+    /// Whether this Daemon is currently configured as a Lead Daemon (confirmed,
+    /// unconfirmed, or fenced), rather than an ordinary Group member.
+    pub fn is_lead(&self) -> bool {
+        !matches!(self.state, State::NotLead)
+    }
+
     /// Current status of this Lead Daemon for `group.lead` (without confirming).
     pub fn status(&self) -> Result<LeadSnapshot, LeadRefusal> {
         match &self.state {

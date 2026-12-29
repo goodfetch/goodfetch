@@ -303,7 +303,7 @@ fn the_runs_table_shows_each_runs_name_axes_times_and_progress() {
     let mut details = listed(table());
     details.apply(on_screen(&["crawl-a"]));
 
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         3,
         json!({
@@ -311,7 +311,7 @@ fn the_runs_table_shows_each_runs_name_axes_times_and_progress() {
             "requests": {"pending": 4, "fetching": 1, "handling": 0, "in_human_pause": 0,
                          "succeeded": 7, "failed": 2, "skipped": 0, "blocked": 0},
         }),
-    )));
+    ))));
 
     assert_eq!(
         details.view().runs,
@@ -362,7 +362,7 @@ fn a_crawls_counts_are_hidden_on_a_collie_daemon() {
     });
     details.apply(on_screen(&["crawl-a"]));
 
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         3,
         json!({
@@ -371,7 +371,7 @@ fn a_crawls_counts_are_hidden_on_a_collie_daemon() {
                          "succeeded": 7, "failed": 2, "skipped": 0, "blocked": 0,
                          "by_error_code": [{"name": "timeout", "count": 2}]},
         }),
-    )));
+    ))));
     details.apply(Input::Chose(Some(run_id("crawl-a"))));
 
     let view = details.view();
@@ -385,7 +385,7 @@ fn the_chosen_runs_progress_usage_and_failures_by_error_code_are_shown() {
     let mut details = listed(table());
     details.apply(Input::Chose(Some(run_id("crawl-a"))));
 
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         3,
         json!({
@@ -395,7 +395,7 @@ fn the_chosen_runs_progress_usage_and_failures_by_error_code_are_shown() {
                          "by_error_code": [{"name": "timeout", "count": 2},
                                            {"name": "navigation_failed", "count": 1}]},
         }),
-    )));
+    ))));
     details.apply(Input::Usage {
         run_id: run_id("crawl-a"),
         usage: usage(12),
@@ -440,7 +440,7 @@ fn the_chosen_runs_usage_is_read_again_at_each_new_progress() {
     details.apply(Input::Chose(Some(run_id("crawl-a"))));
     let first = details.wanted().usage;
 
-    details.apply(Input::Progress(progress("crawl-a", 3, json!({}))));
+    details.apply(Input::Progress(Box::new(progress("crawl-a", 3, json!({})))));
     let second = details.wanted().usage;
 
     let first: UsageRead = first.expect("a usage read");
@@ -511,11 +511,11 @@ fn text_from_a_run_is_made_safe_before_the_window_shows_it() {
     let mut details = listed(table());
     details.apply(on_screen(&["crawl-a"]));
 
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         3,
         json!({"message": "GET https://user:hunter2@example.com/\u{202e}evil"}),
-    )));
+    ))));
 
     let shown = &details.view().runs[0].progress;
     assert!(!shown.contains("hunter2"), "{shown}");
@@ -530,18 +530,18 @@ fn the_window_repaints_only_when_its_view_changes_and_at_most_once_a_second() {
 
     let first = details.repaint(start);
     let unchanged = details.repaint(after(start, 100));
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         3,
         json!({"message": "one"}),
-    )));
+    ))));
     let too_soon = details.repaint(after(start, 300));
     let due = details.repaint(after(start, 1000));
-    details.apply(Input::Progress(progress(
+    details.apply(Input::Progress(Box::new(progress(
         "crawl-a",
         4,
         json!({"message": "two"}),
-    )));
+    ))));
     let next_too_soon = details.repaint(after(start, 1500));
 
     assert!(matches!(first, Repaint::Now(_)), "{first:?}");
@@ -1036,7 +1036,7 @@ fn each_section_of_the_chosen_run_turned_off_is_neither_shown_nor_read() {
             ..Views::default()
         },
     );
-    details.apply(Input::Progress(progress("crawl-a", 3, json!({}))));
+    details.apply(Input::Progress(Box::new(progress("crawl-a", 3, json!({})))));
 
     let wanted = details.wanted();
     let chosen = details.view().chosen.expect("a chosen Run");

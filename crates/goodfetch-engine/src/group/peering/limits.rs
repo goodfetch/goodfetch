@@ -433,6 +433,23 @@ impl Peering {
         })
     }
 
+    /// Enforces leadership and post-promotion re-reporting gates for a
+    /// [`PeerLedgerAction`] executing locally on this Lead Daemon.
+    fn check_lead_ledger_gate(&self, action: &PeerLedgerAction) -> Result<(), CallError> {
+        match action {
+            PeerLedgerAction::TakeSlice { .. } => {
+                let _ = self.require_slices_allowed()?;
+            }
+            PeerLedgerAction::AddLimit { .. }
+            | PeerLedgerAction::Raise { .. }
+            | PeerLedgerAction::GiveRunLimits { .. } => {
+                let _ = self.require_confirmed_lead()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Executes `action` against this Lead Daemon's own SQLite Usage ledger.
     pub(super) async fn execute_local_ledger_action(
         &self,
@@ -453,14 +470,7 @@ impl Peering {
         let thresholds = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
             if let Some(settings) = &self.services.settings {
                 let snapshot = settings.snapshot().await;
-                snapshot
-                    .resolved()
-                    .ok()
-                    .and_then(|resolved| resolved.value(&USAGE_THRESHOLDS).as_array())
-                    .map_or_else(
-                        || THRESHOLDS_DEFAULT.to_vec(),
-                        |items| items.iter().filter_map(serde_json::Value::as_u64).collect(),
-                    )
+                resolve_usage_thresholds(&snapshot)
             } else {
                 THRESHOLDS_DEFAULT.to_vec()
             }
@@ -479,6 +489,57 @@ impl Peering {
                 crossings,
             )
             .await;
+        }
+        if mutates_limits {
+            self.control_wake.notify_one();
+        }
+        Ok(reply)
+    }
+
+    /// Executes `action` synchronously against this Lead Daemon's own SQLite
+    /// Usage ledger after enforcing leadership and post-promotion re-reporting
+    /// gates. Used by [`GroupMemberLedger`] so local Lead Daemon charging works
+    /// without nesting [`tokio::runtime::Handle::block_on`] under
+    /// [`crate::tasks::BlockingPolicy::Inline`] (in-process tests and the
+    /// Simulation) and avoids redundant blocking-pool hops in production.
+    fn execute_lead_ledger_action_sync(
+        &self,
+        action: PeerLedgerAction,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<PeerLedgerReply, CallError> {
+        self.check_lead_ledger_gate(&action)?;
+        let ledger = self
+            .services
+            .ledger
+            .clone()
+            .ok_or_else(|| internal(&"no Usage ledger is wired on this Lead Daemon"))?;
+        let mutates_limits = matches!(
+            action,
+            PeerLedgerAction::AddLimit { .. } | PeerLedgerAction::Raise { .. }
+        );
+        let thresholds = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
+            self.services.settings.as_ref().map_or_else(
+                || THRESHOLDS_DEFAULT.to_vec(),
+                |settings| resolve_usage_thresholds(&settings.snapshot_blocking()),
+            )
+        } else {
+            Vec::new()
+        };
+        let (reply, crossings) = run_local_ledger_action(&ledger, action, &thresholds)?;
+        if !crossings.is_empty()
+            && let Some(engine) = &self.services.engine
+        {
+            let dispatch_engine = engine.clone();
+            let product = self.identity.product;
+            let _enter = handle.enter();
+            engine.owner().spawn(async move {
+                crate::notification::dispatch_threshold_crossings(
+                    &dispatch_engine,
+                    product,
+                    crossings,
+                )
+                .await;
+            });
         }
         if mutates_limits {
             self.control_wake.notify_one();
@@ -519,17 +580,7 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| lead_unreachable_error("this Daemon left its group"))?;
         if kept.is_lead() {
-            match &action {
-                PeerLedgerAction::TakeSlice { .. } => {
-                    let _ = self.require_slices_allowed()?;
-                }
-                PeerLedgerAction::AddLimit { .. }
-                | PeerLedgerAction::Raise { .. }
-                | PeerLedgerAction::GiveRunLimits { .. } => {
-                    let _ = self.require_confirmed_lead()?;
-                }
-                _ => {}
-            }
+            self.check_lead_ledger_gate(&action)?;
             return self.execute_local_ledger_action(action).await;
         }
         let needs_sequence = matches!(
@@ -686,6 +737,17 @@ impl Peering {
     }
 }
 
+fn resolve_usage_thresholds(snapshot: &crate::settings::MachineSettings) -> Vec<u64> {
+    snapshot
+        .resolved()
+        .ok()
+        .and_then(|resolved| resolved.value(&USAGE_THRESHOLDS).as_array())
+        .map_or_else(
+            || THRESHOLDS_DEFAULT.to_vec(),
+            |items| items.iter().filter_map(serde_json::Value::as_u64).collect(),
+        )
+}
+
 fn parse_ts(text: &str) -> Result<Timestamp, CallError> {
     text.parse().map_err(|error| {
         CallError::protocol(
@@ -802,9 +864,11 @@ fn run_local_ledger_action(
     }
 }
 
-/// [`SliceAuthority`] implementation installed on a non-lead Group member's
-/// [`Ledger`], forwarding Limit reads and Slice takes over mutual TLS to the
-/// Lead Daemon (1 peer round trip per Slice taken; 0 calls on `change_held`).
+/// [`SliceAuthority`] implementation installed on a Group member's
+/// [`Ledger`]: executes locally on the Lead Daemon (after checking leadership
+/// and post-promotion re-reporting gates) and forwards Limit reads and Slice
+/// takes over mutual TLS to the Lead Daemon on non-lead Group members (1 peer
+/// round trip per Slice taken; 0 calls on `change_held`).
 pub(super) struct GroupMemberLedger {
     peering: Arc<Peering>,
     handle: tokio::runtime::Handle,
@@ -826,6 +890,12 @@ impl GroupMemberLedger {
 
 impl PeerLedgerClient for GroupMemberLedger {
     fn send_ledger_action(&self, action: PeerLedgerAction) -> Result<PeerLedgerReply, Refusal> {
+        if self.peering.is_lead_role() {
+            return self
+                .peering
+                .execute_lead_ledger_action_sync(action, &self.handle)
+                .map_err(|error| Refusal::LeadUnreachable(error.to_string()));
+        }
         let peering = Arc::clone(&self.peering);
         self.handle
             .block_on(async move { peering.ask_lead_ledger(action).await })

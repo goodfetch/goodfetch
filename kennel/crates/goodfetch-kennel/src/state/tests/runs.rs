@@ -190,7 +190,7 @@ fn a_run_stopped_by_a_limit_counts_as_failed_once_its_stop_reason_is_read() {
     ]));
     let wanted_while_stopping = state.wanted().progress;
 
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "capped-crawl",
         json!({
             "lifecycle": "stopped",
@@ -201,7 +201,7 @@ fn a_run_stopped_by_a_limit_counts_as_failed_once_its_stop_reason_is_read() {
                 "usage_kind": "requests",
             },
         }),
-    )));
+    ))));
 
     assert_eq!(wanted_while_stopping, runs(&["capped-crawl"]));
     assert_eq!(state.view().verdict, Verdict::Failed);
@@ -227,10 +227,10 @@ fn a_run_stopped_for_another_reason_leaves_the_menu() {
         axes("stopped-crawl", "stopped"),
     ]));
 
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "stopped-crawl",
         json!({"lifecycle": "stopped", "last": true, "stop_reason": {"kind": "abort", "by": "client"}}),
-    )));
+    ))));
 
     assert_eq!(state.view().verdict, Verdict::Idle);
     assert_eq!(
@@ -269,10 +269,10 @@ fn the_menu_lists_each_live_run_with_its_recipe_or_run_id_lifecycle_and_progress
         row("a-script-run", &[], None),
     ]));
 
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "nightly-1",
         json!({"message": "Fetching page 3 of 40"}),
-    )));
+    ))));
 
     assert_eq!(state.view().verdict, Verdict::Running);
     assert_eq!(
@@ -333,7 +333,7 @@ fn a_crawls_succeeded_failed_and_pending_counts_show_under_its_row() {
     let mut state = reached(Product::Foxhound);
     state.apply(Input::Events(vec![axes("shop-crawl", "running")]));
 
-    state.apply(Input::Progress(crawl_progress()));
+    state.apply(Input::Progress(Box::new(crawl_progress())));
 
     assert_eq!(
         lines(&state),
@@ -355,7 +355,7 @@ fn foxhounds_views_are_hidden_on_a_collie_daemon() {
     let mut state = reached(Product::Collie);
     state.apply(Input::Events(vec![axes("shop-crawl", "running")]));
 
-    state.apply(Input::Progress(crawl_progress()));
+    state.apply(Input::Progress(Box::new(crawl_progress())));
 
     assert_eq!(
         lines(&state),
@@ -439,10 +439,10 @@ fn text_from_a_run_is_made_safe_before_the_menu_shows_it() {
         None,
     )]));
 
-    state.apply(Input::Progress(progress(
+    state.apply(Input::Progress(Box::new(progress(
         "shop-crawl",
         json!({"message": "GET\nhttps://shop.example/?token=abc123 \u{1b}[2J"}),
-    )));
+    ))));
 
     assert_eq!(
         lines(&state)[2..4],
@@ -690,7 +690,7 @@ fn drawn(at: Instant, open: bool) -> State {
 }
 
 fn message(text: &str) -> Input {
-    Input::Progress(progress("shop-crawl", json!({ "message": text })))
+    Input::Progress(Box::new(progress("shop-crawl", json!({ "message": text }))))
 }
 
 #[test]

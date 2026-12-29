@@ -117,7 +117,7 @@ pub enum Input {
         rows: Vec<RunIndexRow>,
     },
     /// A Run's progress, as `run.progress` answered.
-    Progress(RunProgress),
+    Progress(Box<RunProgress>),
     /// The menu opened or closed.
     Menu(MenuChange),
     /// The installed Product found at launch, whose `daemon start` the

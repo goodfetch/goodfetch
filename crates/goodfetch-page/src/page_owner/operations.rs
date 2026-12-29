@@ -26,7 +26,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{InChallengeGuard, InRecoveryGuard, PageOwner};
+use super::{ChallengeSolverGuard, InChallengeGuard, InRecoveryGuard, PageOwner};
 use crate::cdp::FrameId;
 use crate::consent_walls::{VerdictWait, Wall};
 use crate::dialogs::Armed as ArmedDialog;
@@ -620,6 +620,18 @@ impl PageOwner {
     /// Enters the Challenge ladder if not already active on this Page.
     pub(crate) fn enter_challenge(&self) -> Option<InChallengeGuard> {
         self.parts.request.challenge.enter()
+    }
+
+    /// Authorizes `client` as the active Step 4 Challenge solver on this Page
+    /// until the returned guard drops (ADR 0033; #4400).
+    pub(crate) fn authorize_challenge_solver(&self, client: Client) -> ChallengeSolverGuard {
+        self.parts.request.challenge.authorize_solver(client)
+    }
+
+    /// Whether `client` is the Connection of the active Step 4 Challenge
+    /// solver on this Page.
+    pub(crate) fn is_authorized_challenge_solver(&self, client: &Client) -> bool {
+        self.parts.request.challenge.is_authorized_solver(client)
     }
 
     /// Waits until no Challenge ladder is running on this Page.

@@ -31,7 +31,7 @@ use super::arrival;
 use super::blocked;
 use super::blocking_off::ChallengeRetryResult;
 use super::challenge_solver::{
-    ChallengedDocument, LadderNavTarget, RejudgeStep, SolverStepOutcome,
+    ChallengedDocument, LadderNavTarget, RejudgeOutcome, RejudgeStep, SolverStepOutcome,
 };
 use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
@@ -861,7 +861,6 @@ impl Pages {
                 events,
                 RejudgeStep {
                     step: ChallengeStep::HumanPause,
-                    end_event: LadderEvent::HumanPauseEnded,
                     budget: None,
                 },
                 None,
@@ -869,9 +868,22 @@ impl Pages {
             )
             .await?
         {
-            SolverStepOutcome::Passed(navigated, consent) => Ok(Some((navigated, consent))),
-            SolverStepOutcome::Continue | SolverStepOutcome::LadderTimedOut => Ok(None),
-            SolverStepOutcome::LifecycleEnded(error) => Err(Self::cancel_step(
+            RejudgeOutcome::Passed(navigated, consent) => Ok(Some((navigated, consent))),
+            RejudgeOutcome::NotCleared { reason, .. } => {
+                let record = ladder.record_step(
+                    ChallengeStep::HumanPause,
+                    ChallengeStepOutcome::NotCleared,
+                    reason,
+                );
+                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
+                .await;
+                Ok(None)
+            }
+            RejudgeOutcome::LadderTimedOut => Ok(None),
+            RejudgeOutcome::LifecycleEnded(error) => Err(Self::cancel_step(
                 page_id,
                 page,
                 ChallengeStep::HumanPause,
@@ -880,7 +892,7 @@ impl Pages {
                 cancel_trace,
             )
             .await),
-            SolverStepOutcome::Fatal(error) => {
+            RejudgeOutcome::Fatal(error) => {
                 cancel_trace.finish();
                 page.owner.discard_cached_navigation();
                 Err(error)

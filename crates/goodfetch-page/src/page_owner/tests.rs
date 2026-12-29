@@ -775,3 +775,93 @@ fn domain_operations_arm_synchronously_and_expose_routed_watch() {
         tokio::join!(engine, connection);
     });
 }
+
+/// While a Challenge ladder holds the page active, authorizing Step 4's
+/// solver [`Client`] lets that exact Connection pass through `Pages::opened`
+/// without deadlocking while keeping re-entrant `enter_challenge()` refused,
+/// blocking unrelated Connections, and clearing authorization on drop or
+/// `clear_for_release` (ADR 0033; #4400).
+#[test]
+fn challenge_solver_scope_authorizes_solver_connection_without_allowing_reentry() {
+    let page_id = PageId("page-solver-scope".to_owned());
+
+    runtime().block_on(async {
+        let env1 = TestEnv::new();
+        let env2 = TestEnv::new();
+        let (live1, mut engine1): (LiveRun, Served) = LiveRun::start(&env1).await;
+        let (live2, mut engine2): (LiveRun, Served) = LiveRun::start(&env2).await;
+        let (driver, played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let start = parts(
+            (&cell, &driver, &live1),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live1),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (start, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+
+            assert!(!owner.is_challenge_active());
+            assert!(!owner.is_authorized_challenge_solver(&live1.client));
+            assert!(!owner.is_authorized_challenge_solver(&live2.client));
+
+            let ladder_guard = owner
+                .enter_challenge()
+                .expect("challenge gate should be idle");
+            assert!(owner.is_challenge_active());
+            assert!(!owner.is_authorized_challenge_solver(&live1.client));
+
+            // Authorize live1 as the active Step 4 solver.
+            let solver_guard = owner.authorize_challenge_solver(live1.client.clone());
+            assert!(owner.is_challenge_active());
+            assert!(
+                owner.enter_challenge().is_none(),
+                "re-entrant enter_challenge must still be refused while Step 4 solver is authorized"
+            );
+            assert!(owner.is_authorized_challenge_solver(&live1.client));
+            assert!(
+                !owner.is_authorized_challenge_solver(&live2.client),
+                "unrelated Connection must remain unauthorized during Step 4"
+            );
+
+            // Dropping the Step 4 solver guard revokes authorization immediately
+            // while keeping the Challenge ladder gate active for post-step work.
+            drop(solver_guard);
+            assert!(owner.is_challenge_active());
+            assert!(!owner.is_authorized_challenge_solver(&live1.client));
+
+            // `clear_for_release` clears both active gate and solver authorization.
+            let solver_guard2 = owner.authorize_challenge_solver(live1.client.clone());
+            assert!(owner.is_authorized_challenge_solver(&live1.client));
+            owner.clear_for_release();
+            assert!(!owner.is_challenge_active());
+            assert!(!owner.is_authorized_challenge_solver(&live1.client));
+            drop(solver_guard2);
+            drop(ladder_guard);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine1 => panic!("engine1 ended before test"),
+            () = &mut engine2 => panic!("engine2 ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(live1);
+        drop(live2);
+        drop((driver, played));
+        tokio::join!(engine1, engine2, connection);
+    });
+}

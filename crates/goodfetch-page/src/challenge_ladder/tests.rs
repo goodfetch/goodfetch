@@ -521,13 +521,30 @@ fn resolve_challenge_solver_handles_unset_run_session_override_and_clear() {
 /// Covers: `story:8-86`
 #[test]
 fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
-    use super::{ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage};
+    use super::{
+        ChallengeDomFingerprint, ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage,
+        RecheckMode,
+    };
 
+    let base_dom = ChallengeDomFingerprint {
+        title: "Just a moment...".to_owned(),
+        password_inputs: 0,
+        forms: Vec::new(),
+        editable_inputs: Vec::new(),
+        headings: vec!["Checking if the site connection is secure".to_owned()],
+        iframes: Vec::new(),
+        links: Vec::new(),
+        body_landmarks: vec!["main#challenge-body".to_owned()],
+        body_text: "Checking if the site connection is secure".to_owned(),
+        root_preserved: true,
+    };
     let baseline = ChallengedPageIdentity {
         url: "https://example.test/challenge".to_owned(),
         loader: Some("loader-1".to_owned()),
         generation: 3,
         block_cause: BlockCause::Challenge,
+        dom_token: 1,
+        dom: base_dom.clone(),
     };
     let unchanged = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
@@ -535,12 +552,14 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         generation: 3,
         events_url: Some("https://example.test/challenge".to_owned()),
         detected_cause: Some(BlockCause::Challenge),
+        dom: base_dom.clone(),
     };
-    assert_eq!(baseline.verify(&unchanged), NeedsHumanCheck::Confirmed);
+    let strict = |page: &ReCheckedPage| baseline.verify(page, RecheckMode::StrictSameDocument);
+    assert_eq!(strict(&unchanged), NeedsHumanCheck::Confirmed);
 
     // Live URL moved to a look-alike page.
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             live_url: "https://evil.test/login".to_owned(),
             ..unchanged.clone()
         }),
@@ -549,7 +568,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     // Same-document URL change (pushState / hash) seen in PageEvents.
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             events_url: Some("https://example.test/challenge#login".to_owned()),
             ..unchanged.clone()
         }),
@@ -558,7 +577,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     // Document generation incremented (reloaded / replaced).
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             generation: 4,
             ..unchanged.clone()
         }),
@@ -567,7 +586,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     // Same URL reloaded under a different loader ID.
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             live_loader: Some("loader-2".to_owned()),
             ..unchanged.clone()
         }),
@@ -576,7 +595,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     // DOM replaced in place so challenge markers disappeared.
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             detected_cause: None,
             ..unchanged.clone()
         }),
@@ -585,11 +604,115 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 
     // Challenge context changed from Challenge to Captcha.
     assert_eq!(
-        baseline.verify(&ReCheckedPage {
+        strict(&ReCheckedPage {
             detected_cause: Some(BlockCause::Captcha),
-            ..unchanged
+            ..unchanged.clone()
         }),
         NeedsHumanCheck::Refused("challenge_context_changed")
+    );
+
+    // Engine-initiated reload of the fixed original URL tolerates a new
+    // generation, loaderId, DOM node identity, and dynamic server text
+    // (such as a fresh Ray ID), while still refusing URL drift or injected
+    // phishing structure (such as from an init script).
+    let reloaded = ReCheckedPage {
+        live_url: "https://example.test/challenge".to_owned(),
+        live_loader: Some("loader-2".to_owned()),
+        generation: 4,
+        events_url: Some("https://example.test/challenge".to_owned()),
+        detected_cause: Some(BlockCause::Challenge),
+        dom: ChallengeDomFingerprint {
+            root_preserved: false,
+            body_text: "Checking if the site connection is secure Ray ID 9999".to_owned(),
+            ..base_dom
+        },
+    };
+    assert_eq!(
+        baseline.verify(&reloaded, RecheckMode::AfterEngineReload),
+        NeedsHumanCheck::Confirmed
+    );
+    assert_eq!(
+        baseline.verify(
+            &ReCheckedPage {
+                dom: ChallengeDomFingerprint {
+                    password_inputs: 1,
+                    ..reloaded.dom.clone()
+                },
+                ..reloaded.clone()
+            },
+            RecheckMode::AfterEngineReload,
+        ),
+        NeedsHumanCheck::Refused("page_dom_tampered")
+    );
+    assert_eq!(
+        baseline.verify(
+            &ReCheckedPage {
+                live_url: "https://evil.test/login".to_owned(),
+                ..reloaded
+            },
+            RecheckMode::AfterEngineReload,
+        ),
+        NeedsHumanCheck::Refused("page_url_changed")
+    );
+}
+
+/// Header-only rules keep `detected_cause = Some(Challenge)` even after
+/// in-place DOM tampering: each structural/content mutation must independently
+/// refuse with `page_dom_tampered` (ADR 0033; story:8-86).
+///
+/// Covers: `story:8-86`
+#[rstest]
+#[case::root_replaced(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.root_preserved = false)]
+#[case::password_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.password_inputs = 1)]
+#[case::form_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.forms = vec!["post|/steal".to_owned()])]
+#[case::editable_input_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.editable_inputs = vec!["input|email|email|".to_owned()])]
+#[case::title_spoofed(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.title = "Sign in".to_owned())]
+#[case::heading_spoofed(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.headings = vec!["Sign in".to_owned()])]
+#[case::iframe_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.iframes = vec!["https://evil.test/login|".to_owned()])]
+#[case::link_injected(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.links = vec!["https://evil.test/login".to_owned()])]
+#[case::overlay_landmark_added(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.body_landmarks.push("div#overlay".to_owned()))]
+#[case::body_text_replaced(|d: &mut crate::challenge_ladder::ChallengeDomFingerprint| d.body_text = "Sign in with your password".to_owned())]
+fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
+    #[case] mutate: fn(&mut crate::challenge_ladder::ChallengeDomFingerprint),
+) {
+    use super::{
+        ChallengeDomFingerprint, ChallengedPageIdentity, NeedsHumanCheck, ReCheckedPage,
+        RecheckMode,
+    };
+
+    let base_dom = ChallengeDomFingerprint {
+        title: "Just a moment...".to_owned(),
+        password_inputs: 0,
+        forms: Vec::new(),
+        editable_inputs: Vec::new(),
+        headings: vec!["Checking if the site connection is secure".to_owned()],
+        iframes: Vec::new(),
+        links: Vec::new(),
+        body_landmarks: vec!["main#challenge-body".to_owned()],
+        body_text: "Checking if the site connection is secure".to_owned(),
+        root_preserved: true,
+    };
+    let baseline = ChallengedPageIdentity {
+        url: "https://example.test/challenge".to_owned(),
+        loader: Some("loader-1".to_owned()),
+        generation: 3,
+        block_cause: BlockCause::Challenge,
+        dom_token: 1,
+        dom: base_dom.clone(),
+    };
+    let mut tampered = base_dom;
+    mutate(&mut tampered);
+    let observed = ReCheckedPage {
+        live_url: "https://example.test/challenge".to_owned(),
+        live_loader: Some("loader-1".to_owned()),
+        generation: 3,
+        events_url: Some("https://example.test/challenge".to_owned()),
+        detected_cause: Some(BlockCause::Challenge),
+        dom: tampered,
+    };
+    assert_eq!(
+        baseline.verify(&observed, RecheckMode::StrictSameDocument),
+        NeedsHumanCheck::Refused("page_dom_tampered")
     );
 }
 

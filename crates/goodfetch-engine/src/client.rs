@@ -174,7 +174,8 @@ impl Client {
     }
 
     /// Whether `other` is the Client of the same Connection.
-    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same_connection(&self, other: &Self) -> bool {
         self.requests.same_channel(&other.requests)
     }
 

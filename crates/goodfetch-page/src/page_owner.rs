@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
+use goodfetch_engine::client::Client;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
@@ -172,52 +173,101 @@ impl ObservedDocument {
     }
 }
 
+/// Snapshot state held inside [`PageChallenge`]'s `watch` channel so
+/// `InChallengeGuard` and `ChallengeSolverGuard` drop lock-free (no `Mutex` in
+/// `Drop`).
+#[derive(Clone, Default)]
+struct ChallengeGateState {
+    active: bool,
+    solver: Option<Client>,
+}
+
 /// Per-page Challenge ladder active gate (ADR 0092; spec #599, ticket #1058).
+///
+/// Holds `active` across the entire ladder so re-entrant `enter()` calls are
+/// refused and unrelated `page.*` callers wait behind `wait_until_idle()`.
+/// During Step 4 (`challenge.solver`), `solver` holds the active SDK solver's
+/// [`Client`] Connection so its `page.*` calls on the challenged page run
+/// without deadlocking (ADR 0033; #4400).
 #[derive(Clone)]
 struct PageChallenge {
-    active: Arc<watch::Sender<bool>>,
+    state: Arc<watch::Sender<ChallengeGateState>>,
 }
 
 impl Default for PageChallenge {
     fn default() -> Self {
         Self {
-            active: Arc::new(watch::Sender::new(false)),
+            state: Arc::new(watch::Sender::new(ChallengeGateState::default())),
         }
     }
 }
 
-/// RAII guard clearing [`PageChallenge::active`] when the Challenge ladder exits.
+/// RAII guard clearing [`PageChallenge`] when the Challenge ladder exits.
 pub(crate) struct InChallengeGuard {
-    active: Arc<watch::Sender<bool>>,
+    state: Arc<watch::Sender<ChallengeGateState>>,
 }
 
 impl Drop for InChallengeGuard {
     fn drop(&mut self) {
-        self.active.send_replace(false);
+        self.state.send_replace(ChallengeGateState::default());
+    }
+}
+
+/// RAII guard authorizing the active Step 4 Challenge solver's [`Client`]
+/// Connection to invoke `page.*` operations on this page without blocking on
+/// `wait_until_idle()` (ADR 0033; #4400).
+pub(crate) struct ChallengeSolverGuard {
+    state: Arc<watch::Sender<ChallengeGateState>>,
+}
+
+impl Drop for ChallengeSolverGuard {
+    fn drop(&mut self) {
+        self.state.send_modify(|gate| gate.solver = None);
     }
 }
 
 impl PageChallenge {
     /// Whether a Challenge ladder is currently running on this page.
     fn is_active(&self) -> bool {
-        *self.active.borrow()
+        self.state.borrow().active
     }
 
     /// Enters the Challenge ladder if not already active on this page.
     fn enter(&self) -> Option<InChallengeGuard> {
         let mut entered = false;
-        self.active.send_if_modified(|active| {
-            if *active {
+        self.state.send_if_modified(|gate| {
+            if gate.active {
                 false
             } else {
-                *active = true;
+                gate.active = true;
+                gate.solver = None;
                 entered = true;
                 true
             }
         });
         entered.then(|| InChallengeGuard {
-            active: Arc::clone(&self.active),
+            state: Arc::clone(&self.state),
         })
+    }
+
+    /// Authorizes `client` as the active Step 4 Challenge solver until the
+    /// returned guard drops.
+    fn authorize_solver(&self, client: Client) -> ChallengeSolverGuard {
+        self.state.send_modify(|gate| gate.solver = Some(client));
+        ChallengeSolverGuard {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Whether `client` belongs to the Connection currently serving Step 4's
+    /// Challenge solver on this page.
+    fn is_authorized_solver(&self, client: &Client) -> bool {
+        let gate = self.state.borrow();
+        gate.active
+            && gate
+                .solver
+                .as_ref()
+                .is_some_and(|active| active.same_connection(client))
     }
 
     /// Waits until no Challenge ladder is running on this page.
@@ -226,13 +276,13 @@ impl PageChallenge {
     ///
     /// Dropping the future stops waiting with no side effects.
     async fn wait_until_idle(&self) {
-        let mut active = self.active.subscribe();
-        let _ = active.wait_for(|running| !*running).await;
+        let mut state = self.state.subscribe();
+        let _ = state.wait_for(|gate| !gate.active).await;
     }
 
     /// Resets the gate when a pooled page is handed to a new request.
     fn reset(&self) {
-        self.active.send_replace(false);
+        self.state.send_replace(ChallengeGateState::default());
     }
 }
 

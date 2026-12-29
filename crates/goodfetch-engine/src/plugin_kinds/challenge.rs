@@ -129,6 +129,12 @@ impl SdkChallengeSolver {
         }
     }
 
+    /// The owning Connection's [`Client`] handle that serves this SDK handler.
+    #[must_use]
+    pub const fn client(&self) -> &Client {
+        &self.client
+    }
+
     async fn dispatch(
         &self,
         params: &ChallengeSolveParams,
@@ -207,6 +213,15 @@ impl RunChallengeSolver {
     #[must_use]
     pub const fn is_sdk_handler(&self) -> bool {
         matches!(self, Self::Sdk(_))
+    }
+
+    /// The owning Connection's [`Client`] when this solver is an SDK handler.
+    #[must_use]
+    pub const fn sdk_client(&self) -> Option<&Client> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sdk(solver) => Some(solver.client()),
+        }
     }
 
     /// Confinement level (`full`, `reduced`, or `unconfined`).

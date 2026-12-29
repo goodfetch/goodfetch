@@ -2995,7 +2995,9 @@ impl Pages {
             page.owner.discard_cached_navigation();
             return Err(error);
         }
-        self.wall_ask_verdict(page_id, page, Some(context)).await?;
+        if !page.owner.is_authorized_challenge_solver(context.client()) {
+            self.wall_ask_verdict(page_id, page, Some(context)).await?;
+        }
         if wait_until == WaitUntil::Commit {
             // `WaitUntil::Commit` returns before the document body finishes
             // transferring; discard any held cache entry so an unfinished or
@@ -3102,6 +3104,9 @@ impl Pages {
             Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
             Err(error) => {
                 page.owner.discard_cached_navigation();
+                if page.owner.is_authorized_challenge_solver(context.client()) {
+                    return Err(error);
+                }
                 let recovered = Box::pin(self.recover_logged_out(
                     page_id,
                     page,
@@ -3734,7 +3739,9 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<OpenPage, CallError> {
         let mut page = self.sessions.page(page_id).await?;
-        if page.owner.is_challenge_active() {
+        let active_solver =
+            context.is_some_and(|ctx| page.owner.is_authorized_challenge_solver(ctx.client()));
+        if page.owner.is_challenge_active() && !active_solver {
             if let Some(context) = context {
                 page.life
                     .call(PageEvent::Read, async {
@@ -3759,16 +3766,18 @@ impl Pages {
                 })
                 .await?;
         }
-        self.consent_verdict(
-            page_id,
-            &page,
-            ConsentObserved::None,
-            ConsentDeadline::start_action(&page),
-            context,
-        )
-        .await?;
-        self.judge_unjudged(&page, page_id, None, context).await?;
-        self.wall_ask_verdict(page_id, &page, context).await?;
+        if !active_solver {
+            self.consent_verdict(
+                page_id,
+                &page,
+                ConsentObserved::None,
+                ConsentDeadline::start_action(&page),
+                context,
+            )
+            .await?;
+            self.judge_unjudged(&page, page_id, None, context).await?;
+            self.wall_ask_verdict(page_id, &page, context).await?;
+        }
         page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
     }
@@ -4199,6 +4208,9 @@ impl Pages {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let page = self.sessions.page(page_id).await?;
+        if page.owner.is_authorized_challenge_solver(context.client()) {
+            return Ok(());
+        }
         self.judge_unjudged(&page, page_id, Some(operation), Some(context))
             .await
     }

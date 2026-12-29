@@ -12,13 +12,15 @@
 //!    production `src/` (excluding `#[cfg(test)] mod ...;` / `mod ... { ... }`).
 #![expect(
     clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+    reason = "xtask is synchronous; the blocking-fs and std::thread::scope bans target async crates (STYLE.md)"
 )]
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::str::FromStr as _;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use anyhow::{Context as _, Result, ensure};
 use proc_macro2::{TokenStream, TokenTree};
@@ -39,6 +41,7 @@ use crate::tree;
 const MANIFEST_PATH: &str = "ci/debt-ratchets.toml";
 const MANIFEST_VERSION: u32 = 1;
 const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
+const MAX_SCAN_WORKERS: usize = 16;
 
 const GROWN_KIND: &str = "debt-ratchet-grown";
 const STALE_KIND: &str = "debt-ratchet-stale";
@@ -102,7 +105,7 @@ impl BaselineManifest {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CrateObservation {
     count: usize,
     sites: Vec<String>,
@@ -178,10 +181,31 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<(BaselineManifest, Vec
     Ok((baseline, findings))
 }
 
-fn scan_workspace(root: &Path, findings: &mut Vec<Finding>) -> Result<MetricCounts> {
-    let mut parsed = Vec::new();
-    let mut out_of_line_tests = OutOfLineTestMods::default();
+struct CandidateFile {
+    crate_name: String,
+    path: String,
+}
 
+struct ScannedFile {
+    index: usize,
+    blanket_disallowed_sites: Vec<String>,
+    has_size_header: bool,
+    cfg_test_item_sites: Vec<String>,
+}
+
+struct WorkerOutput {
+    out_of_line_tests: OutOfLineTestMods,
+    scanned: Vec<ScannedFile>,
+}
+
+fn scan_workspace(root: &Path, findings: &mut Vec<Finding>) -> Result<MetricCounts> {
+    let candidates = collect_candidates(root, findings)?;
+    let worker_count = scan_worker_count(candidates.len());
+    scan_candidates(root, &candidates, worker_count)
+}
+
+fn collect_candidates(root: &Path, findings: &mut Vec<Finding>) -> Result<Vec<CandidateFile>> {
+    let mut candidates = Vec::new();
     for scan_root in SCAN_ROOTS {
         if !root.join(scan_root).is_dir() {
             continue;
@@ -191,7 +215,7 @@ fn scan_workspace(root: &Path, findings: &mut Vec<Finding>) -> Result<MetricCoun
                 continue;
             }
             let crate_name = match resolve_crate_for_path(&path) {
-                CrateResolution::Crate(name) => name,
+                CrateResolution::Crate(name) => name.to_owned(),
                 CrateResolution::ExcludedStarter => continue,
                 CrateResolution::Unmapped => {
                     findings.push(Finding::new(
@@ -202,50 +226,194 @@ fn scan_workspace(root: &Path, findings: &mut Vec<Finding>) -> Result<MetricCoun
                     continue;
                 }
             };
-            let source = std::fs::read_to_string(root.join(&path))
-                .with_context(|| format!("reading {path}"))?;
-            let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
-            out_of_line_tests.collect(&path, &file);
-            parsed.push((crate_name.to_owned(), path, file));
+            candidates.push(CandidateFile { crate_name, path });
         }
     }
+    Ok(candidates)
+}
+
+fn scan_worker_count(file_count: usize) -> usize {
+    if file_count <= 1 {
+        return file_count;
+    }
+    let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    available.clamp(1, MAX_SCAN_WORKERS).min(file_count)
+}
+
+fn scan_single_file(
+    root: &Path,
+    index: usize,
+    candidate: &CandidateFile,
+    out_of_line_tests: &mut OutOfLineTestMods,
+) -> Result<Option<ScannedFile>> {
+    let path = &candidate.path;
+    let source =
+        std::fs::read_to_string(root.join(path)).with_context(|| format!("reading {path}"))?;
+    let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
+    out_of_line_tests.collect(path, &file);
+    if has_cfg_test(&file.attrs) {
+        return Ok(None);
+    }
+    let mut scanner = FileMetricsScanner {
+        path,
+        blanket_disallowed_sites: Vec::new(),
+        has_size_header: false,
+        cfg_test_item_sites: Vec::new(),
+    };
+    scanner.visit_file(&file);
+    if scanner.blanket_disallowed_sites.is_empty()
+        && !scanner.has_size_header
+        && scanner.cfg_test_item_sites.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(ScannedFile {
+        index,
+        blanket_disallowed_sites: scanner.blanket_disallowed_sites,
+        has_size_header: scanner.has_size_header,
+        cfg_test_item_sites: scanner.cfg_test_item_sites,
+    }))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "xtask is synchronous and not model-checked under loom; AtomicUsize coordinates work stealing across scan_workspace workers"
+)]
+fn scan_candidates(
+    root: &Path,
+    candidates: &[CandidateFile],
+    worker_count: usize,
+) -> Result<MetricCounts> {
+    if candidates.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let worker_count = worker_count
+        .clamp(1, MAX_SCAN_WORKERS)
+        .min(candidates.len());
+    if worker_count == 1 {
+        let mut out_of_line_tests = OutOfLineTestMods::default();
+        let mut scanned = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Some(entry) = scan_single_file(root, index, candidate, &mut out_of_line_tests)? {
+                scanned.push(entry);
+            }
+        }
+        return Ok(merge_worker_outputs(
+            candidates,
+            vec![WorkerOutput {
+                out_of_line_tests,
+                scanned,
+            }],
+        ));
+    }
+
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let earliest_error_index = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let worker_results: Vec<std::result::Result<WorkerOutput, (usize, anyhow::Error)>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    let next_index = &next_index;
+                    let earliest_error_index = &earliest_error_index;
+                    scope.spawn(move || {
+                        let mut out_of_line_tests = OutOfLineTestMods::default();
+                        let mut scanned = Vec::new();
+                        loop {
+                            let index = next_index.fetch_add(1, AtomicOrdering::Relaxed);
+                            if index >= earliest_error_index.load(AtomicOrdering::Relaxed) {
+                                break;
+                            }
+                            let Some(candidate) = candidates.get(index) else {
+                                break;
+                            };
+                            match scan_single_file(root, index, candidate, &mut out_of_line_tests) {
+                                Ok(Some(entry)) => scanned.push(entry),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    earliest_error_index.fetch_min(index, AtomicOrdering::Relaxed);
+                                    return Err((index, err));
+                                }
+                            }
+                        }
+                        Ok(WorkerOutput {
+                            out_of_line_tests,
+                            scanned,
+                        })
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+
+    let mut outputs = Vec::with_capacity(worker_results.len());
+    let mut earliest_error: Option<(usize, anyhow::Error)> = None;
+    for result in worker_results {
+        match result {
+            Ok(output) => outputs.push(output),
+            Err((index, err)) => {
+                if earliest_error
+                    .as_ref()
+                    .is_none_or(|(best_idx, _)| index < *best_idx)
+                {
+                    earliest_error = Some((index, err));
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = earliest_error {
+        return Err(err);
+    }
+
+    Ok(merge_worker_outputs(candidates, outputs))
+}
+
+fn merge_worker_outputs(candidates: &[CandidateFile], outputs: Vec<WorkerOutput>) -> MetricCounts {
+    let mut out_of_line_sets = Vec::with_capacity(outputs.len());
+    let mut scanned = Vec::new();
+    for output in outputs {
+        out_of_line_sets.push(output.out_of_line_tests);
+        scanned.extend(output.scanned);
+    }
+    scanned.sort_unstable_by_key(|entry| entry.index);
 
     let mut observed: MetricCounts = BTreeMap::new();
-    for (crate_name, path, file) in &parsed {
-        if out_of_line_tests.contains(path) || has_cfg_test(&file.attrs) {
+    for entry in scanned {
+        let candidate = &candidates[entry.index];
+        if out_of_line_sets
+            .iter()
+            .any(|mods| mods.contains(&candidate.path))
+        {
             continue;
         }
-        let mut scanner = FileMetricsScanner {
-            path,
-            blanket_disallowed_sites: Vec::new(),
-            has_size_header: false,
-            cfg_test_item_sites: Vec::new(),
-        };
-        scanner.visit_file(file);
-
         record_sites(
             &mut observed,
             Metric::BlanketDisallowedExpects,
-            crate_name,
-            scanner.blanket_disallowed_sites,
+            &candidate.crate_name,
+            entry.blanket_disallowed_sites,
         );
-        if scanner.has_size_header {
+        if entry.has_size_header {
             record_sites(
                 &mut observed,
                 Metric::SizeHeaderFiles,
-                crate_name,
-                vec![path.clone()],
+                &candidate.crate_name,
+                vec![candidate.path.clone()],
             );
         }
         record_sites(
             &mut observed,
             Metric::NonModuleCfgTestItems,
-            crate_name,
-            scanner.cfg_test_item_sites,
+            &candidate.crate_name,
+            entry.cfg_test_item_sites,
         );
     }
-
-    Ok(observed)
+    observed
 }
 
 fn record_sites(observed: &mut MetricCounts, metric: Metric, crate_name: &str, sites: Vec<String>) {
@@ -563,7 +731,7 @@ mod tests {
 
     use super::{
         GROWN_KIND, INVALID_BASELINE_KEY_KIND, STALE_KIND, UNMAPPED_CRATE_KIND,
-        UNSORTED_BASELINE_KIND, ZERO_BASELINE_KIND, check,
+        UNSORTED_BASELINE_KIND, ZERO_BASELINE_KIND, check, collect_candidates, scan_candidates,
     };
 
     fn finding_keys(findings: &[crate::check::Finding]) -> Vec<(&'static str, &str)> {
@@ -1242,6 +1410,118 @@ goodfetch-example = 1
                 UNMAPPED_CRATE_KIND,
                 "crates/foxhound/drivers/goodfetch-new/src/lib.rs"
             )]
+        );
+    }
+
+    #[test]
+    fn parallel_scan_matches_serial_order_out_of_line_exclusions_and_earliest_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "ci/debt-ratchets.toml",
+            r"
+version = 1
+
+[blanket_disallowed_expects]
+alpha = 3
+beta = 3
+gamma = 2
+goodfetch-proving-ground = 3
+
+[size_header_files]
+alpha = 2
+beta = 1
+gamma = 1
+goodfetch-proving-ground = 2
+
+[non_module_cfg_test_items]
+alpha = 2
+beta = 1
+gamma = 1
+goodfetch-proving-ground = 2
+",
+        );
+        write_file(
+            dir.path(),
+            "crates/alpha/src/lib.rs",
+            "#[cfg(test)]\nmod out_of_line_only;\npub fn root() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/alpha/src/out_of_line_only.rs",
+            "//! Size: excluded out-of-line test mod.\n#![expect(clippy::disallowed_methods, reason = \"tests\")]\n#[cfg(test)]\nfn excluded() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/alpha/src/out_of_line_only/sub.rs",
+            "//! Size: excluded nested out-of-line test mod.\n#![expect(clippy::disallowed_types, reason = \"tests\")]\n#[cfg(test)]\nconst EXCLUDED: usize = 1;\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/alpha/src/inner_cfg_test.rs",
+            "#![cfg(test)]\n//! Size: excluded file-level cfg(test).\n#![expect(clippy::disallowed_methods, reason = \"tests\")]\n",
+        );
+
+        for idx in 0..16 {
+            let crate_dir = match idx % 4 {
+                0 => "crates/alpha/src",
+                1 => "crates/beta/src",
+                2 => "crates/foxhound/gamma/src",
+                _ => "proving-ground/src",
+            };
+            let body = if idx % 3 == 0 {
+                format!(
+                    "//! Module {idx}.\n//!\n//! Size: deterministic test fixture.\n#![expect(clippy::disallowed_methods, reason = \"fixture\")]\n\n#[cfg(test)]\nfn helper_{idx}() {{}}\n"
+                )
+            } else if idx % 3 == 1 {
+                format!(
+                    "#![expect(clippy::disallowed_types, reason = \"fixture\")]\npub fn live_{idx}() {{}}\n"
+                )
+            } else {
+                format!("pub fn clean_{idx}() {{}}\n")
+            };
+            write_file(dir.path(), &format!("{crate_dir}/m_{idx:02}.rs"), &body);
+        }
+
+        let public_findings = check(dir.path()).expect("run full debt-ratchets check");
+        assert!(
+            public_findings.is_empty(),
+            "expected exact fixture match, got: {:?}",
+            finding_keys(&public_findings)
+        );
+
+        let mut findings = Vec::new();
+        let candidates = collect_candidates(dir.path(), &mut findings).expect("collect candidates");
+        assert!(findings.is_empty());
+
+        let serial = scan_candidates(dir.path(), &candidates, 1).expect("serial scan");
+        let parallel_4 = scan_candidates(dir.path(), &candidates, 4).expect("4-worker scan");
+        let parallel_16 = scan_candidates(dir.path(), &candidates, 16).expect("16-worker scan");
+
+        assert_eq!(parallel_4, serial);
+        assert_eq!(parallel_16, serial);
+        assert_eq!(
+            parallel_16[&super::Metric::BlanketDisallowedExpects]["alpha"].sites,
+            vec![
+                "crates/alpha/src/m_00.rs:4",
+                "crates/alpha/src/m_04.rs:1",
+                "crates/alpha/src/m_12.rs:4",
+            ]
+        );
+
+        // Parse errors must fail deterministically on the earliest sorted candidate path.
+        write_file(dir.path(), "crates/alpha/src/a_broken.rs", "fn (\n");
+        write_file(dir.path(), "crates/beta/src/z_broken.rs", "struct {\n");
+        let err_candidates =
+            collect_candidates(dir.path(), &mut findings).expect("collect error candidates");
+        let serial_err = scan_candidates(dir.path(), &err_candidates, 1)
+            .expect_err("serial scan must fail on syntax error");
+        let parallel_err = scan_candidates(dir.path(), &err_candidates, 8)
+            .expect_err("parallel scan must fail on syntax error");
+        assert_eq!(format!("{parallel_err:#}"), format!("{serial_err:#}"));
+        assert!(
+            format!("{parallel_err:#}").contains("crates/alpha/src/a_broken.rs"),
+            "expected earliest broken path, got: {parallel_err:#}"
         );
     }
 }

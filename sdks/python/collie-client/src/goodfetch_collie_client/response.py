@@ -16,6 +16,7 @@ import contextlib
 import functools
 import hashlib
 import math
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -46,6 +47,10 @@ __all__ = ["AsyncResponse", "Response"]
 _BODY = "response.body"
 _PAGE_BODY = "page.body"
 _TIMEOUT = "timeout.wait"
+_STRICT_BASE64 = re.compile(
+    r"^(?:[A-Za-z0-9+/]{4})*"
+    r"(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
+)
 
 
 class _ResponseHead:
@@ -236,6 +241,9 @@ async def _stream_remote_body(
                     f"response body chunk would exceed declared size {declared_size}"
                 )
                 return
+            if _STRICT_BASE64.fullmatch(data) is None:
+                fail_chunk("response body chunk contains invalid Base64")
+                return
             try:
                 decoded = base64.b64decode(data, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -303,10 +311,13 @@ async def _stream_remote_body(
             group.cancel_scope.cancel()
     except BaseExceptionGroup as failures:
         failed = _sole_failure(failures)
+    if chunk_error is not None:
+        raise chunk_error
     if failed is not None:
         if isinstance(failed, BodyNotFoundError):
             raise BodyUnavailableError(
                 str(failed),
+                operation=failed.operation,
                 call_id=failed.call_id,
                 run_id=failed.run_id,
                 fix=failed.fix,
@@ -381,6 +392,10 @@ class AsyncResponse(_ResponseHead):
         call on the page does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        Reads a page body by its handle, for a Client that cannot read the
+        handle's file: sends the body in `$/chunk` notifications of at most 64
+        KiB, one per credit granted with `$/credit`, then answers its size.
 
         It answers its body's bytes, as the server sent them once their
         content coding is undone, read through that handle.
@@ -480,6 +495,10 @@ class Response(_ResponseHead):
         call on the page does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        Reads a page body by its handle, for a Client that cannot read the
+        handle's file: sends the body in `$/chunk` notifications of at most 64
+        KiB, one per credit granted with `$/credit`, then answers its size.
 
         It answers its body's bytes, as the server sent them once their
         content coding is undone, read through that handle.

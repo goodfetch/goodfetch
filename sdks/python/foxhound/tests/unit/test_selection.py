@@ -22,6 +22,7 @@ from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
     ProgramError,
+    SchemaValidatorFailedError,
 )
 from goodfetch_collie_client.generated.models import (
     Asked,
@@ -36,7 +37,13 @@ from goodfetch_collie_client.selection import (
     classify_start_error,
 )
 from goodfetch_foxhound._crawl_core import DatasetRecord, check_startable, read_record
-from goodfetch_foxhound.crawl import AsyncCrawl, AsyncCrawlContext, Crawl, CrawlContext
+from goodfetch_foxhound.crawl import (
+    AsyncCrawl,
+    AsyncCrawlContext,
+    Crawl,
+    CrawlContext,
+    seed,
+)
 from goodfetch_foxhound.crawl_run import CrawlRun
 from goodfetch_foxhound.generated.errors import (
     CrawlNotImportableError,
@@ -57,7 +64,7 @@ from goodfetch_foxhound.selection import (
 )
 from goodfetch_foxhound.testing import connect_over
 from goodfetch_foxhound.workers import prepare_workers
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -836,3 +843,39 @@ def test_foxhound_pre_send_validation_errors_classify_as_unsent_invalid_input() 
     with pytest.raises(RecordInvalidError) as read_exc:
         read_record(items, bad_record)
     assert is_local_validation_error(read_exc.value) is False
+
+    # 5. Throwing Seed Payload schema validator -> pre-send `unsent(invalid_input)`,
+    #    while post-read Record decode with a throwing validator stays unmarked.
+    class _ThrowingPayload(BaseModel):
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def _explode(cls, value: str) -> str:
+            message = f"validator bug on {value}"
+            raise RuntimeError(message)
+
+    payload_crawl = Crawl()
+    payload_label = payload_crawl.label("payload_page", payload=_ThrowingPayload)
+    with pytest.raises(SchemaValidatorFailedError) as payload_exc:
+        seed(
+            "https://example.test/seed",
+            payload_label,
+            payload=_ThrowingPayload.model_construct(value="boom"),
+        )
+    assert is_local_validation_error(payload_exc.value) is True
+    assert classify_start_error(
+        payload_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    throwing_items = payload_crawl.dataset("throwing_items", schema=_ThrowingPayload)
+    raw_throwing = DatasetRecord[object].model_construct(
+        number=1,
+        value={"value": "boom"},
+    )
+    with pytest.raises(SchemaValidatorFailedError) as decode_exc:
+        read_record(throwing_items, raw_throwing)
+    assert is_local_validation_error(decode_exc.value) is False
+    assert classify_start_error(
+        decode_exc.value, dispatched=False, cancelled=False
+    ) == ("uncertain", None)

@@ -280,7 +280,7 @@ def _resolve_batch_entry(
 ) -> InspectRunOutcome:
     from goodfetch_collie_client._rpc import error_of_reply
     from goodfetch_collie_client.generated.errors import ERROR_CLASSES
-    from goodfetch_collie_client.generated.models import Lifecycle, RunListReport1
+    from goodfetch_collie_client.generated.models import Lifecycle
 
     row = rows_by_id.get(run_id)
     if row is None:
@@ -291,7 +291,7 @@ def _resolve_batch_entry(
     if entry is None:
         return InspectRunOutcome(kind="inspected", run_id=run_id, row=row)
     inner = entry.root
-    if isinstance(inner, RunListReport1):
+    if inner.status == "available":
         return InspectRunOutcome(
             kind="inspected", run_id=run_id, row=row, report=inner.report
         )

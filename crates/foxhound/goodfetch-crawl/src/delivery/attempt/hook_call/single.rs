@@ -21,7 +21,7 @@ use goodfetch_protocol::foxhound::run_hook::HookEnd;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HOOK};
+use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_HOOK};
 use serde_json::Map;
 
 use super::{
@@ -41,7 +41,7 @@ pub(in super::super) fn single_hook_deadline(
         .hook_timeouts()
         .find(|(name, _)| *name == label)
     {
-        return Some(Deadline::given(&TIMEOUT_HOOK, millis, SettingsLayer::Run));
+        return Some(Deadline::set(&TIMEOUT_HOOK, millis, RunOrigin::Settings));
     }
     Deadline::of(resolved, &TIMEOUT_HOOK)
 }

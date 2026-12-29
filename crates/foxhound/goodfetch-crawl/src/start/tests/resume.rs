@@ -652,9 +652,11 @@ fn competing_concurrent_crawl_start_resumes_isolate_redeclared_datasets_labels_a
 
 /// Resuming a Crawl that adds Dataset `b` (previously only `a`) activates and
 /// delivers to inherited single-Dataset, inherited multi-Dataset (`[a, b]`),
-/// inherited all-Dataset (`[]`, using `b`'s newly recorded key), and
-/// Run-declared Sinks targeting `b`, while keeping an inherited Sink targeting
-/// genuinely undeclared Dataset `c` `inactive` (#5192).
+/// inherited keyed-upsert (`[a, b]` with `mode = "upsert"`, proving
+/// post-`bound.record` Dataset key resolution for `b` under `SinkSettings`'s
+/// `length(min = 1)` contract), and Run-declared Sinks targeting `b`, while
+/// keeping an inherited Sink targeting genuinely undeclared Dataset `c`
+/// `inactive` (#5192).
 #[test]
 fn resuming_crawl_adding_dataset_activates_effective_sinks_and_keeps_undeclared_inactive() {
     let env = TestEnv::new();
@@ -663,7 +665,7 @@ fn resuming_crawl_adding_dataset_activates_effective_sinks_and_keeps_undeclared_
 
     let inherited_new_db = env.folder().join("inherited-new.sqlite");
     let inherited_multi_db = env.folder().join("inherited-multi.sqlite");
-    let inherited_all_db = env.folder().join("inherited-all.sqlite");
+    let inherited_upsert_keyed_db = env.folder().join("inherited-upsert-keyed.sqlite");
     let inherited_undeclared_db = env.folder().join("inherited-undeclared.sqlite");
     let run_new_db = env.folder().join("run-new.sqlite");
 
@@ -748,11 +750,11 @@ type = "sqlite"
 datasets = ["a", "b"]
 destination = "env:TEST_SINK_INHERITED_MULTI"
 
-[settings.sinks.inherited_all]
+[settings.sinks.inherited_upsert_keyed]
 type = "sqlite"
 datasets = ["a", "b"]
 mode = "upsert"
-destination = "env:TEST_SINK_INHERITED_ALL"
+destination = "env:TEST_SINK_INHERITED_UPSERT_KEYED"
 
 [settings.sinks.inherited_undeclared]
 type = "sqlite"
@@ -771,8 +773,8 @@ destination = "env:TEST_SINK_INHERITED_UNDECLARED"
                 inherited_multi_db.clone().into_os_string(),
             );
             deps.environment.insert(
-                "TEST_SINK_INHERITED_ALL".into(),
-                inherited_all_db.clone().into_os_string(),
+                "TEST_SINK_INHERITED_UPSERT_KEYED".into(),
+                inherited_upsert_keyed_db.clone().into_os_string(),
             );
             deps.environment.insert(
                 "TEST_SINK_INHERITED_UNDECLARED".into(),
@@ -860,7 +862,7 @@ destination = "env:TEST_SINK_INHERITED_UNDECLARED"
         "{sinks:#?}"
     );
     assert_eq!(
-        status_of("inherited_all")["status"],
+        status_of("inherited_upsert_keyed")["status"],
         json!("complete"),
         "{sinks:#?}"
     );
@@ -884,7 +886,7 @@ destination = "env:TEST_SINK_INHERITED_UNDECLARED"
         vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
     );
     assert_eq!(
-        sink_dataset_counts(&inherited_all_db),
+        sink_dataset_counts(&inherited_upsert_keyed_db),
         vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
     );
 
@@ -1127,7 +1129,7 @@ fn resumed_crawl_sink_probe_refusal_ends_failed_without_mutating_persisted_decla
                         "run_id": run_id,
                         "seeds": seeds(3),
                         "datasets": [{ "name": "a" }, { "name": "b" }],
-                        "labels": { "page": {} },
+                        "labels": { "page": {}, "after_label": {} },
                         "hooks": [{ "name": "after_hook", "stage": "before_record_commit" }],
                         "settings": {
                             "crawl": { "min_sink_guarantee": "fenced" },
@@ -1179,6 +1181,16 @@ fn resumed_crawl_sink_probe_refusal_ends_failed_without_mutating_persisted_decla
         datasets,
         vec!["a".to_owned()],
         "Sink probe refusal must not mutate persisted Dataset declarations"
+    );
+    let labels: Vec<String> = crate::labels::read(&file)
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["page".to_owned()],
+        "Sink probe refusal must not mutate persisted Label declarations"
     );
     let hooks: Vec<String> = file
         .prepare("SELECT declaration FROM declared_hooks ORDER BY position")

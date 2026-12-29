@@ -4,7 +4,7 @@
 //! and browser page-stage `secret_headers` delivery.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunStateOptions;
@@ -30,19 +30,15 @@ use serde_json::{Value, json};
 
 use super::scripted_browser::{ScriptedBrowserPages, ScriptedPageResponse};
 use super::{Reply, default_dependencies};
+use crate::sync::Mutex;
 
 fn refusal_code(answer: &Value) -> Value {
     answer["error"]["data"]["code"].clone()
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "in-memory test adapter records HandOver observations under plain locks, on no loom path"
-)]
 struct InspectingBrowserPages {
     inner: ScriptedBrowserPages,
     tiers: FetchTiers,
-    gate_debugs: Mutex<Vec<String>>,
     observer_present: Mutex<Vec<bool>>,
     secret_headers: Mutex<Vec<BTreeMap<String, SecretHeader>>>,
 }
@@ -58,7 +54,6 @@ impl InspectingBrowserPages {
                 )
             }),
             tiers,
-            gate_debugs: Mutex::new(Vec::new()),
             observer_present: Mutex::new(Vec::new()),
             secret_headers: Mutex::new(Vec::new()),
         }
@@ -67,16 +62,11 @@ impl InspectingBrowserPages {
     fn record_opening(&self, run_id: &RunId, pooled: &PooledSession, own: &OwnFetch<'_>) {
         if let Some(attempt) = own.attempt {
             let opening = PageOpening::Own(attempt);
-            let value = HandlerPages::value(&self.tiers, run_id, &pooled.id, opening);
-            self.gate_debugs.lock().unwrap().push(format!("{value:?}"));
             let observer = HandlerPages::observer(&self.tiers, run_id, &pooled.id, opening);
-            self.observer_present
-                .lock()
-                .unwrap()
-                .push(observer.is_some());
+            self.observer_present.lock().push(observer.is_some());
             let secrets =
                 HandlerPages::own_secret_headers(&self.tiers, run_id, &pooled.id, opening);
-            self.secret_headers.lock().unwrap().push(secrets);
+            self.secret_headers.lock().push(secrets);
         }
     }
 }
@@ -431,14 +421,23 @@ fn html_response(html: &str) -> Value {
     })
 }
 
-/// `crawl.run_handler` kept-responses parity across unset (`responses_not_kept`),
-/// `auto` `http` (`escalated`), forced `http` / `browser_fetch`
-/// (`browser_required`), and `browser` tier subresource capture (Spec #5186, #5194).
+fn kept_responses_call(params: &Value) -> (&'static str, Value) {
+    (
+        "crawl_request.kept_responses",
+        json!({
+            "run_id": params["run_id"],
+            "crawl_request_id": params["crawl_request"]["id"],
+            "lease_epoch": params["lease_epoch"],
+        }),
+    )
+}
+
+/// With `fetch.kept_responses.urls` unset, `crawl_request.kept_responses`
+/// inside `crawl.run_handler` returns `responses_not_kept` (Spec #5186, #5194).
 #[test]
-fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser() {
+fn run_handler_kept_responses_returns_responses_not_kept_when_unset() {
     let engine = super::engine();
 
-    // 1. Unset `fetch.kept_responses.urls`: `crawl_request.kept_responses` returns `responses_not_kept`.
     let (unset_res, _, unset_replies) = call_rpc_with(
         &engine,
         "crawl.run_handler",
@@ -450,14 +449,7 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
         }),
         |params| {
             Reply::Calls(
-                vec![(
-                    "crawl_request.kept_responses",
-                    json!({
-                        "run_id": params["run_id"],
-                        "crawl_request_id": params["crawl_request"]["id"],
-                        "lease_epoch": params["lease_epoch"],
-                    }),
-                )],
+                vec![kept_responses_call(params)],
                 Box::new(Reply::Records(Vec::new())),
             )
         },
@@ -472,9 +464,15 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
         "unset fetch.kept_responses.urls must return responses_not_kept: {:?}",
         unset_replies
     );
+}
 
-    // 2. `auto` `http` with `fetch.kept_responses.urls`: calling `crawl_request.kept_responses`
-    // escalates (`ended: { kind: "escalated", call: "kept_responses" }`).
+/// Under `auto` `http` with `fetch.kept_responses.urls`, calling
+/// `crawl_request.kept_responses` inside `crawl.run_handler` escalates
+/// (`ended: { kind: "escalated", call: "kept_responses" }`) (Spec #5186, #5194).
+#[test]
+fn run_handler_kept_responses_escalates_on_auto_http() {
+    let engine = super::engine();
+
     let (auto_res, _, _) = call_rpc_with(
         &engine,
         "crawl.run_handler",
@@ -487,14 +485,7 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
         }),
         |params| {
             Reply::Calls(
-                vec![(
-                    "crawl_request.kept_responses",
-                    json!({
-                        "run_id": params["run_id"],
-                        "crawl_request_id": params["crawl_request"]["id"],
-                        "lease_epoch": params["lease_epoch"],
-                    }),
-                )],
+                vec![kept_responses_call(params)],
                 Box::new(Reply::Records(Vec::new())),
             )
         },
@@ -504,61 +495,66 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
         json!({ "kind": "escalated", "call": "kept_responses" }),
         "auto http with fetch.kept_responses.urls must escalate: {auto_res}"
     );
+}
 
-    // 3. Forced `http` and forced `browser_fetch` with `fetch.kept_responses.urls`:
-    // preflight passes (ADR 0110) and in-attempt read fails with `browser_required`.
-    for forced_tier in ["http", "browser_fetch"] {
-        let (forced_res, _, forced_replies) = call_rpc_with(
-            &engine,
-            "crawl.run_handler",
-            json!({
-                "url": "https://shop.test/items",
-                "label": "item",
-                "labels": {
-                    "item": {
-                        "settings": {
-                            "fetch": {
-                                "tier": forced_tier,
-                                "kept_responses": { "urls": ["**/api/**"] }
-                            }
+/// Under forced `http` or `browser_fetch` with `fetch.kept_responses.urls`,
+/// preflight passes (ADR 0110) and an in-attempt `crawl_request.kept_responses`
+/// read fails with `browser_required` (Spec #5186, #5194).
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser_fetch("browser_fetch")]
+fn run_handler_kept_responses_requires_browser_on_forced_non_browser_tier(
+    #[case] forced_tier: &str,
+) {
+    let engine = super::engine();
+
+    let (forced_res, _, forced_replies) = call_rpc_with(
+        &engine,
+        "crawl.run_handler",
+        json!({
+            "url": "https://shop.test/items",
+            "label": "item",
+            "labels": {
+                "item": {
+                    "settings": {
+                        "fetch": {
+                            "tier": forced_tier,
+                            "kept_responses": { "urls": ["**/api/**"] }
                         }
                     }
-                },
-                "response": ok_html_response(),
-            }),
-            |params| {
-                Reply::Calls(
-                    vec![(
-                        "crawl_request.kept_responses",
-                        json!({
-                            "run_id": params["run_id"],
-                            "crawl_request_id": params["crawl_request"]["id"],
-                            "lease_epoch": params["lease_epoch"],
-                        }),
-                    )],
-                    Box::new(Reply::Fails("browser_required", false)),
-                )
+                }
             },
-        );
-        assert_eq!(
-            refusal_code(&forced_replies[0]),
-            json!("browser_required"),
-            "forced {forced_tier} with fetch.kept_responses.urls must reply browser_required: {:?}",
-            forced_replies
-        );
-        assert_eq!(
-            forced_res["result"]["ended"]["kind"], "failed",
-            "forced {forced_tier} propagating browser_required must end failed: {forced_res}"
-        );
-        assert_eq!(
-            forced_res["result"]["ended"]["error"]["code"], "browser_required",
-            "{forced_res}"
-        );
-    }
+            "response": ok_html_response(),
+        }),
+        |params| {
+            Reply::Calls(
+                vec![kept_responses_call(params)],
+                Box::new(Reply::Fails("browser_required", false)),
+            )
+        },
+    );
+    assert_eq!(
+        refusal_code(&forced_replies[0]),
+        json!("browser_required"),
+        "forced {forced_tier} with fetch.kept_responses.urls must reply browser_required: {:?}",
+        forced_replies
+    );
+    assert_eq!(
+        forced_res["result"]["ended"]["kind"], "failed",
+        "forced {forced_tier} propagating browser_required must end failed: {forced_res}"
+    );
+    assert_eq!(
+        forced_res["result"]["ended"]["error"]["code"], "browser_required",
+        "{forced_res}"
+    );
+}
 
-    // 4. `browser` tier with `fetch.kept_responses.urls`: `browser_opening`
-    // attaches a `KeptResponses` collector from canonical `HandOver.kept_config`,
-    // and matching subresource responses are returned by `crawl_request.kept_responses`.
+/// On the `browser` tier with `fetch.kept_responses.urls`, `crawl.run_handler`
+/// attaches a `KeptResponses` collector from canonical `HandOver.kept_config`
+/// and returns matching subresource responses via `crawl_request.kept_responses`
+/// (Spec #5186, #5194).
+#[test]
+fn run_handler_kept_responses_captures_matching_subresources_on_browser_tier() {
     let tiers = super::tiers();
     let browser = Arc::new(InspectingBrowserPages::new(tiers.clone()));
     tiers.open_scripted_browser(Arc::clone(&browser) as Arc<dyn BrowserPages>);
@@ -624,14 +620,7 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
                 Some(b"png!"),
             );
             Reply::Calls(
-                vec![(
-                    "crawl_request.kept_responses",
-                    json!({
-                        "run_id": params["run_id"],
-                        "crawl_request_id": params["crawl_request"]["id"],
-                        "lease_epoch": params["lease_epoch"],
-                    }),
-                )],
+                vec![kept_responses_call(params)],
                 Box::new(Reply::Records(Vec::new())),
             )
         },
@@ -641,7 +630,7 @@ fn run_handler_kept_responses_parity_across_unset_auto_forced_http_and_browser()
         "{browser_res}"
     );
     assert_eq!(
-        *browser.observer_present.lock().unwrap(),
+        *browser.observer_present.lock(),
         vec![true],
         "browser opening must register a kept-responses observer"
     );
@@ -824,105 +813,197 @@ fn run_handler_enforces_session_page_check_on_document_tier_for_run_and_label_ov
     );
 }
 
-/// `crawl.run_handler` derives `HandOver.domain_key` via `DomainKeys::of`
-/// (`of_run.keys.key(url)`), respecting both `crawl.domain_keys` overrides and
-/// PSL registrable domains (Spec #5186, #5194).
-#[test]
-fn run_handler_applies_crawl_domain_keys_override_to_hand_over() {
-    let tiers = super::tiers();
-    let browser = Arc::new(InspectingBrowserPages::new(tiers.clone()));
-    tiers.open_scripted_browser(Arc::clone(&browser) as Arc<dyn BrowserPages>);
-    let engine = super::engine_with(tiers);
+fn engine_with_ephemeral_hand_over_inspector() -> goodfetch_engine::Engine {
+    use goodfetch_engine::{Channel, Composition, Contribution, Engine, Handler, Identity};
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+        schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 
-    let (custom_res, _, _) = call_rpc_with(
+    const INSPECT_HAND_OVER: Operation = Operation {
+        name: "test.inspect_ephemeral_hand_over",
+        description: "Test-only: builds canonical single-attempt HandOver and returns typed fields.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let tiers = super::tiers();
+    let crawls = crate::serving::Crawls::default();
+    Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(crate::url_of))
+            .with(crate::start::contribution(
+                tiers.clone(),
+                goodfetch_sink::Sinks::new(),
+            ))
+            .with(
+                Contribution::new("test-inspect-ephemeral-hand-over").with_handler(Handler::new(
+                    &INSPECT_HAND_OVER,
+                    move |params: Value, context: CallContext| {
+                        let tiers = tiers.clone();
+                        let crawls = crawls.clone();
+                        async move {
+                            let url = params["url"].as_str().unwrap();
+                            let raw_settings = params["settings"].as_object().unwrap();
+                            let label_decl = LabelDeclaration::default();
+                            let labels = BTreeMap::from([("item".to_owned(), label_decl.clone())]);
+                            let datasets_map = BTreeMap::new();
+                            let setup = crate::ephemeral::prepare_ephemeral_setup(
+                                &context,
+                                url,
+                                &labels,
+                                &datasets_map,
+                                None,
+                                "item",
+                                &label_decl,
+                                None,
+                                None,
+                                raw_settings,
+                            )
+                            .await?;
+                            let attached_replay = crate::ephemeral::open_handler_replay(
+                                None,
+                                None,
+                                setup.settings.resolved(),
+                                &context,
+                            )
+                            .await?;
+                            let started = crate::ephemeral::start_ephemeral_run(
+                                crate::ephemeral::EphemeralRunArgs {
+                                    context: &context,
+                                    crawls: &crawls,
+                                    settings: &setup.settings,
+                                    labels: &labels,
+                                    datasets: &setup.datasets,
+                                    invariants: &setup.invariants,
+                                    request_id: "inspect-1",
+                                    url,
+                                    parsed_url: &setup.parsed_url,
+                                    label: "item",
+                                    attempt_num: 1,
+                                    depth: 0,
+                                    effects: &BTreeMap::new(),
+                                    attached_replay,
+                                    operation: "test.inspect_ephemeral_hand_over",
+                                },
+                            )
+                            .await?;
+                            let domain_key = crate::ephemeral::build_ephemeral_hand_over(
+                                &started.run,
+                                &context,
+                                &tiers,
+                                &started.opened,
+                                &setup.settings,
+                                &setup.declared_labels,
+                                "item",
+                                "inspect-1",
+                                &setup.parsed_url,
+                                BTreeMap::new(),
+                                "test.inspect_ephemeral_hand_over",
+                            )
+                            .await
+                            .map(|ephemeral| ephemeral.hand_over.domain_key.clone());
+                            started.run_guard.close().await;
+                            Ok(json!({ "domain_key": domain_key? }))
+                        }
+                    },
+                )),
+            ),
+    )
+    .unwrap()
+}
+
+/// Canonical single-attempt `HandOver` construction derives `HandOver.domain_key`
+/// via `DomainKeys::of` (`of_run.keys.key(url)`), respecting both
+/// `crawl.domain_keys` overrides and PSL registrable domains (Spec #5186, #5194).
+#[rstest::rstest]
+#[case::custom_override(
+    json!({ "crawl": { "domain_keys": { "sub.shop.test": "custom-shop-key" } } }),
+    "custom-shop-key"
+)]
+#[case::psl_default(json!({}), "shop.test")]
+fn run_handler_applies_crawl_domain_keys_override_to_hand_over(
+    #[case] settings: Value,
+    #[case] expected_domain_key: &str,
+) {
+    let engine = engine_with_ephemeral_hand_over_inspector();
+    let (res, _, _) = call_rpc_with(
         &engine,
-        "crawl.run_handler",
+        "test.inspect_ephemeral_hand_over",
         json!({
             "url": "https://sub.shop.test/items",
-            "label": "item",
-            "tier": "browser",
-            "labels": { "item": {} },
-            "settings": {
-                "crawl": { "domain_keys": { "sub.shop.test": "custom-shop-key" } }
-            },
-            "response": ok_html_response(),
+            "settings": settings,
         }),
         |_| Reply::Records(Vec::new()),
     );
     assert_eq!(
-        custom_res["result"]["ended"]["kind"], "returned",
-        "{custom_res}"
-    );
-
-    let (psl_res, _, _) = call_rpc_with(
-        &engine,
-        "crawl.run_handler",
-        json!({
-            "url": "https://sub.shop.test/items",
-            "label": "item",
-            "tier": "browser",
-            "labels": { "item": {} },
-            "response": ok_html_response(),
-        }),
-        |_| Reply::Records(Vec::new()),
-    );
-    assert_eq!(psl_res["result"]["ended"]["kind"], "returned", "{psl_res}");
-
-    let gates = browser.gate_debugs.lock().unwrap().clone();
-    assert_eq!(gates.len(), 2, "{gates:?}");
-    assert!(
-        gates[0].contains("domain_key: \"custom-shop-key\""),
-        "crawl.domain_keys override must populate HandOver.domain_key: {}",
-        gates[0]
-    );
-    assert!(
-        gates[1].contains("domain_key: \"shop.test\""),
-        "default domain_key must resolve PSL registrable domain, not raw host: {}",
-        gates[1]
+        res["result"]["domain_key"],
+        json!(expected_domain_key),
+        "single-attempt HandOver.domain_key mismatch: {res}"
     );
 }
 
 /// `crawl.run_hook` applies `params.secret_headers` to `HandOver` via
 /// `HandOver::with_secret_headers` on all browser page stages
 /// (`before_navigation`, `after_navigation`, `page_ready`) (Spec #5186, #5194).
-#[test]
-fn run_hook_delivers_secret_headers_on_browser_page_stages() {
+#[rstest::rstest]
+#[case::before_navigation("preNav", "before_navigation")]
+#[case::after_navigation("afterNav", "after_navigation")]
+#[case::page_ready("ready", "page_ready")]
+fn run_hook_delivers_secret_headers_on_browser_page_stages(
+    #[case] name: &str,
+    #[case] stage: &str,
+) {
     let tiers = super::tiers();
     let browser = Arc::new(InspectingBrowserPages::new(tiers.clone()));
     tiers.open_scripted_browser(Arc::clone(&browser) as Arc<dyn BrowserPages>);
     let engine = super::engine_with(tiers);
 
-    for (name, stage) in [
-        ("preNav", "before_navigation"),
-        ("afterNav", "after_navigation"),
-        ("ready", "page_ready"),
-    ] {
-        let (res, _, _) = call_rpc_with(
-            &engine,
-            "crawl.run_hook",
-            json!({
-                "url": "https://shop.test/items",
-                "label": "item",
-                "tier": "browser",
-                "labels": { "item": {} },
-                "hooks": [{ "name": name, "stage": stage }],
-                "hook": name,
-                "secret_headers": {
-                    "Authorization": {
-                        "form": "value",
-                        "placeholder": "api_token",
-                        "prefix": "Bearer "
-                    }
-                },
-                "response": ok_html_response(),
-            }),
-            |_| Reply::Records(Vec::new()),
-        );
-        assert_eq!(
-            res["result"]["ended"]["kind"], "answered",
-            "crawl.run_hook stage={stage} must answer cleanly: {res}"
-        );
-    }
+    let (res, _, _) = call_rpc_with(
+        &engine,
+        "crawl.run_hook",
+        json!({
+            "url": "https://shop.test/items",
+            "label": "item",
+            "tier": "browser",
+            "labels": { "item": {} },
+            "hooks": [{ "name": name, "stage": stage }],
+            "hook": name,
+            "secret_headers": {
+                "Authorization": {
+                    "form": "value",
+                    "placeholder": "api_token",
+                    "prefix": "Bearer "
+                }
+            },
+            "response": ok_html_response(),
+        }),
+        |_| Reply::Records(Vec::new()),
+    );
+    assert_eq!(
+        res["result"]["ended"]["kind"], "answered",
+        "crawl.run_hook stage={stage} must answer cleanly: {res}"
+    );
 
     let expected = BTreeMap::from([(
         "Authorization".to_owned(),
@@ -931,15 +1012,10 @@ fn run_hook_delivers_secret_headers_on_browser_page_stages() {
             prefix: Some("Bearer ".to_owned()),
         },
     )]);
-    let observed = browser.secret_headers.lock().unwrap().clone();
-    assert_eq!(observed.len(), 3, "{observed:?}");
-    for (idx, stage) in ["before_navigation", "after_navigation", "page_ready"]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(
-            observed[idx], expected,
-            "crawl.run_hook browser stage={stage} must deliver secret_headers on HandOver"
-        );
-    }
+    let observed = browser.secret_headers.lock().clone();
+    assert_eq!(
+        observed,
+        vec![expected],
+        "crawl.run_hook browser stage={stage} must deliver secret_headers on HandOver"
+    );
 }

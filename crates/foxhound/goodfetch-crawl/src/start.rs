@@ -1336,7 +1336,7 @@ async fn validate_crawl_config(
 ) -> Result<ValidatedCrawlConfig, CallError> {
     delivery::check_websub_listener(settings.resolved())?;
     let ValidatedPreflight {
-        label_settings,
+        label_settings: _,
         label_names,
         label_resolved,
         avoid_trap_links,

@@ -9,6 +9,7 @@ pub(crate) mod session;
 
 mod navigation_provenance;
 mod payment_and_challenge;
+mod settlement_parity;
 
 use std::collections::BTreeMap;
 use std::path::Path;

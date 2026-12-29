@@ -501,10 +501,24 @@ function lostStream(): ConnectionLostError {
   );
 }
 
+/** A Client-kept deadline (`rewriteTimeoutParam: false`) resolved at call open time. */
+export interface ClientDeadline {
+  readonly limit: ErrorLimit & { readonly value: number };
+  readonly expiresAt: number;
+}
+
+function clientDeadlineOf(deadline: HeldDeadline | undefined): ClientDeadline | undefined {
+  return deadline !== undefined && !deadline.rewriteTimeoutParam
+    ? { limit: deadline.limit, expiresAt: deadline.startedAt + deadline.limit.value }
+    : undefined;
+}
+
 /** A call in flight: its id, which its notifications and credits name, and its answer. */
 export interface OpenCall {
   readonly id: MessageId;
   readonly result: Promise<unknown>;
+  /** Resolved Client-kept deadline when `options.deadline?.rewriteTimeoutParam === false`. */
+  readonly clientDeadline?: ClientDeadline | undefined;
 }
 
 /**
@@ -518,7 +532,7 @@ export type ChannelCallOutcome =
       readonly ok: false;
       readonly error: unknown;
       readonly firstDispatchedTimeoutMs: number | undefined;
-      readonly clientExpiresAt: number | undefined;
+      readonly clientDeadline: ClientDeadline | undefined;
     };
 
 /** One transport's calls. */
@@ -596,16 +610,11 @@ export class Channel {
       waiting = opened.waiting;
       return { ok: true, value: await opened.result };
     } catch (error) {
-      const deadline = waiting?.deadline;
-      const clientExpiresAt =
-        deadline !== undefined && deadline.own && !deadline.rewriteTimeoutParam
-          ? deadline.startedAt + deadline.limit.value
-          : undefined;
       return {
         ok: false,
         error,
         firstDispatchedTimeoutMs: waiting?.firstDispatchedTimeoutMs,
-        clientExpiresAt,
+        clientDeadline: clientDeadlineOf(waiting?.deadline),
       };
     }
   }
@@ -616,8 +625,8 @@ export class Channel {
    * `events.subscribe`, whose notifications `notified` hears.
    */
   open(method: string, params: unknown, options: ChannelOpenOptions = {}): OpenCall {
-    const { id, result } = this.#openInternal(method, params, options);
-    return { id, result };
+    const { id, result, waiting } = this.#openInternal(method, params, options);
+    return { id, result, clientDeadline: clientDeadlineOf(waiting?.deadline) };
   }
 
   #openInternal(
@@ -779,7 +788,7 @@ export class Channel {
       waiting.dispatched = request;
       waiting.onDispatch?.();
       const { deadline } = waiting;
-      if (deadline !== undefined && deadline.own && !deadline.rewriteTimeoutParam) {
+      if (deadline !== undefined && !deadline.rewriteTimeoutParam) {
         const left = Math.max(0, deadline.startedAt + deadline.limit.value - Date.now());
         waiting.inFlightTimer = setTimeout(
           () => {

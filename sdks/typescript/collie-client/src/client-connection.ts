@@ -79,6 +79,7 @@ import {
   phaseExceeded,
   type ChannelBounds,
   type ChannelOpenOptions,
+  type ClientDeadline,
   type OperationClasses,
   type Transport,
   type TransportEnd,
@@ -988,19 +989,35 @@ export class ClientConnection implements AsyncDisposable {
       if (advertiseUrl === undefined) {
         throw error;
       }
+      const { clientDeadline } = initial;
+      const handshakeBudgetMs =
+        clientDeadline === undefined
+          ? undefined
+          : this.#remainingClientBudget(method, clientDeadline);
       redirecting = true;
       let redirected: RedirectedEventsChannel;
       try {
-        redirected = await this.#openRedirectChannel(advertiseUrl, { signal: streamSignal }, error);
+        redirected = await this.#openRedirectChannel(
+          advertiseUrl,
+          { signal: streamSignal, deadline: options.deadline },
+          error,
+          handshakeBudgetMs,
+          clientDeadline?.limit,
+        );
       } catch (redirectError) {
         redirecting = false;
         throw redirectError;
       }
       try {
-        const next = redirected.channel.open(method, params, {
-          ...options,
-          signal: streamSignal,
-        });
+        let redirectOptions: ChannelOpenOptions = { ...options, signal: streamSignal };
+        if (clientDeadline !== undefined && options.deadline !== undefined) {
+          const remainingAfter = this.#remainingClientBudget(method, clientDeadline);
+          redirectOptions = {
+            ...redirectOptions,
+            deadline: { ...options.deadline, value: remainingAfter },
+          };
+        }
+        const next = redirected.channel.open(method, params, redirectOptions);
         activeChannel = redirected.channel;
         activeId = next.id;
         redirecting = false;
@@ -1014,6 +1031,7 @@ export class ClientConnection implements AsyncDisposable {
         }
         return await next.result;
       } finally {
+        redirecting = false;
         await redirected.close();
       }
     });
@@ -1086,7 +1104,7 @@ export class ClientConnection implements AsyncDisposable {
       carried,
       options,
       outcome.firstDispatchedTimeoutMs,
-      outcome.clientExpiresAt,
+      outcome.clientDeadline,
       outcome.error,
     );
   }
@@ -1103,6 +1121,7 @@ export class ClientConnection implements AsyncDisposable {
     options: CallOptions,
     originalError: unknown,
     callBudgetMs?: number,
+    callLimit?: ErrorLimit,
   ): Promise<RedirectedEventsChannel> {
     const target = normalizeRedirectUrl(advertiseUrl);
     if (target === undefined) {
@@ -1135,12 +1154,12 @@ export class ClientConnection implements AsyncDisposable {
       const limit: ErrorLimit =
         connect !== null && boundMs === connect.value
           ? connect.limit
-          : {
+          : (callLimit ?? {
               key: options.deadline?.key ?? TIMEOUT_CONNECT,
               value: boundMs ?? 0,
               layer: "run",
               origin: "argument",
-            };
+            });
       return phaseExceeded(
         `${limit.key} (${boundMs ?? 0} ms) passed before the Group member at ${advertiseUrl} completed the redirected handshake`,
         `Raise connect()'s timeout, or check why the target Group member at ${advertiseUrl} did not answer.`,
@@ -1247,60 +1266,34 @@ export class ClientConnection implements AsyncDisposable {
     params: unknown,
     options: CallOptions,
     firstDispatchedTimeoutMs: number | undefined,
-    clientExpiresAt: number | undefined,
+    clientDeadline: ClientDeadline | undefined,
     originalError: unknown,
   ): Promise<unknown> {
     const deadline = options.deadline;
-    const clientDeadlineValue =
-      deadline !== undefined &&
-      !deadline.rewriteTimeoutParam &&
-      typeof deadline.value === "number" &&
-      clientExpiresAt !== undefined
-        ? deadline.value
-        : undefined;
-    let handshakeBudgetMs = firstDispatchedTimeoutMs;
-    if (
-      deadline !== undefined &&
-      clientDeadlineValue !== undefined &&
-      clientExpiresAt !== undefined
-    ) {
-      const remainingBefore = clientExpiresAt - Date.now();
-      if (remainingBefore <= 0) {
-        throw this.#clientDeadlineExceeded(
-          operation,
-          deadline.key,
-          clientDeadlineValue,
-          clientExpiresAt,
-        );
-      }
-      handshakeBudgetMs = Math.max(1, Math.ceil(remainingBefore));
-    }
+    const handshakeBudgetMs =
+      clientDeadline !== undefined
+        ? this.#remainingClientBudget(operation, clientDeadline)
+        : firstDispatchedTimeoutMs;
     const redirected = await this.#openRedirectChannel(
       advertiseUrl,
       options,
       originalError,
       handshakeBudgetMs,
+      clientDeadline?.limit,
     );
     let redirectParams = params;
     let redirectOptions: CallOptions = options;
-    if (
-      deadline !== undefined &&
-      clientDeadlineValue !== undefined &&
-      clientExpiresAt !== undefined
-    ) {
-      const remainingAfter = clientExpiresAt - Date.now();
-      if (remainingAfter <= 0) {
+    if (clientDeadline !== undefined && deadline !== undefined) {
+      let remainingAfter: number;
+      try {
+        remainingAfter = this.#remainingClientBudget(operation, clientDeadline);
+      } catch (budgetError) {
         await redirected.close();
-        throw this.#clientDeadlineExceeded(
-          operation,
-          deadline.key,
-          clientDeadlineValue,
-          clientExpiresAt,
-        );
+        throw budgetError;
       }
       redirectOptions = {
         ...options,
-        deadline: { ...deadline, value: Math.max(1, Math.ceil(remainingAfter)) },
+        deadline: { ...deadline, value: remainingAfter },
       };
     } else {
       if (firstDispatchedTimeoutMs !== undefined && isRecord(params)) {
@@ -1320,27 +1313,28 @@ export class ClientConnection implements AsyncDisposable {
     }
   }
 
+  #remainingClientBudget(operation: string, deadline: ClientDeadline): number {
+    const remaining = deadline.expiresAt - Date.now();
+    if (remaining <= 0) {
+      throw this.#clientDeadlineExceeded(operation, deadline);
+    }
+    return Math.max(1, Math.ceil(remaining));
+  }
+
   #clientDeadlineExceeded(
     operation: string,
-    key: string,
-    value: number,
-    clientExpiresAt: number,
+    { limit, expiresAt }: ClientDeadline,
   ): DeadlineExceededError {
     return new DeadlineExceededError(
-      `the call waited ${value} ms after dispatch without an answer`,
+      `the call waited ${limit.value} ms after dispatch without an answer`,
       {
         code: "deadline_exceeded",
         group: "deadline_exceeded",
         retryable: true,
         operation,
         fix: "Inspect the Run through authorized reads before trying again.",
-        limit: {
-          key,
-          value,
-          layer: "run",
-          origin: "argument",
-        },
-        details: { elapsed: Math.max(0, Date.now() - (clientExpiresAt - value)) },
+        limit,
+        details: { elapsed: Math.max(0, Date.now() - (expiresAt - limit.value)) },
       },
     );
   }

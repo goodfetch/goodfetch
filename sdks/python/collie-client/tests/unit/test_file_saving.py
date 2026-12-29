@@ -1689,6 +1689,21 @@ async def test_daemon_recording_run_endings_report_warnings_without_masking_run_
                         ),
                     }
                 )
+                ab = await engine.next()
+                assert ab["method"] == "run.abort"
+                await engine.play(
+                    {
+                        "id": ab["id"],
+                        "result": run_report(
+                            "py-fail-post",
+                            "failed",
+                            error={
+                                "code": "limit_reached",
+                                "message": "the Run hit its limit",
+                            },
+                        ),
+                    }
+                )
 
             assert isinstance(fail_err, GoodfetchError)
             assert fail_err.code == "limit_reached"

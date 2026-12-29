@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from goodfetch_collie_client.generated.errors import SchemaValidatorFailedError
+from goodfetch_collie_client.goodfetch_error import is_local_validation_error
 from goodfetch_collie_client.json_values import JSONObject, JSONValue
 from goodfetch_collie_client.schema import (
     JSONSchema,
@@ -321,6 +322,7 @@ def test_a_validator_that_raises_stops_the_parse_at_once_with_the_original_as_ca
     }
     assert isinstance(failed.value.__cause__, KeyError)
     assert "KeyError: 'Dune'" in str(failed.value)
+    assert is_local_validation_error(failed.value) is False
 
 
 @pytest.mark.covers("story:11-67", "error:schema_validator_failed")
@@ -331,6 +333,7 @@ def test_a_validator_that_raises_stops_a_value_before_it_is_sent() -> None:
         schema_codec(Shelved).encode(Shelved.model_construct(title="Dune"))
 
     assert isinstance(failed.value.__cause__, KeyError)
+    assert is_local_validation_error(failed.value) is True
 
 
 @pytest.mark.covers("story:11-68")

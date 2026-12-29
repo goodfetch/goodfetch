@@ -468,8 +468,6 @@ class _AsyncHost(Generic[_Id]):
             result = await send()
         except BaseException as error:
             if is_end and _is_terminal_ending_error(error):
-                if self.run.state == "running":
-                    self.run.state = "ended"
                 await self.run.publish_recording_on_failure()
             raise
         if self._value is None and self.run.state == "running" and _says_ended(result):

@@ -39,8 +39,15 @@ from goodfetch_collie_client.generated.errors import (
     DeadlineExceededError,
     RunMovedError,
 )
-from goodfetch_collie_client.generated.models import PageBodyParams, Product, RunId
+from goodfetch_collie_client.generated.models import (
+    PageBodyParams,
+    PageId,
+    PageResponse,
+    Product,
+    RunId,
+)
 from goodfetch_collie_client.portal import PrivateLoop
+from goodfetch_collie_client.response import AsyncResponse
 from goodfetch_collie_client.run import Run
 from websockets.frames import Frame, Opcode
 from websockets.http11 import Request
@@ -51,7 +58,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Mapping
     from pathlib import Path
 
-    from goodfetch_collie_client.response import AsyncResponse
+    from goodfetch_collie_client.handle import AsyncHandleHost
 
 pytestmark = pytest.mark.anyio
 
@@ -686,6 +693,120 @@ async def test_incremental_chunk_violation_sends_cancel_and_raises_body_unavaila
 
 
 @pytest.mark.parametrize(
+    ("non_canonical", "decoded_bytes"),
+    [
+        pytest.param("AB==", b"\x00", id="two-pad-nonzero-trailing-bits"),
+        pytest.param("AAB=", b"\x00\x00", id="one-pad-nonzero-trailing-bits"),
+    ],
+)
+async def test_non_canonical_base64_trailing_bits_sends_cancel_and_fails(
+    tmp_path: Path,
+    non_canonical: str,
+    decoded_bytes: bytes,
+) -> None:
+    """RFC 4648 §3.5 rejects non-zero trailing Base64 bits even when SHA-256 matches."""
+    engine = _PlayedEngine()
+    connection = await _connected(engine, reached=REMOTE_DAEMON)
+    try:
+        response = await _open_response(engine, connection)
+        caught: list[BodyUnavailableError] = []
+        cancel_msg: list[dict[str, object]] = []
+        pb_id: list[object] = []
+
+        async def read_it() -> None:
+            with pytest.raises(BodyUnavailableError) as exc_info:
+                await response.body()
+            caught.append(exc_info.value)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(read_it)
+            rb = await engine.next()
+            await engine.play(
+                {
+                    "id": rb["id"],
+                    "result": _body_handle(tmp_path / "nc", decoded_bytes),
+                }
+            )
+            pb = await engine.next()
+            assert pb["method"] == "page.body"
+            pb_id.append(pb["id"])
+            await engine.next()  # initial credits
+            await engine.play(
+                {
+                    "method": "$/chunk",
+                    "params": {"id": pb["id"], "offset": 0, "data": non_canonical},
+                }
+            )
+            msg = await engine.next()
+            while msg["method"] != "$/cancel":
+                msg = await engine.next()
+            cancel_msg.append(msg)
+
+        assert len(caught) == 1
+        assert caught[0].code == "body_unavailable"
+        assert cancel_msg[0]["params"] == {"id": pb_id[0]}
+    finally:
+        await _teardown(engine, connection)
+
+
+async def test_chunk_error_precedes_concurrent_grant_credits_failure(
+    tmp_path: Path,
+) -> None:
+    """A chunk violation raises `BodyUnavailableError` even if `grant_credits` fails."""
+    expected = b"\x00"
+    handle_payload = _body_handle(tmp_path / "race", expected)
+    notify_entered = anyio.Event()
+    release_notify = anyio.Event()
+
+    class _RaceConnection:
+        engine = REMOTE_DAEMON
+
+        async def notify(self, method: str, params: Mapping[str, object]) -> None:
+            del method, params
+            notify_entered.set()
+            with anyio.CancelScope(shield=True):
+                await release_notify.wait()
+            message = "simulated credit notify failure"
+            raise RuntimeError(message)
+
+        async def stream(
+            self,
+            method: str,
+            params: Mapping[str, object],
+            notified: Callable[[str, object], None],
+            *,
+            sent: Callable[[int], None] | None = None,
+            deadline: object = None,
+        ) -> object:
+            del method, params, deadline
+            assert sent is not None
+            sent(1)
+            await notify_entered.wait()
+            notified("$/chunk", {"id": 1, "offset": 0, "data": "not!valid!b64"})
+            release_notify.set()
+            await anyio.sleep_forever()
+            return None
+
+    class _RaceHost:
+        id = PageId("page-race")
+        connection = _RaceConnection()
+
+        async def call(
+            self, operation: str, params: object, *, timeout_setting: str | None = None
+        ) -> object:
+            del operation, params, timeout_setting
+            return handle_payload
+
+    response = AsyncResponse(
+        cast("AsyncHandleHost[PageId]", _RaceHost()),
+        PageResponse.model_validate(_page_response_wire()),
+    )
+    with pytest.raises(BodyUnavailableError) as exc_info:
+        await response.body()
+    assert exc_info.value.code == "body_unavailable"
+
+
+@pytest.mark.parametrize(
     ("chunks_to_send", "reported_size", "case_id"),
     [
         pytest.param([b"short"], 10, "truncated-stream", id="truncated"),
@@ -745,6 +866,8 @@ async def test_body_not_found_normalized_on_response_but_preserved_on_raw_call(
     try:
         response = await _open_response(engine, connection)
 
+        fix_text = "Read the response body before the Run folder evicts it."
+
         def not_found_reply(call_id: object) -> dict[str, object]:
             return {
                 "id": call_id,
@@ -755,7 +878,10 @@ async def test_body_not_found_normalized_on_response_but_preserved_on_raw_call(
                         "code": "body_not_found",
                         "group": "program",
                         "retryable": False,
+                        "operation": "page.body",
+                        "call_id": "call-body-1",
                         "run_id": "run-1",
+                        "fix": fix_text,
                         "body": digest,
                     },
                 },
@@ -786,6 +912,10 @@ async def test_body_not_found_normalized_on_response_but_preserved_on_raw_call(
 
             assert len(caught) == 1
             assert "body was evicted from run folder" in str(caught[0])
+            assert caught[0].operation == "page.body"
+            assert caught[0].call_id == "call-body-1"
+            assert caught[0].run_id == "run-1"
+            assert caught[0].fix == fix_text
             assert isinstance(caught[0].__cause__, BodyNotFoundError)
 
         # 2) Raw connection.raw / connection.call("page.body") keeps BodyNotFoundError.

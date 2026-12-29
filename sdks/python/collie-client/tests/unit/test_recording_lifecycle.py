@@ -768,12 +768,17 @@ async def test_terminal_engine_errors_publish_once_and_preserve_run_error_preced
             assert fin["method"] == "run.finish"
             await engine.play(_engine_error_reply(fin["id"], code))
             await _serve_recording_save(engine)
+            ab = await engine.next()
+            assert ab["method"] == "run.abort"
+            await engine.play(
+                {"id": ab["id"], "result": _run_report(f"run-term-ok-{code}", "failed")}
+            )
 
         assert len(caught_ok) == 1
         assert caught_ok[0].code == code
         assert ok_target.read_bytes() == WARC_BYTES
         assert engine.received_methods.count("recording.save_as") == 1
-        assert "run.abort" not in engine.received_methods
+        assert engine.received_methods.count("run.abort") == 1
 
         # 2) Terminal error with unwritable recording path: Run error wins,
         #    RunWarning reported via `recording.report_write_failure` + warning logged.
@@ -798,6 +803,14 @@ async def test_terminal_engine_errors_publish_once_and_preserve_run_error_preced
                 reported = await _serve_recording_save(engine, expect_warning=True)
                 assert reported is not None
                 warn_params.append(reported)
+                ab2 = await engine.next()
+                assert ab2["method"] == "run.abort"
+                await engine.play(
+                    {
+                        "id": ab2["id"],
+                        "result": _run_report(f"run-term-warn-{code}", "failed"),
+                    }
+                )
 
         assert len(caught_warn) == 1
         assert caught_warn[0].code == code
@@ -809,7 +822,7 @@ async def test_terminal_engine_errors_publish_once_and_preserve_run_error_preced
             for rec in caplog.records
         )
         assert engine.received_methods.count("recording.save_as") == 2
-        assert "run.abort" not in engine.received_methods
+        assert engine.received_methods.count("run.abort") == 2
     finally:
         await _teardown(engine, connection)
 
@@ -1097,7 +1110,8 @@ def test_sync_run_recording_lifecycle_parity(tmp_path: Path) -> None:
         assert ok_path.read_bytes() == WARC_BYTES
 
         # 2) Terminal `resources_exhausted` + unwritable dir preserves Run error
-        #    precedence and reports RunWarning; `close()` sends no `run.abort`.
+        #    precedence and reports RunWarning; `close()` sends `run.abort` without
+        #    publishing a second time.
         dir_path = tmp_path / "sync-dir"
         dir_path.mkdir()
         run2 = start_sync_run("sync-term", dir_path)
@@ -1110,6 +1124,11 @@ def test_sync_run_recording_lifecycle_parity(tmp_path: Path) -> None:
             reported = await _serve_recording_save(engine, expect_warning=True)
             assert reported is not None
             reported_warnings.append(reported)
+            ab = await engine.next()
+            assert ab["method"] == "run.abort"
+            await engine.play(
+                {"id": ab["id"], "result": _run_report("sync-term", "failed")}
+            )
 
         t2 = spawn_driver(drive2)
         try:
@@ -1181,7 +1200,7 @@ def test_sync_run_recording_lifecycle_parity(tmp_path: Path) -> None:
         assert not driver_errors
         assert not abort_path.exists()
         assert engine.received_methods.count("recording.save_as") == 3
-        assert engine.received_methods.count("run.abort") == 1
+        assert engine.received_methods.count("run.abort") == 2
 
         with contextlib.suppress(Exception):
             loop.call(engine.aclose)

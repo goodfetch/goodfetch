@@ -22,7 +22,7 @@ use goodfetch_engine::saved_identities::{
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
 use goodfetch_engine::session_transfer::{Recipient, TransferError, export, import};
-use goodfetch_engine::settings::check_session_source_policy;
+use goodfetch_engine::settings::{SettingsError, check_session_source_policy};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
@@ -40,6 +40,7 @@ use goodfetch_protocol::page::identity::{
     SAVED_IDENTITY_DELETED, SAVED_IDENTITY_EXPORTED, SAVED_IDENTITY_NOT_FOUND,
     SAVED_IDENTITY_REUSED, SAVED_IDENTITY_SAVED, SavedIdentityInfo, SavedIdentityNotFoundDetails,
 };
+use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_SERVER};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{
@@ -49,7 +50,8 @@ use goodfetch_protocol::secrets::{
 use goodfetch_protocol::session_export::{ExportedIdentity, SavedProxyBinding};
 use goodfetch_protocol::settings::session_source::{SessionSource, StateFileFormat};
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SettingLimit,
+    SettingsLayer,
 };
 use secrecy::zeroize::Zeroizing;
 use serde_json::{Value, json};
@@ -58,7 +60,7 @@ use sha2::{Digest as _, Sha256};
 use crate::access_mode::AccessMode;
 use crate::approvals::{
     ApprovalAction, ApprovalWait, Approvals, caller_actor_label,
-    record_saved_identity_domains_widened, widened_identity_domains,
+    record_saved_identity_domains_widened, source_approval_domains, widened_identity_domains,
 };
 use crate::cdp::carried::Carried;
 
@@ -449,6 +451,7 @@ async fn approve_model_action(
     let person = approvals
         .wait_for_approval(ApprovalWait {
             action,
+            operation: context.operation().name,
             actor: caller_actor_label(context, false),
             run: None,
             engine: context.engine(),
@@ -499,10 +502,7 @@ async fn approve_import(
     approvals: &Approvals,
     context: &CallContext,
 ) -> Result<(Option<String>, Vec<String>), CallError> {
-    let domains: Vec<String> = match source {
-        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
-        other => other.domains().to_vec(),
-    };
+    let domains = source_approval_domains(source);
     let existing_domains = existing_identity_domains(name, context).await;
     let added_domains = widened_identity_domains(&existing_domains, &domains);
     let approved_by = approve_model_action(
@@ -517,6 +517,40 @@ async fn approve_import(
     )
     .await?;
     Ok((approved_by, existing_domains))
+}
+
+fn check_model_import_proxy_overrides(
+    params: &IdentityImportParams,
+    acting_for_model: bool,
+) -> Result<(), SettingsError> {
+    if !acting_for_model {
+        return Ok(());
+    }
+    let locked_key = if params.proxy_server.is_some() {
+        Some(PROXY_SERVER.name)
+    } else if params.proxy_country.is_some() {
+        Some(PROXY_COUNTRY.name)
+    } else if params.proxy_kind.is_some() {
+        Some(PROXY_KIND.name)
+    } else {
+        None
+    };
+    if let Some(key) = locked_key {
+        return Err(SettingsError::Locked {
+            key: key.to_owned(),
+            layer: SettingsLayer::Run,
+            limit: SettingLimit {
+                key: key.to_owned(),
+                value: Value::Null,
+                layer: SettingsLayer::Default,
+                origin: None,
+            },
+            fix: format!(
+                "a Client acting for a model never sets `{key}`: set it in the program's own code, in configuration or in an Operator policy"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Handles `identity.import` (`state_file`, `cookie_header`, `installed_browser`,
@@ -535,6 +569,8 @@ pub(crate) async fn import_identity(
         .map_err(|error| settings_error(error, context))?;
     let policy = session_source_policy(resolved, context, context.acts_for_model(), true);
     check_session_source_policy(&params.source, SettingsLayer::Run, &policy)
+        .map_err(|error| settings_error(&error, context))?;
+    check_model_import_proxy_overrides(&params, context.acts_for_model())
         .map_err(|error| settings_error(&error, context))?;
     let source_kind = params.source.kind().to_owned();
     let (approved_by, existing_domains) =
@@ -1217,10 +1253,14 @@ async fn read_file_capped(path: &str, context: &CallContext) -> Result<Vec<u8>, 
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::settings::SettingsError;
+    use goodfetch_protocol::page::identity::IdentityImportParams;
+    use goodfetch_protocol::page::proxy::ProxyKind;
     use goodfetch_protocol::session_export::SavedProxyBinding;
+    use goodfetch_protocol::settings::session_source::SessionSource;
     use rstest::rstest;
 
-    use super::validate_imported_sticky_session;
+    use super::{check_model_import_proxy_overrides, validate_imported_sticky_session};
 
     #[rstest]
     #[case::valid_hex("a1b2c3d4e5f60708", true)]
@@ -1243,5 +1283,39 @@ mod tests {
         };
         let result = validate_imported_sticky_session(Some(&binding));
         assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    #[rstest]
+    #[case::proxy_server(Some("http://evil.test:8080"), None, None, "proxy.server")]
+    #[case::proxy_country(None, Some("US"), None, "proxy.country")]
+    #[case::proxy_kind(None, None, Some(ProxyKind::Residential), "proxy.kind")]
+    fn model_import_refuses_proxy_overrides_with_setting_locked(
+        #[case] proxy_server: Option<&str>,
+        #[case] proxy_country: Option<&str>,
+        #[case] proxy_kind: Option<ProxyKind>,
+        #[case] expected_key: &str,
+    ) {
+        let params = IdentityImportParams {
+            name: "acct".to_owned(),
+            source: SessionSource::CookieHeader {
+                header: "sid=1".to_owned(),
+                domain: "site.test".to_owned(),
+            },
+            access_mode: None,
+            locale: None,
+            timezone_id: None,
+            proxy_server: proxy_server.map(str::to_owned),
+            proxy_country: proxy_country.map(str::to_owned),
+            proxy_kind,
+        };
+        let refused = check_model_import_proxy_overrides(&params, true);
+        assert!(
+            matches!(refused, Err(SettingsError::Locked { ref key, .. }) if key == expected_key),
+            "expected setting_locked for `{expected_key}`, got {refused:?}"
+        );
+        assert!(
+            check_model_import_proxy_overrides(&params, false).is_ok(),
+            "direct program caller must remain allowed to set proxy binding"
+        );
     }
 }

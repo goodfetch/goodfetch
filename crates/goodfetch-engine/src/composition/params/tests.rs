@@ -1225,3 +1225,24 @@ fn externally_tagged_form_object_matches_serde_json_request_meta_parity() {
         Some(goodfetch_protocol::connection::Form::Tool)
     );
 }
+
+/// Spec #4875 / #4939 (ADR 0140): `RawCall` reads `params.page()` after
+/// `arrived.preamble()` has already taken the validated preamble. That lookup
+/// must reuse the single-pass result rather than re-scanning and doubling
+/// `E1.decodes`.
+#[test]
+fn page_after_preamble_on_raw_model_call_keeps_single_decode() {
+    let json = r#"{"_meta":{"raw":true,"form":"tool","acting_for_model":true},"page_id":"page-a","url":"https://site.test/"}"#;
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+
+    let _ = arrived.params().read::<OnPage>().unwrap();
+    let meta = arrived.params().check_meta().unwrap();
+    assert!(meta.acting_for_model);
+    let preamble = arrived.preamble().unwrap();
+    assert!(preamble.raw);
+    assert!(preamble.acting_for_model);
+    assert_eq!(arrived.params().page().as_deref(), Some("page-a"));
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+    assert_eq!(work.read(Row::MessageDeepCopies), 0);
+}

@@ -184,6 +184,7 @@ impl Pages {
                     domains: Vec::new(),
                     target: format!("Run `{}`", run.identity.id().as_str()),
                 },
+                operation: context.operation().name,
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),

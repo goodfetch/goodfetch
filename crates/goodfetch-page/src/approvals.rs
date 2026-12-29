@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use crate::sync::{AtomicU64, Ordering};
 
+use futures_util::FutureExt as _;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
@@ -30,7 +31,9 @@ use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, EngineContext, host_name};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::catalog::SharedTypeValue;
-use goodfetch_protocol::connection::{CancelledBy, ClosedValue, WaitedFor};
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, CallCancelledDetails, CancelledBy, WaitedFor,
+};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::needs_you::NeedsYouItem;
 use goodfetch_protocol::page::pause::{
@@ -43,7 +46,7 @@ use goodfetch_protocol::page::session::{
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{HumanPause, RunId};
-use goodfetch_protocol::settings::session_source::SessionSource;
+use goodfetch_protocol::settings::session_source::{SessionSource, StateFileFormat};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -51,7 +54,6 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser_run::BrowserRun;
-use crate::errors::cancelled;
 use crate::sync::Mutex;
 
 /// The registrable domains a Session source binds top-level navigation to
@@ -238,6 +240,7 @@ pub(crate) use action::{ApprovalAction, ApprovalAnswerKind, widened_identity_dom
 /// Parameters for waiting on a person's approval.
 pub(crate) struct ApprovalWait<'a> {
     pub(crate) action: ApprovalAction,
+    pub(crate) operation: &'static str,
     pub(crate) actor: String,
     pub(crate) run: Option<&'a BrowserRun>,
     pub(crate) engine: &'a EngineContext,
@@ -294,6 +297,7 @@ impl Approvals {
     ) -> Result<String, CallError> {
         let ApprovalWait {
             action,
+            operation,
             actor,
             run,
             engine,
@@ -322,7 +326,7 @@ impl Approvals {
             schedule: None,
             summary: summary.clone(),
             actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
-            details: action.details(&actor, since, deadline_at),
+            details: action.details(operation, &actor, since, deadline_at),
         };
 
         let (tx, rx) = oneshot::channel();
@@ -366,9 +370,9 @@ impl Approvals {
 
         let decision = tokio::select! {
             biased;
-            res = rx => res.map_err(|_| cancelled(CancelledBy::Program, ClosedValue::Session))?,
+            res = rx => res.map_err(|_| approval_cancelled(run))?,
             () = cancellation.cancelled() => {
-                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
+                return Err(approval_cancelled(run));
             }
             () = &mut timer => {
                 let elapsed = clock.now() - started;
@@ -599,6 +603,23 @@ async fn approval_deadline(run: Option<&BrowserRun>, engine: &EngineContext) -> 
     Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE))
 }
 
+fn approval_cancelled(run: Option<&BrowserRun>) -> CallError {
+    if let Some(run) = run
+        && run.identity.stopping().now_or_never().is_some()
+    {
+        return crate::errors::run_stopped(&run.identity);
+    }
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
+
 fn declined_error(person: Option<String>, note: Option<String>) -> CallError {
     let message = match (&person, &note) {
         (Some(who), Some(why)) => format!("Human pause approval declined by `{who}`: {why}"),
@@ -761,9 +782,76 @@ pub(crate) async fn record_login_audit(
 pub(crate) fn caller_actor_label(context: &CallContext, is_recipe_run: bool) -> String {
     if is_recipe_run {
         format!("recipe ({})", context.surface().as_str())
+    } else if context.acts_for_model() && !context.connection_acts_for_model() {
+        format!("model ({})", context.surface().as_str())
     } else {
         context.surface().as_str().to_owned()
     }
+}
+
+/// Extracts the affected domains to show a person before approving `source`
+/// (ADR 0056). Never reads files from disk and never resolves or decrypts
+/// Secrets: for an uploaded clear-text `state_file` without explicit `domains`,
+/// inspects the in-memory upload alone.
+pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
+    match source {
+        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
+        SessionSource::StateFile {
+            upload,
+            format,
+            domains,
+            ..
+        } => {
+            if let Some(explicit) = domains.as_ref().filter(|d| !d.is_empty()) {
+                return explicit.clone();
+            }
+            let Some(body) = upload.as_deref() else {
+                return Vec::new();
+            };
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Vec::new();
+            }
+            let bytes = body.as_bytes();
+            let effective = format.unwrap_or_else(|| crate::state_import::detect_format(bytes));
+            let parsed = match effective {
+                StateFileFormat::StorageState => {
+                    crate::state_import::parse_storage_state(bytes).ok()
+                }
+                StateFileFormat::CookiesTxt => crate::state_import::parse_cookies_txt(bytes).ok(),
+                StateFileFormat::CdpCookies => crate::state_import::parse_cdp_cookies(bytes).ok(),
+                StateFileFormat::SessionExport => None,
+            };
+            let Some(state) = parsed else {
+                return Vec::new();
+            };
+            imported_state_domains(&state)
+        }
+        other => other.domains().to_vec(),
+    }
+}
+
+fn imported_state_domains(state: &crate::state_import::ImportedState) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for cookie in &state.cookies {
+        let trimmed = cookie.domain.trim().trim_start_matches('.');
+        if let Some(normalized) = normalize_domain(trimmed) {
+            set.insert(normalized);
+        } else if !trimmed.is_empty() {
+            set.insert(trimmed.to_ascii_lowercase());
+        }
+    }
+    for origin in &state.origins {
+        if let Ok(url) = url::Url::parse(&origin.origin)
+            && let Some(host) = url.host_str()
+        {
+            if let Some(normalized) = normalize_domain(host) {
+                set.insert(normalized);
+            } else {
+                set.insert(host.to_ascii_lowercase());
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 /// Whether `source` requires a person's approval when opened by a Client
@@ -799,10 +887,7 @@ pub(crate) fn source_requires_approval(
 /// Builds the [`ApprovalAction`] for opening a Session from `source`.
 pub(crate) fn approval_action_for_source(source: &SessionSource, run_id: &RunId) -> ApprovalAction {
     let target = format!("Run `{}`", run_id.as_str());
-    let domains: Vec<String> = match source {
-        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
-        other => other.domains().to_vec(),
-    };
+    let domains = source_approval_domains(source);
     match source {
         SessionSource::RunningBrowser { .. } | SessionSource::CdpUrl { .. } => {
             ApprovalAction::BorrowLogin {
@@ -826,12 +911,15 @@ mod tests {
         HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_KIND, HumanPauseAnswerChoice,
     };
     use goodfetch_protocol::page::{PageId, SessionId};
-    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+    use goodfetch_protocol::settings::session_source::{
+        BrowserName, SessionSource, StateFileFormat,
+    };
+    use serde_json::json;
     use tokio::sync::oneshot;
 
     use super::{
         ApprovalAction, ApprovalAnswerKind, Approvals, PendingApproval, SourceDomains,
-        widened_identity_domains,
+        approval_cancelled, source_approval_domains, widened_identity_domains,
     };
 
     /// `*` in `session.source.domains` allows any domain only when written
@@ -960,7 +1048,12 @@ mod tests {
                 HumanPauseAnswerChoice::ThisRun,
             ),
         ] {
-            let details = action.details("mcp", now, None);
+            let details = action.details("identity.import", "mcp", now, None);
+            assert_eq!(
+                details.get("operation"),
+                Some(&json!("identity.import")),
+                "approval {id} must include actual operation: {details:?}"
+            );
             assert!(
                 details.get("domains").is_some(),
                 "approval {id} must include domains: {details:?}"
@@ -1014,5 +1107,90 @@ mod tests {
                 matches!(action, ApprovalAction::NavigateUnlistedDomain { .. })
             );
         }
+    }
+
+    /// `source_approval_domains` extracts domains from uploaded clear-text
+    /// `state_file` payloads in memory without reading disk paths or touching
+    /// encrypted `session_export` keys, and respects explicit `domains` (ADR 0056).
+    #[test]
+    fn source_approval_domains_inspects_uploaded_plaintext_without_decrypting_or_reading_disk() {
+        let storage_state = json!({
+            "cookies": [
+                { "name": "sid", "value": "secret-val", "domain": ".app.alpha.test", "path": "/" }
+            ],
+            "origins": [
+                { "origin": "https://portal.beta.test", "localStorage": [{ "name": "k", "value": "v" }] }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            source_approval_domains(&SessionSource::StateFile {
+                path: None,
+                upload: Some(storage_state.clone()),
+                format: None,
+                key: None,
+                domains: None,
+            }),
+            vec!["alpha.test".to_owned(), "beta.test".to_owned()]
+        );
+
+        // Explicit `domains` scopes the approval prompt directly.
+        assert_eq!(
+            source_approval_domains(&SessionSource::StateFile {
+                path: None,
+                upload: Some(storage_state),
+                format: Some(StateFileFormat::StorageState),
+                key: None,
+                domains: Some(vec!["alpha.test".to_owned()]),
+            }),
+            vec!["alpha.test".to_owned()]
+        );
+
+        // Encrypted `session_export` never decrypts or resolves `key` pre-approval.
+        assert_eq!(
+            source_approval_domains(&SessionSource::StateFile {
+                path: None,
+                upload: Some(
+                    "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n"
+                        .to_owned()
+                ),
+                format: None,
+                key: Some("env:MUST_NOT_RESOLVE".to_owned()),
+                domains: None,
+            }),
+            Vec::<String>::new()
+        );
+
+        // Disk `path` without explicit `domains` performs zero filesystem I/O.
+        assert_eq!(
+            source_approval_domains(&SessionSource::StateFile {
+                path: Some("/nonexistent/path/must-not-be-read.json".to_owned()),
+                upload: None,
+                format: None,
+                key: None,
+                domains: None,
+            }),
+            Vec::<String>::new()
+        );
+
+        // Cookie header carries its domain without exposing cookie material.
+        assert_eq!(
+            source_approval_domains(&SessionSource::CookieHeader {
+                header: "session=top-secret-canary".to_owned(),
+                domain: "site.test".to_owned(),
+            }),
+            vec!["site.test".to_owned()]
+        );
+    }
+
+    /// Client-initiated cancellation of an approval pause outside a Run returns
+    /// `call_cancelled` with `by: "client"` and no fabricated closed Session.
+    #[test]
+    fn client_approval_cancellation_reports_client_by_without_closed_session() {
+        let err = approval_cancelled(None);
+        assert_eq!(err.code(), "call_cancelled");
+        let details = err.details().expect("call_cancelled details");
+        assert_eq!(details["by"], json!("client"));
+        assert!(details.get("closed").is_none(), "{details:?}");
     }
 }

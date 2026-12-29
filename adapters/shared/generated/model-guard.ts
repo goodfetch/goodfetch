@@ -66,6 +66,7 @@ export const UNREGISTERED_PRIVILEGED_OPS: ReadonlySet<string> = new Set([
   "session.focus_window",
   "session.grant_live_view",
   "session.revoke_live_view",
+  "session.save_identity",
   "step_up.start",
   "step_up.verify",
   "token.create",

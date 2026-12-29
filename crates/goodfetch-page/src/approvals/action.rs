@@ -238,6 +238,7 @@ impl ApprovalAction {
     /// Structured details included on the `human_pause` `NeedsYouItem`.
     pub(super) fn details(
         &self,
+        operation: &'static str,
         actor: &str,
         since: std::time::SystemTime,
         deadline: Option<std::time::SystemTime>,
@@ -245,6 +246,7 @@ impl ApprovalAction {
         let mut map = Map::new();
         let summary = self.summary();
         map.insert("action".to_owned(), json!(self.kind_name()));
+        map.insert("operation".to_owned(), json!(operation));
         map.insert("reason".to_owned(), json!(summary));
         map.insert("what_would_happen".to_owned(), json!(summary));
         map.insert("actor".to_owned(), json!(actor));

@@ -50938,7 +50938,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).",
@@ -50957,7 +50957,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Exports the named Saved identity as an `age`-encrypted `session-export` bundle to an `age` public key or a passphrase Secret reference, preserving its Access mode, Identity profile seed, proxy binding and machine binding, and recording the export in the Audit log (ADRs 0015, 0035 and 0056).",
@@ -50995,7 +50995,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Imports cookies and storage from a Session source (`state_file`, `cookie_header`, etc.) into the encrypted per-major Saved identity store under `name`, replacing any existing identity of that name under the install-wide lock and recording the import in the Audit log (ADRs 0035 and 0056).",
@@ -53235,7 +53235,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Opens a page in the Run's default Session, which the first call opens with the Run's settings and every later call shares; `page.session()` reaches it. The first page launches the Run's browser, so a missing browser build raises its code from this call.",
@@ -53254,7 +53254,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Opens a Session of the Run's own: its own browser context, with its own cookies, storage, identity and proxy, sharing the Run's browser process, so two Sessions of a Run never share a login. It opens from `source`, or else from the Run's `session.source`, or fresh; `session.source` in its own `settings` is refused with `setting_not_applicable`. The Run's first Session launches its browser, so a missing browser build raises its code from this call.",
@@ -54011,7 +54011,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.",
@@ -70341,7 +70341,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Session or Client waits in a Human pause for a person to finish a step in the headful window or the Live view, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline via `human_pause.answer` or `page.pause_answer`; details carry `raised_by`, `since`, optional `session`, `page`, `step`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0006, 0031, 0048, 0056, 0092, 0102, 0113 and 0149).",
+      "description": "A Session or Client waits in a Human pause for a person to finish a step in the headful window or the Live view, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline via `human_pause.answer` or `page.pause_answer`; details carry `raised_by`, `since`, optional `session`, `page`, `step`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `operation`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0006, 0031, 0048, 0056, 0092, 0102, 0113 and 0149).",
       "name": "human_pause",
       "product": "collie",
       "type": "needs_you_kind"

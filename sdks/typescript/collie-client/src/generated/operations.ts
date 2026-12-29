@@ -1802,9 +1802,9 @@ export class CollieOperations {
    *
    * @experimental
    */
-  identityDelete(params: IdentityDeleteParams): Promise<IdentityDeleted> {
+  identityDelete(params: IdentityDeleteParams, options: CallOptions = {}): Promise<IdentityDeleted> {
     warnExperimental("identity.delete");
-    return this.#caller.call("identity.delete", params, {});
+    return this.#caller.call("identity.delete", params, options);
   }
 
   /**
@@ -1812,9 +1812,9 @@ export class CollieOperations {
    *
    * @experimental
    */
-  identityExport(params: IdentityExportParams): Promise<IdentityExported> {
+  identityExport(params: IdentityExportParams, options: CallOptions = {}): Promise<IdentityExported> {
     warnExperimental("identity.export");
-    return this.#caller.call("identity.export", params, {});
+    return this.#caller.call("identity.export", params, options);
   }
 
   /**
@@ -1822,9 +1822,9 @@ export class CollieOperations {
    *
    * @experimental
    */
-  identityImport(params: IdentityImportParams): Promise<SavedIdentityInfo> {
+  identityImport(params: IdentityImportParams, options: CallOptions = {}): Promise<SavedIdentityInfo> {
     warnExperimental("identity.import");
-    return this.#caller.call("identity.import", params, {});
+    return this.#caller.call("identity.import", params, options);
   }
 
   /**
@@ -2797,10 +2797,10 @@ export class CollieOperations {
    *
    * @experimental
    */
-  runNewPage(params: NewPageParams): Promise<PageOpened> {
+  runNewPage(params: NewPageParams, options: CallOptions = {}): Promise<PageOpened> {
     warnExperimental("run.new_page");
     warnDeprecatedSettings(params.settings);
-    return this.#caller.call("run.new_page", params, {});
+    return this.#caller.call("run.new_page", params, options);
   }
 
   /**
@@ -2808,10 +2808,10 @@ export class CollieOperations {
    *
    * @experimental
    */
-  runNewSession(params: NewSessionParams): Promise<SessionOpened> {
+  runNewSession(params: NewSessionParams, options: CallOptions = {}): Promise<SessionOpened> {
     warnExperimental("run.new_session");
     warnDeprecatedSettings(params.settings);
-    return this.#caller.call("run.new_session", params, {});
+    return this.#caller.call("run.new_session", params, options);
   }
 
   /**
@@ -3124,9 +3124,9 @@ export class CollieOperations {
    *
    * @experimental
    */
-  sessionSaveIdentity(params: SaveIdentityParams): Promise<IdentitySaved> {
+  sessionSaveIdentity(params: SaveIdentityParams, options: CallOptions = {}): Promise<IdentitySaved> {
     warnExperimental("session.save_identity");
-    return this.#caller.call("session.save_identity", params, {});
+    return this.#caller.call("session.save_identity", params, options);
   }
 
   /**

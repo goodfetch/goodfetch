@@ -42,8 +42,8 @@ use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::page::pause::HUMAN_PAUSE_ANSWER;
 use goodfetch_test_client::{DaemonClient, Hello};
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, DaemonEndpoint, Process, RuntimeFile, TestEnv, browser_cache,
-    chrome_headless, cli, reported_debugging_port,
+    BROWSERS_PATH_VARIABLE, Canaries, DaemonEndpoint, Output, Process, RuntimeFile, SecretKind,
+    TestEnv, browser_cache, chrome_headless, cli, reported_debugging_port,
 };
 use serde_json::{Value, json};
 
@@ -1051,5 +1051,488 @@ fn no_agent_surface_can_answer_approval_pause() {
         parsed["error"]["code"],
         json!("person_required"),
         "{parsed}"
+    );
+}
+
+fn send_rpc(client: &mut DaemonClient, id: i64, method: &str, params: &Value) {
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }));
+}
+
+fn recv_reply_for(client: &mut DaemonClient, id: i64) -> Value {
+    let target = json!(id);
+    loop {
+        let message = client.next().expect("engine closed before replying");
+        if message.get("method").is_none() && message.get("id") == Some(&target) {
+            return message;
+        }
+    }
+}
+
+fn wait_for_no_pending_pauses(person: &mut DaemonClient, pid: &mut i64) {
+    let start = Instant::now();
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(10) {
+        *pid += 1;
+        let listed = person.call(*pid, "needs_you.list", &json!({ "kinds": ["human_pause"] }));
+        last = listed.clone();
+        if listed["result"]["items"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for pending human_pause items to clear; last: {last}");
+}
+
+/// Spec #4875 / ticket #4939 (ADRs 0056 and 0092): on one shared `sdk_typescript`
+/// Connection, an adapter login import pauses with the actual `operation`,
+/// `actor`, and domain scope; forged arguments/styles cannot answer for the
+/// person; decline and `$/cancel` leave existing Saved identities unchanged with
+/// zero Secret resolution, zero external HTTP requests, and canary-free errors;
+/// while authorized completion and concurrent direct program calls succeed.
+///
+/// Covers: story:12-93, operation:identity.import, operation:run.new_session, operation:human_pause.answer, operation:needs_you.list, error:human_pause_declined, error:person_required, error:call_cancelled, error:setting_locked
+#[test]
+fn shared_sdk_connection_keeps_login_approval_separate_from_adapter_requests() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = TestSite::start();
+    let mut canaries = Canaries::new(env.seed());
+    let cookie_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut shared = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut pid: i64 = 1000;
+    let mut seen = BTreeSet::new();
+    let mut transcript = Vec::new();
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    // Seed baseline Saved identity `acct` via direct program call (no approval pause).
+    let baseline = shared.call(
+        1,
+        "identity.import",
+        &json!({
+            "name": "acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+    assert!(baseline_updated_at.is_string(), "{baseline}");
+
+    // 1. Model-supplied proxy binding override on `identity.import` is refused
+    //    immediately with `setting_locked` before any approval pause.
+    for (idx, field, val, expected_key) in [
+        (
+            2,
+            "proxy_server",
+            json!("http://evil.test:8080"),
+            "proxy.server",
+        ),
+        (3, "proxy_country", json!("US"), "proxy.country"),
+        (4, "proxy_kind", json!("residential"), "proxy.kind"),
+    ] {
+        let mut params = json!({
+            "_meta": tool_meta,
+            "name": "acct",
+            "source": { "kind": "cookie_header", "header": "a=1", "domain": SITE },
+        });
+        params[field] = val;
+        let refused = shared.call(idx, "identity.import", &params);
+        assert_eq!(error_code(&refused), "setting_locked", "{refused}");
+        assert_eq!(
+            refused["error"]["data"]["key"],
+            json!(expected_key),
+            "{refused}"
+        );
+    }
+
+    // 2. Forged model argument (`approved: true`) is rejected as invalid params.
+    let forged_arg = shared.call(
+        5,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "acct",
+            "approved": true,
+            "source": { "kind": "cookie_header", "header": "a=1", "domain": SITE },
+        }),
+    );
+    assert_eq!(forged_arg["error"]["code"], json!(-32602), "{forged_arg}");
+
+    // 3. Adapter requests `identity.import` overwriting `acct` from an uploaded
+    //    plaintext `storageState` with `domains` omitted: approval flow shows
+    //    actual `operation`, `actor`, extracted `domains`, and `widens_domains`.
+    let uploaded_state = json!({
+        "cookies": [{
+            "name": "session",
+            "value": cookie_canary,
+            "domain": format!(".sub.{SITE}"),
+            "path": "/",
+            "httpOnly": true,
+            "secure": false
+        }],
+        "origins": [{
+            "origin": format!("https://app.{OTHER}"),
+            "localStorage": [{ "name": "tok", "value": cookie_canary }]
+        }]
+    })
+    .to_string();
+    send_rpc(
+        &mut shared,
+        10,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "acct",
+            "source": { "kind": "state_file", "upload": uploaded_state }
+        }),
+    );
+    let pause1 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause1_id = pause1["id"].as_str().unwrap().to_owned();
+    seen.insert(pause1_id.clone());
+    assert_eq!(
+        pause1["details"]["operation"],
+        json!("identity.import"),
+        "{pause1}"
+    );
+    assert_eq!(
+        pause1["details"]["actor"],
+        json!("model (sdk_typescript)"),
+        "{pause1}"
+    );
+    assert_eq!(
+        pause1["details"]["domains"],
+        json!([OTHER, SITE]),
+        "{pause1}"
+    );
+    assert_eq!(pause1["details"]["widens_domains"], json!(true), "{pause1}");
+    assert_eq!(
+        pause1["details"]["added_domains"],
+        json!([OTHER, SITE]),
+        "{pause1}"
+    );
+    transcript.extend_from_slice(pause1.to_string().as_bytes());
+
+    // Neither the shared SDK Connection (with any forged style) nor a local
+    // `cli` Connection carrying `acting_for_model: true` can answer the pause.
+    for (idx, meta) in [
+        (11, None),
+        (12, Some(json!({ "raw": true, "form": "cli" }))),
+        (
+            13,
+            Some(json!({ "raw": true, "form": "cli", "acting_for_model": true })),
+        ),
+    ] {
+        let mut answer_params = json!({ "pause": pause1_id, "answer": "approve" });
+        if let Some(m) = meta {
+            answer_params["_meta"] = m;
+        }
+        send_rpc(&mut shared, idx, "human_pause.answer", &answer_params);
+        let refused = recv_reply_for(&mut shared, idx);
+        assert_eq!(error_code(&refused), "person_required", "{refused}");
+    }
+    pid += 1;
+    let person_as_model_answer = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({
+            "_meta": { "raw": true, "form": "cli", "acting_for_model": true },
+            "pause": pause1_id,
+            "answer": "approve",
+        }),
+    );
+    assert_eq!(
+        error_code(&person_as_model_answer),
+        "person_required",
+        "{person_as_model_answer}"
+    );
+    pid += 1;
+    let person_as_model_legacy = person.call(
+        pid,
+        "needs_you.answer_approval",
+        &json!({
+            "_meta": { "raw": true, "form": "cli", "acting_for_model": true },
+            "id": pause1_id,
+            "approve": true,
+        }),
+    );
+    assert_eq!(
+        error_code(&person_as_model_legacy),
+        "person_required",
+        "{person_as_model_legacy}"
+    );
+
+    // Authorized person declines -> adapter receives `human_pause_declined` and
+    // `acct` remains unchanged.
+    pid += 1;
+    let decline_ack = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause1_id, "answer": "decline", "note": "keep existing acct" }),
+    );
+    assert_eq!(
+        decline_ack["result"]["accepted"],
+        json!(true),
+        "{decline_ack}"
+    );
+    let declined = recv_reply_for(&mut shared, 10);
+    assert_eq!(error_code(&declined), "human_pause_declined", "{declined}");
+    assert_eq!(
+        declined["error"]["data"]["note"],
+        json!("keep existing acct"),
+        "{declined}"
+    );
+    transcript.extend_from_slice(declined.to_string().as_bytes());
+
+    let listed_after_decline = shared.call(14, "identity.list", &json!({}));
+    let acct_after_decline = listed_after_decline["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "acct")
+        .expect("acct must remain present");
+    assert_eq!(acct_after_decline["domains"], json!(["orig.test"]));
+    assert_eq!(acct_after_decline["updated_at"], baseline_updated_at);
+
+    // 4. Encrypted `session_export` with unset Secret reference `env:MUST_NOT_RESOLVE_4939`:
+    //    pauses without resolving the Secret; while paused, an independent direct
+    //    program call on the SAME shared Connection succeeds immediately; then
+    //    `$/cancel` cancels the waiting approval cleanly (`call_cancelled`,
+    //    `by: "client"`), clears `needs_you.list`, and leaves `acct` unchanged.
+    send_rpc(
+        &mut shared,
+        20,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "acct",
+            "source": {
+                "kind": "state_file",
+                "upload": "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n",
+                "format": "session_export",
+                "key": "env:MUST_NOT_RESOLVE_4939",
+                "domains": [SITE]
+            }
+        }),
+    );
+    let pause2 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause2_id = pause2["id"].as_str().unwrap().to_owned();
+    seen.insert(pause2_id);
+    assert_eq!(
+        pause2["details"]["operation"],
+        json!("identity.import"),
+        "{pause2}"
+    );
+    assert_eq!(pause2["details"]["domains"], json!([SITE]), "{pause2}");
+
+    // Independent direct program call on the SAME shared Connection succeeds
+    // while the adapter import waits for approval.
+    send_rpc(
+        &mut shared,
+        21,
+        "identity.import",
+        &json!({
+            "name": "direct-concurrent",
+            "source": { "kind": "cookie_header", "header": "prog=ok", "domain": OTHER }
+        }),
+    );
+    let direct_ok = recv_reply_for(&mut shared, 21);
+    assert!(direct_ok.get("result").is_some(), "{direct_ok}");
+
+    // Cancel the waiting adapter import via `$/cancel`.
+    shared.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": 20 }
+    }));
+    let cancelled = recv_reply_for(&mut shared, 20);
+    assert_eq!(error_code(&cancelled), "call_cancelled", "{cancelled}");
+    assert_eq!(
+        cancelled["error"]["data"]["by"],
+        json!("client"),
+        "{cancelled}"
+    );
+    assert!(
+        cancelled["error"]["data"].get("closed").is_none(),
+        "{cancelled}"
+    );
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+
+    let listed_after_cancel = shared.call(22, "identity.list", &json!({}));
+    let acct_after_cancel = listed_after_cancel["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "acct")
+        .expect("acct must remain unchanged after cancel");
+    assert_eq!(acct_after_cancel["domains"], json!(["orig.test"]));
+    assert_eq!(acct_after_cancel["updated_at"], baseline_updated_at);
+
+    // 5a. `run.new_session` with a loopback `cdp_url` pointing at our local
+    //     HTTP counter and an unset Secret header is refused with
+    //     `cdp_url_not_allowed`, zero HTTP hits, and zero Secret resolution.
+    let started = shared.call(30, "run.start", &json!({ "run_id": "adapter-login-4939" }));
+    assert!(started.get("result").is_some(), "{started}");
+    let cdp_source = json!({
+        "kind": "cdp_url",
+        "url": format!("http://127.0.0.1:{}/json/version", site.port),
+        "headers": { "Authorization": "env:MUST_NOT_RESOLVE_CDP_4939" },
+        "domains": [SITE]
+    });
+    let cdp_refused = shared.call(
+        31,
+        "run.new_session",
+        &json!({ "_meta": tool_meta, "run_id": "adapter-login-4939", "source": cdp_source }),
+    );
+    assert_eq!(
+        error_code(&cdp_refused),
+        "cdp_url_not_allowed",
+        "{cdp_refused}"
+    );
+    assert!(
+        site.hosts().is_empty(),
+        "refused cdp_url must make zero external requests: {:?}",
+        site.hosts()
+    );
+
+    // 5b. `run.new_session` with an encrypted `state_file` (`key: env:MUST_NOT_RESOLVE_SESSION_4939`)
+    //     pauses with `operation: "run.new_session"` and `domains: [SITE]`;
+    //     decline and `$/cancel` both succeed with zero Secret resolution and
+    //     zero external requests.
+    let session_source = json!({
+        "kind": "state_file",
+        "upload": "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n",
+        "format": "session_export",
+        "key": "env:MUST_NOT_RESOLVE_SESSION_4939",
+        "domains": [SITE]
+    });
+    send_rpc(
+        &mut shared,
+        32,
+        "run.new_session",
+        &json!({ "_meta": tool_meta, "run_id": "adapter-login-4939", "source": session_source }),
+    );
+    let pause3 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause3_id = pause3["id"].as_str().unwrap().to_owned();
+    seen.insert(pause3_id.clone());
+    assert_eq!(
+        pause3["details"]["operation"],
+        json!("run.new_session"),
+        "{pause3}"
+    );
+    assert_eq!(pause3["details"]["domains"], json!([SITE]), "{pause3}");
+    pid += 1;
+    let _ = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause3_id, "answer": "decline", "note": "no session import" }),
+    );
+    let session_declined = recv_reply_for(&mut shared, 32);
+    assert_eq!(
+        error_code(&session_declined),
+        "human_pause_declined",
+        "{session_declined}"
+    );
+
+    send_rpc(
+        &mut shared,
+        33,
+        "run.new_session",
+        &json!({ "_meta": tool_meta, "run_id": "adapter-login-4939", "source": session_source }),
+    );
+    let pause3b = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    seen.insert(pause3b["id"].as_str().unwrap().to_owned());
+    assert_eq!(
+        pause3b["details"]["operation"],
+        json!("run.new_session"),
+        "{pause3b}"
+    );
+    shared.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": 33 }
+    }));
+    let session_cancelled = recv_reply_for(&mut shared, 33);
+    assert_eq!(
+        error_code(&session_cancelled),
+        "call_cancelled",
+        "{session_cancelled}"
+    );
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+    assert!(
+        site.hosts().is_empty(),
+        "declined/cancelled session import must make zero external requests: {:?}",
+        site.hosts()
+    );
+
+    // 6. Contrast authorized person approval completing the adapter import.
+    send_rpc(
+        &mut shared,
+        40,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "adapter-approved",
+            "source": { "kind": "cookie_header", "header": "ok=approved", "domain": SITE }
+        }),
+    );
+    let pause4 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause4_id = pause4["id"].as_str().unwrap().to_owned();
+    seen.insert(pause4_id.clone());
+    assert_eq!(
+        pause4["details"]["operation"],
+        json!("identity.import"),
+        "{pause4}"
+    );
+    assert_eq!(pause4["details"]["domains"], json!([SITE]), "{pause4}");
+    pid += 1;
+    let approve_ack = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause4_id, "answer": "approve" }),
+    );
+    assert_eq!(
+        approve_ack["result"]["accepted"],
+        json!(true),
+        "{approve_ack}"
+    );
+    let approved = recv_reply_for(&mut shared, 40);
+    assert_eq!(
+        approved["result"]["name"],
+        json!("adapter-approved"),
+        "{approved}"
+    );
+    assert_eq!(approved["result"]["domains"], json!([SITE]), "{approved}");
+
+    let _ = shared.call(41, "run.finish", &json!({ "run_id": "adapter-login-4939" }));
+
+    let leaks = canaries
+        .leaks(&[Output::Read {
+            name: "model_and_approval_transcript",
+            bytes: &transcript,
+        }])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "cookie canary leaked into approval/denial output: {leaks:?}"
     );
 }

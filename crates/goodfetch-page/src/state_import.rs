@@ -384,9 +384,9 @@ pub(crate) fn parse_cookie_header(
             continue;
         }
         let Some((name, value)) = pair.split_once('=') else {
-            return Err(ImportError(format!(
-                "cookie_header pair `{pair}` is missing `=`"
-            )));
+            return Err(ImportError(
+                "cookie_header contains a cookie pair missing `=`".to_owned(),
+            ));
         };
         let name = name.trim();
         if name.is_empty() {

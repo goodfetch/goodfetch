@@ -103,9 +103,9 @@ export class Run extends Handle {
    *
    * @experimental
    */
-  async newPage(options: { readonly settings?: PageSettings | undefined } = {}): Promise<Page> {
+  async newPage(options: { readonly settings?: PageSettings | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Page> {
     warnExperimental("run.new_page");
-    const opened = await this.#host.call("run.new_page", defined({ runId: this.#host.id, settings: settingsOnWire(options.settings) }), {});
+    const opened = await this.#host.call("run.new_page", defined({ runId: this.#host.id, settings: settingsOnWire(options.settings) }), { signal: options.signal });
     const [host, session] = this.#keptSession(opened.sessionId);
     return new Page(host.child(opened.pageId), session);
   }
@@ -115,9 +115,9 @@ export class Run extends Handle {
    *
    * @experimental
    */
-  async newSession(options: { readonly settings?: SessionSettings | undefined; readonly source?: types.NewSessionParams["source"] | undefined } = {}): Promise<Session> {
+  async newSession(options: { readonly settings?: SessionSettings | undefined; readonly source?: types.NewSessionParams["source"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Session> {
     warnExperimental("run.new_session");
-    const opened = await this.#host.call("run.new_session", defined({ runId: this.#host.id, settings: settingsOnWire(options.settings), source: options.source }), {});
+    const opened = await this.#host.call("run.new_session", defined({ runId: this.#host.id, settings: settingsOnWire(options.settings), source: options.source }), { signal: options.signal });
     return new Session(this.#host.child(opened.sessionId));
   }
 
@@ -351,9 +351,9 @@ export class Session extends Handle implements AsyncDisposable {
    *
    * @experimental
    */
-  async saveIdentity(name: types.SaveIdentityParams["name"]): Promise<types.IdentitySaved["name"]> {
+  async saveIdentity(name: types.SaveIdentityParams["name"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.IdentitySaved["name"]> {
     warnExperimental("session.save_identity");
-    return (await this.#host.call("session.save_identity", { sessionId: this.#host.id, name }, {})).name;
+    return (await this.#host.call("session.save_identity", { sessionId: this.#host.id, name }, { signal: options.signal })).name;
   }
 
   /**

@@ -585,6 +585,10 @@ def test_unregistered_custom_connection_fails_closed_sync_and_async() -> None:
         "dataset.erase",
         "run.erase",
         "page.pause_answer",
+        "session.save_identity",
+        "identity.import",
+        "identity.delete",
+        "identity.export",
         "notification.subscribe",
         "notification.unsubscribe",
     ):

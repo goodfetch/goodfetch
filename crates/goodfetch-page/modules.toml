@@ -1,7 +1,7 @@
 # Which of goodfetch-page's top-level modules may import which (ADR 0126).
 [modules]
 access_mode = []
-approvals = ["browser_run", "errors", "sync"]
+approvals = ["browser_run", "errors", "state_import", "sync"]
 aria_snapshot = ["locator"]
 bench_api = ["cdp", "egress_relay", "guard", "interception"]
 block_detection = ["blocks", "browser_run", "cdp", "proxy"]

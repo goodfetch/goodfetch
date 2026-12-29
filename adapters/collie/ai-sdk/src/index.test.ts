@@ -378,6 +378,10 @@ describe("@goodfetch/collie-ai-sdk", () => {
         "dataset.erase",
         "run.erase",
         "page.pause_answer",
+        "session.save_identity",
+        "identity.import",
+        "identity.delete",
+        "identity.export",
         "notification.subscribe",
         "notification.unsubscribe",
       ]) {

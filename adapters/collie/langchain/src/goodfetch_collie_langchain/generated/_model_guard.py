@@ -69,6 +69,7 @@ UNREGISTERED_PRIVILEGED_OPS: frozenset[str] = frozenset(
         "session.focus_window",
         "session.grant_live_view",
         "session.revoke_live_view",
+        "session.save_identity",
         "step_up.start",
         "step_up.verify",
         "token.create",

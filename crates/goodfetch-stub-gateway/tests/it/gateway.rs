@@ -13,14 +13,15 @@
     reason = "a synchronous test writes the gateway's token file and polls its ready file"
 )]
 
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+use goodfetch_protocol::connection::{DaemonEndpoint, PrivateEndpoint};
 use goodfetch_test_support::{
     AnsweredCalls, BROWSERS_PATH_VARIABLE, Canaries, Output, Process, ProvingGround,
     ReceivedRequests, SecretKind, TestEnv, browser_cache, tools,
@@ -1479,6 +1480,465 @@ fn shared_sdk_connection_over_gateway_enforces_secret_binding_authority() {
 
     let recorded = server.stop_and_drain();
     assert_gateway_secret_observations(&recorded, &repl_secret, &canaries, &transcript, env.home());
+}
+
+struct LocalPersonClient {
+    reader: BufReader<Box<dyn Read + Send>>,
+    writer: Box<dyn Write + Send>,
+    next: u64,
+    folder: PathBuf,
+    answered: AnsweredCalls,
+}
+
+impl Drop for LocalPersonClient {
+    fn drop(&mut self) {
+        if !self.folder.is_dir() {
+            return;
+        }
+        if let Err(error) = self.answered.record_in(&self.folder)
+            && !std::thread::panicking()
+        {
+            panic!("the local person answer record cannot be written: {error}");
+        }
+    }
+}
+
+impl LocalPersonClient {
+    fn open(endpoint_file: &Path, folder: PathBuf) -> Self {
+        let raw = wait_for(endpoint_file);
+        let endpoint: PrivateEndpoint = serde_json::from_value(raw).unwrap();
+        let token = std::fs::read_to_string(&endpoint.token_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let (reader, writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match endpoint.address
+        {
+            #[cfg(unix)]
+            DaemonEndpoint::Unix(path) => {
+                let stream = std::os::unix::net::UnixStream::connect(&path).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                (Box::new(stream.try_clone().unwrap()), Box::new(stream))
+            }
+            #[cfg(not(unix))]
+            DaemonEndpoint::Unix(_) => unreachable!("Unix socket on non-Unix host"),
+            DaemonEndpoint::Tcp(addr) => {
+                let stream = TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                (Box::new(stream.try_clone().unwrap()), Box::new(stream))
+            }
+        };
+        let mut client = Self {
+            reader: BufReader::new(reader),
+            writer,
+            next: 0,
+            folder,
+            answered: AnsweredCalls::default(),
+        };
+        let hello = client.call(
+            "hello",
+            &json!({
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "cli",
+                "token": token,
+                "needs": "collie",
+                "product_version": VERSION,
+            }),
+        );
+        assert!(hello.get("result").is_some(), "{hello}");
+        client
+    }
+
+    fn call(&mut self, method: &str, params: &Value) -> Value {
+        self.next += 1;
+        let id = self.next;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.answered.sent(&req);
+        writeln!(self.writer, "{req}").unwrap();
+        self.writer.flush().unwrap();
+        let target = json!(id);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "private endpoint closed before answering {method}");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            self.answered.read(&msg);
+            if msg.get("method").is_none() && msg.get("id") == Some(&target) {
+                return msg;
+            }
+        }
+    }
+
+    fn wait_for_pause(&mut self, action: &str, seen: &std::collections::BTreeSet<String>) -> Value {
+        let start = Instant::now();
+        let mut last = Value::Null;
+        while start.elapsed() < Duration::from_secs(30) {
+            let listed = self.call("needs_you.list", &json!({ "kinds": ["human_pause"] }));
+            last = listed.clone();
+            if let Some(items) = listed["result"]["items"].as_array()
+                && let Some(found) = items.iter().find(|it| {
+                    it["details"]["action"] == json!(action)
+                        && it["id"].as_str().is_some_and(|id| !seen.contains(id))
+                })
+            {
+                return found.clone();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for gateway approval pause `{action}`; last: {last}");
+    }
+
+    fn wait_for_no_pauses(&mut self) {
+        let start = Instant::now();
+        let mut last = Value::Null;
+        while start.elapsed() < Duration::from_secs(10) {
+            let listed = self.call("needs_you.list", &json!({ "kinds": ["human_pause"] }));
+            last = listed.clone();
+            if listed["result"]["items"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for gateway pauses to clear; last: {last}");
+    }
+}
+
+fn assert_gateway_person_answer_refusals(
+    conn: &mut Connection,
+    remote_cli: &mut Connection,
+    person: &mut LocalPersonClient,
+    pause_id: &str,
+) {
+    let remote_cli_attempt = remote_cli.call(
+        "human_pause.answer",
+        &json!({ "pause": pause_id, "answer": "approve" }),
+    );
+    assert_eq!(
+        remote_cli_attempt["error"]["data"]["code"],
+        json!("person_required"),
+        "remote cli over gateway must never answer as person: {remote_cli_attempt}"
+    );
+    let sdk_forged_attempt = conn.call(
+        "human_pause.answer",
+        &json!({
+            "_meta": { "raw": true, "form": "cli" },
+            "pause": pause_id,
+            "answer": "approve"
+        }),
+    );
+    assert_eq!(
+        sdk_forged_attempt["error"]["data"]["code"],
+        json!("person_required"),
+        "{sdk_forged_attempt}"
+    );
+    let local_model_attempt = person.call(
+        "human_pause.answer",
+        &json!({
+            "_meta": { "raw": true, "form": "cli", "acting_for_model": true },
+            "pause": pause_id,
+            "answer": "approve"
+        }),
+    );
+    assert_eq!(
+        local_model_attempt["error"]["data"]["code"],
+        json!("person_required"),
+        "{local_model_attempt}"
+    );
+}
+
+fn assert_gateway_decline_and_person_guards(
+    conn: &mut Connection,
+    remote_cli: &mut Connection,
+    person: &mut LocalPersonClient,
+    tool_meta: &Value,
+    cookie_canary: &str,
+    seen: &mut std::collections::BTreeSet<String>,
+    transcript: &mut Vec<u8>,
+) -> Value {
+    let upload = json!({
+        "cookies": [{
+            "name": "sid",
+            "value": cookie_canary,
+            "domain": ".sub.site.test",
+            "path": "/"
+        }],
+        "origins": [{
+            "origin": "https://portal.other.test",
+            "localStorage": [{ "name": "k", "value": cookie_canary }]
+        }]
+    })
+    .to_string();
+    let id_decline = conn.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-acct",
+            "source": { "kind": "state_file", "upload": upload }
+        }),
+    );
+    let pause1 = person.wait_for_pause("import_login", seen);
+    let pause1_id = pause1["id"].as_str().unwrap().to_owned();
+    seen.insert(pause1_id.clone());
+    assert_eq!(
+        pause1["details"]["operation"],
+        json!("identity.import"),
+        "{pause1}"
+    );
+    assert_eq!(
+        pause1["details"]["actor"],
+        json!("model (sdk_typescript)"),
+        "{pause1}"
+    );
+    assert_eq!(
+        pause1["details"]["domains"],
+        json!(["other.test", "site.test"]),
+        "{pause1}"
+    );
+    assert_eq!(pause1["details"]["widens_domains"], json!(true), "{pause1}");
+    transcript.extend_from_slice(pause1.to_string().as_bytes());
+
+    assert_gateway_person_answer_refusals(conn, remote_cli, person, &pause1_id);
+
+    let declined_ack = person.call(
+        "human_pause.answer",
+        &json!({ "pause": pause1_id, "answer": "decline", "note": "gw decline" }),
+    );
+    assert_eq!(
+        declined_ack["result"]["accepted"],
+        json!(true),
+        "{declined_ack}"
+    );
+    let declined = conn.reply(id_decline);
+    assert_eq!(
+        declined["error"]["data"]["code"],
+        json!("human_pause_declined"),
+        "{declined}"
+    );
+    assert_eq!(
+        declined["error"]["data"]["note"],
+        json!("gw decline"),
+        "{declined}"
+    );
+    transcript.extend_from_slice(declined.to_string().as_bytes());
+
+    let listed = conn.call("identity.list", &json!({}));
+    let acct = listed["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "gw-acct")
+        .expect("gw-acct must remain intact");
+    assert_eq!(acct["domains"], json!(["orig.test"]));
+    acct["updated_at"].clone()
+}
+
+fn assert_gateway_cancel_and_concurrent_direct(
+    conn: &mut Connection,
+    person: &mut LocalPersonClient,
+    tool_meta: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
+) {
+    let id_cancel = conn.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-acct",
+            "source": {
+                "kind": "state_file",
+                "upload": "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n",
+                "format": "session_export",
+                "key": "env:MUST_NOT_RESOLVE_GW_4939",
+                "domains": ["site.test"]
+            }
+        }),
+    );
+    let pause2 = person.wait_for_pause("import_login", seen);
+    seen.insert(pause2["id"].as_str().unwrap().to_owned());
+    assert_eq!(
+        pause2["details"]["operation"],
+        json!("identity.import"),
+        "{pause2}"
+    );
+    assert_eq!(
+        pause2["details"]["domains"],
+        json!(["site.test"]),
+        "{pause2}"
+    );
+
+    let direct_concurrent = conn.call(
+        "identity.import",
+        &json!({
+            "name": "gw-direct",
+            "source": { "kind": "cookie_header", "header": "prog=1", "domain": "other.test" }
+        }),
+    );
+    assert_eq!(
+        direct_concurrent["result"]["name"],
+        json!("gw-direct"),
+        "{direct_concurrent}"
+    );
+
+    conn.send_notification("$/cancel", &json!({ "id": id_cancel }));
+    let cancelled = conn.reply(id_cancel);
+    assert_eq!(
+        cancelled["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{cancelled}"
+    );
+    assert_eq!(
+        cancelled["error"]["data"]["by"],
+        json!("client"),
+        "{cancelled}"
+    );
+    person.wait_for_no_pauses();
+}
+
+fn assert_gateway_authorized_completion(
+    conn: &mut Connection,
+    person: &mut LocalPersonClient,
+    tool_meta: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
+) {
+    let id_approve = conn.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-adapter-approved",
+            "source": { "kind": "cookie_header", "header": "ok=1", "domain": "site.test" }
+        }),
+    );
+    let pause3 = person.wait_for_pause("import_login", seen);
+    let pause3_id = pause3["id"].as_str().unwrap().to_owned();
+    seen.insert(pause3_id.clone());
+    assert_eq!(
+        pause3["details"]["operation"],
+        json!("identity.import"),
+        "{pause3}"
+    );
+    assert_eq!(
+        pause3["details"]["domains"],
+        json!(["site.test"]),
+        "{pause3}"
+    );
+    let approve_ack = person.call(
+        "human_pause.answer",
+        &json!({ "pause": pause3_id, "answer": "approve" }),
+    );
+    assert_eq!(
+        approve_ack["result"]["accepted"],
+        json!(true),
+        "{approve_ack}"
+    );
+    let approved = conn.reply(id_approve);
+    assert_eq!(
+        approved["result"]["name"],
+        json!("gw-adapter-approved"),
+        "{approved}"
+    );
+    assert_eq!(
+        approved["result"]["domains"],
+        json!(["site.test"]),
+        "{approved}"
+    );
+}
+
+/// Spec #4875 / ticket #4939 (ADRs 0056, 0092, 0096, 0149): requesting a login
+/// import through an adapter over the Stub gateway routes into the existing
+/// approval flow with actual `operation`, `actor`, and domain scope; no client
+/// through the gateway (even claiming `surface: "cli"`) or forged `_meta.form`
+/// can answer for the person; decline and `$/cancel` leave Saved identities
+/// unchanged with zero Secret resolution and canary-free replies, while
+/// authorized local completion and concurrent direct program calls succeed.
+///
+/// Covers: `story:12-232`, `story:12-93`, `operation:identity.import`, `operation:identity.list`, `operation:human_pause.answer`, `operation:needs_you.list`, `error:human_pause_declined`, `error:person_required`, `error:call_cancelled`, `error:setting_locked`
+#[test]
+fn shared_sdk_connection_over_gateway_keeps_login_approval_separate_from_adapter_requests() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let cookie_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    let policy = json!({ "verified_domains": ["orig.test", "site.test", "other.test"] });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+
+    let mut conn = gateway.connection_as("collie", "sdk_typescript", None);
+    let mut remote_cli = gateway.connection_as("collie", "cli", None);
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let baseline = conn.call(
+        "identity.import",
+        &json!({
+            "name": "gw-acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+    assert!(baseline_updated_at.is_string(), "{baseline}");
+
+    let mut person = LocalPersonClient::open(
+        &gateway
+            .folder
+            .join("gateway/engine-1/private-endpoint.json"),
+        gateway.folder.clone(),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut transcript = Vec::new();
+
+    let proxy_refused = conn.call(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-acct",
+            "proxy_server": "http://evil.test:8080",
+            "source": { "kind": "cookie_header", "header": "a=1", "domain": "site.test" }
+        }),
+    );
+    assert_eq!(
+        proxy_refused["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{proxy_refused}"
+    );
+    assert_eq!(
+        proxy_refused["error"]["data"]["key"],
+        json!("proxy.server"),
+        "{proxy_refused}"
+    );
+
+    let updated_after_decline = assert_gateway_decline_and_person_guards(
+        &mut conn,
+        &mut remote_cli,
+        &mut person,
+        &tool_meta,
+        &cookie_canary,
+        &mut seen,
+        &mut transcript,
+    );
+    assert_eq!(updated_after_decline, baseline_updated_at);
+    assert_gateway_cancel_and_concurrent_direct(&mut conn, &mut person, &tool_meta, &mut seen);
+    assert_gateway_authorized_completion(&mut conn, &mut person, &tool_meta, &mut seen);
+
+    let leaks = canaries
+        .leaks(&[Output::Read {
+            name: "gateway_approval_transcript",
+            bytes: &transcript,
+        }])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "cookie canary leaked over gateway: {leaks:?}"
+    );
 }
 
 /// Interrupted, the gateway kills each engine it started and exits only

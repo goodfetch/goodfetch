@@ -1519,6 +1519,7 @@ impl PageContext {
                     url: held.url().to_owned(),
                     allowed: before.clone(),
                 },
+                operation: "navigation",
                 actor: actor.clone(),
                 run: Some(browser_run),
                 engine: &browser_run.engine,

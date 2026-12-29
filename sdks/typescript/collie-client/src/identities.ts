@@ -66,7 +66,7 @@ export class Identities {
    */
   async import(
     params: IdentityImportParams,
-    options: IdentityWriteOptions = {},
+    options: IdentityCallOptions = {},
   ): Promise<SavedIdentityInfo> {
     const operation = "identity.import";
     warnExperimental(operation);
@@ -79,7 +79,7 @@ export class Identities {
    *
    * @experimental
    */
-  async delete(name: string, options: IdentityWriteOptions = {}): Promise<IdentityDeleted> {
+  async delete(name: string, options: IdentityCallOptions = {}): Promise<IdentityDeleted> {
     const operation = "identity.delete";
     warnExperimental(operation);
     this.#host.ensureOpen(operation);
@@ -95,7 +95,7 @@ export class Identities {
    */
   async export(
     params: IdentityExportParams,
-    options: IdentityWriteOptions = {},
+    options: IdentityCallOptions = {},
   ): Promise<IdentityExported> {
     const operation = "identity.export";
     warnExperimental(operation);

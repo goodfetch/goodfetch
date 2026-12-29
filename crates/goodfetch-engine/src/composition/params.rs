@@ -57,6 +57,10 @@ pub(crate) struct Arrived<'a> {
     found: Cell<Option<Found<'a>>>,
     /// What dispatch takes of them, once checked.
     preamble: Cell<Option<Preamble<'a>>>,
+    /// Whether `check()` has already validated `_meta` and captured `page`
+    /// and `call_meta`, so `params.page()` after `arrived.preamble()` does
+    /// not re-scan and double-count `E1.decodes`.
+    checked: Cell<bool>,
     /// Per-call metadata extracted once in `check()` for `CallContext`.
     call_meta: Cell<CallMeta>,
     /// The page they name, as it is written in them, once checked.
@@ -73,6 +77,7 @@ impl<'a> Arrived<'a> {
             // No params hold nothing for dispatch, whoever reads them.
             found: Cell::new(json.is_none().then(Found::default)),
             preamble: Cell::new(None),
+            checked: Cell::new(false),
             call_meta: Cell::new(CallMeta::default()),
             page: Cell::new(None),
         }
@@ -100,8 +105,7 @@ impl<'a> Arrived<'a> {
     /// Checks what dispatch takes of them, once, and keeps the page they
     /// name: their own `page_id`, else their locator's.
     fn check(&self) -> Result<(), CallError> {
-        let checked = self.preamble.take();
-        if checked.is_none() {
+        if !self.checked.get() {
             let found = self.found.take().unwrap_or_else(|| {
                 self.work.count(Row::MessageDecodes);
                 let noted = scan_noted(self.json);
@@ -114,8 +118,7 @@ impl<'a> Arrived<'a> {
                 form: preamble.form,
             });
             self.preamble.set(Some(preamble));
-        } else {
-            self.preamble.set(checked);
+            self.checked.set(true);
         }
         Ok(())
     }

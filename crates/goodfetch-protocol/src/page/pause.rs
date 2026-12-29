@@ -253,7 +253,7 @@ pub const HUMAN_PAUSE_KIND: &str = "human_pause";
 pub const HUMAN_PAUSE: SharedTypeValue = SharedTypeValue {
     shared_type: SharedType::NeedsYouKind,
     name: HUMAN_PAUSE_KIND,
-    description: "A Session or Client waits in a Human pause for a person to finish a step in the headful window or the Live view, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline via `human_pause.answer` or `page.pause_answer`; details carry `raised_by`, `since`, optional `session`, `page`, `step`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0006, 0031, 0048, 0056, 0092, 0102, 0113 and 0149).",
+    description: "A Session or Client waits in a Human pause for a person to finish a step in the headful window or the Live view, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline via `human_pause.answer` or `page.pause_answer`; details carry `raised_by`, `since`, optional `session`, `page`, `step`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `operation`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0006, 0031, 0048, 0056, 0092, 0102, 0113 and 0149).",
     arrived_in: ARRIVED_IN,
 };
 

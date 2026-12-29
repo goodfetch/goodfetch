@@ -131,6 +131,16 @@ fn parses_cookie_header_for_one_domain_only() {
 }
 
 #[test]
+fn cookie_header_missing_equals_redacts_raw_cookie_material() {
+    let canary = "goodfetch-secret-cookie-token-never-echo";
+    let error = parse_cookie_header(canary, "shop.test").unwrap_err();
+    assert!(
+        !error.to_string().contains(canary),
+        "parse_cookie_header error must never echo raw cookie material: {error}"
+    );
+}
+
+#[test]
 fn session_export_preserves_post_2106_cookie_expiry() {
     use goodfetch_protocol::formats::SESSION_EXPORT;
     use goodfetch_protocol::session_export::{ExportedCookie, SessionExport, SessionValue};

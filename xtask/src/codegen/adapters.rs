@@ -57,7 +57,12 @@ const PRIVILEGED_OP_PREFIXES: &[&str] = &[
 
 /// Operations outside `Reach::PersonOnly` / `KEPT_OFF_OPERATIONS` that require
 /// interactive approval when `acting_for_model` is true (saved identity mutations).
-const EXTRA_PRIVILEGED_OPS: &[&str] = &["identity.delete", "identity.export", "identity.import"];
+const EXTRA_PRIVILEGED_OPS: &[&str] = &[
+    "identity.delete",
+    "identity.export",
+    "identity.import",
+    "session.save_identity",
+];
 
 /// Authoritative unregistered-connection fail-closed guard tables derived
 /// directly from `goodfetch-protocol` (ADR 0092).

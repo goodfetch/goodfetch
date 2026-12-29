@@ -147,7 +147,7 @@ use crate::access_mode::{
 use crate::approvals::{
     ApprovalAction, ApprovalWait, Approvals, SourceDomains, approval_action_for_source,
     caller_actor_label, record_login_audit, record_saved_identity_domains_widened,
-    source_requires_approval, widened_identity_domains,
+    source_approval_domains, source_requires_approval, widened_identity_domains,
 };
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
@@ -3488,6 +3488,7 @@ impl Sessions {
                         domains,
                         added_domains,
                     },
+                    operation: context.operation().name,
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
@@ -3871,11 +3872,10 @@ impl Sessions {
         let is_recipe_run = open.run.identity.is_recipe_run();
         if acting_for_model || is_recipe_run {
             let domains = match &source {
-                SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
                 SessionSource::SavedIdentity { name } => {
                     crate::saved_identity::existing_identity_domains(name, context).await
                 }
-                other => other.domains().to_vec(),
+                other => source_approval_domains(other),
             };
             self.approvals
                 .wait_for_approval(ApprovalWait {
@@ -3886,6 +3886,7 @@ impl Sessions {
                         domains,
                         target: format!("Session `{}`", session_id.0),
                     },
+                    operation: context.operation().name,
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
@@ -8078,6 +8079,7 @@ async fn opening_source(
         approvals
             .wait_for_approval(ApprovalWait {
                 action: approval_action_for_source(&source, run.identity.id()),
+                operation: context.operation().name,
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),

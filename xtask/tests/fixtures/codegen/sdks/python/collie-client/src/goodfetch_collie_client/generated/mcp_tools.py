@@ -381,7 +381,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"additionalProperties": False, "properties": {"name": {"description": "The Saved identity's name to remove from the store.", "type": "string"}}, "required": ["name"], "type": "object"},
     ),
     "identity_export": McpToolSpec(
@@ -393,7 +393,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"additionalProperties": False, "properties": {"name": {"description": "The Saved identity's name to export.", "type": "string"}, "passphrase": {"description": "A Secret reference whose value is the passphrase to encrypt the session export bundle with.", "type": ["string", "null"]}, "public_key": {"description": "An `age` public key (`age1…`) to encrypt the session export bundle to.", "type": ["string", "null"]}}, "required": ["name"], "type": "object"},
     ),
     "identity_import": McpToolSpec(
@@ -405,7 +405,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"$defs": {"a": {"enum": ["chrome", "edge", "brave", "chromium", "firefox", "safari"], "type": "string"}, "b": {"items": {"type": "string"}, "type": "array"}, "c": {"type": ["string", "null"]}, "d": {"items": {"type": "string"}, "type": ["array", "null"]}}, "additionalProperties": False, "properties": {"access_mode": {"description": "Optional Access mode at import (`standard` by default, or `stealth`; `identified` is refused per ADR 0056). Ignored for a `session_export` bundle, which keeps its saved Access mode.", "type": ["string", "null"]}, "locale": {"description": "Optional BCP 47 locale (language) of the source browser; inferred from the host when omitted.", "type": ["string", "null"]}, "name": {"description": "The name under which to store the imported Saved identity.", "type": "string"}, "proxy_country": {"description": "Optional ISO 3166-1 alpha-2 country code of the proxy binding.", "type": ["string", "null"]}, "proxy_kind": {"description": "Optional proxy kind of the proxy binding.", "enum": ["datacenter", "isp", "residential", "mobile", None], "type": ["string", "null"]}, "proxy_server": {"description": "Optional proxy server (`scheme://host:port`, without credentials) bound to this imported identity (ADR 0056).", "type": ["string", "null"]}, "source": {"description": "The Session source to import (`state_file`, `cookie_header`, etc.).", "oneOf": [{"properties": {"kind": {"const": "saved_identity", "type": "string"}, "name": {"type": "string"}}, "required": ["name"]}, {"properties": {"domains": {"$ref": "#/$defs/d"}, "format": {"enum": ["storage_state", "cookies_txt", "cdp_cookies", "session_export", None], "type": ["string", "null"]}, "key": {"$ref": "#/$defs/c"}, "kind": {"const": "state_file", "type": "string"}, "path": {"$ref": "#/$defs/c"}, "upload": {"$ref": "#/$defs/c"}}}, {"properties": {"domain": {"type": "string"}, "header": {"type": "string"}, "kind": {"const": "cookie_header", "type": "string"}}, "required": ["header", "domain"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "chromium_profile": {"$ref": "#/$defs/c"}, "domains": {"$ref": "#/$defs/b"}, "kind": {"const": "profile_directory", "type": "string"}, "path": {"type": "string"}}, "required": ["path", "browser", "domains"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "chromium_profile": {"$ref": "#/$defs/c"}, "domains": {"$ref": "#/$defs/b"}, "executable": {"$ref": "#/$defs/c"}, "kind": {"const": "installed_browser", "type": "string"}, "path": {"$ref": "#/$defs/c"}}, "required": ["browser", "domains"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "domains": {"$ref": "#/$defs/b"}, "kind": {"const": "running_browser", "type": "string"}, "path": {"$ref": "#/$defs/c"}}, "required": ["browser", "domains"]}, {"properties": {"domains": {"$ref": "#/$defs/d"}, "exclusive": {"type": ["boolean", "null"]}, "headers": {"additionalProperties": {"type": "string"}, "type": ["object", "null"]}, "kind": {"const": "cdp_url", "type": "string"}, "url": {"type": "string"}}, "required": ["url"]}], "required": ["kind"], "type": "object", "unevaluatedProperties": False}, "timezone_id": {"description": "Optional IANA time zone ID of the source browser; inferred from the host when omitted.", "type": ["string", "null"]}}, "required": ["name", "source"], "type": "object"},
     ),
     "identity_list": McpToolSpec(
@@ -1173,7 +1173,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"additionalProperties": False, "properties": {"attempt": {"additionalProperties": False, "description": "The crawl attempt whose handler opens the page: the page takes that attempt's navigation gate and Lease check. Absent, the page is the program's own, with neither (ADR 0087).", "properties": {"crawl_request_id": {"type": "string"}, "lease_epoch": {"minimum": 0, "type": "integer"}}, "required": ["crawl_request_id", "lease_epoch"], "type": ["object", "null"]}, "run_id": {"description": "The Run.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}, "settings": {"additionalProperties": True, "description": "The page's own settings, nested by key (ADR 0083), which it takes over its Session's and its Run's: `content.extractor`, the main-content step its formats read with. Any other key is refused with `setting_not_applicable`, as only its Session or its Run sets it.", "type": "object"}}, "required": ["run_id"], "type": "object"},
     ),
     "run_new_session": McpToolSpec(
@@ -1185,7 +1185,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"$defs": {"a": {"enum": ["chrome", "edge", "brave", "chromium", "firefox", "safari"], "type": "string"}, "b": {"items": {"type": "string"}, "type": "array"}, "c": {"type": ["string", "null"]}, "d": {"items": {"type": "string"}, "type": ["array", "null"]}}, "additionalProperties": False, "properties": {"run_id": {"description": "The Run.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}, "settings": {"additionalProperties": True, "description": "The Session's own settings, nested by key: `filter_lists.ads`, `.trackers`, `.annoyances`, `.first_party_scripts`, `browser.block_resources` and `live_view.hiding` choose its pages' Clean-up rules over the Run's, and `browser.service_workers` whether a site's service workers run in them, and `session.page_check` the Page check its pages are judged against, and `content.extractor` the main-content step their formats read with; `browser.access_mode` and the `stealth.*` items its Access mode and Identity profile, and the `proxy.*` keys its proxy, which it keeps for its life. `session.source` is refused here with `setting_not_applicable`, as the call's own `source` sets it, and so is any other key, which only the Run sets.", "type": "object"}, "source": {"anyOf": [{"properties": {"kind": {"const": "saved_identity", "type": "string"}, "name": {"type": "string"}}, "required": ["name"]}, {"properties": {"domains": {"$ref": "#/$defs/d"}, "format": {"enum": ["storage_state", "cookies_txt", "cdp_cookies", "session_export", None], "type": ["string", "null"]}, "key": {"$ref": "#/$defs/c"}, "kind": {"const": "state_file", "type": "string"}, "path": {"$ref": "#/$defs/c"}, "upload": {"$ref": "#/$defs/c"}}}, {"properties": {"domain": {"type": "string"}, "header": {"type": "string"}, "kind": {"const": "cookie_header", "type": "string"}}, "required": ["header", "domain"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "chromium_profile": {"$ref": "#/$defs/c"}, "domains": {"$ref": "#/$defs/b"}, "kind": {"const": "profile_directory", "type": "string"}, "path": {"type": "string"}}, "required": ["path", "browser", "domains"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "chromium_profile": {"$ref": "#/$defs/c"}, "domains": {"$ref": "#/$defs/b"}, "executable": {"$ref": "#/$defs/c"}, "kind": {"const": "installed_browser", "type": "string"}, "path": {"$ref": "#/$defs/c"}}, "required": ["browser", "domains"]}, {"properties": {"browser": {"$ref": "#/$defs/a"}, "domains": {"$ref": "#/$defs/b"}, "kind": {"const": "running_browser", "type": "string"}, "path": {"$ref": "#/$defs/c"}}, "required": ["browser", "domains"]}, {"properties": {"domains": {"$ref": "#/$defs/d"}, "exclusive": {"type": ["boolean", "null"]}, "headers": {"additionalProperties": {"type": "string"}, "type": ["object", "null"]}, "kind": {"const": "cdp_url", "type": "string"}, "url": {"type": "string"}}, "required": ["url"]}], "description": "`session.source` for this Session alone: left out, the Run's or the connection's applies; `null`, the Session opens fresh (ADRs 0083 and 0092).", "required": ["kind"], "type": ["object", "null"], "unevaluatedProperties": False}}, "required": ["run_id"], "type": "object"},
     ),
     "run_pause": McpToolSpec(
@@ -1413,7 +1413,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         destructive=True,
         idempotent=False,
         open_world=False,
-        cancellable=False,
+        cancellable=True,
         input_schema={"additionalProperties": False, "properties": {"name": {"description": "The Saved identity's name.", "type": "string"}, "session_id": {"description": "The Session whose login is saved.", "type": "string"}}, "required": ["session_id", "name"], "type": "object"},
     ),
     "signing_key_create": McpToolSpec(

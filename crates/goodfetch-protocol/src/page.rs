@@ -1242,7 +1242,7 @@ pub const RUN_NEW_PAGE: Operation = Operation {
     params: schema_of::<NewPageParams>,
     result: schema_of::<PageOpened>,
     events: &[],
-    cancellable: false,
+    cancellable: true,
     input: None,
     bound: None,
     stability: Stability::Experimental,

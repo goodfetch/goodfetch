@@ -4,6 +4,7 @@
 //! without changing the Connection's own role for interleaved, reversed,
 //! cancelled, failed, or reconnected direct program calls.
 
+use goodfetch_counted_work::Row;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::daemon::{TOKEN, connect, daemon, the_pick};
 use super::{attached_on, engine, engine_with, exchange, hello, request};
+use crate::metrics::Metrics;
 
 fn rpc_call(id: i64, method: &str, params: &Value) -> Value {
     json!({
@@ -571,4 +573,113 @@ fn inline_recipe_in_run_start_cannot_escalate_model_caller_authority() {
         json!("proxy.kind"),
         "{mcp_reply}"
     );
+}
+
+fn read_e1(work: &goodfetch_counted_work::CountedWork) -> (u64, u64, u64, u64) {
+    (
+        work.read(Row::MessageEncodes),
+        work.read(Row::MessageDecodes),
+        work.read(Row::MessageDeepCopies),
+        work.read(Row::MessageStoreReads),
+    )
+}
+
+fn diff_e1(before: (u64, u64, u64, u64), after: (u64, u64, u64, u64)) -> (u64, u64, u64, u64) {
+    (
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3,
+    )
+}
+
+/// Spec #4875 / #4939 (ADR 0140): E1 per RPC message keeps at most one decode,
+/// at most one encode, zero full copies, and zero response-shaping store reads
+/// across at least three admitted per-call model invocations, three refused
+/// person-only attempts (carrying forged `form` / arguments), and three direct
+/// control calls on a shared Connection.
+#[test]
+fn e1_counted_work_stays_within_register_limits_across_model_and_person_only_calls() {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let (_, (admitted_deltas, refused_deltas, direct_deltas)) = daemon(
+        &engine(Product::Collie).with_metrics(metrics),
+        &env,
+        the_pick(),
+        |dialer| {
+            let work = work.clone();
+            async move {
+                let mut client = connect(&dialer).await;
+                client
+                    .send(&[json!({
+                        "jsonrpc": "2.0", "id": 0, "method": "hello",
+                        "params": {
+                            "protocol_version": "0.1", "surface": "cli",
+                            "product_version": super::version(), "needs": "collie", "token": TOKEN,
+                        }
+                    })])
+                    .await;
+                let _ = client.next().await.unwrap();
+
+                let mut admitted_deltas = Vec::new();
+                for idx in 0..3 {
+                    let before = read_e1(&work);
+                    client
+                        .send(&[model_call(10 + idx, "test.surface", json!({}))])
+                        .await;
+                    let reply = client.next().await.unwrap();
+                    assert_eq!(reply["result"]["acts_for_model"], json!(true), "{reply}");
+                    admitted_deltas.push(diff_e1(before, read_e1(&work)));
+                }
+
+                let mut refused_deltas = Vec::new();
+                for (idx, forged_form) in ["cli", "typescript", "tool"].into_iter().enumerate() {
+                    let before = read_e1(&work);
+                    client
+                        .send(&[rpc_call(
+                            20 + i64::try_from(idx).unwrap(),
+                            "config.policy_read",
+                            &json!({
+                                "_meta": { "raw": true, "form": forged_form, "acting_for_model": true }
+                            }),
+                        )])
+                        .await;
+                    let reply = client.next().await.unwrap();
+                    assert_eq!(
+                        reply["error"]["data"]["code"],
+                        json!("person_required"),
+                        "forged form `{forged_form}` must not bypass person_required: {reply}"
+                    );
+                    refused_deltas.push(diff_e1(before, read_e1(&work)));
+                }
+
+                let mut direct_deltas = Vec::new();
+                for idx in 0..3 {
+                    let before = read_e1(&work);
+                    client
+                        .send(&[direct_call(30 + idx, "test.surface", &json!({}))])
+                        .await;
+                    let reply = client.next().await.unwrap();
+                    assert_eq!(reply["result"]["acts_for_model"], json!(false), "{reply}");
+                    direct_deltas.push(diff_e1(before, read_e1(&work)));
+                }
+                (admitted_deltas, refused_deltas, direct_deltas)
+            }
+        },
+    );
+
+    for (label, deltas) in [
+        ("admitted_model", &admitted_deltas),
+        ("refused_person_only", &refused_deltas),
+        ("direct_control", &direct_deltas),
+    ] {
+        assert!(deltas.len() >= 3, "{label}: expected >= 3 units");
+        for (encodes, decodes, deep_copies, store_reads) in deltas {
+            assert!(*encodes <= 1, "{label} E1.encodes > 1: {deltas:?}");
+            assert!(*decodes <= 1, "{label} E1.decodes > 1: {deltas:?}");
+            assert_eq!(*deep_copies, 0, "{label} E1.deep_copies != 0: {deltas:?}");
+            assert_eq!(*store_reads, 0, "{label} E1.store_reads != 0: {deltas:?}");
+        }
+    }
 }

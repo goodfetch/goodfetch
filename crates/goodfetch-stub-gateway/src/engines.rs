@@ -216,6 +216,13 @@ impl Engines {
         let answered = own.call_within(HELLO, params, HELLO_DEADLINE).await?;
         let result: HelloResult = serde_json::from_value(answered["result"].clone())
             .map_err(|_| io::Error::other(format!("the engine refused the hello: {answered}")))?;
+        if let Some(private) = &result.private_endpoint {
+            let record_path = home.join("private-endpoint.json");
+            let encoded = serde_json::to_string(private)?;
+            self.owner
+                .blocking(move || write_private_endpoint_file(&record_path, &encoded))
+                .await?;
+        }
         tracing::info!(number, product = product.name(), "an engine started");
         Ok(Arc::new(Engine {
             number,
@@ -225,6 +232,26 @@ impl Engines {
             owner: Arc::clone(&self.owner),
         }))
     }
+}
+
+/// Writes the engine's private endpoint metadata (`address` + `token_file`)
+/// with owner-only permissions so local test harnesses can connect an
+/// authorized local person Client alongside gateway-relayed Clients.
+fn write_private_endpoint_file(path: &std::path::Path, encoded: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it runs on the tasks module's blocking policy"
+    )]
+    let mut file = options.open(path)?;
+    file.write_all(encoded.as_bytes())
 }
 
 /// One Attached engine.

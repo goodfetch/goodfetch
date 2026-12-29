@@ -161,6 +161,44 @@ struct RequestPart {
     /// Page-local post-lend quarantine reason cleared automatically on
     /// Spare-page release and request replacement (ADR 0146; #4786, #5212).
     page_quarantine: PageQuarantine,
+    /// Lock-free count of in-flight locator gestures (including `settle_gesture`)
+    /// owned by this Page's request part so concurrent navigations skip
+    /// pre-goto renderer `localStorage` capture while Chromium may hold
+    /// renderer commands for an uncommitted gesture load (ADR 0146; #4783, #5214).
+    in_flight_gestures: InFlightGestures,
+}
+
+/// Lock-free counter of in-flight locator gestures owned by [`RequestPart`]
+/// (ADR 0146; #4783, #5214).
+#[derive(Clone, Default)]
+struct InFlightGestures(Arc<crate::sync::AtomicUsize>);
+
+/// RAII guard decrementing [`InFlightGestures`] when a locator gesture ends.
+pub(crate) struct InFlightGestureGuard(Arc<crate::sync::AtomicUsize>);
+
+impl Drop for InFlightGestureGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            });
+    }
+}
+
+impl InFlightGestures {
+    fn enter(&self) -> InFlightGestureGuard {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        InFlightGestureGuard(Arc::clone(&self.0))
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+
+    fn reset(&self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 /// Page-local post-lend quarantine reason owned by [`RequestPart`] so
@@ -341,6 +379,7 @@ impl RequestPart {
         self.wall_ask.clear();
         self.observed_document.reset();
         self.page_quarantine.clear();
+        self.in_flight_gestures.reset();
     }
 }
 
@@ -401,6 +440,7 @@ impl PageOwner {
                 wall_ask: crate::wall_state::WallAskSlot::default(),
                 observed_document: ObservedDocument::default(),
                 page_quarantine: PageQuarantine::default(),
+                in_flight_gestures: InFlightGestures::default(),
             },
             tasks: start.tasks,
         };
@@ -448,6 +488,7 @@ impl PageOwner {
         self.parts.request.wall_ask.clear();
         self.parts.request.observed_document.reset();
         self.parts.request.page_quarantine.clear();
+        self.parts.request.in_flight_gestures.reset();
     }
 
     /// Activates a Spare page's owner for its next request `next` (ADR 0143,

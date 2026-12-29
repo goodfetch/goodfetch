@@ -25,7 +25,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{InChallengeGuard, InRecoveryGuard, PageOwner};
+use super::{InChallengeGuard, InFlightGestureGuard, InRecoveryGuard, PageOwner};
 use crate::cdp::FrameId;
 use crate::consent_walls::{VerdictWait, Wall};
 use crate::dialogs::Armed as ArmedDialog;
@@ -747,5 +747,20 @@ impl PageOwner {
     /// succeeds (#4786, #5212).
     pub(crate) fn clear_lend_quarantine(&self) {
         self.parts.request.page_quarantine.clear();
+    }
+
+    // ── In-flight locator gestures ──────────────────────────────────────────
+
+    /// Marks a locator gesture as in flight on this Page until the returned
+    /// guard drops (lock-free, zero `PageOwner` actor round trips; ADR 0146,
+    /// #5214).
+    pub(crate) fn enter_in_flight_gesture(&self) -> InFlightGestureGuard {
+        self.parts.request.in_flight_gestures.enter()
+    }
+
+    /// Whether any locator gesture is currently in flight on this Page
+    /// (lock-free, zero `PageOwner` actor round trips; ADR 0146, #5214).
+    pub(crate) fn has_in_flight_gestures(&self) -> bool {
+        self.parts.request.in_flight_gestures.is_active()
     }
 }

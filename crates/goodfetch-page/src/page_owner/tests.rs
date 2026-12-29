@@ -826,3 +826,82 @@ fn page_quarantine_clears_on_spare_release_and_request_replacement() {
         session.stop().await;
     }));
 }
+
+/// In-flight locator gestures are tracked inside `PageOwner::RequestPart` as a
+/// lock-free atomic counter with RAII guards, reset on both Spare release
+/// (`clear_for_release`) and request replacement (`activate_for_request`), and
+/// incur zero `PageOwner` actor round trips (`C3.owner_round_trips`, ADR 0140,
+/// ADR 0146; #5214).
+#[test]
+fn in_flight_gestures_track_overlapping_guards_reset_on_spare_reuse_and_cost_zero_round_trips() {
+    use goodfetch_counted_work::Row;
+
+    let page_1 = PageId("page-gesture-1".to_owned());
+    let page_2 = PageId("page-gesture-2".to_owned());
+
+    runtime().block_on(with_parts(&page_1, async |page_parts| {
+        let metrics = Metrics::default();
+        let work = metrics.counted_work().clone();
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (page_parts, GestureOrder::new().0),
+            page_closed(&page_1),
+            &metrics,
+        );
+
+        let trips_before = work.read(Row::ActionOwnerRoundTrips);
+        assert!(!owner.has_in_flight_gestures());
+
+        let g1 = owner.enter_in_flight_gesture();
+        assert!(owner.has_in_flight_gestures());
+        let g2 = owner.enter_in_flight_gesture();
+        assert!(owner.has_in_flight_gestures());
+        drop(g1);
+        assert!(
+            owner.has_in_flight_gestures(),
+            "second overlapping gesture must keep counter active"
+        );
+        drop(g2);
+        assert!(
+            !owner.has_in_flight_gestures(),
+            "dropping last guard must clear active state"
+        );
+
+        // Reset on clear_for_release clears counter and dropping a stale guard
+        // afterwards must never underflow the atomic counter.
+        let stale = owner.enter_in_flight_gesture();
+        assert!(owner.has_in_flight_gestures());
+        owner.clear_for_release();
+        assert!(
+            !owner.has_in_flight_gestures(),
+            "clear_for_release must reset in-flight gestures"
+        );
+        drop(stale);
+        assert!(
+            !owner.has_in_flight_gestures(),
+            "dropping a guard after clear_for_release must not underflow"
+        );
+
+        // Reset on activate_for_request (`replace_request`).
+        let stale_reuse = owner.enter_in_flight_gesture();
+        assert!(owner.has_in_flight_gestures());
+        let reused = owner.activate_for_request(page_2, None);
+        assert!(
+            !reused.has_in_flight_gestures(),
+            "activate_for_request must reset in-flight gestures via replace_request"
+        );
+        assert!(!owner.has_in_flight_gestures());
+        drop(stale_reuse);
+        assert!(!reused.has_in_flight_gestures());
+
+        assert_eq!(
+            work.read(Row::ActionOwnerRoundTrips),
+            trips_before,
+            "synchronous in-flight gesture tracking must add zero C3.owner_round_trips"
+        );
+
+        session.stop().await;
+    }));
+}

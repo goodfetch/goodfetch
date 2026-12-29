@@ -348,7 +348,6 @@ pub fn contribution_with(
         product: handler_pages,
         blocks,
         remote: Arc::clone(&remote),
-        in_flight_gestures: InFlightGestures::default(),
     };
     let contribution = with_page_handlers(
         Contribution::new("page")
@@ -2265,51 +2264,6 @@ async fn settle_request(
     }
 }
 
-/// Tracks per-page in-flight locator gestures so a concurrent superseding
-/// navigation skips pre-goto renderer `localStorage` capture while Chromium
-/// may be holding renderer commands for the gesture's uncommitted load
-/// (#4783, #4784).
-#[derive(Clone, Default)]
-struct InFlightGestures {
-    counts: Arc<crate::sync::Mutex<BTreeMap<PageId, usize>>>,
-}
-
-impl InFlightGestures {
-    fn enter(&self, page_id: PageId) -> InFlightGestureGuard {
-        let key = page_id.clone();
-        *self.counts.lock().entry(key).or_insert(0) += 1;
-        InFlightGestureGuard {
-            counts: Arc::clone(&self.counts),
-            page_id,
-        }
-    }
-
-    fn is_active(&self, page_id: &PageId) -> bool {
-        self.counts
-            .lock()
-            .get(page_id)
-            .is_some_and(|count| *count > 0)
-    }
-}
-
-struct InFlightGestureGuard {
-    counts: Arc<crate::sync::Mutex<BTreeMap<PageId, usize>>>,
-    page_id: PageId,
-}
-
-impl Drop for InFlightGestureGuard {
-    fn drop(&mut self) {
-        if let Some(mut counts) = self.counts.lock_on_drop()
-            && let Some(count) = counts.get_mut(&self.page_id)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.page_id);
-            }
-        }
-    }
-}
-
 /// The engine's pages, which every call of every Connection shares.
 #[derive(Clone)]
 struct Pages {
@@ -2336,8 +2290,6 @@ struct Pages {
     blocks: Arc<dyn BlockClassifier>,
     /// Routing table of Sessions driven through remote Browser hosts.
     remote: Arc<RemoteSessions>,
-    /// Per-page count of in-flight locator gestures (incl. `settle_gesture`).
-    in_flight_gestures: InFlightGestures,
 }
 
 impl Pages {
@@ -2513,21 +2465,20 @@ impl Pages {
         // Capture cookies and localStorage for the departed origin before
         // navigating away so updates or removals made on the current origin
         // survive cross-origin navigation and recovery (#4784).
-        self.persist_departed_before_goto(page_id, page, destination.operation())
+        self.persist_departed_before_goto(page, destination.operation())
             .await?;
         Ok(run_hooks)
     }
 
     /// Persists the departed origin's cookies and `localStorage` before
-    /// navigating away, when `page_id` already holds a committed document
+    /// navigating away, when `page` already holds a committed document
     /// (#4784, #4785).
     async fn persist_departed_before_goto(
         &self,
-        page_id: &PageId,
         page: &OpenPage,
         operation: &'static str,
     ) -> Result<(), CallError> {
-        if self.in_flight_gestures.is_active(page_id) {
+        if page.owner.has_in_flight_gestures() {
             return Ok(());
         }
         if page.owner.current_document().is_some() {
@@ -2724,7 +2675,7 @@ impl Pages {
                 "unguarded": true,
             })
         });
-        let in_flight_gesture = self.in_flight_gestures.enter(locator.page_id.clone());
+        let in_flight_gesture = page.owner.enter_in_flight_gesture();
         let (outcome, forced_guard) = Box::pin(guard::track_forced_dispatch(
             forced,
             gesture(

@@ -1659,7 +1659,7 @@ async fn prepare_start_budget(
     let limits =
         StartLimits::checked(std::mem::take(&mut params.limits), run_id.as_ref(), context).await?;
     let pages = code_free::declare(params, pages_pool, work, context).await?;
-    let own_sinks = run_own_sinks(&params.settings);
+    let own_sinks = crate::redeclare::run_own_sinks(&params.settings);
     let budget = open_start_budget(params, given_timeout, limits, context).await?;
     if require_records {
         direct_read::require_records_enabled(budget.settings.resolved())?;
@@ -1834,26 +1834,6 @@ async fn prepare_recording_and_egress(
     .await?;
     let egress = crawl_domain_policy(resolved, recording.is_replaying())?;
     Ok((recording, egress))
-}
-
-/// The Sink names explicitly set in the crawl Run's own `settings` map (either
-/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
-pub(crate) fn run_own_sinks(
-    settings: &serde_json::Map<String, serde_json::Value>,
-) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
-        names.extend(sinks.keys().cloned());
-    }
-    for key in settings.keys() {
-        if let Some(rest) = key.strip_prefix("sinks.")
-            && let Some(name) = rest.split('.').next()
-            && !name.is_empty()
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    names
 }
 
 fn parse_start_identity(

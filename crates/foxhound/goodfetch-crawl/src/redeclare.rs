@@ -182,12 +182,6 @@ pub(crate) struct PendingDelivery {
 }
 
 impl PendingDelivery {
-    /// The unique activation token identifying this staged entry.
-    #[cfg(test)]
-    pub(crate) fn token(&self) -> ActivationToken {
-        self.token
-    }
-
     /// Associates this staged entry with the active RPC `call` so
     /// [`Redeclared::bind_for_call`] binds this exact token synchronously when
     /// exclusive `Resumed::New` activation invokes the Crawl driver.
@@ -461,20 +455,6 @@ impl Redeclared {
         })
     }
 
-    /// Binds a specific staged `token` into a driver-owned [`BoundDelivery`].
-    #[cfg(test)]
-    pub(crate) fn bind_token(&self, token: ActivationToken) -> Option<BoundDelivery> {
-        let mut state = self.lock();
-        state.call_tokens.retain(|binding| binding.token != token);
-        let entry = state.delivering.remove(&token)?;
-        state.bound.insert(token, entry);
-        Some(BoundDelivery {
-            redeclared: self.clone(),
-            token,
-            active: true,
-        })
-    }
-
     /// Reads the effective redeclared Dataset names and Run-layer Sink names
     /// for a driver-bound `token` without consuming it.
     pub(crate) fn bound_sink_inputs(
@@ -547,6 +527,26 @@ impl Redeclared {
     }
 }
 
+/// The Sink names explicitly set in the crawl Run's own `settings` map (either
+/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
+pub(crate) fn run_own_sinks(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
+        names.extend(sinks.keys().cloned());
+    }
+    for key in settings.keys() {
+        if let Some(rest) = key.strip_prefix("sinks.")
+            && let Some(name) = rest.split('.').next()
+            && !name.is_empty()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -562,9 +562,29 @@ mod tests {
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_support::TestEnv;
 
-    use super::{Kept, Redeclared};
+    use super::{ActivationToken, BoundDelivery, Kept, PendingDelivery, Redeclared};
     use crate::serving::Crawls;
     use crate::{code_free, hooks, labels};
+
+    impl PendingDelivery {
+        fn token(&self) -> ActivationToken {
+            self.token
+        }
+    }
+
+    impl Redeclared {
+        fn bind_token(&self, token: ActivationToken) -> Option<BoundDelivery> {
+            let mut state = self.lock();
+            state.call_tokens.retain(|binding| binding.token != token);
+            let entry = state.delivering.remove(&token)?;
+            state.bound.insert(token, entry);
+            Some(BoundDelivery {
+                redeclared: self.clone(),
+                token,
+                active: true,
+            })
+        }
+    }
 
     fn empty_kept() -> Kept {
         let labels = BTreeMap::new();

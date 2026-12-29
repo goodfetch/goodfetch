@@ -251,7 +251,7 @@ where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
-    let reopen_own_sinks = crate::start::run_own_sinks(&settings);
+    let reopen_own_sinks = crate::redeclare::run_own_sinks(&settings);
     let checked = prepare_resume(
         &context,
         &run_id,

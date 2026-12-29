@@ -17,17 +17,15 @@
 )]
 
 #[cfg(target_os = "linux")]
-use std::fmt::Write as _;
-#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
 #[cfg(target_os = "linux")]
 use goodfetch_engine::mask::{Masks, Reach, Redaction};
+#[cfg(target_os = "linux")]
+use goodfetch_engine::object_storage::{StoreError, StoreKind};
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_sink::{
@@ -40,21 +38,15 @@ use goodfetch_test_support::{Canaries, Output, SecretKind};
 #[cfg(target_os = "linux")]
 use hmac::{Hmac, Mac as _};
 #[cfg(target_os = "linux")]
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::Full;
 #[cfg(target_os = "linux")]
 use hyper::body::Bytes;
 #[cfg(target_os = "linux")]
-use hyper::service::service_fn;
-#[cfg(target_os = "linux")]
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 #[cfg(target_os = "linux")]
 use hyper_util::rt::TokioIo;
 #[cfg(target_os = "linux")]
-use object_store::ObjectStoreExt as _;
-#[cfg(target_os = "linux")]
 use secrecy::SecretString;
-#[cfg(target_os = "linux")]
-use serde_json::Value;
 use serde_json::json;
 #[cfg(target_os = "linux")]
 use sha2::Sha256;
@@ -286,194 +278,17 @@ impl Azurite {
     }
 }
 
-/// Starts a loopback HTTP proxy in front of `fake-gcs-server` translating
-/// `object_store`'s GCS XML API `PUT/GET /{bucket}/{object}` calls to
-/// `fake-gcs-server`'s GCS JSON API (`/upload/storage/v1/b/...` and
-/// `/storage/v1/b/.../o/...?alt=media`), forwarding all other requests verbatim.
-#[cfg(target_os = "linux")]
-async fn start_fake_gcs_xml_bridge(backend_host: String) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let backend = backend_host.clone();
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let backend = backend.clone();
-                    async move { forward_gcs(req, &backend).await }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .await;
-            });
-        }
-    });
-    format!("http://{addr}")
-}
-
-#[cfg(target_os = "linux")]
-fn json_list_to_xml(resp_body: &[u8]) -> Response<Full<Bytes>> {
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
-    );
-    if let Ok(json_body) = serde_json::from_slice::<Value>(resp_body)
-        && let Some(items) = json_body.get("items").and_then(Value::as_array)
-    {
-        for item in items {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let size = item.get("size").and_then(Value::as_str).unwrap_or("0");
-            let etag = item.get("etag").and_then(Value::as_str).unwrap_or("");
-            let updated = item
-                .get("updated")
-                .and_then(Value::as_str)
-                .unwrap_or("2026-01-01T00:00:00Z");
-            let _ = write!(
-                xml,
-                "<Contents><Key>{name}</Key><LastModified>{updated}</LastModified><ETag>{etag}</ETag><Size>{size}</Size></Contents>"
-            );
-        }
-    }
-    xml.push_str("</ListBucketResult>");
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Full::new(Bytes::from(xml)))
-        .unwrap()
-}
-
-#[cfg(target_os = "linux")]
-fn translate_gcs_request(
-    method: Method,
-    path_and_query: String,
-    if_gen_match: Option<String>,
-) -> (Method, String, bool) {
-    if path_and_query.starts_with("/storage/") || path_and_query.starts_with("/upload/") {
-        return (method, path_and_query, false);
-    }
-    if let Some((bucket, rest)) = path_and_query.trim_start_matches('/').split_once('/') {
-        let obj = rest.split('?').next().unwrap_or(rest);
-        return match method {
-            Method::PUT => {
-                let mut q = format!("/upload/storage/v1/b/{bucket}/o?uploadType=media&name={obj}");
-                if let Some(gen_match) = if_gen_match {
-                    q.push_str("&ifGenerationMatch=");
-                    q.push_str(&gen_match);
-                }
-                (Method::POST, q, false)
-            }
-            Method::GET | Method::HEAD => (
-                Method::GET,
-                format!("/storage/v1/b/{bucket}/o/{obj}?alt=media"),
-                false,
-            ),
-            other => (other, path_and_query, false),
-        };
-    }
-    if method == Method::GET && path_and_query.contains("list-type=2") {
-        let (bucket, query) = path_and_query
-            .trim_start_matches('/')
-            .split_once('?')
-            .unwrap_or((path_and_query.trim_start_matches('/'), ""));
-        let prefix = query
-            .split('&')
-            .find_map(|p| p.strip_prefix("prefix="))
-            .unwrap_or("");
-        let out = if prefix.is_empty() {
-            format!("/storage/v1/b/{bucket}/o")
-        } else {
-            format!("/storage/v1/b/{bucket}/o?prefix={prefix}")
-        };
-        return (Method::GET, out, true);
-    }
-    (method, path_and_query, false)
-}
-
-#[cfg(target_os = "linux")]
-async fn forward_gcs(
-    req: Request<hyper::body::Incoming>,
-    backend_host: &str,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    let method = req.method().clone();
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or("/", hyper::http::uri::PathAndQuery::as_str)
-        .to_owned();
-    let if_gen_match = req
-        .headers()
-        .get("x-goog-if-generation-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let body = req
-        .into_body()
-        .collect()
-        .await
-        .map(http_body_util::Collected::to_bytes)
-        .unwrap_or_default();
-    let (out_method, out_path, is_xml_list) =
-        translate_gcs_request(method, path_and_query, if_gen_match);
-
-    let Ok(stream) = tokio::net::TcpStream::connect(backend_host).await else {
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .body(Full::new(Bytes::new()))
-            .unwrap());
-    };
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let out_req = Request::builder()
-        .method(out_method)
-        .uri(out_path)
-        .header("host", backend_host)
-        .header("content-length", body.len())
-        .body(Full::new(body))
-        .unwrap();
-    let resp = sender.send_request(out_req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
-
-    if is_xml_list && status.is_success() {
-        return Ok(json_list_to_xml(&resp_body));
-    }
-
-    let mut builder = Response::builder().status(status);
-    for (k, v) in &headers {
-        if k != "transfer-encoding" && k != "content-length" {
-            builder = builder.header(k, v);
-        }
-    }
-    if status.is_success()
-        && let Ok(meta) = serde_json::from_slice::<Value>(&resp_body)
-    {
-        if let Some(gen_val) = meta.get("generation").and_then(Value::as_str) {
-            builder = builder.header("x-goog-generation", gen_val);
-        }
-        if let Some(etag) = meta.get("etag").and_then(Value::as_str) {
-            builder = builder.header("etag", etag);
-        }
-    }
-    Ok(builder.body(Full::new(resp_body)).unwrap())
-}
-
-/// GCS Files-mode Sink conformance against pinned `fake-gcs-server`:
-/// rolls numbered parts, recovers from `Fault::AnswerLost`, writes final part,
-/// round-trips Unicode byte for byte, enforces epoch fencing when Fenced, and
-/// keeps Secret canaries out of delivered content and `Debug` output.
+/// GCS Files-mode Sink conformance against pinned `fake-gcs-server`'s native
+/// JSON endpoints (zero XML bridge): rolls numbered parts, recovers from
+/// `Fault::AnswerLost`, writes final part, round-trips Unicode byte for byte,
+/// enforces epoch fencing when Fenced, and keeps Secret canaries out of
+/// delivered content and `Debug` output.
 ///
 /// Covers: sink:gcs
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gcs_files_mode_conformance_against_fake_gcs() {
     let gcs = FakeGcs::start("goodfetchgcstest");
-    let backend_host = gcs.endpoint.trim_start_matches("http://").to_owned();
-    let bridge_endpoint = start_fake_gcs_xml_bridge(backend_host).await;
 
     let mut canaries = Canaries::new(1156);
     let credential_canary = canaries
@@ -481,13 +296,15 @@ async fn gcs_files_mode_conformance_against_fake_gcs() {
         .value()
         .to_owned();
     let url = url_with_credentials(
-        &format!("gs://goodfetchgcstest/crawl?endpoint={bridge_endpoint}&allow_http=true"),
+        &format!(
+            "gs://goodfetchgcstest/crawl?endpoint={}&allow_http=true",
+            gcs.endpoint
+        ),
         "user",
         &credential_canary,
     );
-    let store = ObjectStoreDestination::from_url(ObjectStoreBackend::Gcs, SINK, &url, None)
-        .unwrap()
-        .store();
+    let store =
+        ObjectStoreDestination::from_url(ObjectStoreBackend::Gcs, SINK, &url, None).unwrap();
 
     let masks = Masks::new();
     let run_mask = masks.for_run(Redaction::On);
@@ -539,14 +356,14 @@ async fn gcs_files_mode_conformance_against_fake_gcs() {
         Some(GuaranteeClass::Fenced | GuaranteeClass::Keyed)
     ));
 
-    let mut part_keys = Vec::new();
-    let mut stream = store.list(None);
-    while let Some(meta) = stream.try_next().await.unwrap() {
-        let key = meta.location.as_ref().to_owned();
-        if key.contains("/part-") {
-            part_keys.push(key);
-        }
-    }
+    let mut part_keys: Vec<String> = store
+        .driver()
+        .list_prefix(store.bucket(), "")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.contains("/part-"))
+        .collect();
     part_keys.sort();
     assert_eq!(part_keys.len(), 2, "4 records / 2 = 2 parts: {part_keys:?}");
 
@@ -554,10 +371,8 @@ async fn gcs_files_mode_conformance_against_fake_gcs() {
     let mut raw_text = String::new();
     for key in &part_keys {
         let bytes = store
-            .get(&object_store::path::Path::from(key.as_str()))
-            .await
-            .unwrap()
-            .bytes()
+            .driver()
+            .download_bytes(&store.object_location(key))
             .await
             .unwrap();
         let plain = String::from_utf8(zstd::stream::decode_all(&bytes[..]).unwrap()).unwrap();
@@ -661,29 +476,25 @@ async fn azure_blob_emulator_and_map_failure_contract() {
         .append_pair("account", "devstoreaccount1")
         .append_pair("access_key", AZURITE_DEV_KEY);
     let url: String = parsed_url.into();
-    let dest =
+    let store =
         ObjectStoreDestination::from_url(ObjectStoreBackend::AzureBlob, SINK, &url, None).unwrap();
-    let dest_debug = format!("{dest:?}");
-    let store = dest.store();
+    let dest_debug = format!("{store:?}");
 
     // Verify ADR 0127 error translation including Unrecognized.
-    let unknown = dest.map_failure(ObjectStoreError::Store(object_store::Error::Generic {
-        store: "AzureBlob",
-        source: Box::new(std::io::Error::other("opaque vendor error XYZ")),
+    let unknown = store.map_failure(ObjectStoreError::Store(StoreError::Unrecognized {
+        store: StoreKind::Azure,
+        status: 418,
+        code: Some("OpaqueVendorError".to_owned()),
     }));
     assert_eq!(unknown.kind(), FailureKind::Unrecognized);
 
-    let auth = dest.map_failure(ObjectStoreError::Store(
-        object_store::Error::Unauthenticated {
-            path: "p".into(),
-            source: Box::new(std::io::Error::other("401")),
-        },
-    ));
+    let auth = store.map_failure(ObjectStoreError::Store(StoreError::InvalidCredentials {
+        store: StoreKind::Azure,
+    }));
     assert_eq!(auth.kind(), FailureKind::Auth);
 
-    let perm = dest.map_failure(ObjectStoreError::Store(object_store::Error::NotFound {
-        path: "p".into(),
-        source: Box::new(std::io::Error::other("404")),
+    let perm = store.map_failure(ObjectStoreError::Store(StoreError::NotFound {
+        store: StoreKind::Azure,
     }));
     assert_eq!(perm.kind(), FailureKind::Permanent);
 
@@ -731,14 +542,14 @@ async fn azure_blob_emulator_and_map_failure_contract() {
         Some(GuaranteeClass::Fenced | GuaranteeClass::Keyed)
     ));
 
-    let mut part_keys = Vec::new();
-    let mut stream = store.list(None);
-    while let Some(meta) = stream.try_next().await.unwrap() {
-        let key = meta.location.as_ref().to_owned();
-        if key.contains("/part-") {
-            part_keys.push(key);
-        }
-    }
+    let mut part_keys: Vec<String> = store
+        .driver()
+        .list_prefix(store.bucket(), "")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.contains("/part-"))
+        .collect();
     part_keys.sort();
     assert_eq!(part_keys.len(), 2, "4 records / 2 = 2 parts: {part_keys:?}");
 
@@ -746,10 +557,8 @@ async fn azure_blob_emulator_and_map_failure_contract() {
     let mut raw_text = String::new();
     for key in &part_keys {
         let bytes = store
-            .get(&object_store::path::Path::from(key.as_str()))
-            .await
-            .unwrap()
-            .bytes()
+            .driver()
+            .download_bytes(&store.object_location(key))
             .await
             .unwrap();
         let plain = String::from_utf8(zstd::stream::decode_all(&bytes[..]).unwrap()).unwrap();

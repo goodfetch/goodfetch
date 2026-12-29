@@ -3742,7 +3742,7 @@ fn oauth_verifies_rs256_and_rejects_tampered_or_wrong_key() {
     });
 }
 
-/// Coverage for P14: `HttpTls::Upstream` / `trusts_proxy` / `with_trusted_forwarded`
+/// Coverage for P14: `HttpTls::Upstream` / `trusts_proxy` / `Authorities::forwarded`
 /// admits `X-Forwarded-Proto: https` + `X-Forwarded-Host` from a trusted proxy
 /// and refuses untrusted peers or plain `X-Forwarded-Proto: http`.
 #[test]

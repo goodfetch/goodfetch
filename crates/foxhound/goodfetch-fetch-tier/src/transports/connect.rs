@@ -1,9 +1,10 @@
 //! The TCP connections of the HTTP tier's transports (ADR 0118; RFC 8305),
 //! reqwest's and `wreq`'s, each library opening its connections through
-//! [`Connect`], given to its client as its TCP connector: the engine's
-//! connection race over the transport resolver's answer, judged by the
-//! Session's egress policy, from the Session's local address of each
-//! attempt's family and bound to its interface's device (ADR 0044).
+//! [`Connect`], given to its client as its TCP connector: delegates pre-judged
+//! Happy Eyeballs dialing and socket options to
+//! [`goodfetch_engine::http_client::race_addresses`], from the Session's local
+//! address of each attempt's family and bound to its interface's device
+//! (ADR 0044).
 //!
 //! The resolver answers both families at once, so the race starts with
 //! both ready: `resolver.resolution_delay` has no answer to wait for here,
@@ -17,8 +18,7 @@
 //! library sets `TCP_NODELAY` on the stream it is given.
 
 use std::error::Error;
-use std::future::{Future, ready};
-use std::io;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,16 +26,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::dns::LookupError;
-use goodfetch_engine::happy_eyeballs::{Delays, Families, Race, RaceError};
-use goodfetch_engine::local_addresses::Device;
+use goodfetch_engine::happy_eyeballs::Delays;
+use goodfetch_engine::http_client::{self, DialError, DialOptions};
+use goodfetch_engine::local_addresses::{Device, SessionAddresses};
 use goodfetch_engine::tls::{ClientCertificates, SharedTrust};
-use goodfetch_protocol::dns::IpFamily;
-use tokio::sync::mpsc;
 
-use super::{
-    AddressCheck, BridgeUpstream, LocalSource, ResolveFailure, Resolver, TransportConfig, family_of,
-};
+use super::{AddressCheck, BridgeUpstream, LocalSource, ResolveFailure, Resolver, TransportConfig};
 
 /// What a connection that could not open fails with.
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -51,6 +47,30 @@ const KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
 /// connection, as reqwest and `wreq` set.
 #[cfg(target_os = "linux")]
 const USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds [`DialOptions`] carrying the HTTP fetch tier's socket options
+/// (`KEEPALIVE`, Linux `USER_TIMEOUT`), Session local addresses, and bound
+/// interface device (ADRs 0044 and 0118).
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::clone_on_copy,
+        reason = "Device is Clone-only on Linux (Arc<str>) and Copy on macOS/Windows"
+    )
+)]
+pub(super) fn dial_options(local: Option<&LocalSource>, device: &Device) -> DialOptions {
+    DialOptions {
+        local: local.map(|local| SessionAddresses {
+            ipv4: local.ipv4,
+            ipv6: local.ipv6,
+        }),
+        device: device.clone(),
+        nodelay: false,
+        keepalive: Some(KEEPALIVE),
+        #[cfg(target_os = "linux")]
+        user_timeout: Some(USER_TIMEOUT),
+    }
+}
 
 /// A transport's TCP connector: a connection to a URI's host, the site's
 /// or its proxy's, raced over the addresses the transport's resolver gives.
@@ -83,7 +103,8 @@ impl Connect {
     }
 
     /// Builds the light-browser bridge's upstream connection policy using this
-    /// connector's Session local address and bound interface device (issue 1657).
+    /// connector's Session local address, Happy Eyeballs delays, and bound
+    /// interface device (issue 1657).
     #[cfg_attr(
         not(target_os = "linux"),
         expect(
@@ -101,18 +122,9 @@ impl Connect {
             addresses,
             local: self.local.clone(),
             device: self.device.clone(),
+            delays: self.delays,
             trust,
             client_certificates,
-        }
-    }
-
-    /// The families its connections may reach: the one the Session holds a
-    /// local address of alone, else both.
-    fn families(&self) -> Families {
-        match self.local.as_ref().map(|local| (local.ipv4, local.ipv6)) {
-            Some((Some(_), None)) => Families::Only(IpFamily::Ipv4),
-            Some((None, Some(_))) => Families::Only(IpFamily::Ipv6),
-            _ => Families::Both,
         }
     }
 
@@ -133,76 +145,34 @@ impl Connect {
             _ => 80,
         });
         let (name, addresses) = if let Ok(address) = host.parse::<IpAddr>() {
-            (None, vec![address])
+            (None, vec![SocketAddr::new(address, port)])
         } else {
             let addresses = self.resolver.addresses(host.to_owned()).await?;
-            (Some(host), addresses.iter().map(SocketAddr::ip).collect())
-        };
-        let of = |family: IpFamily| -> Result<Vec<IpAddr>, LookupError> {
-            Ok(addresses
-                .iter()
-                .copied()
-                .filter(|address| family_of(*address) == family)
-                .collect())
-        };
-        let race = Race {
-            clock: self.clock,
-            delays: self.delays,
-            families: self.families(),
-        };
-        // The race keeps no attempt's error: each failed attempt leaves its
-        // own here, so the connection fails with the last one's. Unbounded,
-        // yet the race tries each address once: it holds at most one error
-        // for each address of this name.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "bounded by the finite DNS address list tried once per Happy Eyeballs race (STYLE.md)"
-        )]
-        let (failed, mut failures) = mpsc::unbounded_channel();
-        let raced = race
-            .connect(
-                host,
-                port,
-                ready(of(IpFamily::Ipv6)),
-                ready(of(IpFamily::Ipv4)),
-                |address| {
-                    let failed = failed.clone();
-                    let local = self
-                        .local
-                        .as_ref()
-                        .and_then(|local| local.address(family_of(address.ip())));
-                    let device = &self.device;
-                    async move {
-                        attempt(address, local, device).await.map_err(|error| {
-                            let kind = error.kind();
-                            // The receiver lives until the race ends.
-                            let _ = failed.send(error);
-                            io::Error::from(kind)
-                        })
-                    }
-                },
+            (
+                Some(host),
+                addresses
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address.ip(), port))
+                    .collect(),
             )
-            .await;
-        match raced {
+        };
+        let options = dial_options(self.local.as_ref(), &self.device);
+        match http_client::race_addresses(host, &addresses, self.clock, self.delays, &options).await
+        {
             Ok(won) => Ok(won.connection),
-            Err(RaceError::Unreachable { tried }) => {
+            Err(DialError::Unreachable { tried, last_error }) => {
                 if let Some(name) = name
                     && !tried.is_empty()
                 {
                     self.resolver.forget(name).await;
                 }
-                let mut last = None;
-                while let Ok(failure) = failures.try_recv() {
-                    last = Some(failure);
-                }
-                Err(last.map_or_else(|| ResolveFailure::NotResolved.into(), Into::into))
+                Err(last_error.map_or_else(|| ResolveFailure::NotResolved.into(), Into::into))
             }
-            Err(RaceError::FamilyUnavailable(unavailable)) => Err(ResolveFailure::Family {
+            Err(DialError::FamilyUnavailable(unavailable)) => Err(ResolveFailure::Family {
                 name: unavailable.name,
                 held: unavailable.held,
             }
             .into()),
-            Err(RaceError::Lookup(_)) => Err(ResolveFailure::NotResolved.into()),
         }
     }
 }
@@ -224,35 +194,4 @@ impl tower_service::Service<http::Uri> for Connect {
         let connect = self.clone();
         Box::pin(async move { connect.to(&uri).await })
     }
-}
-
-/// One connection attempt to `address`, from `local` when the Session
-/// holds a local address of its family, bound to `device`.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the HTTP fetch tier's transports open and bind their own sockets (ADR 0060)"
-)]
-pub(crate) async fn attempt(
-    address: SocketAddr,
-    local: Option<IpAddr>,
-    device: &Device,
-) -> io::Result<tokio::net::TcpStream> {
-    let socket = if address.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    let options = socket2::SockRef::from(&socket);
-    if let Err(error) = options.set_tcp_keepalive(&KEEPALIVE) {
-        tracing::warn!(%error, "the connection's TCP keepalive could not be set");
-    }
-    #[cfg(target_os = "linux")]
-    if let Err(error) = options.set_tcp_user_timeout(Some(USER_TIMEOUT)) {
-        tracing::warn!(%error, "the connection's TCP user timeout could not be set");
-    }
-    device.bind(&options, address)?;
-    if let Some(local) = local {
-        socket.bind(SocketAddr::new(local, 0))?;
-    }
-    socket.connect(address).await
 }

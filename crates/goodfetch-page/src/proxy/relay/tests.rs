@@ -151,6 +151,7 @@ fn upstream(address: SocketAddr, mode: Mode, password: &str, refusals: Refusals)
         usage: None,
         refusal: None,
         clock: Clock::system(),
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
         connect_deadline: Duration::from_secs(10),
     }
 }
@@ -1913,4 +1914,175 @@ async fn accepted_client_socket_enables_tcp_nodelay_on_relay_entry() {
         nodelay_after,
         "proxy::relay must enable TCP_NODELAY on the accepted client socket"
     );
+}
+
+/// Loopback TCP listener whose listen backlog of 1 is filled without calling
+/// `accept`, so Linux drops subsequent SYNs until the client's deadline fires.
+#[cfg(target_os = "linux")]
+struct Blackhole {
+    address: SocketAddr,
+    _listener: std::net::TcpListener,
+    _held: Vec<std::net::TcpStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl Blackhole {
+    fn bind() -> Self {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let listener = rt.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket
+                .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .unwrap();
+            socket.listen(1).unwrap().into_std().unwrap()
+        });
+        let address = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        while held.len() < 16 {
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(25)) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        Self {
+            address,
+            _listener: listener,
+            _held: held,
+        }
+    }
+}
+
+/// Linux: a stalled first proxy address in `proxy::relay::Upstream::connect`
+/// starts the second proxy address after `resolver.attempt_delay` on the
+/// paused clock and connects to it (ADR 0118, #5218).
+///
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
+#[cfg(target_os = "linux")]
+#[test]
+fn upstream_connect_starts_second_address_after_attempt_delay() {
+    let blackhole = Blackhole::bind();
+    let env = TestEnv::new();
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+
+    let (connected_peer, live_addr, waited) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (_, refusals) = audit(&env, &owner);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let upstream = Upstream {
+            addresses: vec![blackhole.address, live_addr],
+            clock,
+            delays,
+            connect_deadline: Duration::from_secs(10),
+            ..upstream(live_addr, socks5(), "relay-password", refusals)
+        };
+        let started = clock.now();
+        let (leg, accepted) = tokio::join!(upstream.connect(), listener.accept());
+        let waited = clock.now().duration_since(started);
+        let _ = accepted.unwrap();
+        let peer = match leg {
+            Some(crate::egress_relay::leg::Leg::Plain(stream)) => stream.peer_addr().unwrap(),
+            other => panic!("expected Plain upstream leg, got {}", other.is_some()),
+        };
+        owner.cancel();
+        (peer, live_addr, waited)
+    });
+
+    assert_eq!(connected_peer, live_addr);
+    assert_eq!(waited, delays.attempt);
+}
+
+/// Linux: multiple stalled proxy addresses in `proxy::relay::Upstream::connect`
+/// time out together within one shared `connect_deadline` rather than one
+/// deadline per address (ADR 0118, #5218).
+///
+/// Covers: `story:3-148`, `story:5-88`
+#[cfg(target_os = "linux")]
+#[test]
+fn upstream_connect_multiple_stalled_addresses_time_out_within_one_connect_deadline() {
+    let first = Blackhole::bind();
+    let second = Blackhole::bind();
+    let env = TestEnv::new();
+    let deadline = Duration::from_secs(10);
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+
+    let (leg_is_none, waited) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (_, refusals) = audit(&env, &owner);
+        let upstream = Upstream {
+            addresses: vec![first.address, second.address],
+            clock,
+            delays,
+            connect_deadline: deadline,
+            ..upstream(first.address, socks5(), "relay-password", refusals)
+        };
+        let started = clock.now();
+        let leg = upstream.connect().await;
+        let waited = clock.now().duration_since(started);
+        owner.cancel();
+        (leg.is_none(), waited)
+    });
+
+    assert!(leg_is_none);
+    assert_eq!(waited, deadline);
+}
+
+/// An `https://` upstream proxy whose TLS handshake stalls is bounded by the
+/// same single shared `connect_deadline` on the paused clock across all OSes
+/// (ADR 0118, #5218).
+#[test]
+fn upstream_connect_https_proxy_handshake_shares_connect_deadline() {
+    let env = TestEnv::new();
+    let deadline = Duration::from_secs(10);
+    let (leg_is_none, waited) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (_, refusals) = audit(&env, &owner);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept TCP and stall the TLS handshake forever.
+        owner.spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        });
+        let (_server_config, ca_der) = tls_proxy_identity();
+        let trust = Trust::default_roots()
+            .with_trusted_cas(TLS_PROXY_HOST, vec![ca_der.into()])
+            .unwrap();
+        let client_config = Arc::new(trust.client_config(clock, None));
+        let mode = Mode::Http {
+            authorization: None,
+            tls: Some(UpstreamTls {
+                host: TLS_PROXY_HOST.to_owned(),
+                config: client_config,
+            }),
+        };
+        let upstream = Upstream {
+            addresses: vec![addr],
+            clock,
+            connect_deadline: deadline,
+            ..upstream(addr, mode, "relay-password", refusals)
+        };
+        let started = clock.now();
+        let leg = upstream.connect().await;
+        let waited = clock.now().duration_since(started);
+        owner.cancel();
+        (leg.is_none(), waited)
+    });
+
+    assert!(leg_is_none);
+    assert_eq!(waited, deadline);
 }

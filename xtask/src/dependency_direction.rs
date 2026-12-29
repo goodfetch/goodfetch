@@ -38,6 +38,10 @@
 //! - `goodfetch-sync` depends on no Goodfetch crate: every crate that needs
 //!   interrupted-state locks or atomics takes it, the confinement helpers, the
 //!   test helpers and the Proving ground included (ADRs 0060 and 0148).
+//! - `goodfetch-endpoint-guard` (`publish = false`, ADRs 0017, 0049 and 0087)
+//!   depends on no counted Goodfetch crate besides `goodfetch-protocol` and
+//!   never takes `tokio`, `tokio-util`, `tokio-rustls`, `hyper`, `hyper-util`,
+//!   `rustls`, or `goodfetch-runtime`.
 //!
 //! Beside them, a rule the manifests cannot hold: outside `crates/foxhound/`,
 //! only `goodfetch-protocol`, `xtask`, and `goodfetch-bench` name the
@@ -87,7 +91,19 @@ const CONFINEMENT: &str = "goodfetch-confinement";
 const SANDBOX_HELPER: &str = "goodfetch-sandbox";
 const FILTER_BROKER: &str = "goodfetch-filter-broker";
 const PROTOCOL: &str = "goodfetch-protocol";
+const ENDPOINT_GUARD: &str = "goodfetch-endpoint-guard";
 const RPC_CLIENT: &str = "goodfetch-rpc-client";
+/// Async, HTTP, and TLS runtime dependencies forbidden in
+/// `goodfetch-endpoint-guard` so it remains a pure synchronous leaf crate.
+const ENDPOINT_GUARD_FORBIDDEN_DEPS: [&str; 7] = [
+    "tokio",
+    "tokio-util",
+    "tokio-rustls",
+    "hyper",
+    "hyper-util",
+    "rustls",
+    RUNTIME,
+];
 const WORKSPACE_HACK: &str = "goodfetch-workspace-hack";
 const DEV_WORKSPACE_HACK: &str = "goodfetch-dev-workspace-hack";
 const MCP_FIXTURE_SERVER: &str = "goodfetch-mcp-fixture-server";
@@ -125,6 +141,7 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
         }
         check_test_lazyfs(package, &mut members(), &mut findings);
         check_test_client(package, &mut members(), &mut findings);
+        check_endpoint_guard(package, &mut members(), &mut findings);
         check_rpc_client(package, &mut members(), &mut findings);
         if is_proving_ground(package, &root)
             && let Some(dependency) = members().find(|d| d.name != TEST_SUPPORT)
@@ -242,6 +259,52 @@ fn check_test_client<'a>(
             "test-client-not-dev-only",
             &package.name,
             format!("it takes `{TEST_CLIENT}` outside `[dev-dependencies]`"),
+        ));
+    }
+}
+
+/// Enforces pure synchronous isolation for `goodfetch-endpoint-guard`
+/// (ADRs 0017, 0049, and 0087): never published (`publish = false`), depends
+/// on no counted Goodfetch crate besides `goodfetch-protocol`, and never takes
+/// `tokio`, `tokio-util`, `tokio-rustls`, `hyper`, `hyper-util`, `rustls`, or
+/// `goodfetch-runtime`.
+fn check_endpoint_guard<'a>(
+    package: &Package,
+    members: &mut impl Iterator<Item = &'a Dependency>,
+    findings: &mut Vec<Finding>,
+) {
+    if package.name != ENDPOINT_GUARD {
+        return;
+    }
+    if !package.publish.as_ref().is_some_and(Vec::is_empty) {
+        findings.push(Finding::new(
+            "endpoint-guard-published",
+            &package.name,
+            format!("`{ENDPOINT_GUARD}` is an internal leaf crate with `publish = false`"),
+        ));
+    }
+    if let Some(dependency) = members.find(|d| d.name != PROTOCOL) {
+        findings.push(Finding::new(
+            "endpoint-guard-depends-on-more-than-protocol",
+            &package.name,
+            format!(
+                "it depends on `{}`; `{ENDPOINT_GUARD}` takes no counted Goodfetch crate besides `{PROTOCOL}`",
+                dependency.name
+            ),
+        ));
+    }
+    if let Some(dependency) = package
+        .dependencies
+        .iter()
+        .find(|d| ENDPOINT_GUARD_FORBIDDEN_DEPS.contains(&d.name.as_str()))
+    {
+        findings.push(Finding::new(
+            "endpoint-guard-forbidden-dependency",
+            &package.name,
+            format!(
+                "it depends on `{}`; `{ENDPOINT_GUARD}` stays pure synchronous with no async/HTTP/TLS runtime dependencies",
+                dependency.name
+            ),
         ));
     }
 }

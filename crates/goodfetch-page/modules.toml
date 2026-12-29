@@ -193,7 +193,7 @@ leg = []
 message = ["head"]
 outcomes = ["head", "serve"]
 serve = ["answers", "client_hello", "deadlines", "head", "message", "terminate"]
-tcp = ["leg", "serve"]
+tcp = ["deadlines", "leg", "serve"]
 terminate = ["application_settings", "authority", "client_hello", "cookies"]
 
 # Which of `proxy`'s own modules may import which.

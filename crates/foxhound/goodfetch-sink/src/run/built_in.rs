@@ -583,7 +583,7 @@ impl Destination<'_> {
                 | SinkType::Sftp
                 | SinkType::Ftp),
             ) => Ok(self
-                .open_files_sink(sink_type, &resolved_dest, clock)
+                .open_files_sink(sink_type, &resolved_dest, secrets, owner, clock)
                 .await?),
             Some(
                 sink_type @ (SinkType::Postgres
@@ -734,6 +734,8 @@ impl Destination<'_> {
         &self,
         sink_type: SinkType,
         resolved_dest: &SecretString,
+        secrets: &RunSecrets,
+        owner: &TaskStarter,
         clock: Clock,
     ) -> Result<BuiltInSink, String> {
         let dest_str = resolved_dest.expose_secret();
@@ -751,12 +753,17 @@ impl Destination<'_> {
                     SinkType::AzureBlob => ObjectStoreBackend::AzureBlob,
                     _ => unreachable!("invariant: matched above"),
                 };
-                let dest = ObjectStoreDestination::from_url(
+                let dest = ObjectStoreDestination::open(
                     backend,
                     self.name,
                     dest_str,
                     self.settings.target.as_deref(),
+                    self.resolved_settings,
+                    Some(secrets),
+                    clock,
+                    owner.blocking_threads(),
                 )
+                .await
                 .map_err(|_| "could not configure object-store Sink destination".to_owned())?;
                 let full_prefix = dest.prefix().to_owned();
                 Ok(BuiltInSink::ObjectStore(FilesSink::new(

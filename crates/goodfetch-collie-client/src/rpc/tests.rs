@@ -21,6 +21,7 @@ use tokio_util::task::TaskTracker;
 use super::admission::Admission;
 use super::{Calls, Command, Deadline, Outgoing, OutgoingParams, start};
 use crate::handler::Streams;
+use crate::run::DispatchEvidence;
 use crate::transport::Link;
 
 #[test]
@@ -49,6 +50,7 @@ fn abandoning_an_uncapped_call_releases_its_waiter_without_a_reply() {
                 reply,
                 notified: None,
                 on_sent: None,
+                dispatched: None,
                 streams_itself: false,
                 resend: true,
             };
@@ -116,6 +118,7 @@ fn engine_info_outgoing(
         reply,
         notified: None,
         on_sent: None,
+        dispatched: None,
         streams_itself: false,
         resend: true,
     }
@@ -161,6 +164,7 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
                 reply: reply2,
                 notified: None,
                 on_sent: None,
+                dispatched: None,
                 streams_itself: false,
                 resend: true,
             },
@@ -240,6 +244,7 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
                 reply: reply_expired,
                 notified: None,
                 on_sent: None,
+                dispatched: None,
                 streams_itself: false,
                 resend: true,
             },
@@ -259,6 +264,7 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
                     reply: reply_fresh,
                     notified: None,
                     on_sent: None,
+                    dispatched: None,
                     streams_itself: false,
                     resend: true,
                 },
@@ -349,4 +355,78 @@ fn an_uncapped_link_does_not_accumulate_abandoned_request_ids() {
     assert!(!calls.answered(1));
     assert!(!calls.answered(2));
     assert!(!calls.answered(3));
+}
+
+#[test]
+fn admission_dispatch_and_cancel_form_strict_total_order_for_dispatch_evidence() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (writes, mut lines) = write_queue::write_queue();
+        let admission = Admission::new_with_last_id(
+            CallBounds::from_settings_map(&serde_json::Map::new()).unwrap(),
+            &writes,
+            0,
+        );
+        let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
+
+        // Case 1: cancel withdraws before Admission::dispatch -> evidence stays false,
+        // Admission::dispatch finds no queued entry, zero frames written.
+        let evidence_unsent = DispatchEvidence::new();
+        let (reply1, _replied1) = oneshot::channel();
+        let call_id1 = commands.submit(
+            Outgoing {
+                method: ENGINE_INFO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "unsent"})),
+                timeout: None,
+                reply: reply1,
+                notified: None,
+                on_sent: None,
+                dispatched: Some(evidence_unsent.clone()),
+                streams_itself: false,
+                resend: false,
+            },
+            None,
+            false,
+        );
+        let ticket1 = call_id1.0.expect("admitted call 1");
+        assert!(!evidence_unsent.is_dispatched());
+        commands.cancel(ticket1);
+        assert!(admission.dispatch(ticket1.id).is_none());
+        assert!(!evidence_unsent.is_dispatched());
+
+        // Case 2: Admission::dispatch runs first -> evidence flips synchronously under
+        // the admission mutex, and remains true even after cancel and Permit::drop.
+        let evidence_sent = DispatchEvidence::new();
+        let (reply2, _replied2) = oneshot::channel();
+        let call_id2 = commands.submit(
+            Outgoing {
+                method: ENGINE_INFO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "sent"})),
+                timeout: None,
+                reply: reply2,
+                notified: None,
+                on_sent: None,
+                dispatched: Some(evidence_sent.clone()),
+                streams_itself: false,
+                resend: false,
+            },
+            None,
+            false,
+        );
+        let ticket2 = call_id2.0.expect("admitted call 2");
+        assert!(!evidence_sent.is_dispatched());
+        let cmd2 = inbox.recv().await.expect("call 2 command");
+        let frames = admission
+            .dispatch(ticket2.id)
+            .expect("call 2 transitions queued -> sent");
+        assert!(evidence_sent.is_dispatched());
+        assert!(writes.send_frame(frames.line).is_ok());
+        drop(cmd2); // runs Permit::drop
+        commands.cancel(ticket2);
+        assert!(evidence_sent.is_dispatched());
+
+        let sent = lines.next().await.expect("only call 2 written");
+        let parsed: Value = serde_json::from_slice(sent.line()).unwrap();
+        assert_eq!(parsed["id"], ticket2.id);
+        assert_eq!(parsed["params"]["case"], "sent");
+    });
 }

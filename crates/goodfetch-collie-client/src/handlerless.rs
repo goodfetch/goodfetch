@@ -22,7 +22,7 @@ use crate::connection::{ClientConnection, Core};
 use crate::error::Error;
 use crate::generated::handles::Run;
 use crate::limits::Limits;
-use crate::run::{DispatchFlag, StartDispatch, impl_start_dispatch_methods};
+use crate::run::{DispatchEvidence, StartDispatch, impl_start_dispatch_methods};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
 
 /// What a handler-less start runs.

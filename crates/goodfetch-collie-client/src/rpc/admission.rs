@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use super::again::Retry;
 use super::{Again, CallId, Command, Ended, Held, Outgoing, Waiting, encode_notification};
 use crate::error::Error;
+use crate::run::DispatchEvidence;
 use crate::sync::Mutex;
 
 /// Concurrent callers may finish encoding out of id order. Admission
@@ -54,7 +55,10 @@ pub(super) struct Frames {
 
 enum Phase {
     Encoding,
-    Queued(Frames),
+    Queued {
+        frames: Frames,
+        dispatched: Option<DispatchEvidence>,
+    },
     Sent,
 }
 
@@ -114,7 +118,7 @@ impl State {
     fn release(&mut self, id: i64) -> Option<(Phase, Vec<Command>)> {
         let phase = self.calls.remove(&id)?;
         let mut withdrawn = Vec::new();
-        if matches!(phase, Phase::Queued(_))
+        if matches!(phase, Phase::Queued { .. })
             && let Some(orders) = self.notes.remove(&id)
         {
             withdrawn.extend(
@@ -207,15 +211,18 @@ impl Admission {
             // Cancellation can win while the retry is being encoded.
             // Its command will remove the held call and stop its timer.
             if let Some(phase) = calls.get_mut(&retry.id) {
-                *phase = Phase::Queued(Frames {
-                    line: queued.charge(retry.line),
-                    notes: retry
-                        .notes
-                        .into_iter()
-                        .map(|note| queued.charge(note))
-                        .collect(),
-                    again: Some(retry.again),
-                });
+                *phase = Phase::Queued {
+                    frames: Frames {
+                        line: queued.charge(retry.line),
+                        notes: retry
+                            .notes
+                            .into_iter()
+                            .map(|note| queued.charge(note))
+                            .collect(),
+                        again: Some(retry.again),
+                    },
+                    dispatched: None,
+                };
             }
         }
     }
@@ -225,9 +232,16 @@ impl Admission {
     pub(super) fn dispatch(&self, id: i64) -> Option<Frames> {
         let mut state = self.0.lock();
         let phase = state.calls.get_mut(&id)?;
-        let Phase::Queued(mut frames) = std::mem::replace(phase, Phase::Sent) else {
+        let Phase::Queued {
+            mut frames,
+            dispatched,
+        } = std::mem::replace(phase, Phase::Sent)
+        else {
             return None;
         };
+        if let Some(evidence) = dispatched {
+            evidence.mark_dispatched();
+        }
         if id <= state.before_link {
             state.carried.insert(id);
         }
@@ -246,7 +260,7 @@ impl Admission {
         credits: Option<u32>,
     ) -> Option<Frame> {
         let mut state = self.0.lock();
-        if let Some(Phase::Queued(frames)) = id.and_then(|id| state.calls.get_mut(&id)) {
+        if let Some(Phase::Queued { frames, .. }) = id.and_then(|id| state.calls.get_mut(&id)) {
             if let Some(again) = &mut frames.again
                 && let Some(credits) = credits
             {
@@ -327,7 +341,13 @@ impl Commands {
         };
         permit.ticket.order = state.next_order();
         let ticket = permit.ticket;
-        state.calls.insert(ticket.id, Phase::Queued(frames));
+        state.calls.insert(
+            ticket.id,
+            Phase::Queued {
+                frames,
+                dispatched: call.dispatched,
+            },
+        );
         state.commands.insert(
             ticket.order,
             Command::Call(

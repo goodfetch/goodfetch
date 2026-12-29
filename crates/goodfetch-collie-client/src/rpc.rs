@@ -66,6 +66,7 @@ use crate::handler::Streams;
 use crate::logging;
 use crate::opening_process::OpeningProcess;
 use crate::relink::Relinking;
+use crate::run::DispatchEvidence;
 use crate::trace_context::{self, TraceContext, TraceContextSource};
 use crate::transport::{Exit, Link};
 
@@ -125,6 +126,10 @@ pub(crate) struct Outgoing {
     /// calls that do not need a post-send hook. Kept separate from `notified`
     /// so non-streaming calls never take on streaming relink or error semantics.
     pub(crate) on_sent: Option<oneshot::Sender<()>>,
+    /// Authoritative dispatch evidence updated synchronously under the RPC
+    /// admission mutex when `Admission::dispatch` transitions this call from
+    /// queued to sent (`None` for ordinary calls).
+    pub(crate) dispatched: Option<DispatchEvidence>,
     /// Whether its items come on the call itself, as a page's listener's,
     /// not on the event stream: a new link resumes it only as `relink` says.
     pub(crate) streams_itself: bool,

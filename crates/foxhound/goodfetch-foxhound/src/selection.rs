@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_collie_client::{
-    ClientConnection, DispatchDecision, DispatchFlag, Error, Limits, PlannedEntry, SelectionCancel,
-    SelectionCore, StartOutcome, dispatch_planned_starts, verify_review_header,
+    ClientConnection, DispatchDecision, DispatchEvidence, Error, Limits, PlannedEntry,
+    SelectionCancel, SelectionCore, StartOutcome, dispatch_planned_starts, verify_review_header,
 };
 use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
 use goodfetch_protocol::run::{Recording, RunId, Tags};
@@ -440,7 +440,7 @@ fn open_planned_crawl(
     connection: &ClientConnection,
     crawl_requests: &Arc<CrawlRequests>,
     dispatch_timeout: Option<Duration>,
-    dispatched: DispatchFlag,
+    dispatched: DispatchEvidence,
 ) -> StartCrawl {
     let mut builder =
         StartCrawl::from_started(connection, crawl_requests, planned.spec.to_started())
@@ -449,7 +449,7 @@ fn open_planned_crawl(
             .limits(planned.spec.limits.clone())
             .settings(planned.spec.settings.clone())
             .no_resend()
-            .on_dispatch(dispatched);
+            .dispatch_evidence(dispatched);
     if planned.spec.detached {
         builder = builder.detached();
     }
@@ -516,7 +516,10 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
 
+    use goodfetch_collie_client::logging::engine_log_level;
     use goodfetch_collie_client::transport::{Dial, Endpoint, Link, Network};
     use goodfetch_collie_client::{
         ClientConnection, ConnectionRuntime, DispatchDecision, SelectionCancel, UnsentReason,
@@ -635,13 +638,14 @@ mod tests {
 
     async fn open_in_memory_connection(client_end: DuplexStream) -> ClientConnection {
         let dial = OnceDial(Mutex::new(Some(client_end)));
-        let hello: HelloParams = serde_json::from_value(json!({
+        let mut hello: HelloParams = serde_json::from_value(json!({
             "protocol_version": PROTOCOL_VERSION,
             "surface": "rust",
             "product_version": "0.1.0",
             "needs": "foxhound",
         }))
         .unwrap();
+        hello.log_level = Some(engine_log_level());
         let (connection, _) = ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),
             &Network::in_memory(dial),
@@ -651,6 +655,143 @@ mod tests {
         .await
         .expect("connect over in-memory duplex");
         connection
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_after_dispatch_without_caller_poll_and_after_reply_yields_uncertain() {
+        // Case 1: cancel after RPC actor dispatches `crawl.start` onto the wire
+        // without polling the caller future in between (reply held open).
+        {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let start_arrived = Arc::new(Notify::new());
+            let peer_arrived = Arc::clone(&start_arrived);
+            let peer = tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(server_end);
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match method {
+                        "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
+                        "crawl.start" => {
+                            peer_arrived.notify_one();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let connection = open_in_memory_connection(client_end).await;
+            let mut selection = CrawlSelection::new();
+            selection.add(code_free_spec());
+            let review = selection.review();
+            let cancel = SelectionCancel::new();
+            let crawl_requests = Arc::new(CrawlRequests::default());
+            let options = StartCrawlSelectionOptions::new().cancel(cancel.clone());
+
+            let mut start_fut = Box::pin(dispatch_crawls(
+                review.planned(),
+                &connection,
+                &crawl_requests,
+                &options,
+            ));
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
+                "first poll submits crawl.start and suspends"
+            );
+
+            start_arrived.notified().await;
+            cancel.cancel();
+
+            let outcomes = start_fut.await;
+            assert_eq!(outcomes.len(), 1);
+            assert!(
+                matches!(
+                    &outcomes[0],
+                    StartCrawlOutcome::Uncertain { position: 0, .. }
+                ),
+                "dispatched crawl start cancelled without caller poll must be Uncertain, got {:?}",
+                outcomes[0]
+            );
+
+            drop(connection);
+            peer.abort();
+        }
+
+        // Case 2: engine already replied (and RPC actor removed Pending/Permit) before
+        // biased `SelectionCancel::race` drops the unpolled caller future.
+        {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let peer = tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(server_end);
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match method {
+                        "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
+                        "crawl.start" => {
+                            let run_id = msg["params"]["run_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            write_line(&mut writer, &crawl_started_reply(&id, &run_id)).await;
+                        }
+                        "engine.info" => {
+                            write_line(
+                                &mut writer,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let connection = open_in_memory_connection(client_end).await;
+            let mut selection = CrawlSelection::new();
+            selection.add(code_free_spec());
+            let review = selection.review();
+            let cancel = SelectionCancel::new();
+            let crawl_requests = Arc::new(CrawlRequests::default());
+            let options = StartCrawlSelectionOptions::new().cancel(cancel.clone());
+
+            let mut start_fut = Box::pin(dispatch_crawls(
+                review.planned(),
+                &connection,
+                &crawl_requests,
+                &options,
+            ));
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
+                "first poll submits crawl.start and suspends"
+            );
+
+            connection
+                .call::<Value>("engine.info", &json!({}))
+                .await
+                .expect("sync barrier call succeeds");
+            cancel.cancel();
+
+            let outcomes = start_fut.await;
+            assert_eq!(outcomes.len(), 1);
+            assert!(
+                matches!(
+                    &outcomes[0],
+                    StartCrawlOutcome::Uncertain { position: 0, .. }
+                ),
+                "already-answered crawl start dropped by biased cancel must be Uncertain, got {:?}",
+                outcomes[0]
+            );
+
+            drop(connection);
+            peer.abort();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -698,25 +839,35 @@ mod tests {
         }
         let review = selection.review();
         let cancel = SelectionCancel::new();
+        let third_authorized = Arc::new(Notify::new());
+        let auth_count = Arc::new(AtomicUsize::new(0));
+
         let cancel_trigger = cancel.clone();
         let wait_second = Arc::clone(&second_arrived);
+        let wait_third = Arc::clone(&third_authorized);
         let trigger = tokio::spawn(async move {
-            wait_second.notified().await;
-            // Let entry 2 queue behind #4870 and entry 3 wait on max_concurrency=2.
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-            }
+            // Wait deterministically until entry 2 is in-flight on the wire and entry 3
+            // has acquired the freed semaphore slot (submitting synchronously into the
+            // max_calls_in_flight=1 queue while entry 4 waits on max_concurrency=2).
+            tokio::join!(wait_second.notified(), wait_third.notified());
             cancel_trigger.cancel();
         });
 
         let crawl_requests = Arc::new(CrawlRequests::default());
+        let auth_notify = Arc::clone(&third_authorized);
         let outcomes = dispatch_crawls(
             review.planned(),
             &connection,
             &crawl_requests,
             &StartCrawlSelectionOptions::new()
                 .max_concurrency(2)
-                .cancel(cancel),
+                .cancel(cancel)
+                .authorize(move |_| {
+                    if auth_count.fetch_add(1, Ordering::AcqRel) + 1 == 3 {
+                        auth_notify.notify_one();
+                    }
+                    DispatchDecision::allow()
+                }),
         )
         .await;
         trigger.await.unwrap();

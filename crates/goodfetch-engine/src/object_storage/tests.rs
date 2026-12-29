@@ -17,15 +17,58 @@ use rustls::SignatureScheme;
 use secrecy::{ExposeSecret as _, SecretString};
 
 use super::azure::{self, AzureAuth, AzureConfig};
+use super::config::StoreConfig;
 use super::gcs::{self, ServiceAccountAuth};
 use super::s3;
 use super::{
-    Driver, ObjectLocation, ObjectVersion, PutCondition, Scheme, StoreError, StoreKind,
-    sink_endpoint_urls,
+    AZURE_BLOCK_THRESHOLD, Driver, ObjectLocation, ObjectVersion, PutCondition,
+    S3_MULTIPART_THRESHOLD, Scheme, StoreError, StoreKind, sink_endpoint_urls,
 };
 use crate::clock::Clock;
+use crate::egress::ConfiguredKind;
+use crate::http_client::EndpointSettings;
 use crate::settings::{Layers, resolve};
-use crate::tasks::{BlockingPolicy, TaskOwner};
+use crate::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
+
+impl Driver {
+    pub(crate) fn for_test_s3(
+        endpoint: EndpointSettings,
+        clock: Clock,
+        blocking: BlockingThreads,
+        cfg: s3::S3Config,
+        waits: crate::waits::Waits,
+    ) -> Self {
+        Self {
+            kind: ConfiguredKind::CheckpointStorage,
+            endpoint,
+            clock,
+            blocking,
+            config: StoreConfig::S3(cfg),
+            waits,
+            s3_part_size: S3_MULTIPART_THRESHOLD,
+            azure_block_size: AZURE_BLOCK_THRESHOLD,
+        }
+    }
+
+    pub(crate) fn for_test_azure(
+        endpoint: EndpointSettings,
+        clock: Clock,
+        blocking: BlockingThreads,
+        cfg: azure::AzureConfig,
+        waits: crate::waits::Waits,
+    ) -> Self {
+        Self {
+            kind: ConfiguredKind::CheckpointStorage,
+            endpoint,
+            clock,
+            blocking,
+            config: StoreConfig::Azure(cfg),
+            waits,
+            s3_part_size: S3_MULTIPART_THRESHOLD,
+            azure_block_size: AZURE_BLOCK_THRESHOLD,
+        }
+    }
+}
 
 /// Committed test RSA-2048 private key fixture (allowlisted in `ci/gitleaks.toml`).
 const TEST_SERVICE_ACCOUNT_PEM: &str = include_str!(concat!(

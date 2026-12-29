@@ -1721,12 +1721,12 @@ impl HandlerPages for ProgramPages {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use goodfetch_engine::CallError;
     use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
     use super::{FetchedBody, FinishedBody, Opening, PendingBody, PendingBodyDriver};
+    use crate::sync::{AtomicBool, AtomicU64, Ordering};
 
     #[derive(Default)]
     struct PendingSpy {
@@ -1741,7 +1741,7 @@ mod tests {
     }
 
     impl ScriptedPendingDriver {
-        fn new(outcome: Result<FinishedBody, CallError>) -> (PendingBody, Arc<PendingSpy>) {
+        fn pending(outcome: Result<FinishedBody, CallError>) -> (PendingBody, Arc<PendingSpy>) {
             let spy = Arc::new(PendingSpy::default());
             let driver = Self {
                 outcome: Some(outcome),
@@ -1783,7 +1783,7 @@ mod tests {
             .expect("runtime");
         rt.block_on(async {
             let (whole, whole_spy) =
-                ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"<p>paused</p>".to_vec())));
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"<p>paused</p>".to_vec())));
             let got = whole.read().await.expect("whole pending read succeeds");
             assert_eq!(got, FinishedBody::Whole(b"<p>paused</p>".to_vec()));
             assert!(matches!(
@@ -1794,7 +1794,7 @@ mod tests {
             assert_eq!(whole_spy.aborts.load(Ordering::Acquire), 0);
             assert!(!whole_spy.dropped_unread.load(Ordering::Acquire));
 
-            let (cut, cut_spy) = ScriptedPendingDriver::new(Ok(FinishedBody::Cut {
+            let (cut, cut_spy) = ScriptedPendingDriver::pending(Ok(FinishedBody::Cut {
                 received: 5,
                 expected: Some(50),
             }));
@@ -1817,7 +1817,7 @@ mod tests {
             assert_eq!(cut_spy.aborts.load(Ordering::Acquire), 0);
             assert!(!cut_spy.dropped_unread.load(Ordering::Acquire));
 
-            let (errored, err_spy) = ScriptedPendingDriver::new(Err(CallError::protocol(
+            let (errored, err_spy) = ScriptedPendingDriver::pending(Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 "browser body decode failed",
             )));
@@ -1836,14 +1836,14 @@ mod tests {
             .expect("runtime");
         rt.block_on(async {
             let (aborted, abort_spy) =
-                ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"never-read".to_vec())));
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"never-read".to_vec())));
             aborted.abort().await;
             assert_eq!(abort_spy.reads.load(Ordering::Acquire), 0);
             assert_eq!(abort_spy.aborts.load(Ordering::Acquire), 1);
             assert!(!abort_spy.dropped_unread.load(Ordering::Acquire));
 
             let (dropped, drop_spy) =
-                ScriptedPendingDriver::new(Ok(FinishedBody::Whole(b"dropped-unread".to_vec())));
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"dropped-unread".to_vec())));
             drop(dropped);
             assert_eq!(drop_spy.reads.load(Ordering::Acquire), 0);
             assert_eq!(drop_spy.aborts.load(Ordering::Acquire), 0);

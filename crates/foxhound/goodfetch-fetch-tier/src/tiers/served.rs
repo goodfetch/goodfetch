@@ -175,15 +175,20 @@ pub(in crate::tiers) struct BrowserRead {
     kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
 }
 
+/// Call-dispatch parts extracted from [`BrowserRead`].
+pub(in crate::tiers) struct BrowserCallParts {
+    pub(in crate::tiers) not_document: Option<NotDocument>,
+    pub(in crate::tiers) replaced_body: Option<ReplacedBody>,
+    pub(in crate::tiers) kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+}
+
 impl BrowserRead {
-    pub(in crate::tiers) fn into_call_parts(
-        self,
-    ) -> (
-        Option<NotDocument>,
-        Option<ReplacedBody>,
-        Option<(KeptResponses, Arc<BrowserRun>)>,
-    ) {
-        (self.not_document, self.replaced_body, self.kept_responses)
+    pub(in crate::tiers) fn into_call_parts(self) -> BrowserCallParts {
+        BrowserCallParts {
+            not_document: self.not_document,
+            replaced_body: self.replaced_body,
+            kept_responses: self.kept_responses,
+        }
     }
 
     fn belongs_to_run(&self, run_id: &RunId) -> bool {
@@ -327,11 +332,11 @@ pub(in crate::tiers) enum PageCall {
     Document(Arc<ServedPage>),
     /// A live `light_browser` page, optionally carrying browser-read state.
     Light {
-        call: LightCall,
-        browser: Option<BrowserRead>,
+        call: Box<LightCall>,
+        browser: Option<Box<BrowserRead>>,
     },
     /// A browser-tier page carrying recorded browser-read state.
-    Browser(BrowserRead),
+    Browser(Box<BrowserRead>),
 }
 
 /// Next step yielded by [`ReplayCursor::next_call`].
@@ -2007,17 +2012,17 @@ impl Served {
                 let stored_body =
                     body_request_id.and_then(|id| entry.light.bodies.get(id).cloned());
                 Some(PageCall::Light {
-                    call: LightCall {
+                    call: Box::new(LightCall {
                         choice: entry.light.choice.clone(),
                         escalated: entry.light.escalated,
                         http: entry.light.http.clone(),
                         hand_over: Arc::clone(&entry.light.hand_over),
                         stored_body,
-                    },
-                    browser: entry.browser.as_deref().cloned(),
+                    }),
+                    browser: entry.browser.clone(),
                 })
             }
-            PageState::Browser(entry) => entry.read.as_deref().cloned().map(PageCall::Browser),
+            PageState::Browser(entry) => entry.read.clone().map(PageCall::Browser),
         }
     }
 

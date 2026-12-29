@@ -282,7 +282,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use goodfetch_counted_work::Row;
+    use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
     use goodfetch_engine::ParsedUrl;
     use goodfetch_engine::run_trace::RunTrace;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
@@ -379,6 +379,14 @@ mod tests {
 
     #[expect(
         clippy::disallowed_methods,
+        reason = "unit test parses fixture HTML once to construct KeptTree and read-ahead inputs"
+    )]
+    fn parse_fixture_html(work: &CountedWork, html: &str) -> ParsedHtml {
+        work.parse_html(Row::PageParses, html)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
         reason = "unit test reads trace/provenance.jsonl after the LiveRun finishes"
     )]
     fn read_provenance_entries(path: &Path) -> Vec<Value> {
@@ -456,7 +464,7 @@ mod tests {
                 };
                 let ahead_reader =
                     ServedFormatsReader::prepare_ahead(&interception, &run, request, None).await;
-                let kept_for_ahead = work.parse_html(Row::PageParses, SERVED_ARTICLE);
+                let kept_for_ahead = parse_fixture_html(&work, SERVED_ARTICLE);
                 let ahead = ahead_reader.read(slice, Some(&kept_for_ahead), &work);
 
                 let mismatched_reader = ServedFormatsReader::prepare_ahead(
@@ -473,7 +481,7 @@ mod tests {
                     Arc::clone(&run),
                     Some(KeptTree::keep(
                         &run.identity,
-                        KeptFrom::Tree(work.parse_html(Row::PageParses, SERVED_ARTICLE)),
+                        KeptFrom::Tree(parse_fixture_html(&work, SERVED_ARTICLE)),
                     )),
                     None,
                 );

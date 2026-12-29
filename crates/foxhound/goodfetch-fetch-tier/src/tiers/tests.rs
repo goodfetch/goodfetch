@@ -2789,8 +2789,10 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         else {
             panic!("replaced browser page state present");
         };
-        let (_, replaced, _) = doc_state.into_call_parts();
-        let replaced = replaced.expect("replaced_body recorded for live browser document page");
+        let replaced = (*doc_state)
+            .into_call_parts()
+            .replaced_body
+            .expect("replaced_body recorded for live browser document page");
         assert!(replaced.matches_request("req-doc"));
         let store = replaced.into_store_parts();
         assert_eq!(store.request_id, "req-doc");
@@ -2841,8 +2843,10 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         else {
             panic!("non-document browser page state present");
         };
-        let (not_doc, _, _) = bin_state.into_call_parts();
-        let not_doc = not_doc.expect("not_document state preserved");
+        let not_doc = (*bin_state)
+            .into_call_parts()
+            .not_document
+            .expect("not_document state preserved");
         assert!(not_doc.matches_request("req-bin"));
         let bin_store = not_doc.into_store_parts();
         assert_eq!(bin_store.request_id, "req-bin");
@@ -4550,18 +4554,18 @@ async fn backend_http_tier_clears_locale_on_none() {
     let secret_hop = cleared.secret_hop_transport(&engine);
     let no_backend = cleared.without_backend();
     assert!(!no_backend.has_backend());
-    for transport in [
-        deferred,
-        engine,
-        secret_pr,
-        secret_hop,
-        no_backend.engine_transport(),
-    ] {
+    let assert_default_locale = |transport: &dyn crate::driver::Transport, label: &str| {
         assert_eq!(
             transport.presents(&url).get("accept-language"),
-            Some(default_lang.as_str())
+            Some(default_lang.as_str()),
+            "{label} must revert Accept-Language to the default"
         );
-    }
+    };
+    assert_default_locale(deferred.as_ref(), "deferred");
+    assert_default_locale(engine.as_ref(), "engine");
+    assert_default_locale(secret_pr.as_ref(), "secret_page_request");
+    assert_default_locale(secret_hop.as_ref(), "secret_hop");
+    assert_default_locale(no_backend.engine_transport().as_ref(), "without_backend");
 
     drop((no_backend, cleared, tier));
     live.finish().await;
@@ -4733,6 +4737,24 @@ async fn secret_hops_skip_configured_fetch_backend_and_preserve_replay() {
         }
     }
 
+    const SECRET_REPLAY_WARC: &str = concat!(
+        "WARC/1.1\r\n",
+        "WARC-Type: warcinfo\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000011>\r\n",
+        "WARC-Date: 2026-01-05T09:00:00Z\r\n",
+        "Content-Type: application/warc-fields\r\n",
+        "Content-Length: 23\r\n\r\n",
+        "software: goodfetch/0.1\r\n\r\n",
+        "WARC/1.1\r\n",
+        "WARC-Type: response\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000012>\r\n",
+        "WARC-Date: 2026-01-05T09:00:01Z\r\n",
+        "WARC-Target-URI: https://cache.test/page\r\n",
+        "Content-Type: application/http; msgtype=response\r\n",
+        "Content-Length: 55\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>warc</p>\r\n\r\n",
+    );
+
     let bounds = FetchBounds {
         first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
         navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
@@ -4857,24 +4879,6 @@ async fn secret_hops_skip_configured_fetch_backend_and_preserve_replay() {
     // 2. Replaying mode with configured `fetch.backend`: both Secret hops
     //    answer from the Response recording with zero live hits and zero
     //    backend invocations.
-    const SECRET_REPLAY_WARC: &str = concat!(
-        "WARC/1.1\r\n",
-        "WARC-Type: warcinfo\r\n",
-        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000011>\r\n",
-        "WARC-Date: 2026-01-05T09:00:00Z\r\n",
-        "Content-Type: application/warc-fields\r\n",
-        "Content-Length: 23\r\n\r\n",
-        "software: goodfetch/0.1\r\n\r\n",
-        "WARC/1.1\r\n",
-        "WARC-Type: response\r\n",
-        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000012>\r\n",
-        "WARC-Date: 2026-01-05T09:00:01Z\r\n",
-        "WARC-Target-URI: https://cache.test/page\r\n",
-        "Content-Type: application/http; msgtype=response\r\n",
-        "Content-Length: 55\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>warc</p>\r\n\r\n",
-    );
-
     let replay_live = LiveRun::start_with(Some(json!({
         "fetch": { "backend": "nonexistent-backend" }
     })))
@@ -5040,7 +5044,7 @@ async fn in_browser_excludes_cache_cookies_and_backend_while_preserving_warc_and
         .with_warc_capture(cap_after);
 
     let url = Url::parse("https://shop.test/ok").unwrap();
-    for tier in [&warc_then_browser, &browser_then_warc] {
+    let assert_in_browser_invariants = |tier: &super::HttpTier| {
         assert!(!tier.has_backend());
         assert!(!tier.replaying());
         assert_eq!(tier.sent_on(FetchTier::Http), FetchTier::BrowserFetch);
@@ -5055,7 +5059,9 @@ async fn in_browser_excludes_cache_cookies_and_backend_while_preserving_warc_and
         // `deferred_transport` and `engine_transport` share the single `WarcTap`.
         let (deferred, _) = tier.deferred_transport(tier.following());
         assert!(Arc::ptr_eq(&tier.engine_transport(), &deferred));
-    }
+    };
+    assert_in_browser_invariants(&warc_then_browser);
+    assert_in_browser_invariants(&browser_then_warc);
 
     drop((
         warc_then_browser,
@@ -8218,8 +8224,10 @@ fn fetch_tier_body_handle_encoding_parity() {
         else {
             panic!("not_document browser state recorded");
         };
-        let (not_doc, _, _) = not_doc_state.into_call_parts();
-        let not_doc = not_doc.expect("not_document recorded");
+        let not_doc = (*not_doc_state)
+            .into_call_parts()
+            .not_document
+            .expect("not_document recorded");
         assert_eq!(not_doc.content_type(), "text/plain");
         let not_doc_store = not_doc.into_store_parts();
         assert_eq!(

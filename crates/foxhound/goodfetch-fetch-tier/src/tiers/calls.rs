@@ -80,7 +80,9 @@ use url::Url;
 
 use super::provenance::page_response;
 use super::selected_doc;
-use super::served::{BrowserRead, LightCall, PageCall, Served as ServedState, ServedPage};
+use super::served::{
+    BrowserCallParts, BrowserRead, LightCall, PageCall, Served as ServedState, ServedPage,
+};
 use crate::gate::HandOver;
 use crate::served_calls::{Row, Verdict, verdict};
 use markup::{Shown, shown};
@@ -113,13 +115,13 @@ pub(super) fn answer(
         PageCall::Document(page) => answer_document(tiers, page_id, page, operation, params),
         PageCall::Light { call, browser } => {
             if let Some(browser) = browser
-                && let Some(served) = answer_browser(tiers, page_id, browser, operation, params)
+                && let Some(served) = answer_browser(tiers, page_id, *browser, operation, params)
             {
                 return Some(served);
             }
-            answer_light(tiers, page_id, call, operation, params)
+            answer_light(tiers, page_id, *call, operation, params)
         }
-        PageCall::Browser(browser) => answer_browser(tiers, page_id, browser, operation, params),
+        PageCall::Browser(browser) => answer_browser(tiers, page_id, *browser, operation, params),
     }
 }
 
@@ -357,7 +359,11 @@ fn answer_browser(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let (held_not_document, replaced_body, kept_responses) = browser.into_call_parts();
+    let BrowserCallParts {
+        not_document: held_not_document,
+        replaced_body,
+        kept_responses,
+    } = browser.into_call_parts();
     if operation == PAGE_CLOSE.name
         && let Some(close) = read::<PageCloseParams>(params)
     {

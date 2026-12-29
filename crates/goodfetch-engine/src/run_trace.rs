@@ -1637,9 +1637,6 @@ impl RequestLog {
     /// `E5.spawns == 0`, `E5.file_opens == 0`). Starts the writer once on
     /// `E5.run_spawns` if it has not yet started.
     async fn enqueue_line(&self, name: &str, data: &impl Serialize) {
-        if self.trace.is_stopped() {
-            return;
-        }
         let line = match self.line(name, data) {
             Ok(line) => line,
             Err(error) => {
@@ -1655,33 +1652,8 @@ impl RequestLog {
             line,
             written: None,
         };
-        let writer = match self.trace.0.writer.get() {
-            Some(writer) => writer,
-            None => match self.trace.writer().await {
-                Ok(writer) => writer,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "the Run trace's writer cannot start for a line of its request log"
-                    );
-                    return;
-                }
-            },
-        };
-        match writer.try_send(entry) {
-            Ok(()) => {}
-            Err(TrySendError::Closed(_)) => {
-                tracing::debug!(
-                    "a line of the request log is not in the Run trace: its Run has ended"
-                );
-            }
-            Err(TrySendError::Full(entry)) => {
-                if writer.send(entry).await.is_err() {
-                    tracing::debug!(
-                        "a line of the request log is not in the Run trace: its Run has ended"
-                    );
-                }
-            }
+        if let Err(error) = self.trace.sent(entry).await {
+            tracing::debug!(%error, "a line of the request log is not in the Run trace");
         }
     }
 

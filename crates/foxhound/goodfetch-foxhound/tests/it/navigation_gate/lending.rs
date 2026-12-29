@@ -38,7 +38,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::home::{RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS};
@@ -47,178 +47,7 @@ use goodfetch_test_support::{ProvingGround, TestEnv};
 use serde_json::{Value, json};
 
 use super::*;
-
-/// Minimal RFC 6455 loopback WebSocket client for driving a Lent page endpoint
-/// and inspecting raw CDP replies, events, and WebSocket Close frames.
-struct CdpWs {
-    stream: TcpStream,
-}
-
-impl CdpWs {
-    fn connect(ws_url: &str, auth_header: &str) -> Result<Self, String> {
-        let stripped = ws_url
-            .strip_prefix("ws://")
-            .ok_or_else(|| format!("expected ws:// url, got {ws_url}"))?;
-        let (host_port, path) = stripped
-            .split_once('/')
-            .map_or((stripped, "/"), |(hp, rest)| (hp, rest));
-        let path = if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            format!("/{path}")
-        };
-        let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .map_err(|e| e.to_string())?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {host_port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Authorization: {auth_header}\r\n\r\n"
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut head = Vec::new();
-        let mut byte = [0_u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("EOF during WebSocket handshake".to_owned());
-            }
-            head.push(byte[0]);
-        }
-        let head_str = String::from_utf8_lossy(&head);
-        if !head_str.starts_with("HTTP/1.1 101") {
-            return Err(format!("handshake refused: {head_str}"));
-        }
-        Ok(Self { stream })
-    }
-
-    fn send_cmd(&mut self, id: u64, session_id: Option<&str>, method: &str, params: &Value) {
-        let mut msg = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            msg["sessionId"] = json!(sid);
-        }
-        self.send_text(&msg.to_string());
-    }
-
-    fn send_text(&mut self, text: &str) {
-        let payload = text.as_bytes();
-        let mask = [0x12_u8, 0x34, 0x56, 0x78];
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.push(0x81);
-        if payload.len() < 126 {
-            frame.push(0x80 | u8::try_from(payload.len()).unwrap());
-        } else if let Ok(len16) = u16::try_from(payload.len()) {
-            frame.push(0x80 | 0x7e);
-            frame.extend_from_slice(&len16.to_be_bytes());
-        } else {
-            frame.push(0x80 | 0x7f);
-            frame.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.stream.write_all(&frame).unwrap();
-    }
-
-    fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
-        let mut hdr = [0_u8; 2];
-        self.stream.read_exact(&mut hdr).ok()?;
-        let opcode = hdr[0] & 0x0f;
-        let masked = (hdr[1] & 0x80) != 0;
-        let len_code = hdr[1] & 0x7f;
-        let len = match len_code.cmp(&126) {
-            std::cmp::Ordering::Less => usize::from(len_code),
-            std::cmp::Ordering::Equal => {
-                let mut ext = [0_u8; 2];
-                self.stream.read_exact(&mut ext).ok()?;
-                usize::from(u16::from_be_bytes(ext))
-            }
-            std::cmp::Ordering::Greater => {
-                let mut ext = [0_u8; 8];
-                self.stream.read_exact(&mut ext).ok()?;
-                usize::try_from(u64::from_be_bytes(ext)).ok()?
-            }
-        };
-        let mask = if masked {
-            let mut m = [0_u8; 4];
-            self.stream.read_exact(&mut m).ok()?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0_u8; len];
-        self.stream.read_exact(&mut payload).ok()?;
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
-            }
-        }
-        Some((opcode, payload))
-    }
-
-    fn call(
-        &mut self,
-        id: u64,
-        session_id: Option<&str>,
-        method: &str,
-        params: &Value,
-    ) -> (Value, Vec<Value>) {
-        self.send_cmd(id, session_id, method, params);
-        let mut events = Vec::new();
-        loop {
-            let (opcode, payload) = self
-                .read_frame()
-                .unwrap_or_else(|| panic!("WebSocket closed waiting for {method} (id={id})"));
-            if opcode == 0x1 {
-                let parsed: Value = serde_json::from_slice(&payload).unwrap();
-                if parsed.get("id") == Some(&json!(id)) {
-                    return (parsed, events);
-                }
-                events.push(parsed);
-            } else if opcode == 0x8 {
-                let reason = if payload.len() >= 2 {
-                    String::from_utf8_lossy(&payload[2..]).into_owned()
-                } else {
-                    String::new()
-                };
-                panic!("WebSocket closed ({reason}) waiting for {method} (id={id})");
-            }
-        }
-    }
-
-    fn wait_for_close_and_frames(&mut self) -> (Vec<Value>, Option<String>) {
-        let mut frames = Vec::new();
-        loop {
-            let Some((opcode, payload)) = self.read_frame() else {
-                return (frames, None);
-            };
-            if opcode == 0x1 {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&payload) {
-                    frames.push(parsed);
-                }
-            } else if opcode == 0x8 {
-                let reason = if payload.len() >= 2 {
-                    String::from_utf8_lossy(&payload[2..]).into_owned()
-                } else {
-                    String::new()
-                };
-                return (frames, Some(reason));
-            }
-        }
-    }
-}
+use crate::CdpWs;
 
 /// Opens a handler page bound to `handle`'s attempt, returning `(page_id, session_id)`.
 fn new_page_and_session(inside: &mut Inside<'_>, handle: &Value) -> (String, String) {
@@ -678,7 +507,6 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
     let mut nav2_reply = Value::Null;
     let mut nav3_reply = Value::Null;
     let mut eval_during_wait = Value::Null;
-    let mut cancel_elapsed = Duration::ZERO;
 
     let report = crawl_with(
         &mut engine,
@@ -702,7 +530,9 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             // Part B: Navigation 3 enters a fresh 3 s permit wait; simulate a
             // 400 ms library navigation timeout by waiting 400 ms and then
             // sending `Runtime.evaluate` + `Page.stopLoading` while id=nav3 is
-            // still awaiting its permit.
+            // still awaiting its permit. If `Page.stopLoading` were head-of-line
+            // blocked behind `nav3`, `nav3` would wait 3 s, commit, and hit
+            // `/catalog/3` instead of aborting with `net::ERR_ABORTED` and 0 hits.
             let nav3_id = next_id;
             next_id += 1;
             ws.send_cmd(
@@ -713,7 +543,6 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             );
             std::thread::sleep(Duration::from_millis(400));
 
-            let cancel_started = Instant::now();
             let eval_id = next_id;
             next_id += 1;
             let stop_id = next_id;
@@ -741,7 +570,6 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
                     nav3_reply = parsed;
                 }
             }
-            cancel_elapsed = cancel_started.elapsed();
 
             let close_id = next_id;
             let (closed, _) = ws.call(close_id, None, "Browser.close", &json!({}));
@@ -773,11 +601,7 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             Vec::<String>::new(),
             0,
         ),
-        "nav2={nav2_reply} nav3={nav3_reply} eval={eval_during_wait} cancel_elapsed={cancel_elapsed:?}"
-    );
-    assert!(
-        cancel_elapsed < Duration::from_millis(2_000),
-        "library timeout follow-up commands must not wait for the 3 s permit wait (took {cancel_elapsed:?})"
+        "nav2={nav2_reply} nav3={nav3_reply} eval={eval_during_wait}"
     );
 }
 
@@ -944,6 +768,7 @@ fn ungated_requests_are_recorded_in_run_trace_on_lent_page_popup_and_created_tab
 struct LeaseReleaseSite {
     port: u16,
     stop: Arc<AtomicBool>,
+    paused_fetch_hits: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -954,6 +779,8 @@ impl LeaseReleaseSite {
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let paused_fetch_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&paused_fetch_hits);
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -974,7 +801,10 @@ impl LeaseReleaseSite {
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
                 let (content_type, body) = match path {
-                    "/paused-fetch" => ("text/plain", "released".to_owned()),
+                    "/paused-fetch" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        ("text/plain", "released".to_owned())
+                    }
                     "/host" => (
                         "text/html; charset=utf-8",
                         r#"<!doctype html><html><body>
@@ -986,6 +816,9 @@ window.startFetch = () => {
       if (text === 'released') {
         document.cookie = 'fetch_resumed=1; path=/';
       }
+    })
+    .catch(() => {
+      document.cookie = 'fetch_aborted=1; path=/';
     });
 };
 window.startWorker = () => {
@@ -1017,8 +850,13 @@ window.startWorker = () => {
         Self {
             port,
             stop,
+            paused_fetch_hits,
             thread: Some(thread),
         }
+    }
+
+    fn paused_fetch_hits(&self) -> usize {
+        self.paused_fetch_hits.load(Ordering::SeqCst)
     }
 
     fn url(&self, path: &str) -> String {
@@ -1367,5 +1205,516 @@ fn a_handler_page_lent_and_closed_cleanly_under_page_reuse_is_closed_not_reused(
     assert!(
         create_targets >= 2 && close_targets >= 1,
         "lent page must be closed (`Target.closeTarget`) and second seed must open a fresh target rather than reusing a Spare page (create={create_targets}, close={close_targets})"
+    );
+}
+
+/// When a library pauses a request using `Fetch.enable`'s default
+/// `requestStage: "Request"` (Playwright's `page.route()` default) and the
+/// work item's lease expires (`lease_lost`), teardown sends `Fetch.disable` on
+/// the library's session, Chromium forwards the paused request to the engine's
+/// `Fetch` session, and the engine aborts it locally via unleased
+/// `Fetch.failRequest` (`Aborted`) so `fetch()` settles as rejected/aborted
+/// immediately with ZERO bytes reaching the site (#761, #775, ADRs 0003, 0089).
+///
+/// Covers: `story:5-113`, `setting:timeout.handler`, `operation:page.lend`, `operation:page.goto`, `operation:session.cookies`, `operation:run.new_page`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end real-Chromium lease-cut test for default Request-stage Fetch.enable pause and zero network bytes after lease end"
+)]
+fn lease_end_releases_default_request_stage_fetch_pause_locally_without_hitting_site() {
+    let env = TestEnv::new();
+    let site = LeaseReleaseSite::start();
+    let mut engine = engine(&env);
+    let warm_seed = site.url("/warm");
+    let leased_seed = site.url("/leased");
+    let tail_seed = site.url("/tail");
+
+    let mut warmed = false;
+    let mut saw_attach_ended = false;
+    let mut close_reason = None;
+    let mut fetch_aborted_before_cut = true;
+    let mut fetch_resumed_before_cut = true;
+    let mut worker_before_cut = true;
+    let mut fetch_aborted_after_cut = false;
+    let mut fetch_resumed_after_cut = true;
+    let mut worker_after_cut = false;
+    let mut others = Vec::new();
+
+    let report = crawl_with(
+        &mut engine,
+        "lend-lease-request-stage",
+        &[
+            json!({ "url": warm_seed, "label": "page" }),
+            json!({ "url": leased_seed, "label": "page" }),
+            json!({ "url": tail_seed, "label": "page" }),
+        ],
+        &LeaseReleaseSite::settings(json!({
+            "timeout": { "handler": 1_500 },
+            "crawl": { "retry": { "max": 0 } },
+        })),
+        &mut |inside, handle| {
+            if handle["crawl_request"]["url"] == warm_seed && !warmed {
+                warmed = true;
+                warm_up_the_browser(inside, handle);
+                return json!({ "result": {} });
+            }
+            if handle["crawl_request"]["url"] != leased_seed {
+                return json!({ "result": {} });
+            }
+            let (page_id, session_id) = new_page_and_session(inside, handle);
+            let went = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": site.url("/host") }),
+            );
+            assert!(went.get("result").is_some(), "goto /host failed: {went}");
+            let (_eid, ws_url, auth) = lend_page(inside, &page_id);
+            let mut ws = CdpWs::connect(&ws_url, &auth).expect("lent WS connects");
+            let mut next_id = 1_u64;
+            let (_tid, sid) = attach_lent_page(&mut ws, &mut next_id);
+
+            // Default `requestStage: "Request"` (Playwright `page.route()` default):
+            // Chromium runs library Fetch before engine Fetch (LIFO), so after
+            // `Fetch.disable` on lease cut the request enters the engine's Fetch
+            // session and must settle via unleased `Fetch.failRequest` without
+            // hitting `/paused-fetch`.
+            let id_fetch = next_id;
+            next_id += 1;
+            let (f_on, _) = ws.call(
+                id_fetch,
+                Some(&sid),
+                "Fetch.enable",
+                &json!({ "patterns": [{ "urlPattern": "*paused-fetch*" }] }),
+            );
+            assert!(f_on.get("result").is_some(), "Fetch.enable failed: {f_on}");
+
+            let id_auto = next_id;
+            next_id += 1;
+            let (a_on, _) = ws.call(
+                id_auto,
+                Some(&sid),
+                "Target.setAutoAttach",
+                &json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                }),
+            );
+            assert!(
+                a_on.get("result").is_some(),
+                "Target.setAutoAttach failed: {a_on}"
+            );
+
+            let id_eval = next_id;
+            next_id += 1;
+            let (started, events) = ws.call(
+                id_eval,
+                Some(&sid),
+                "Runtime.evaluate",
+                &json!({ "expression": "window.startFetch(); window.startWorker(); true" }),
+            );
+            assert!(started.get("result").is_some(), "{started}");
+
+            let mut saw_paused_req = events.iter().any(|e| e["method"] == "Fetch.requestPaused");
+            let mut saw_paused_worker = events.iter().any(|e| {
+                e["method"] == "Target.attachedToTarget"
+                    && e["params"]["waitingForDebugger"] == json!(true)
+            });
+            let pause_deadline = Instant::now() + Duration::from_secs(5);
+            while (!saw_paused_req || !saw_paused_worker) && Instant::now() < pause_deadline {
+                let (opcode, payload) = ws
+                    .read_frame()
+                    .expect("WS closed before pause events arrived");
+                if opcode != 0x1 {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                if parsed["method"] == "Fetch.requestPaused" {
+                    saw_paused_req = true;
+                } else if parsed["method"] == "Target.attachedToTarget"
+                    && parsed["params"]["waitingForDebugger"] == json!(true)
+                {
+                    saw_paused_worker = true;
+                }
+            }
+            assert!(
+                saw_paused_req && saw_paused_worker,
+                "expected both default Request-stage Fetch.requestPaused ({saw_paused_req}) and paused worker ({saw_paused_worker})"
+            );
+
+            let before_cookies =
+                inside.call("session.cookies", &json!({ "session_id": session_id }));
+            let has_cookie = |reply: &Value, name: &str| {
+                reply["result"]["cookies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["name"] == name)
+            };
+            fetch_aborted_before_cut = has_cookie(&before_cookies, "fetch_aborted");
+            fetch_resumed_before_cut = has_cookie(&before_cookies, "fetch_resumed");
+            worker_before_cut = has_cookie(&before_cookies, "worker_resumed");
+
+            let pending_id = next_id;
+            ws.send_cmd(
+                pending_id,
+                Some(&sid),
+                "Runtime.evaluate",
+                &json!({ "expression": "new Promise(() => {})", "awaitPromise": true }),
+            );
+
+            let (frames, reason) = ws.wait_for_close_and_frames();
+            close_reason = reason;
+            saw_attach_ended = frames.iter().any(|f| {
+                f.get("id") == Some(&json!(pending_id))
+                    && f["error"]["data"]["code"] == json!("attach_ended")
+                    && f["error"]["data"]["reason"] == json!("lease_lost")
+            });
+
+            // Immediately after lease cut, `fetch('/paused-fetch')` must settle
+            // as aborted/rejected (`fetch_aborted=1`, NOT `fetch_resumed=1`)
+            // and the paused worker must resume (`worker_resumed=1`).
+            let eng = inside.engine();
+            let release_deadline = Instant::now() + Duration::from_secs(5);
+            let mut poll = 0_u64;
+            while Instant::now() < release_deadline {
+                poll += 1;
+                let req_id = format!("cookies-reqstage-{poll}");
+                eng.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session.cookies",
+                    "params": { "session_id": session_id },
+                }));
+                let cookies = answer_to(eng, &req_id, &mut others);
+                fetch_aborted_after_cut = has_cookie(&cookies, "fetch_aborted");
+                fetch_resumed_after_cut = has_cookie(&cookies, "fetch_resumed");
+                worker_after_cut = has_cookie(&cookies, "worker_resumed");
+                if fetch_aborted_after_cut && worker_after_cut {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            for delivered in others
+                .iter()
+                .filter(|other| other["method"] == "crawl_request.handle")
+            {
+                eng.send(&json!({
+                    "jsonrpc": "2.0", "id": delivered["id"], "result": {},
+                }));
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let cleanup_failures: Vec<Value> =
+        read_trace_lines(&env, "lend-lease-request-stage", RUN_TRACE_PROVENANCE)
+            .into_iter()
+            .filter(|entry| entry["action"] == "lent_cleanup_failed")
+            .collect();
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            saw_attach_ended,
+            close_reason.as_deref(),
+            fetch_aborted_before_cut,
+            fetch_resumed_before_cut,
+            worker_before_cut,
+            fetch_aborted_after_cut,
+            fetch_resumed_after_cut,
+            worker_after_cut,
+            site.paused_fetch_hits(),
+            cleanup_failures.is_empty(),
+        ),
+        (
+            &json!("finished"),
+            true,
+            Some("lease_lost"),
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            0,
+            true,
+        ),
+        "aborted_after={fetch_aborted_after_cut} resumed_after={fetch_resumed_after_cut} worker_after={worker_after_cut} hits={} cleanup_failures={cleanup_failures:?}",
+        site.paused_fetch_hits()
+    );
+}
+
+/// `Target.createTarget({ url })` awaiting a Politeness permit does not
+/// head-of-line block follow-up commands on the Lent WebSocket: a
+/// `Runtime.evaluate` sent while `Target.createTarget({ url })` is waiting on
+/// its permit replies before `Target.createTarget` finishes, and the created
+/// tab still passes the navigation gate once (ADRs 0086, 0089; #775).
+///
+/// Covers: `story:5-113`, `setting:politeness.domain.delay`, `setting:timeout.action`, `operation:page.lend`, `operation:session.pages`, `operation:run.new_page`
+#[test]
+fn create_target_with_url_does_not_hol_block_followup_commands_during_permit_wait() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let permit_delay_ms = 3_000_u64;
+    let more = json!({
+        "fetch": { "tier": "http" },
+        "politeness": { "domain": { "delay": permit_delay_ms } },
+        "site_preferences": { "respect_robots_txt": false },
+        "timeout": { "action": 800 },
+    });
+
+    let url_1 = proving_ground.url(CATALOG_HOST, "/catalog/1");
+    let url_2 = proving_ground.url(CATALOG_HOST, "/catalog/2");
+
+    let mut eval_reply = Value::Null;
+    let mut create_reply = Value::Null;
+    let mut eval_replied_before_create = false;
+
+    let report = crawl_with(
+        &mut engine,
+        "lend-create-target-nonblocking",
+        &[json!({ "url": proving_ground.url(HISTORY, "/"), "label": "page" })],
+        &settings(&proving_ground, &more),
+        &mut |inside, handle| {
+            let (page_id, session_id) = new_page_and_session(inside, handle);
+            let (_eid, ws_url, auth) = lend_page(inside, &page_id);
+            let mut ws = CdpWs::connect(&ws_url, &auth).expect("lent WS connects");
+            let mut next_id = 1_u64;
+            let (_tid, sid) = attach_lent_page(&mut ws, &mut next_id);
+
+            // Navigation 1 starts the 3 s Politeness window on CATALOG_HOST.
+            let nav1 = cdp_navigate(&mut ws, &mut next_id, &sid, &url_1);
+            assert!(nav1["result"]["errorText"].is_null(), "nav1 failed: {nav1}");
+
+            // Start `Target.createTarget({ url: url_2 })` without awaiting its
+            // reply; wait until the created tab is adopted into `session.pages`
+            // (confirming Phase 1 finished and Phase 2 `Page.navigate` is now
+            // waiting on the 3 s Politeness permit).
+            let create_id = next_id;
+            next_id += 1;
+            ws.send_cmd(
+                create_id,
+                None,
+                "Target.createTarget",
+                &json!({ "url": url_2 }),
+            );
+            let _created_page_id = wait_for_new_session_page(inside, &session_id, &[&page_id]);
+
+            // Send follow-up `Runtime.evaluate("1 + 1")` on the lent page while
+            // `Target.createTarget({ url })` is still awaiting its permit.
+            let eval_id = next_id;
+            next_id += 1;
+            ws.send_cmd(
+                eval_id,
+                Some(&sid),
+                "Runtime.evaluate",
+                &json!({ "expression": "1 + 1" }),
+            );
+
+            while eval_reply.is_null() || create_reply.is_null() {
+                let (opcode, payload) = ws
+                    .read_frame()
+                    .expect("WS stayed open for eval and createTarget replies");
+                if opcode != 0x1 {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                if parsed.get("id") == Some(&json!(eval_id)) {
+                    eval_replied_before_create = create_reply.is_null();
+                    eval_reply = parsed;
+                } else if parsed.get("id") == Some(&json!(create_id)) {
+                    create_reply = parsed;
+                }
+            }
+
+            let close_id = next_id;
+            let (closed, _) = ws.call(close_id, None, "Browser.close", &json!({}));
+            assert!(closed.get("result").is_some(), "{closed}");
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let arrived = arrivals(&proving_ground, CATALOG_HOST, &["/catalog/1", "/catalog/2"]);
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            eval_reply["result"]["result"]["value"].clone(),
+            eval_replied_before_create,
+            create_reply["result"]["targetId"].is_string(),
+            arrived.len(),
+            before_their_turn(&arrived, permit_delay_ms * 1_000),
+        ),
+        (
+            &json!("finished"),
+            json!(2),
+            true,
+            true,
+            2,
+            Vec::<String>::new(),
+        ),
+        "eval={eval_reply} create={create_reply}"
+    );
+}
+
+/// When a handler's lease ends (`lease_released`) while `Target.createTarget({ url })`
+/// is awaiting a Politeness permit after creating and adopting its tab, the
+/// WebSocket receives `attach_ended` (`lease_released`), teardown closes the
+/// newly created tab (`Target.closeTarget`), `session.pages` returns to its
+/// pre-create set (zero tab leak), and zero requests reach `/catalog/2`
+/// (ADRs 0003, 0089; #775).
+///
+/// Covers: `story:5-113`, `setting:politeness.domain.delay`, `setting:browser.cdp_command_log`, `operation:page.lend`, `operation:session.pages`, `operation:run.new_page`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end real-Chromium lease-cut regression verifying zero tab leak when Target.createTarget({ url }) is cut mid-permit-wait"
+)]
+fn lease_cut_during_create_target_url_permit_wait_closes_created_tab_without_leak() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let more = json!({
+        "fetch": { "tier": "http" },
+        "browser": { "cdp_command_log": true },
+        "politeness": { "domain": { "delay": 5_000 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "handler": { "concurrency": 1 } },
+    });
+
+    let seed_1 = proving_ground.url(HISTORY, "/");
+    let seed_2 = proving_ground.url(ROBOTS_HOST, "/catalog/1");
+    let url_1 = proving_ground.url(CATALOG_HOST, "/catalog/1");
+    let url_2 = proving_ground.url(CATALOG_HOST, "/catalog/2");
+
+    let mut held_ws: Option<(CdpWs, u64)> = None;
+    let mut session_id = String::new();
+    let mut pages_before: Vec<String> = Vec::new();
+    let mut pages_during_wait: Vec<String> = Vec::new();
+    let mut pages_after_cut: Vec<String> = Vec::new();
+    let mut saw_attach_ended = false;
+    let mut close_reason = None;
+
+    let report = crawl_with(
+        &mut engine,
+        "lend-create-target-lease-cut",
+        &[
+            json!({ "url": seed_1, "label": "page" }),
+            json!({ "url": seed_2, "label": "page" }),
+        ],
+        &settings(&proving_ground, &more),
+        &mut |inside, handle| {
+            let current_url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+            if current_url == seed_1 {
+                let (page_id, sid_val) = new_page_and_session(inside, handle);
+                session_id = sid_val;
+                pages_before = inside
+                    .call("session.pages", &json!({ "session_id": session_id }))["result"]["pages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+
+                let (_eid, ws_url, auth) = lend_page(inside, &page_id);
+                let mut ws = CdpWs::connect(&ws_url, &auth).expect("lent WS connects");
+                let mut next_id = 1_u64;
+                let (_tid, cdp_sid) = attach_lent_page(&mut ws, &mut next_id);
+
+                // Navigation 1 starts the 5 s Politeness window on CATALOG_HOST.
+                let nav1 = cdp_navigate(&mut ws, &mut next_id, &cdp_sid, &url_1);
+                assert!(nav1["result"]["errorText"].is_null(), "nav1 failed: {nav1}");
+
+                // Issue `Target.createTarget({ url: url_2 })` and wait until
+                // the tab is created and adopted into `session.pages` while
+                // Phase 2 `Page.navigate` waits on the 5 s Politeness permit.
+                let create_id = next_id;
+                ws.send_cmd(
+                    create_id,
+                    None,
+                    "Target.createTarget",
+                    &json!({ "url": url_2 }),
+                );
+                let before_refs: Vec<&str> = pages_before.iter().map(String::as_str).collect();
+                let created_page_id = wait_for_new_session_page(inside, &session_id, &before_refs);
+                pages_during_wait = pages_before.clone();
+                pages_during_wait.push(created_page_id);
+
+                // Keep `ws` open and return from seed_1 handler immediately so
+                // `LeaseReleased` cuts the attach mid-permit-wait.
+                held_ws = Some((ws, create_id));
+                return json!({ "result": {} });
+            }
+
+            // In seed_2 (after seed_1's handler returned and LeaseReleased
+            // fired), read the cut frames from `held_ws` and verify `session.pages`
+            // has returned to `pages_before` with zero leaked tab.
+            if let Some((mut ws, create_id)) = held_ws.take() {
+                let (frames, reason) = ws.wait_for_close_and_frames();
+                close_reason = reason;
+                saw_attach_ended = frames.iter().any(|f| {
+                    f.get("id") == Some(&json!(create_id))
+                        && f["error"]["data"]["code"] == json!("attach_ended")
+                        && f["error"]["data"]["reason"] == json!("lease_released")
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                pages_after_cut = inside
+                    .call("session.pages", &json!({ "session_id": session_id }))["result"]["pages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if pages_after_cut == pages_before || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let close_targets =
+        read_trace_lines(&env, "lend-create-target-lease-cut", RUN_TRACE_CDP_COMMANDS)
+            .into_iter()
+            .filter(|line| line["method"] == "Target.closeTarget")
+            .count();
+    let cleanup_failures: Vec<Value> =
+        read_trace_lines(&env, "lend-create-target-lease-cut", RUN_TRACE_PROVENANCE)
+            .into_iter()
+            .filter(|entry| entry["action"] == "lent_cleanup_failed")
+            .collect();
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            saw_attach_ended,
+            close_reason.as_deref(),
+            pages_during_wait.len() == pages_before.len() + 1,
+            pages_after_cut == pages_before,
+            close_targets >= 1,
+            requested(&proving_ground, CATALOG_HOST, "/catalog/2"),
+            cleanup_failures.is_empty(),
+        ),
+        (
+            &json!("finished"),
+            true,
+            Some("lease_released"),
+            true,
+            true,
+            true,
+            0,
+            true,
+        ),
+        "before={pages_before:?} during={pages_during_wait:?} after={pages_after_cut:?} close_targets={close_targets} cleanup_failures={cleanup_failures:?}"
     );
 }

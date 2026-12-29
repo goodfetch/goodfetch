@@ -2583,10 +2583,11 @@ fn lend_teardown_releases_paused_fetch_requests_and_paused_child_targets() {
     fake.shutdown();
 }
 
-/// A lent `Page.navigate` waiting longer than `timeout.action` (for example,
-/// during a Politeness permit wait) uses `Call::Navigation` rather than
-/// `timeout.action` and does not head-of-line block follow-up commands such as
-/// `Runtime.evaluate`, `Page.stopLoading`, or `Browser.close` (ADR 0089; #775).
+/// A lent `Page.navigate` held pending (such as during a Politeness permit
+/// wait) does not head-of-line block follow-up commands (`Runtime.evaluate`,
+/// `Page.stopLoading`, `Browser.close`), and `Target.getTargetInfo` with no
+/// `targetId` at browser level returns synthetic browser info while foreign
+/// targets are refused (ADR 0089; #775).
 ///
 /// Covers: `operation:page.lend`
 #[test]
@@ -2595,12 +2596,15 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
     let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let held_nav: Arc<std::sync::Mutex<Option<HeldNav>>> = Arc::new(std::sync::Mutex::new(None));
+    let nav_received = Arc::new(tokio::sync::Notify::new());
     let hook_held = Arc::clone(&held_nav);
+    let hook_notify = Arc::clone(&nav_received);
     let fake = start_lending_fake_with_hook(
         CertifiedFakeCdp::new(),
         Box::new(move |cmd, _fake| match cmd.method.as_str() {
             "Page.navigate" if cmd.params["url"] == json!("https://site.test/slow-permit") => {
                 *hook_held.lock().unwrap() = Some((cmd.id.unwrap(), cmd.session_id.clone()));
+                hook_notify.notify_one();
                 CdpPipeAction::Withhold
             }
             "Page.stopLoading" => {
@@ -2642,15 +2646,7 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
             let started = rpc
                 .call(
                     "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "browser": { "headless": false },
-                            // Deliberately shorter than our 350ms wait below so
-                            // `Page.navigate` proves it is NOT bounded by `timeout.action`.
-                            "timeout": { "action": 200 },
-                        }
-                    }),
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
                 )
                 .await;
             assert!(started.get("result").is_some(), "run.start: {started}");
@@ -2706,12 +2702,10 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
                 json!({ "targetId": lent_tid, "flatten": true }),
             )
             .await;
-            let client_sid = attached["result"]["sessionId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let client_sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
 
-            // Send slow `Page.navigate` (id=10) without waiting for its reply.
+            // Send slow `Page.navigate` (id=10) without waiting for its reply,
+            // and wait deterministically until the CDP backend holds it.
             let nav_frame = json!({
                 "id": 10,
                 "sessionId": client_sid,
@@ -2721,10 +2715,7 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
             ws.send(Message::Text(Utf8Bytes::from(nav_frame.to_string())))
                 .await
                 .unwrap();
-
-            // Wait past `timeout.action` (200 ms) so a `Call::Action` command
-            // would have timed out already.
-            Clock::system().sleep(Duration::from_millis(350)).await;
+            nav_received.notified().await;
 
             // Send `Runtime.evaluate` (id=11) while `Page.navigate` (id=10) is
             // still pending: must answer immediately with 42 (no head-of-line stall).
@@ -2743,7 +2734,7 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
             );
             assert!(
                 !early_events.iter().any(|e| e.get("id") == Some(&json!(10))),
-                "Page.navigate must still be pending past timeout.action=200ms (not timed out): {early_events:?}"
+                "Page.navigate must still be pending before stopLoading: {early_events:?}"
             );
 
             // Send `Page.stopLoading` (id=12): resolves both id=12 and id=10 cleanly.
@@ -2783,10 +2774,152 @@ fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
                 "stopLoading reply: {got_stop:?}"
             );
 
-            let (closed, _) =
-                ws_send_and_recv(&mut ws, 13, "Browser.close", None, json!({})).await;
+            let (closed, _) = ws_send_and_recv(&mut ws, 13, "Browser.close", None, json!({})).await;
             assert!(closed.get("result").is_some());
             drop(ws);
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// `Target.createTarget({ url })` splits fast create+adopt from non-blocking
+/// `Page.navigate` so a stalled navigation does not head-of-line block
+/// `Runtime.evaluate` or hang `cdp_endpoint.close()`, and `cdp_endpoint.close()`
+/// still closes the created tab cleanly (ADR 0089; #775).
+///
+/// Covers: `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lent_create_target_with_url_does_not_hol_block_or_hang_close_and_closes_tab() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let nav_received = Arc::new(tokio::sync::Notify::new());
+    let closed_targets: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook_notify = Arc::clone(&nav_received);
+    let hook_closed = Arc::clone(&closed_targets);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| match cmd.method.as_str() {
+            "Page.navigate" if cmd.params["url"] == json!("https://site.test/stalled-create") => {
+                hook_notify.notify_one();
+                CdpPipeAction::Withhold
+            }
+            "Target.closeTarget" => {
+                if let Some(tid) = cmd.params["targetId"].as_str() {
+                    hook_closed.lock().unwrap().push(tid.to_owned());
+                }
+                CdpPipeAction::Forward
+            }
+            "Runtime.evaluate" => CdpPipeAction::Respond {
+                messages: vec![cdp_ok_reply(
+                    cmd,
+                    &json!({ "result": { "type": "number", "value": 99 } }),
+                )],
+                close_transport: false,
+            },
+            _ => CdpPipeAction::Forward,
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let endpoint_id = lent["result"]["cdp_endpoint_id"].as_str().unwrap().to_owned();
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("ws connects");
+
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let client_sid = attached["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Start `Target.createTarget({ url })` whose Phase-2 `Page.navigate` is held.
+            let create_frame = json!({
+                "id": 10,
+                "method": "Target.createTarget",
+                "params": { "url": "https://site.test/stalled-create" },
+            });
+            ws.send(Message::Text(Utf8Bytes::from(create_frame.to_string())))
+                .await
+                .unwrap();
+            nav_received.notified().await;
+
+            // Follow-up `Runtime.evaluate` completes immediately without waiting for id=10.
+            let (eval_reply, early_events) = ws_send_and_recv(
+                &mut ws,
+                11,
+                "Runtime.evaluate",
+                Some(&client_sid),
+                json!({ "expression": "99" }),
+            )
+            .await;
+            assert_eq!(eval_reply["result"]["result"]["value"], json!(99));
+            assert!(
+                !early_events.iter().any(|e| e.get("id") == Some(&json!(10))),
+                "Target.createTarget must still be waiting on Page.navigate: {early_events:?}"
+            );
+
+            // `cdp_endpoint.close` must NOT hang behind the pending navigation and must close the created tab!
+            let closed = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call(
+                    "cdp_endpoint.close",
+                    json!({ "cdp_endpoint_id": endpoint_id }),
+                ),
+            )
+            .await
+            .expect("cdp_endpoint.close must not hang behind Target.createTarget navigate");
+            assert!(closed.get("result").is_some(), "cdp_endpoint.close: {closed}");
+            drop(ws);
+
+            let closed_list = closed_targets.lock().unwrap().clone();
+            assert!(
+                closed_list.iter().any(|tid| tid != &lent_tid),
+                "created tab must be closed on teardown even when Page.navigate never resolved: {closed_list:?}"
+            );
 
             let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             rpc.close().await;

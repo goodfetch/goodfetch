@@ -401,3 +401,208 @@ mod writer_lock;
 fn on_the_calendar(code: &str) -> bool {
     code == goodfetch_protocol::run::warning::CLEAN_UP_RULES_STALE
 }
+
+/// Minimal RFC 6455 client over loopback TCP shared across Foxhound
+/// integration tests driving Lent page CDP endpoints and inspecting raw CDP
+/// replies, events, and WebSocket Close frames.
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test loopback WebSocket client outside the engine (ADR 0060)"
+)]
+pub(crate) struct CdpWs {
+    stream: std::net::TcpStream,
+}
+
+impl CdpWs {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "integration test loopback WebSocket client outside the engine (ADR 0060)"
+    )]
+    pub(crate) fn connect(ws_url: &str, auth_header: &str) -> Result<Self, String> {
+        use std::io::{Read as _, Write as _};
+
+        let stripped = ws_url
+            .strip_prefix("ws://")
+            .ok_or_else(|| format!("expected ws:// url, got {ws_url}"))?;
+        let (host_port, path) = stripped
+            .split_once('/')
+            .map_or((stripped, "/"), |(hp, rest)| (hp, rest));
+        let path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let mut stream = std::net::TcpStream::connect(host_port).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| e.to_string())?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Authorization: {auth_header}\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("EOF during WebSocket handshake".to_owned());
+            }
+            head.push(byte[0]);
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        if !head_str.starts_with("HTTP/1.1 101") {
+            return Err(format!("handshake refused: {head_str}"));
+        }
+        Ok(Self { stream })
+    }
+
+    pub(crate) fn send_cmd(
+        &mut self,
+        id: u64,
+        session_id: Option<&str>,
+        method: &str,
+        params: &serde_json::Value,
+    ) {
+        let mut msg = serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = serde_json::json!(sid);
+        }
+        self.send_text(&msg.to_string());
+    }
+
+    pub(crate) fn send_text(&mut self, text: &str) {
+        use std::io::Write as _;
+
+        let payload = text.as_bytes();
+        let mask = [0x12_u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | u8::try_from(payload.len()).unwrap());
+        } else if let Ok(len16) = u16::try_from(payload.len()) {
+            frame.push(0x80 | 0x7e);
+            frame.extend_from_slice(&len16.to_be_bytes());
+        } else {
+            frame.push(0x80 | 0x7f);
+            frame.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame).unwrap();
+    }
+
+    pub(crate) fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        use std::io::Read as _;
+
+        let mut hdr = [0_u8; 2];
+        self.stream.read_exact(&mut hdr).ok()?;
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7f;
+        let len = match len_code.cmp(&126) {
+            std::cmp::Ordering::Less => usize::from(len_code),
+            std::cmp::Ordering::Equal => {
+                let mut ext = [0_u8; 2];
+                self.stream.read_exact(&mut ext).ok()?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            std::cmp::Ordering::Greater => {
+                let mut ext = [0_u8; 8];
+                self.stream.read_exact(&mut ext).ok()?;
+                usize::try_from(u64::from_be_bytes(ext)).ok()?
+            }
+        };
+        let mask = if masked {
+            let mut m = [0_u8; 4];
+            self.stream.read_exact(&mut m).ok()?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0_u8; len];
+        self.stream.read_exact(&mut payload).ok()?;
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Some((opcode, payload))
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        id: u64,
+        session_id: Option<&str>,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> (serde_json::Value, Vec<serde_json::Value>) {
+        self.send_cmd(id, session_id, method, params);
+        let mut events = Vec::new();
+        loop {
+            let (opcode, payload) = self
+                .read_frame()
+                .unwrap_or_else(|| panic!("WebSocket closed waiting for {method} (id={id})"));
+            if opcode == 0x1 {
+                let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if parsed.get("id") == Some(&serde_json::json!(id)) {
+                    return (parsed, events);
+                }
+                events.push(parsed);
+            } else if opcode == 0x8 {
+                let reason = if payload.len() >= 2 {
+                    String::from_utf8_lossy(&payload[2..]).into_owned()
+                } else {
+                    String::new()
+                };
+                panic!("WebSocket closed ({reason}) waiting for {method} (id={id})");
+            }
+        }
+    }
+
+    pub(crate) fn wait_for_close_reason(&mut self) -> Option<String> {
+        loop {
+            let (opcode, payload) = self.read_frame()?;
+            if opcode == 0x8 {
+                if payload.len() >= 2 {
+                    return Some(String::from_utf8_lossy(&payload[2..]).into_owned());
+                }
+                return Some(String::new());
+            }
+        }
+    }
+
+    pub(crate) fn wait_for_close_and_frames(&mut self) -> (Vec<serde_json::Value>, Option<String>) {
+        let mut frames = Vec::new();
+        loop {
+            let Some((opcode, payload)) = self.read_frame() else {
+                return (frames, None);
+            };
+            if opcode == 0x1 {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    frames.push(parsed);
+                }
+            } else if opcode == 0x8 {
+                let reason = if payload.len() >= 2 {
+                    String::from_utf8_lossy(&payload[2..]).into_owned()
+                } else {
+                    String::new()
+                };
+                return (frames, Some(reason));
+            }
+        }
+    }
+}

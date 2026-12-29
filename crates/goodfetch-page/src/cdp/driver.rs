@@ -4240,6 +4240,22 @@ pub(crate) enum RawCdpTarget<'a> {
 pub(crate) type RawCdpReply =
     Pin<Box<dyn Future<Output = Result<serde_json::Value, CallError>> + Send>>;
 
+/// Result of creating and adopting a library-initiated Lent tab at
+/// `"about:blank"` (Phase 1 of `Target.createTarget`, ADR 0089; #775).
+pub(crate) struct CreatedLentTarget {
+    /// Raw CDP answer (`{ "targetId": ... }`) returned by `Target.createTarget`.
+    pub(crate) answer: serde_json::Value,
+    /// Target ID extracted from `answer`, when present.
+    pub(crate) target_id: Option<String>,
+    /// Engine's adopted CDP session on which `Fetch` and `NavigationGate` are
+    /// already installed (`None` only on local CDP / Lightpanda).
+    pub(crate) adopted_session: Option<AdoptedLentSession>,
+}
+
+/// Opaque handle for the engine's adopted CDP session on a newly created Lent
+/// tab so `lending` never depends on `goodfetch_cdp` directly (`modules.toml`).
+pub(crate) struct AdoptedLentSession(TargetSession);
+
 /// Access and browser-context metadata of a [`PageDriver`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PageAccessInfo<'a> {
@@ -5222,6 +5238,20 @@ impl PageDriver {
         result
     }
 
+    /// Sends `params` on the page's target without checking the page's
+    /// in-memory lease, for local-only browser cleanup (such as failing a
+    /// paused `Fetch.requestPaused` request with `Fetch.failRequest` after
+    /// lease end so no paused request stalls in Chromium and zero bytes reach
+    /// the network, upholding #761 / ADR 0089).
+    pub(crate) async fn command_unleased<C: Command>(
+        &self,
+        params: &C,
+    ) -> Result<C::Returns, Failure> {
+        self.browser
+            .send_unleased(Some(&self.session), params)
+            .await
+    }
+
     /// The cookies of the page's browser context, as the browser holds them
     /// now, asked of the browser: a shared or service worker's target
     /// answers no `Network.getCookies`.
@@ -5349,20 +5379,22 @@ impl PageDriver {
     ///
     /// Whenever `!self.is_local_cdp()`, unconditionally awaits adoption
     /// (`handle_popup_attach` installing `Fetch`/`NavigationGate` on the new
-    /// target) before returning `Ok(answer)` — including for `"about:blank"`
-    /// or `{}` creations — so an immediate `Target.attachToTarget` +
-    /// `Runtime.evaluate("fetch(...)")` cannot outrace interception
-    /// (ADR 0089 D3). When `navigate_url` is `Some`, `params` creates the
-    /// target at `"about:blank"` and issues `Page.navigate` on the adopted
-    /// session afterwards, closing the created target and propagating any
-    /// `Page.navigate` error.
-    pub(crate) async fn create_lent_target(
+    /// target) before returning `Ok(CreatedLentTarget)` — including for
+    /// `"about:blank"` or `{}` creations — so an immediate
+    /// `Target.attachToTarget` + `Runtime.evaluate("fetch(...)")` cannot
+    /// outrace interception (ADR 0089 D3). Records the created `targetId` into
+    /// `created_slot` immediately once Chrome answers `Target.createTarget` so
+    /// a cancellation or lease cut mid-adoption still closes the tab during
+    /// teardown. Any non-blank initial URL is navigated separately via
+    /// [`Self::start_lent_target_navigate`] so slow Politeness permit waits
+    /// never head-of-line block the Lent WebSocket loop (#775).
+    pub(crate) async fn create_and_adopt_lent_target(
         &self,
         scope: &LentTargetsGuard,
         params: serde_json::Value,
-        navigate_url: Option<&str>,
         call: &Call,
-    ) -> Result<serde_json::Value, CallError> {
+        created_slot: &mut Option<String>,
+    ) -> Result<CreatedLentTarget, CallError> {
         let create = scope.begin_create();
         let result = self
             .browser
@@ -5374,10 +5406,15 @@ impl PageDriver {
             .and_then(|answer| answer.get("targetId"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        if let Some(tid) = &created_target {
+            *created_slot = Some(tid.clone());
+        }
         let adopted_rx = create.finish(created_target.clone());
         let answer = result?;
-        if !self.is_local_cdp() {
-            let adopted_session = if let Some(rx) = adopted_rx {
+        let adopted_session = if self.is_local_cdp() {
+            None
+        } else {
+            let adopted = if let Some(rx) = adopted_rx {
                 let limit = self.browser.deadlines.command_limit(call);
                 tokio::select! {
                     biased;
@@ -5387,48 +5424,80 @@ impl PageDriver {
             } else {
                 None
             };
-            let Some(adopted_session) = adopted_session else {
-                if let Some(target_id) = created_target {
-                    let _ = self
+            let Some(adopted) = adopted else {
+                if let Some(target_id) = created_target
+                    && self
                         .browser
                         .send_unleased(None, &target::CloseTargetParams { target_id })
-                        .await;
+                        .await
+                        .is_ok()
+                {
+                    *created_slot = None;
                 }
                 return Err(CallError::protocol(
                     goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
                     "lent target was not adopted before returning to caller",
                 ));
             };
-            if let Some(url) = navigate_url {
-                let nav_call = Call::Navigation {
-                    url: url.to_owned(),
-                };
-                if let Err(error) = self
-                    .browser
-                    .send(
-                        Some(&adopted_session),
-                        &page::NavigateParams {
-                            url: url.to_owned(),
-                            referrer: None,
-                            transition_type: None,
-                            frame_id: None,
-                            referrer_policy: None,
-                        },
-                        &nav_call,
-                    )
-                    .await
-                {
-                    if let Some(target_id) = created_target {
-                        let _ = self
-                            .browser
-                            .send_unleased(None, &target::CloseTargetParams { target_id })
-                            .await;
+            Some(AdoptedLentSession(adopted))
+        };
+        Ok(CreatedLentTarget {
+            answer,
+            target_id: created_target,
+            adopted_session,
+        })
+    }
+
+    /// Queues the initial `Page.navigate` for a newly created and adopted Lent
+    /// tab on `adopted_session` in submission order (`start_raw_ordered`) under
+    /// `Call::Navigation` (`UNBOUNDED` command limit), returning a future that
+    /// resolves to `answer` on success or closes `target_id` unleased and
+    /// propagates the navigation error on failure (ADR 0089; #775).
+    pub(crate) async fn start_lent_target_navigate(
+        &self,
+        adopted_session: &AdoptedLentSession,
+        target_id: Option<String>,
+        url: String,
+        answer: serde_json::Value,
+    ) -> Result<RawCdpReply, CallError> {
+        let nav_call = Call::Navigation { url: url.clone() };
+        let params = serde_json::json!({ "url": url });
+        match self
+            .browser
+            .start_raw(
+                Some(&adopted_session.0),
+                "Page.navigate".to_owned(),
+                params,
+                &nav_call,
+            )
+            .await
+        {
+            Ok(reply) => {
+                let browser = self.browser.clone();
+                Ok(Box::pin(async move {
+                    match reply.await {
+                        Ok(_) => Ok(answer),
+                        Err(error) => {
+                            if let Some(target_id) = target_id {
+                                let _ = browser
+                                    .send_unleased(None, &target::CloseTargetParams { target_id })
+                                    .await;
+                            }
+                            Err(error)
+                        }
                     }
-                    return Err(error);
+                }))
+            }
+            Err(error) => {
+                if let Some(target_id) = target_id {
+                    let _ = self
+                        .browser
+                        .send_unleased(None, &target::CloseTargetParams { target_id })
+                        .await;
                 }
+                Err(error)
             }
         }
-        Ok(answer)
     }
 
     /// Hands the popups of this page's Session in its browser context to
@@ -5685,9 +5754,9 @@ mod lent_tests {
         }
     }
 
-    /// `create_lent_target` with `about:blank` (`navigate_url: None`) must
-    /// wait for `adopted_rx` before returning `Ok(answer)`, and on adoption
-    /// rejection (`None`) must close `created_target` and return `Err`.
+    /// `create_and_adopt_lent_target` with `about:blank` must wait for
+    /// `adopted_rx` before returning `Ok`, and on adoption rejection (`None`)
+    /// must close `created_target`, clear `created_slot`, and return `Err`.
     #[test]
     fn create_lent_target_about_blank_awaits_adoption_and_closes_on_rejection() {
         runtime().block_on(async {
@@ -5699,15 +5768,21 @@ mod lent_tests {
                 operation: "page.lend",
             };
 
-            let (_, res, commands) = tokio::join!(
+            let (_, (res, created_slot), commands) = tokio::join!(
                 driver.run(),
                 async {
+                    let mut created_slot = None;
                     let res = page
-                        .create_lent_target(&scope, json!({ "url": "about:blank" }), None, &call)
+                        .create_and_adopt_lent_target(
+                            &scope,
+                            json!({ "url": "about:blank" }),
+                            &call,
+                            &mut created_slot,
+                        )
                         .await;
                     drop(scope);
                     drop(page);
-                    res
+                    (res, created_slot)
                 },
                 async {
                     let create_cmd = played.command().await;
@@ -5750,10 +5825,10 @@ mod lent_tests {
                         let _ = adopted.send(None);
                     }
 
-                    // Because adoption failed, create_lent_target must close T-BLANK before returning Err.
+                    // Because adoption failed, create_and_adopt_lent_target must close T-BLANK before returning Err.
                     let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
                         .await
-                        .expect("create_lent_target must close rejected blank target");
+                        .expect("create_and_adopt_lent_target must close rejected blank target");
                     played
                         .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
                         .await;
@@ -5764,16 +5839,21 @@ mod lent_tests {
 
             assert!(
                 res.is_err(),
-                "about:blank create_lent_target must fail closed when adoption is rejected, got {res:?}"
+                "about:blank create_and_adopt_lent_target must fail closed when adoption is rejected"
+            );
+            assert_eq!(
+                created_slot, None,
+                "created_slot must clear once rejected target closed cleanly"
             );
             assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
             assert_eq!(commands[1]["params"]["targetId"], json!("T-BLANK"));
         });
     }
 
-    /// `create_lent_target` with a non-blank `navigate_url` must propagate
-    /// `Page.navigate` CDP errors (not discard them with `let _ =`) and close
-    /// `created_target` before returning `Err`.
+    /// Phase 1 (`create_and_adopt_lent_target`) + Phase 2
+    /// (`start_lent_target_navigate`) queues `Page.navigate` non-blockingly
+    /// via `start_raw_ordered` under `Call::Navigation`, propagates CDP errors
+    /// when its future resolves, and closes `created_target` on error.
     #[test]
     fn create_lent_target_propagates_navigate_error_and_closes_target() {
         runtime().block_on(async {
@@ -5798,20 +5878,37 @@ mod lent_tests {
                 .popups
                 .follow(&"context".to_owned(), SessionKey(1), handler);
 
-            let (_, res, commands) = tokio::join!(
+            let (_, (queued_before_reply, res), commands) = tokio::join!(
                 driver.run(),
                 async {
-                    let res = page
-                        .create_lent_target(
+                    let mut created_slot = None;
+                    let created = page
+                        .create_and_adopt_lent_target(
                             &scope,
                             json!({ "url": "about:blank" }),
-                            Some("http://access.test/corpus/article"),
                             &call,
+                            &mut created_slot,
                         )
-                        .await;
+                        .await
+                        .expect("phase 1 create+adopt succeeds");
+                    assert_eq!(created.target_id.as_deref(), Some("T-NAV"));
+                    assert_eq!(created_slot.as_deref(), Some("T-NAV"));
+                    let adopted_session = created.adopted_session.expect("adopted session");
+                    let reply = page
+                        .start_lent_target_navigate(
+                            &adopted_session,
+                            created.target_id,
+                            "http://access.test/corpus/article".to_owned(),
+                            created.answer,
+                        )
+                        .await
+                        .expect("phase 2 queues Page.navigate non-blockingly");
+                    // `start_lent_target_navigate` returned before Chrome replied to `Page.navigate`.
+                    let queued_before_reply = true;
+                    let res = reply.await;
                     drop(scope);
                     drop(page);
-                    res
+                    (queued_before_reply, res)
                 },
                 async {
                     let create_cmd = played.command().await;
@@ -5857,7 +5954,9 @@ mod lent_tests {
                     // Must close T-NAV after Page.navigate returns Err!
                     let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
                         .await
-                        .expect("create_lent_target must close target when Page.navigate errors");
+                        .expect(
+                            "start_lent_target_navigate must close target when Page.navigate errors",
+                        );
                     played
                         .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
                         .await;
@@ -5866,13 +5965,41 @@ mod lent_tests {
                 }
             );
 
+            assert!(queued_before_reply);
             assert!(
                 res.is_err(),
-                "create_lent_target must propagate Page.navigate Err, got {res:?}"
+                "start_lent_target_navigate must propagate Page.navigate Err, got {res:?}"
             );
             assert_eq!(commands[2]["method"], json!("Target.closeTarget"));
             assert_eq!(commands[2]["params"]["targetId"], json!("T-NAV"));
         });
+    }
+
+    /// Structurally proves `Call::Navigation` is exempt from `timeout.action`
+    /// (`Deadlines::command_limit` returns `UNBOUNDED` for `Call::Navigation`
+    /// while `Call::Action` uses `timeout.action`) with zero real-time sleeps
+    /// (ADR 0089; #775).
+    #[test]
+    fn deadlines_command_limit_exempts_navigation_from_action_timeout() {
+        let deadlines = super::Deadlines {
+            launch: super::Deadline::of_resolved(None, &super::TIMEOUT_LAUNCH),
+            navigation: super::Deadline::of_resolved(None, &super::TIMEOUT_NAVIGATION),
+            action: super::Deadline::of_resolved(None, &super::TIMEOUT_ACTION),
+            close: super::Deadline::of_resolved(None, &super::TIMEOUT_CLOSE),
+        };
+        assert_eq!(
+            deadlines.command_limit(&Call::Navigation {
+                url: "https://site.test/slow".to_owned(),
+            }),
+            super::UNBOUNDED
+        );
+        assert_eq!(
+            deadlines.command_limit(&Call::Action {
+                operation: "page.lend",
+            }),
+            deadlines.action.duration()
+        );
+        assert_ne!(deadlines.action.duration(), super::UNBOUNDED);
     }
 
     /// On a `noopener` popup whose Session installs real `Fetch.enable`,

@@ -13,7 +13,6 @@
 //! their own modules.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -427,6 +426,7 @@ impl Answering {
 enum WorkerAdmitError {
     Gate(Refusal, Option<Arc<PageState>>),
     Proxy(CallError, Arc<PageState>),
+    Lease(CallError, Arc<PageState>),
 }
 
 /// Outcome of Step 6 ([`PageContext::admit_gate`]) needed when sending the
@@ -747,13 +747,13 @@ impl PageContext {
                     self.drop_navigation_guard(&paused);
                 }
                 slot.capture.record_aborted(method, url, slot.is_popup);
-                let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
+                self.fail(paused.id(), AbortReason::Aborted).await;
                 return;
             }
             if navigation {
                 self.drop_navigation_guard(&paused);
                 slot.capture.record_url(url, slot.is_popup);
-                let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
+                self.fail(paused.id(), AbortReason::Aborted).await;
                 return;
             }
         }
@@ -1469,6 +1469,10 @@ impl PageContext {
         self.state.blocked_by_lists();
         self.trace_service_worker(held, None);
         if let Err(failure) = self.cdp.fulfill(stand_in).await {
+            if failure.is_withheld() {
+                self.fail_unleased(held.paused.id(), AbortReason::Aborted)
+                    .await;
+            }
             tracing::debug!(
                 ?failure,
                 "a paused request went before its stand-in answered it"
@@ -1687,7 +1691,8 @@ impl PageContext {
 
     /// Resolves and injects `secrets` into `command` for an admitted hop,
     /// rolling back admitted Permits and failing the navigation with
-    /// `BlockedByClient` on resolution or header refusal.
+    /// `BlockedByClient` on resolution or header refusal, or locally aborting
+    /// via unleased `Fetch.failRequest` if the work-item lease ended.
     async fn fill_own_secrets(
         &self,
         held: &Held,
@@ -1705,7 +1710,7 @@ impl PageContext {
                 drop_authorization,
             },
             || self.release_hop_permits(held, gated),
-            || Ok::<(), Infallible>(()),
+            || self.driver.check_lease("Fetch.continueRequest"),
         )
         .await
         {
@@ -1713,7 +1718,7 @@ impl PageContext {
             Err(HopSecretFillError::Refused(error)) => {
                 Err(self.fail_own_secrets(held, error).await)
             }
-            Err(HopSecretFillError::Lease(never)) => match never {},
+            Err(HopSecretFillError::Lease(error)) => Err(self.lease_ended(held, error, None).await),
         }
     }
 
@@ -1739,6 +1744,7 @@ impl PageContext {
         enum AdmitError {
             Gate(Refusal, Option<Arc<PageState>>),
             Proxy(CallError, Option<Arc<PageState>>),
+            Lease(CallError, Option<Arc<PageState>>),
         }
 
         let admitted = if held.navigation {
@@ -1754,7 +1760,7 @@ impl PageContext {
                         drop(self.in_flight.take_proxy_permit());
                     }
                 },
-                || Ok::<(), Infallible>(()),
+                || self.driver.check_lease("Fetch.continueRequest"),
             )
             .await
             {
@@ -1773,7 +1779,7 @@ impl PageContext {
                 }
                 Err(HopAdmissionError::Gate(refusal)) => Err(AdmitError::Gate(refusal, None)),
                 Err(HopAdmissionError::Proxy(error)) => Err(AdmitError::Proxy(error, None)),
-                Err(HopAdmissionError::Lease(never)) => match never {},
+                Err(HopAdmissionError::Lease(error)) => Err(AdmitError::Lease(error, None)),
             }
         } else {
             match self.admit_for_worker(held).await {
@@ -1784,6 +1790,9 @@ impl PageContext {
                 Err(WorkerAdmitError::Proxy(error, carried)) => {
                     Err(AdmitError::Proxy(error, Some(carried)))
                 }
+                Err(WorkerAdmitError::Lease(error, carried)) => {
+                    Err(AdmitError::Lease(error, Some(carried)))
+                }
             }
         };
         match admitted {
@@ -1792,6 +1801,9 @@ impl PageContext {
             }
             Err(AdmitError::Proxy(error, carried)) => {
                 Err(self.proxy_refused(held, error, carried.as_deref()).await)
+            }
+            Err(AdmitError::Lease(error, carried)) => {
+                Err(self.lease_ended(held, error, carried.as_deref()).await)
             }
             // The document it brings back is judged when it arrives.
             Ok(GateAdmitted::Carried(carried)) => {
@@ -1802,6 +1814,33 @@ impl PageContext {
             }
             Ok(other) => Ok(other),
         }
+    }
+
+    /// Aborts `held` locally via unleased `Fetch.failRequest` when the work
+    /// item's lease ended during Step 6/7 admission so no paused request
+    /// stalls in Chromium and zero bytes reach the network (#761, #775,
+    /// ADR 0089).
+    async fn lease_ended(
+        &self,
+        held: &Held,
+        error: CallError,
+        carried: Option<&PageState>,
+    ) -> CallError {
+        if let Some(page) = carried {
+            if page
+                .navigating
+                .as_ref()
+                .is_some_and(|nav| nav.driver.navigation_waits())
+            {
+                page.leave(error.clone());
+            }
+            page.navigation.ended();
+        } else if held.navigation && self.driver.navigation_waits() {
+            self.state.leave(error.clone());
+        }
+        self.fail_unleased(held.paused.id(), AbortReason::Aborted)
+            .await;
+        error
     }
 
     /// Aborts `held`, whose mandatory proxy Permit could not be obtained, and
@@ -1971,6 +2010,14 @@ impl PageContext {
             ));
             if let Some(carried) = carried {
                 carried.navigation.ended();
+            }
+            if failure.is_withheld() {
+                // Lease ended before `Fetch.continueRequest` could send: abort
+                // locally via unleased `Fetch.failRequest` so Chromium settles
+                // the paused request immediately with zero network bytes
+                // (#761, #775, ADR 0089).
+                self.fail_unleased(held.paused.id(), AbortReason::Aborted)
+                    .await;
             }
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
@@ -2388,7 +2435,7 @@ impl PageContext {
             Some(&navigation),
             held.url(),
             || {},
-            || Ok::<(), Infallible>(()),
+            || driver.check_lease("Fetch.continueRequest"),
         )
         .await
         {
@@ -2399,7 +2446,9 @@ impl PageContext {
             Err(HopAdmissionError::Proxy(error)) => {
                 return Err(WorkerAdmitError::Proxy(error, carried));
             }
-            Err(HopAdmissionError::Lease(never)) => match never {},
+            Err(HopAdmissionError::Lease(error)) => {
+                return Err(WorkerAdmitError::Lease(error, carried));
+            }
         };
         if let Some(permit) = admitted.site {
             carried.navigation.hold(permit);
@@ -3519,14 +3568,31 @@ impl PageContext {
             })
             .await;
         if let Err(failure) = fulfilled {
+            if failure.is_withheld() {
+                self.fail_unleased(id, AbortReason::Aborted).await;
+            }
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
         }
     }
 
-    /// Fails the request `id` with `reason`.
+    /// Fails the request `id` with `reason`, falling back to unleased
+    /// `Fetch.failRequest` when the work-item lease already ended (#761, #775).
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
         if let Err(failure) = self.cdp.fail(id, reason).await {
-            tracing::debug!(?failure, "a paused request went before it was failed");
+            if failure.is_withheld() {
+                self.fail_unleased(id, reason).await;
+            } else {
+                tracing::debug!(?failure, "a paused request went before it was failed");
+            }
+        }
+    }
+
+    /// Fails the request `id` locally with `reason` without checking the
+    /// work-item attempt lease so a paused request released after lease end
+    /// never hangs in Chromium and sends zero network bytes (#761, #775).
+    async fn fail_unleased(&self, id: &PausedId, reason: AbortReason) {
+        if let Err(failure) = self.cdp.fail_unleased(id, reason).await {
+            tracing::debug!(?failure, "a paused request went before unleased fail");
         }
     }
 
@@ -3550,6 +3616,9 @@ impl PageContext {
             })
             .await;
         if let Err(failure) = fulfilled {
+            if failure.is_withheld() {
+                self.fail_unleased(id, AbortReason::Aborted).await;
+            }
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
             return false;
         }
@@ -3569,9 +3638,13 @@ impl PageContext {
             .await
     }
 
-    /// Lets the response paused at `id` go on as it came.
+    /// Lets the response paused at `id` go on as it came, aborting locally via
+    /// unleased `Fetch.failRequest` if the attempt lease already ended.
     async fn continue_response(&self, id: &PausedId) {
         if let Err(failure) = self.cdp.continue_response(id).await {
+            if failure.is_withheld() {
+                self.fail_unleased(id, AbortReason::Aborted).await;
+            }
             tracing::debug!(?failure, "a paused response went before it was sent on");
         }
     }

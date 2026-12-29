@@ -600,6 +600,30 @@ impl CdpPage {
         .await
     }
 
+    /// Fails the paused request `id` locally with `reason` without checking
+    /// the work-item attempt lease (`Browser::send_unleased`), so a request
+    /// released into the engine's `Fetch` session after lease end settles
+    /// immediately in Chromium with zero bytes sent over the network
+    /// (#761, #775, ADR 0089).
+    ///
+    /// # Errors
+    ///
+    /// [`NotTaken`] when the request or the page went first.
+    pub(crate) async fn fail_unleased(
+        &self,
+        id: &PausedId,
+        reason: AbortReason,
+    ) -> Result<(), NotTaken> {
+        self.page
+            .command_unleased(&fetch::FailRequestParams {
+                request_id: id.as_str().to_owned(),
+                error_reason: error_reason(reason),
+            })
+            .await
+            .map(drop)
+            .map_err(NotTaken)
+    }
+
     /// Answers `challenge` with `answer`.
     ///
     /// # Errors

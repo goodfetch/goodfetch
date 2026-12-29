@@ -44,7 +44,9 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
-use crate::cdp::driver::{LentTargetsGuard, PageDriver, RawCdpTarget};
+use crate::cdp::driver::{
+    AdoptedLentSession, LentTargetsGuard, PageDriver, RawCdpReply, RawCdpTarget,
+};
 use crate::errors::Call;
 use crate::sessions::{LendTeardownGuard, OpenPage};
 use crate::trace;
@@ -81,8 +83,198 @@ const CDP_REFUSED_CODE: i64 = -32000;
 /// `Page.stopLoading`, `Browser.close`, or commands on sibling tabs (ADR 0089).
 const MAX_IN_FLIGHT_COMMANDS: usize = 256;
 
-type InFlightReply = (u64, Value, Option<String>, Result<Value, CallError>);
-type InFlightCommands = FuturesUnordered<Pin<Box<dyn Future<Output = InFlightReply> + Send>>>;
+/// Metadata tracked for one forwarded raw CDP command awaiting its reply in
+/// [`InFlightCommands`].
+struct PendingCommandMeta {
+    id: Value,
+    session_id: Option<String>,
+    /// Target ID created during Phase 1 of `Target.createTarget({ url })`, so
+    /// a non-lease `Page.navigate` error also prunes it from local visibility
+    /// state after the driver closes the tab.
+    created_target_id: Option<String>,
+}
+
+type InFlightFuture = Pin<Box<dyn Future<Output = (u64, Result<Value, CallError>)> + Send>>;
+
+/// Bounded set of in-flight raw CDP commands multiplexed on one Lent page
+/// WebSocket connection, keeping each command's reply future paired with its
+/// JSON-RPC metadata so lease cuts fail every pending command with
+/// `attach_ended` (ADRs 0003, 0089; #775).
+#[derive(Default)]
+struct InFlightCommands {
+    futures: FuturesUnordered<InFlightFuture>,
+    pending: BTreeMap<u64, PendingCommandMeta>,
+    next_seq: u64,
+}
+
+impl InFlightCommands {
+    fn len(&self) -> usize {
+        self.futures.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.futures.is_empty()
+    }
+
+    fn push(
+        &mut self,
+        id: Value,
+        session_id: Option<String>,
+        created_target_id: Option<String>,
+        reply: RawCdpReply,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.pending.insert(
+            seq,
+            PendingCommandMeta {
+                id,
+                session_id,
+                created_target_id,
+            },
+        );
+        self.futures.push(Box::pin(async move {
+            let result = reply.await;
+            (seq, result)
+        }));
+    }
+
+    async fn next(&mut self) -> Option<(PendingCommandMeta, Result<Value, CallError>)> {
+        let (seq, result) = self.futures.next().await?;
+        let meta = self.pending.remove(&seq)?;
+        Some((meta, result))
+    }
+
+    async fn drain_attach_ended<S>(
+        &mut self,
+        ws_tx: &mut S,
+        reason: AttachEndReason,
+        work_item_id: Option<&str>,
+    ) where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        for (_, meta) in std::mem::take(&mut self.pending) {
+            let _ = send_attach_ended_error(
+                ws_tx,
+                &meta.id,
+                meta.session_id.as_deref(),
+                reason,
+                work_item_id,
+            )
+            .await;
+        }
+    }
+}
+
+/// Lifecycle interrupt that cuts the Lent WebSocket loop immediately.
+enum LoopInterrupt {
+    Shutdown,
+    LeaseEnded(AttachEndReason),
+    OwnerCancelled,
+    PageEnded,
+}
+
+/// Shared lifecycle and lease fence polled beside every awaited command in
+/// [`serve_connection`] so neither `cdp_endpoint.close()`, `page.close()`,
+/// Run cancellation, nor lease end can hang behind an in-flight command
+/// (ADRs 0003, 0089; #775).
+struct LoopFence<'a, P> {
+    shutdown: &'a CancellationToken,
+    lease_guard: &'a mut LeaseGuard,
+    page: &'a OpenPage,
+    close_reason: &'a crate::sync::Mutex<Option<AttachCutReason>>,
+    page_ended: Pin<&'a mut P>,
+}
+
+impl<P: Future> LoopFence<'_, P> {
+    fn work_item_id(&self) -> Option<&str> {
+        self.lease_guard.work_item_id.as_deref()
+    }
+
+    fn lease_ended_now(&mut self) -> Option<AttachEndReason> {
+        lease_ended_now(self.lease_guard, self.page)
+    }
+
+    async fn race<T>(&mut self, fut: impl Future<Output = T>) -> Result<T, LoopInterrupt> {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(LoopInterrupt::Shutdown),
+            reason = self.lease_guard.ended() => Err(LoopInterrupt::LeaseEnded(reason)),
+            () = self.page.owner.cancelled() => Err(LoopInterrupt::OwnerCancelled),
+            _ = self.page_ended.as_mut() => Err(LoopInterrupt::PageEnded),
+            res = fut => Ok(res),
+        }
+    }
+
+    async fn cut_on_lease_end<S>(
+        &mut self,
+        ws_tx: &mut S,
+        in_flight: &mut InFlightCommands,
+        id: &Value,
+        session_id: Option<&str>,
+        reason: AttachEndReason,
+    ) -> AttachCutReason
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        let wid = self.work_item_id().map(str::to_owned);
+        in_flight
+            .drain_attach_ended(ws_tx, reason, wid.as_deref())
+            .await;
+        cut_ws_on_lease_end(ws_tx, id, session_id, reason, wid.as_deref()).await
+    }
+
+    async fn cut_with_current<S>(
+        &mut self,
+        ws_tx: &mut S,
+        in_flight: &mut InFlightCommands,
+        id: &Value,
+        session_id: Option<&str>,
+        interrupt: LoopInterrupt,
+    ) -> AttachCutReason
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        let default = match interrupt {
+            LoopInterrupt::LeaseEnded(reason) => {
+                return self
+                    .cut_on_lease_end(ws_tx, in_flight, id, session_id, reason)
+                    .await;
+            }
+            LoopInterrupt::Shutdown | LoopInterrupt::OwnerCancelled => AttachCutReason::Closed,
+            LoopInterrupt::PageEnded => AttachCutReason::PageClosed,
+        };
+        let reason = resolve_cut_reason(self.lease_guard, self.page, self.close_reason, default);
+        if let Some(attach_reason) = attach_end_reason(reason) {
+            let _ = self
+                .cut_on_lease_end(ws_tx, in_flight, id, session_id, attach_reason)
+                .await;
+        }
+        reason
+    }
+}
+
+/// Parameters for one forwarded raw CDP command queued into [`InFlightCommands`].
+struct RawCommand<'a> {
+    id: Value,
+    session_id: Option<&'a str>,
+    method: &'a str,
+    params: Value,
+}
+
+/// Follow-up work returned by [`handle_target_command`].
+enum TargetCommandAction {
+    /// Command already replied over WebSocket.
+    Done,
+    /// `Target.createTarget({ url })` created, adopted, and tracked its tab
+    /// in Phase 1; queue Phase 2 `Page.navigate` non-blockingly in `in_flight`.
+    QueueCreateNavigate {
+        adopted_session: AdoptedLentSession,
+        target_id: Option<String>,
+        url: String,
+        answer: Value,
+    },
+}
 
 /// Picks the engine [`Call`] kind for a forwarded Lent-page CDP command:
 /// navigation commands use [`Call::Navigation`] (`UNBOUNDED` command limit) so
@@ -213,6 +405,24 @@ impl SessionTracker {
     }
 
     fn remove_session(&mut self, sid: &str) -> Option<String> {
+        let removed_target = self.remove_single_session(sid);
+        let mut queue = vec![sid.to_owned()];
+        while let Some(parent) = queue.pop() {
+            let children: Vec<String> = self
+                .child_sessions
+                .iter()
+                .filter(|(_, p)| p.as_deref() == Some(parent.as_str()))
+                .map(|(child, _)| child.clone())
+                .collect();
+            for child in children {
+                self.remove_single_session(&child);
+                queue.push(child);
+            }
+        }
+        removed_target
+    }
+
+    fn remove_single_session(&mut self, sid: &str) -> Option<String> {
         self.child_sessions.remove(sid);
         self.runtime_enabled.remove(sid);
         self.fetch_enabled.remove(sid);
@@ -843,11 +1053,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let _teardown_guard = page.lend_teardown.begin();
             let reason = if let Some(lease_reason) = lease_ended_before_accept {
                 lease_reason
-            } else if let Some(lease_reason) = lease_guard.check_now().or_else(|| {
-                page.lease()
-                    .and_then(|l| l.check().err())
-                    .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
-            }) {
+            } else if let Some(lease_reason) = lease_ended_now(&mut lease_guard, &page) {
                 AttachCutReason::from(lease_reason)
             } else {
                 task_close_reason.lock().unwrap_or_else(|| {
@@ -935,73 +1141,107 @@ where
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
     let mut pending_close_reply: Option<(Value, Option<String>)> = None;
-    let mut in_flight: InFlightCommands = FuturesUnordered::new();
-    let mut pending_meta: BTreeMap<u64, (Value, Option<String>)> = BTreeMap::new();
-    let mut next_in_flight_seq: u64 = 0;
+    let mut in_flight = InFlightCommands::default();
 
     let mut browser_events = driver.subscribe_raw_cdp(RawCdpTarget::Browser);
     let (event_tx, mut event_rx) = mpsc::channel::<SessionEventMsg>(256);
     let connection_stop = shutdown.child_token();
     let page_ended = page.life.wait_ended();
     tokio::pin!(page_ended);
+    let mut fence = LoopFence {
+        shutdown: &shutdown,
+        lease_guard,
+        page,
+        close_reason: &close_reason,
+        page_ended,
+    };
 
     let end_reason = loop {
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => {
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+            () = fence.shutdown.cancelled() => {
+                let reason = resolve_cut_reason(fence.lease_guard, fence.page, fence.close_reason, AttachCutReason::Closed);
                 if let Some(attach_reason) = attach_end_reason(reason) {
+                    let wid = fence.work_item_id().map(str::to_owned);
                     let _ = cut_ws_pending_on_lease_end(
                         &mut ws_tx,
-                        &mut pending_meta,
+                        &mut in_flight,
                         attach_reason,
-                        lease_guard.work_item_id.as_deref(),
+                        wid.as_deref(),
                     )
                     .await;
                 }
                 break reason;
             }
-            reason = lease_guard.ended() => {
+            reason = fence.lease_guard.ended() => {
+                let wid = fence.work_item_id().map(str::to_owned);
                 break cut_ws_pending_on_lease_end(
                     &mut ws_tx,
-                    &mut pending_meta,
+                    &mut in_flight,
                     reason,
-                    lease_guard.work_item_id.as_deref(),
+                    wid.as_deref(),
                 )
                 .await;
             }
-            () = page.owner.cancelled() => {
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+            () = fence.page.owner.cancelled() => {
+                let reason = resolve_cut_reason(fence.lease_guard, fence.page, fence.close_reason, AttachCutReason::Closed);
                 if let Some(attach_reason) = attach_end_reason(reason) {
+                    let wid = fence.work_item_id().map(str::to_owned);
                     let _ = cut_ws_pending_on_lease_end(
                         &mut ws_tx,
-                        &mut pending_meta,
+                        &mut in_flight,
                         attach_reason,
-                        lease_guard.work_item_id.as_deref(),
+                        wid.as_deref(),
                     )
                     .await;
                 }
                 break reason;
             }
-            _ = &mut page_ended => {
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::PageClosed);
+            _ = fence.page_ended.as_mut() => {
+                let reason = resolve_cut_reason(fence.lease_guard, fence.page, fence.close_reason, AttachCutReason::PageClosed);
                 if let Some(attach_reason) = attach_end_reason(reason) {
+                    let wid = fence.work_item_id().map(str::to_owned);
                     let _ = cut_ws_pending_on_lease_end(
                         &mut ws_tx,
-                        &mut pending_meta,
+                        &mut in_flight,
                         attach_reason,
-                        lease_guard.work_item_id.as_deref(),
+                        wid.as_deref(),
                     )
                     .await;
                 }
                 break reason;
             }
-            Some((seq, id, sid, result)) = in_flight.next(), if !in_flight.is_empty() => {
-                pending_meta.remove(&seq);
+            Some((meta, result)) = in_flight.next(), if !in_flight.is_empty() => {
                 let sent = match result {
-                    Ok(answer) => send_ws_result(&mut ws_tx, &id, sid.as_deref(), answer).await,
+                    Ok(answer) => {
+                        send_ws_result(&mut ws_tx, &meta.id, meta.session_id.as_deref(), answer)
+                            .await
+                    }
                     Err(error) => {
-                        send_ws_error(&mut ws_tx, &id, sid.as_deref(), &error.to_string()).await
+                        if let Some(reason) = fence.lease_ended_now() {
+                            break fence
+                                .cut_on_lease_end(
+                                    &mut ws_tx,
+                                    &mut in_flight,
+                                    &meta.id,
+                                    meta.session_id.as_deref(),
+                                    reason,
+                                )
+                                .await;
+                        }
+                        if let Some(tid) = meta.created_target_id {
+                            visible_targets.remove(&tid);
+                            created_targets.remove(&tid);
+                            announced_targets.remove(&tid);
+                            tracker.drop_target(&tid);
+                        }
+                        send_ws_error(
+                            &mut ws_tx,
+                            &meta.id,
+                            meta.session_id.as_deref(),
+                            &error.to_string(),
+                        )
+                        .await
                     }
                 };
                 if sent.is_err() {
@@ -1087,42 +1327,10 @@ where
                         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
                         // Check handler lease before every command (ADR 0003).
-                        if let Some(reason) = lease_guard.check_now() {
-                            drain_pending_attach_ended(
-                                &mut ws_tx,
-                                &mut pending_meta,
-                                reason,
-                                lease_guard.work_item_id.as_deref(),
-                            )
-                            .await;
-                            break cut_ws_on_lease_end(
-                                &mut ws_tx,
-                                &id,
-                                session_id,
-                                reason,
-                                lease_guard.work_item_id.as_deref(),
-                            )
-                            .await;
-                        }
-                        if let Some(lease) = page.lease()
-                            && let Err(ended) = lease.check()
-                        {
-                            let reason = ended.as_attach_reason();
-                            drain_pending_attach_ended(
-                                &mut ws_tx,
-                                &mut pending_meta,
-                                reason,
-                                lease_guard.work_item_id.as_deref(),
-                            )
-                            .await;
-                            break cut_ws_on_lease_end(
-                                &mut ws_tx,
-                                &id,
-                                session_id,
-                                reason,
-                                lease_guard.work_item_id.as_deref(),
-                            )
-                            .await;
+                        if let Some(reason) = fence.lease_ended_now() {
+                            break fence
+                                .cut_on_lease_end(&mut ws_tx, &mut in_flight, &id, session_id, reason)
+                                .await;
                         }
 
                         // Verify session_id belongs to this client's visible targets.
@@ -1184,14 +1392,14 @@ where
                                 if let Err(cut) = queue_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut fence,
                                     &mut in_flight,
-                                    &mut pending_meta,
-                                    &mut next_in_flight_seq,
-                                    id,
-                                    session_id,
-                                    method,
-                                    rescoped,
+                                    RawCommand {
+                                        id,
+                                        session_id,
+                                        method,
+                                        params: rescoped,
+                                    },
                                 )
                                 .await
                                 {
@@ -1199,58 +1407,124 @@ where
                                 }
                             }
                             CommandDecision::HandleTargets => {
-                                let mut state = TargetHandlerState {
-                                    ctx_id: &ctx_id,
-                                    lent_target_id: &lent_target_id,
-                                    lent_targets: &lent_targets_guard,
-                                    visible_targets: &mut visible_targets,
-                                    created_targets: &mut created_targets,
-                                    created_ancestors: &mut created_ancestors,
-                                    announced_targets: &mut announced_targets,
-                                    visible_windows: &mut visible_windows,
-                                    tracker: &mut tracker,
-                                    discover_targets: &mut discover_targets,
-                                    auto_attach_browser: &mut auto_attach_browser,
-                                    event_tx: &event_tx,
-                                    connection_stop: &connection_stop,
-                                    on_target_detached: &on_target_detached,
-                                    on_lent_target_closed: &on_lent_target_closed,
-                                };
-                                let outcome = tokio::select! {
-                                    biased;
-                                    reason = lease_guard.ended() => Err(reason),
-                                    res = handle_target_command(
-                                        driver,
-                                        page,
-                                        page_id,
-                                        &mut ws_tx,
-                                        &id,
-                                        session_id,
-                                        method,
-                                        params,
-                                        &mut state,
-                                    ) => Ok(res),
-                                };
-                                match outcome {
-                                    Err(reason) => {
-                                        drain_pending_attach_ended(
-                                            &mut ws_tx,
-                                            &mut pending_meta,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
-                                        )
-                                        .await;
-                                        break cut_ws_on_lease_end(
+                                let mut created_during_cmd: Option<String> = None;
+                                let outcome = {
+                                    let mut state = TargetHandlerState {
+                                        ctx_id: &ctx_id,
+                                        lent_target_id: &lent_target_id,
+                                        lent_targets: &lent_targets_guard,
+                                        visible_targets: &mut visible_targets,
+                                        created_targets: &mut created_targets,
+                                        created_ancestors: &mut created_ancestors,
+                                        announced_targets: &mut announced_targets,
+                                        visible_windows: &mut visible_windows,
+                                        tracker: &mut tracker,
+                                        discover_targets: &mut discover_targets,
+                                        auto_attach_browser: &mut auto_attach_browser,
+                                        event_tx: &event_tx,
+                                        connection_stop: &connection_stop,
+                                        on_target_detached: &on_target_detached,
+                                        on_lent_target_closed: &on_lent_target_closed,
+                                    };
+                                    fence
+                                        .race(handle_target_command(
+                                            driver,
+                                            page,
+                                            page_id,
                                             &mut ws_tx,
                                             &id,
                                             session_id,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
-                                        )
-                                        .await;
+                                            method,
+                                            params,
+                                            &mut state,
+                                            &mut created_during_cmd,
+                                        ))
+                                        .await
+                                };
+                                if let Some(tid) = created_during_cmd {
+                                    created_targets.insert(tid.clone());
+                                    created_ancestors.insert(tid);
+                                }
+                                match outcome {
+                                    Err(interrupt) => {
+                                        break fence
+                                            .cut_with_current(
+                                                &mut ws_tx,
+                                                &mut in_flight,
+                                                &id,
+                                                session_id,
+                                                interrupt,
+                                            )
+                                            .await;
                                     }
                                     Ok(Err(())) => break AttachCutReason::ClientDisconnected,
-                                    Ok(Ok(())) => {}
+                                    Ok(Ok(TargetCommandAction::Done)) => {}
+                                    Ok(Ok(TargetCommandAction::QueueCreateNavigate {
+                                        adopted_session,
+                                        target_id,
+                                        url,
+                                        answer,
+                                    })) => {
+                                        let queued = fence
+                                            .race(driver.start_lent_target_navigate(
+                                                &adopted_session,
+                                                target_id.clone(),
+                                                url,
+                                                answer,
+                                            ))
+                                            .await;
+                                        match queued {
+                                            Err(interrupt) => {
+                                                break fence
+                                                    .cut_with_current(
+                                                        &mut ws_tx,
+                                                        &mut in_flight,
+                                                        &id,
+                                                        session_id,
+                                                        interrupt,
+                                                    )
+                                                    .await;
+                                            }
+                                            Ok(Ok(reply)) => {
+                                                in_flight.push(
+                                                    id,
+                                                    session_id.map(str::to_owned),
+                                                    target_id,
+                                                    reply,
+                                                );
+                                            }
+                                            Ok(Err(error)) => {
+                                                if let Some(reason) = fence.lease_ended_now() {
+                                                    break fence
+                                                        .cut_on_lease_end(
+                                                            &mut ws_tx,
+                                                            &mut in_flight,
+                                                            &id,
+                                                            session_id,
+                                                            reason,
+                                                        )
+                                                        .await;
+                                                }
+                                                if let Some(tid) = target_id {
+                                                    visible_targets.remove(&tid);
+                                                    created_targets.remove(&tid);
+                                                    announced_targets.remove(&tid);
+                                                    tracker.drop_target(&tid);
+                                                }
+                                                if send_ws_error(
+                                                    &mut ws_tx,
+                                                    &id,
+                                                    session_id,
+                                                    &error.to_string(),
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    break AttachCutReason::ClientDisconnected;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             CommandDecision::CheckHistory => {
@@ -1259,34 +1533,26 @@ where
                                 };
                                 let history_check = match session_id {
                                     Some(sid) => {
-                                        let outcome = tokio::select! {
-                                            biased;
-                                            reason = lease_guard.ended() => Err(reason),
-                                            res = check_shared_host_history(
+                                        let outcome = fence
+                                            .race(check_shared_host_history(
                                                 driver,
                                                 RawCdpTarget::Session(sid),
                                                 method,
                                                 &params,
                                                 &call,
-                                            ) => Ok(res),
-                                        };
+                                            ))
+                                            .await;
                                         match outcome {
-                                            Err(reason) => {
-                                                drain_pending_attach_ended(
-                                                    &mut ws_tx,
-                                                    &mut pending_meta,
-                                                    reason,
-                                                    lease_guard.work_item_id.as_deref(),
-                                                )
-                                                .await;
-                                                break cut_ws_on_lease_end(
-                                                    &mut ws_tx,
-                                                    &id,
-                                                    session_id,
-                                                    reason,
-                                                    lease_guard.work_item_id.as_deref(),
-                                                )
-                                                .await;
+                                            Err(interrupt) => {
+                                                break fence
+                                                    .cut_with_current(
+                                                        &mut ws_tx,
+                                                        &mut in_flight,
+                                                        &id,
+                                                        session_id,
+                                                        interrupt,
+                                                    )
+                                                    .await;
                                             }
                                             Ok(res) => res,
                                         }
@@ -1313,14 +1579,14 @@ where
                                 if let Err(cut) = queue_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut fence,
                                     &mut in_flight,
-                                    &mut pending_meta,
-                                    &mut next_in_flight_seq,
-                                    id,
-                                    session_id,
-                                    method,
-                                    params,
+                                    RawCommand {
+                                        id,
+                                        session_id,
+                                        method,
+                                        params,
+                                    },
                                 )
                                 .await
                                 {
@@ -1334,14 +1600,14 @@ where
                                 if let Err(cut) = queue_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut fence,
                                     &mut in_flight,
-                                    &mut pending_meta,
-                                    &mut next_in_flight_seq,
-                                    id,
-                                    session_id,
-                                    method,
-                                    params,
+                                    RawCommand {
+                                        id,
+                                        session_id,
+                                        method,
+                                        params,
+                                    },
                                 )
                                 .await
                                 {
@@ -1357,12 +1623,20 @@ where
     };
 
     drop(in_flight);
-    pending_meta.clear();
 
-    // Stop all per-session forwarders and engage the page's teardown gate so
-    // any concurrent or subsequent engine action waits until detach cleanup,
-    // Identity profile re-apply, and Provenance finish (ADR 0089; #921).
+    // Engage the page's teardown gate so any concurrent or subsequent engine
+    // action waits until detach cleanup, Identity profile re-apply, and
+    // Provenance finish (ADR 0089; #921).
     let teardown_guard = page.lend_teardown.begin();
+
+    // Disable session-level `Target.setAutoAttach` BEFORE cancelling session
+    // forwarders so any child target pausing with `waitingForDebugger: true`
+    // before Chromium processes `autoAttach: false` is still delivered into
+    // `event_rx` and resumed below (ADR 0089; #775).
+    let cleanup_call = Call::Action {
+        operation: "cdp_endpoint.close",
+    };
+    disable_auto_attach_sessions(page, &tracker, &cleanup_call).await;
     connection_stop.cancel();
 
     // Drain any already-queued target lifecycle events so descendants opened
@@ -1497,13 +1771,44 @@ async fn cleanup_lent_connection(
     .await;
 }
 
-/// Detaches child sessions (e.g. dedicated workers, OOPIFs) on their parent
-/// session before detaching top-level client sessions. When `parent_sid` is
-/// itself a tracked top-level session detached immediately below,
-/// renderer-owned dedicated worker sessions return `-32602: No session with
-/// given id` on `Target.detachFromTarget` and are detached automatically when
-/// their parent session detaches, so only orphan/browser-level child detach
-/// failures (or a parent detach failure below) record `lent_cleanup_failed`.
+/// Returns tracked child sessions ordered deepest-first (descending parent
+/// chain depth, tie-broken lexicographically by session ID) so nested child
+/// sessions (e.g. Page -> OOPIF -> child OOPIF/worker) detach before their
+/// parent session.
+fn ordered_child_sessions(
+    child_sessions: &BTreeMap<String, Option<String>>,
+) -> Vec<(String, Option<String>)> {
+    let max_steps = child_sessions.len();
+    let depth = |sid: &str| -> usize {
+        let mut steps = 0;
+        let mut cur = sid;
+        while steps < max_steps {
+            let Some(Some(parent)) = child_sessions.get(cur) else {
+                break;
+            };
+            steps += 1;
+            cur = parent.as_str();
+        }
+        steps
+    };
+    let mut ordered: Vec<(usize, String, Option<String>)> = child_sessions
+        .iter()
+        .map(|(sid, parent)| (depth(sid), sid.clone(), parent.clone()))
+        .collect();
+    ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ordered
+        .into_iter()
+        .map(|(_, sid, parent)| (sid, parent))
+        .collect()
+}
+
+/// Detaches child sessions (e.g. dedicated workers, OOPIFs) deepest-first on
+/// their parent session before detaching top-level client sessions. When
+/// `parent_sid` is itself a tracked session detached immediately afterwards,
+/// renderer-owned child sessions can return `-32602: No session with given id`
+/// on `Target.detachFromTarget` and are detached automatically when their
+/// parent detaches, so only orphan/browser-level child detach failures (or a
+/// parent detach failure below) record `lent_cleanup_failed`.
 async fn detach_tracked_sessions(
     page: &OpenPage,
     page_id: &PageId,
@@ -1512,12 +1817,11 @@ async fn detach_tracked_sessions(
     live_ids: Option<&BTreeSet<&str>>,
     cleanup_call: &Call,
 ) {
-    for (sid, parent_sid) in &state.tracker.child_sessions {
-        let tid = state.tracker.target_of(sid);
-        let parent_will_detach = parent_sid.as_deref().is_some_and(|parent| {
-            !state.tracker.child_sessions.contains_key(parent)
-                && state.tracker.sessions.contains_key(parent)
-        });
+    for (sid, parent_sid) in ordered_child_sessions(&state.tracker.child_sessions) {
+        let tid = state.tracker.target_of(&sid);
+        let parent_will_detach = parent_sid
+            .as_deref()
+            .is_some_and(|parent| state.tracker.sessions.contains_key(parent));
         let target = parent_sid
             .as_deref()
             .map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
@@ -1543,7 +1847,7 @@ async fn detach_tracked_sessions(
                 CleanupFailure {
                     method: "Target.detachFromTarget",
                     target_id: None,
-                    cdp_session_id: Some(sid),
+                    cdp_session_id: Some(&sid),
                     error: &error.to_string(),
                 },
             )
@@ -1602,22 +1906,16 @@ fn session_target_is_gone(
         .is_some_and(|tid| live_ids.is_some_and(|live| !live.contains(tid)))
 }
 
-/// Releases every request and child target paused by the library before
-/// detaching its sessions (ADR 0089; #775):
-/// 1. Turns off `Target.setAutoAttach` so no new child pauses mid-teardown.
-/// 2. Disables `Fetch` so requests paused in `Fetch.requestPaused` proceed.
-/// 3. Sends `Runtime.runIfWaitingForDebugger` to every child target paused on
-///    attach (`waitingForDebugger: true`) and disables `Debugger`.
-async fn release_paused_sessions(
+/// Turns off session-level `Target.setAutoAttach` before session forwarders
+/// are cancelled so no new child pauses mid-teardown and any child that paused
+/// right before Chromium handled `autoAttach: false` is still captured in
+/// `event_rx` (ADR 0089; #775).
+async fn disable_auto_attach_sessions(
     page: &OpenPage,
-    state: &CleanupState<'_>,
-    live_ids: Option<&BTreeSet<&str>>,
+    tracker: &SessionTracker,
     cleanup_call: &Call,
 ) {
-    for sid in &state.tracker.auto_attach_enabled {
-        if session_target_is_gone(state.tracker, sid, live_ids) {
-            continue;
-        }
+    for sid in &tracker.auto_attach_enabled {
         let _ = page
             .driver
             .send_raw_cdp_unleased(
@@ -1628,6 +1926,20 @@ async fn release_paused_sessions(
             )
             .await;
     }
+}
+
+/// Releases every request and child target paused by the library before
+/// detaching its sessions (ADR 0089; #775):
+/// 1. (`Target.setAutoAttach(false)` already sent before stopping forwarders.)
+/// 2. Disables `Fetch` so requests paused in `Fetch.requestPaused` proceed.
+/// 3. Sends `Runtime.runIfWaitingForDebugger` to every child target paused on
+///    attach (`waitingForDebugger: true`) and disables `Debugger`.
+async fn release_paused_sessions(
+    page: &OpenPage,
+    state: &CleanupState<'_>,
+    live_ids: Option<&BTreeSet<&str>>,
+    cleanup_call: &Call,
+) {
     for sid in &state.tracker.fetch_enabled {
         if session_target_is_gone(state.tracker, sid, live_ids) {
             continue;
@@ -2173,7 +2485,8 @@ async fn handle_target_command<S>(
     method: &str,
     params: Value,
     state: &mut TargetHandlerState<'_>,
-) -> Result<(), ()>
+    created_slot: &mut Option<String>,
+) -> Result<TargetCommandAction, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -2193,7 +2506,8 @@ where
                 session_id,
                 json!({ "browserContextIds": contexts }),
             )
-            .await
+            .await?;
+            Ok(TargetCommandAction::Done)
         }
         "Target.getTargets" => {
             match driver
@@ -2221,10 +2535,11 @@ where
                         Vec::new()
                     };
                     notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
-                    send_ws_result(ws_tx, id, session_id, answer).await
+                    send_ws_result(ws_tx, id, session_id, answer).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Target.getTargetInfo" => {
             let requested = match params.get("targetId") {
@@ -2233,13 +2548,14 @@ where
                         Some(tid)
                     } else {
                         record_refused(page, page_id, method, "targetId must be a string").await;
-                        return send_ws_error(
+                        send_ws_error(
                             ws_tx,
                             id,
                             session_id,
                             "cdp_command_refused: targetId must be a string",
                         )
-                        .await;
+                        .await?;
+                        return Ok(TargetCommandAction::Done);
                     }
                 }
                 None => None,
@@ -2253,13 +2569,14 @@ where
                         "target is outside the Lent page's scope",
                     )
                     .await;
-                    return send_ws_error(
+                    send_ws_error(
                         ws_tx,
                         id,
                         session_id,
                         "cdp_command_refused: target is outside the Lent page's scope",
                     )
-                    .await;
+                    .await?;
+                    return Ok(TargetCommandAction::Done);
                 }
             } else if session_id.is_none() {
                 // Playwright's `connectOverCDP` sends browser-level
@@ -2267,7 +2584,7 @@ where
                 // `Target.setAutoAttach` as a synchronization barrier. Answer
                 // with a synthetic browser target without querying or leaking
                 // any other Session's targets.
-                return send_ws_result(
+                send_ws_result(
                     ws_tx,
                     id,
                     session_id,
@@ -2282,9 +2599,11 @@ where
                         }
                     }),
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            forward_raw(driver, ws_tx, id, session_id, method, params).await?;
+            Ok(TargetCommandAction::Done)
         }
         "Target.createTarget" => {
             let mut create_params = params;
@@ -2303,19 +2622,20 @@ where
                 }
             }
             match driver
-                .create_lent_target(
+                .create_and_adopt_lent_target(
                     state.lent_targets,
                     create_params,
-                    requested_url.as_deref(),
                     &call,
+                    created_slot,
                 )
                 .await
             {
-                Ok(answer) => {
-                    if let Some(tid) = answer.get("targetId").and_then(Value::as_str) {
+                Ok(created) => {
+                    if let Some(tid) = created.target_id.as_deref() {
                         state.visible_targets.insert(tid.to_owned());
                         state.created_targets.insert(tid.to_owned());
                         state.created_ancestors.insert(tid.to_owned());
+                        *created_slot = None;
                         if *state.auto_attach_browser {
                             attach_visible_target(
                                 driver,
@@ -2329,20 +2649,32 @@ where
                             .await?;
                         }
                     }
-                    send_ws_result(ws_tx, id, session_id, answer).await
+                    if let (Some(url), Some(adopted_session)) =
+                        (requested_url, created.adopted_session)
+                    {
+                        return Ok(TargetCommandAction::QueueCreateNavigate {
+                            adopted_session,
+                            target_id: created.target_id,
+                            url,
+                            answer: created.answer,
+                        });
+                    }
+                    send_ws_result(ws_tx, id, session_id, created.answer).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Target.attachToTarget" => {
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: targetId required",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             };
             if !state.visible_targets.contains(tid) {
                 record_refused(
@@ -2352,13 +2684,14 @@ where
                     "cannot attach to target outside Lent page",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: cannot attach to target outside Lent page",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
             match driver.attach_lent_target(tid, &call).await {
                 Ok(sid) => {
@@ -2370,10 +2703,11 @@ where
                         state.event_tx.clone(),
                         state.connection_stop.clone(),
                     );
-                    send_ws_result(ws_tx, id, session_id, json!({ "sessionId": sid })).await
+                    send_ws_result(ws_tx, id, session_id, json!({ "sessionId": sid })).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Target.detachFromTarget" => {
             if params.get("targetId").is_some() {
@@ -2384,23 +2718,25 @@ where
                     "Target.detachFromTarget by targetId is refused; pass a lent sessionId",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: Target.detachFromTarget by targetId is refused; pass a lent sessionId",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
             let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
                 record_refused(page, page_id, method, "sessionId required").await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: sessionId required for Target.detachFromTarget",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             };
             if !state.tracker.contains(sid) {
                 record_refused(
@@ -2410,13 +2746,14 @@ where
                     "cannot detach session outside Lent page",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: cannot detach session outside Lent page",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
             let detached_lent = state
                 .tracker
@@ -2432,10 +2769,11 @@ where
                         let _guard = page.lend_teardown.begin();
                         (state.on_target_detached)().await;
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Target.closeTarget" | "Target.activateTarget" => {
             let Some(tid) = params
@@ -2443,13 +2781,14 @@ where
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             else {
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: targetId required",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             };
             if !state.visible_targets.contains(&tid) {
                 record_refused(
@@ -2459,13 +2798,14 @@ where
                     "target is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: target is outside the Lent page's scope",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
             let closing_target = method == "Target.closeTarget";
             let closing_lent = closing_target && tid == state.lent_target_id;
@@ -2484,10 +2824,11 @@ where
                             (state.on_lent_target_closed)().await;
                         }
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Target.setDiscoverTargets" => {
             let discover = params
@@ -2532,14 +2873,16 @@ where
                 }
                 notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
             }
-            send_ws_result(ws_tx, id, session_id, json!({})).await
+            send_ws_result(ws_tx, id, session_id, json!({})).await?;
+            Ok(TargetCommandAction::Done)
         }
         "Target.setAutoAttach" => {
             if let Some(sid) = session_id {
                 // On an already-verified visible target's session, record auto-attach
                 // so teardown disables it and releases any paused child targets.
                 state.tracker.note_session_auto_attach(sid, &params);
-                return forward_raw(driver, ws_tx, id, session_id, method, params).await;
+                forward_raw(driver, ws_tx, id, session_id, method, params).await?;
+                return Ok(TargetCommandAction::Done);
             }
             let enable = params
                 .get("autoAttach")
@@ -2568,7 +2911,8 @@ where
                     .await?;
                 }
             }
-            send_ws_result(ws_tx, id, session_id, json!({})).await
+            send_ws_result(ws_tx, id, session_id, json!({})).await?;
+            Ok(TargetCommandAction::Done)
         }
         "Browser.getWindowForTarget" => {
             let requested = match params.get("targetId") {
@@ -2577,13 +2921,14 @@ where
                         Some(tid.to_owned())
                     } else {
                         record_refused(page, page_id, method, "targetId must be a string").await;
-                        return send_ws_error(
+                        send_ws_error(
                             ws_tx,
                             id,
                             session_id,
                             "cdp_command_refused: targetId must be a string",
                         )
-                        .await;
+                        .await?;
+                        return Ok(TargetCommandAction::Done);
                     }
                 }
                 None => session_id.and_then(|sid| state.tracker.target_of(sid).map(str::to_owned)),
@@ -2596,13 +2941,14 @@ where
                     "Browser.getWindowForTarget requires a visible targetId",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: Browser.getWindowForTarget requires a visible targetId",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             };
             if !state.visible_targets.contains(&tid) {
                 record_refused(
@@ -2612,13 +2958,14 @@ where
                     "target is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: target is outside the Lent page's scope",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
             let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
             match driver
@@ -2629,21 +2976,23 @@ where
                     if let Some(wid) = result.get("windowId").and_then(Value::as_i64) {
                         state.visible_windows.insert(wid);
                     }
-                    send_ws_result(ws_tx, id, session_id, result).await
+                    send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
             }
+            Ok(TargetCommandAction::Done)
         }
         "Browser.getWindowBounds" | "Browser.setWindowBounds" => {
             let Some(wid) = params.get("windowId").and_then(Value::as_i64) else {
                 record_refused(page, page_id, method, "windowId required").await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: windowId required",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             };
             if !state.visible_windows.contains(&wid) {
                 record_refused(
@@ -2653,15 +3002,17 @@ where
                     "windowId is outside the Lent page's scope",
                 )
                 .await;
-                return send_ws_error(
+                send_ws_error(
                     ws_tx,
                     id,
                     session_id,
                     "cdp_command_refused: windowId is outside the Lent page's scope",
                 )
-                .await;
+                .await?;
+                return Ok(TargetCommandAction::Done);
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            forward_raw(driver, ws_tx, id, session_id, method, params).await?;
+            Ok(TargetCommandAction::Done)
         }
         _ => {
             record_refused(page, page_id, method, "target command refused").await;
@@ -2671,7 +3022,8 @@ where
                 session_id,
                 "cdp_command_refused: target command refused",
             )
-            .await
+            .await?;
+            Ok(TargetCommandAction::Done)
         }
     }
 }
@@ -2913,29 +3265,18 @@ fn spawn_session_forwarder(
     });
 }
 
-async fn drain_pending_attach_ended<S>(
-    ws_tx: &mut S,
-    pending_meta: &mut BTreeMap<u64, (Value, Option<String>)>,
-    reason: AttachEndReason,
-    work_item_id: Option<&str>,
-) where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    for (_, (id, sid)) in std::mem::take(pending_meta) {
-        let _ = send_attach_ended_error(ws_tx, &id, sid.as_deref(), reason, work_item_id).await;
-    }
-}
-
 async fn cut_ws_pending_on_lease_end<S>(
     ws_tx: &mut S,
-    pending_meta: &mut BTreeMap<u64, (Value, Option<String>)>,
+    in_flight: &mut InFlightCommands,
     reason: AttachEndReason,
     work_item_id: Option<&str>,
 ) -> AttachCutReason
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    drain_pending_attach_ended(ws_tx, pending_meta, reason, work_item_id).await;
+    in_flight
+        .drain_attach_ended(ws_tx, reason, work_item_id)
+        .await;
     let _ = send_ws_close(ws_tx, reason).await;
     AttachCutReason::from(reason)
 }
@@ -2955,80 +3296,39 @@ where
     AttachCutReason::from(reason)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "queues one forwarded raw CDP command into the connection's bounded in-flight set while fencing on lease end"
-)]
-async fn queue_raw_while_leased<S>(
+async fn queue_raw_while_leased<S, P>(
     driver: &PageDriver,
     ws_tx: &mut S,
-    lease_guard: &mut LeaseGuard,
+    fence: &mut LoopFence<'_, P>,
     in_flight: &mut InFlightCommands,
-    pending_meta: &mut BTreeMap<u64, (Value, Option<String>)>,
-    next_seq: &mut u64,
-    id: Value,
-    session_id: Option<&str>,
-    method: &str,
-    params: Value,
+    cmd: RawCommand<'_>,
 ) -> Result<(), AttachCutReason>
 where
     S: futures_util::Sink<Message> + Unpin,
+    P: Future,
 {
-    let call = lend_call(method, &params);
-    let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
-    let queued = tokio::select! {
-        biased;
-        reason = lease_guard.ended() => Err(reason),
-        res = driver.start_raw_cdp(target, method.to_owned(), params, &call) => Ok(res),
-    };
+    let call = lend_call(cmd.method, &cmd.params);
+    let target = cmd
+        .session_id
+        .map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
+    let queued = fence
+        .race(driver.start_raw_cdp(target, cmd.method.to_owned(), cmd.params, &call))
+        .await;
     match queued {
-        Err(reason) => {
-            drain_pending_attach_ended(
-                ws_tx,
-                pending_meta,
-                reason,
-                lease_guard.work_item_id.as_deref(),
-            )
-            .await;
-            Err(cut_ws_on_lease_end(
-                ws_tx,
-                &id,
-                session_id,
-                reason,
-                lease_guard.work_item_id.as_deref(),
-            )
-            .await)
-        }
+        Err(interrupt) => Err(fence
+            .cut_with_current(ws_tx, in_flight, &cmd.id, cmd.session_id, interrupt)
+            .await),
         Ok(Ok(reply)) => {
-            let seq = *next_seq;
-            *next_seq = next_seq.wrapping_add(1);
-            let sid = session_id.map(str::to_owned);
-            pending_meta.insert(seq, (id.clone(), sid.clone()));
-            in_flight.push(Box::pin(async move {
-                let result = reply.await;
-                (seq, id, sid, result)
-            }));
+            in_flight.push(cmd.id, cmd.session_id.map(str::to_owned), None, reply);
             Ok(())
         }
         Ok(Err(error)) => {
-            if let Some(reason) = lease_guard.check_now() {
-                drain_pending_attach_ended(
-                    ws_tx,
-                    pending_meta,
-                    reason,
-                    lease_guard.work_item_id.as_deref(),
-                )
-                .await;
-                return Err(cut_ws_on_lease_end(
-                    ws_tx,
-                    &id,
-                    session_id,
-                    reason,
-                    lease_guard.work_item_id.as_deref(),
-                )
-                .await);
+            if let Some(reason) = fence.lease_ended_now() {
+                return Err(fence
+                    .cut_on_lease_end(ws_tx, in_flight, &cmd.id, cmd.session_id, reason)
+                    .await);
             }
-            send_ws_error(ws_tx, &id, session_id, &error.to_string())
+            send_ws_error(ws_tx, &cmd.id, cmd.session_id, &error.to_string())
                 .await
                 .map_err(|()| AttachCutReason::ClientDisconnected)
         }
@@ -3128,19 +3428,21 @@ where
     send_ws_json(ws_tx, &Value::Object(obj)).await
 }
 
+fn lease_ended_now(lease_guard: &mut LeaseGuard, page: &OpenPage) -> Option<AttachEndReason> {
+    lease_guard.check_now().or_else(|| {
+        page.lease()
+            .and_then(|l| l.check().err())
+            .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
+    })
+}
+
 fn resolve_cut_reason(
     lease_guard: &mut LeaseGuard,
     page: &OpenPage,
     close_reason: &crate::sync::Mutex<Option<AttachCutReason>>,
     default: AttachCutReason,
 ) -> AttachCutReason {
-    lease_guard
-        .check_now()
-        .or_else(|| {
-            page.lease()
-                .and_then(|l| l.check().err())
-                .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
-        })
+    lease_ended_now(lease_guard, page)
         .map(AttachCutReason::from)
         .or_else(|| *close_reason.lock())
         .unwrap_or(default)
@@ -3639,5 +3941,33 @@ mod cleanup_tests {
                 operation: "page.lend"
             }
         );
+    }
+
+    #[test]
+    fn ordered_child_sessions_detaches_deepest_first_and_parent_detach_prunes_descendants() {
+        let mut tracker = SessionTracker::default();
+        tracker.insert_top_level("top-page".to_owned(), "tid-page".to_owned());
+        // Nested hierarchy: top-page -> oopif-z -> worker-a (lexicographically
+        // smaller than oopif-z, so BTreeMap order would detach in the wrong order).
+        assert!(tracker.note_child_attached(Some("top-page"), "oopif-z", "tid-oopif", false));
+        assert!(tracker.note_child_attached(Some("oopif-z"), "worker-a", "tid-worker", true));
+        assert!(tracker.note_child_attached(Some("top-page"), "sibling-b", "tid-sib", false));
+
+        let ordered = ordered_child_sessions(&tracker.child_sessions);
+        let sids: Vec<&str> = ordered.iter().map(|(sid, _)| sid.as_str()).collect();
+        assert_eq!(
+            sids,
+            vec!["worker-a", "oopif-z", "sibling-b"],
+            "grandchild must detach before intermediate child, tie-broken deterministically"
+        );
+
+        // Detaching `top-page` transitively prunes every descendant session.
+        assert_eq!(
+            tracker.remove_session("top-page").as_deref(),
+            Some("tid-page")
+        );
+        assert!(tracker.sessions.is_empty());
+        assert!(tracker.child_sessions.is_empty());
+        assert!(tracker.waiting_for_debugger.is_empty());
     }
 }

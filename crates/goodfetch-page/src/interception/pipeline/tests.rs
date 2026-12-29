@@ -6771,3 +6771,164 @@ fn pipeline_records_ungated_main_frame_navigations_in_run_trace_within_b2_bounds
         "program page without a gate must not log page.ungated_request: {program_entries:?}"
     );
 }
+
+/// When the work item's lease has ended (`Failure::Withheld`), paused requests
+/// arriving at the engine's `Fetch` session (such as a request released by
+/// `Fetch.disable` on a Lent attach cut) are aborted locally via unleased
+/// `Fetch.failRequest` (`Aborted`) across `sent_on`, `admit_gate` (without
+/// calling `NavigationGate::admit`), and `continue_response` so no request
+/// stalls in Chromium and zero bytes reach the network (#761, #775, ADR 0089).
+#[test]
+fn pipeline_fails_paused_requests_unleased_when_lease_ended() {
+    #[derive(Debug)]
+    struct EndedLease;
+
+    impl LeaseCheck for EndedLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Err(LeaseEnded::Lost)
+        }
+
+        fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("lease lost: {method}"),
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoAdmitGate(Arc<AtomicUsize>);
+
+    impl NavigationGate for NoAdmitGate {
+        fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(Permit::unlimited()) })
+        }
+
+        fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+            Box::pin(async {})
+        }
+
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> DocumentJudgment<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, connection) = played_page();
+        let admit_calls = Arc::new(AtomicUsize::new(0));
+        let driver = driver.with_value(
+            PageValue::new(NoAdmitGate(Arc::clone(&admit_calls)), EndedLease),
+            live.run.identity.clock(),
+        );
+        let frame_id = driver.main_frame().as_str().to_owned();
+        let cell = watch::Sender::new(PageId("page-lease-ended".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = Arc::new(page_context(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+        ));
+        let paused_events = CdpPage::of(&driver).paused_events(false);
+
+        tokio::select! {
+            biased;
+            () = async {
+                let ((), (), ()) = tokio::join!(
+                    async {
+                        // 1. Request-stage subresource (hits `sent_on` -> `Failure::Withheld` -> `fail_unleased`).
+                        assert!(played.send(&[event(
+                            "Fetch.requestPaused",
+                            json!({
+                                "requestId": "req-sub",
+                                "request": {
+                                    "url": "https://site.test/paused-fetch",
+                                    "method": "GET",
+                                    "headers": {},
+                                    "initialPriority": "High",
+                                    "referrerPolicy": "no-referrer",
+                                },
+                                "frameId": frame_id,
+                                "resourceType": "Fetch",
+                                "networkId": "net-sub",
+                            }),
+                        )]).await);
+                        let cmd1 = played.command().await;
+                        assert_eq!(cmd1["method"], "Fetch.failRequest", "must abort locally without continueRequest: {cmd1}");
+                        assert_eq!(cmd1["params"]["requestId"], "req-sub");
+                        assert_eq!(cmd1["params"]["errorReason"], "Aborted");
+                        assert!(played.send(&[answer(&cmd1, json!({}))]).await);
+
+                        // 2. Request-stage main-frame navigation (hits `admit_gate` lease check -> `fail_unleased`, 0 gate admits).
+                        assert!(played.send(&[event(
+                            "Fetch.requestPaused",
+                            json!({
+                                "requestId": "req-doc",
+                                "request": {
+                                    "url": "https://site.test/next-page",
+                                    "method": "GET",
+                                    "headers": {},
+                                    "initialPriority": "VeryHigh",
+                                    "referrerPolicy": "no-referrer",
+                                },
+                                "frameId": frame_id,
+                                "resourceType": "Document",
+                                "networkId": "net-doc",
+                            }),
+                        )]).await);
+                        let cmd2 = played.command().await;
+                        assert_eq!(cmd2["method"], "Fetch.failRequest", "must abort locally without continueRequest: {cmd2}");
+                        assert_eq!(cmd2["params"]["requestId"], "req-doc");
+                        assert_eq!(cmd2["params"]["errorReason"], "Aborted");
+                        assert!(played.send(&[answer(&cmd2, json!({}))]).await);
+
+                        // 3. Response-stage document pause (hits `continue_response` -> `Failure::Withheld` -> `fail_unleased`).
+                        assert!(played.send(&[event(
+                            "Fetch.requestPaused",
+                            paused_response_params(
+                                "resp-doc",
+                                "net-resp",
+                                &frame_id,
+                                "https://site.test/doc",
+                                200,
+                                &[("content-type", "text/html")],
+                            ),
+                        )]).await);
+                        let cmd3 = played.command().await;
+                        assert_eq!(cmd3["method"], "Fetch.failRequest", "must abort response locally without continueResponse: {cmd3}");
+                        assert_eq!(cmd3["params"]["requestId"], "resp-doc");
+                        assert_eq!(cmd3["params"]["errorReason"], "Aborted");
+                        assert!(played.send(&[answer(&cmd3, json!({}))]).await);
+
+                        drop(played);
+                    },
+                    connection,
+                    Arc::clone(&context).dispatch(paused_events),
+                );
+            } => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+        }
+
+        assert_eq!(
+            admit_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "admit_gate must reject an ended lease before asking NavigationGate::admit"
+        );
+        drop(context);
+        drop(events);
+        drop(driver);
+        drop(live);
+        engine.await;
+    });
+}

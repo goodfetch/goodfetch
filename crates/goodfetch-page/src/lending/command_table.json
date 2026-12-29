@@ -248,7 +248,7 @@
     },
     "Target.getTargetInfo": {
       "class": "handle_targets",
-      "note": "Returns info only for visible targets."
+      "note": "Returns info only for visible targets, or a synthetic browser target for browser-level calls with no targetId (Playwright connectOverCDP barrier)."
     },
     "Target.sendMessageToTarget": {
       "class": "refuse",

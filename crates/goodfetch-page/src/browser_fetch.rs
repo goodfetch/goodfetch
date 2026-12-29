@@ -721,6 +721,9 @@ impl NetworkLoad {
         match page.continue_response_with(paused, headers).await {
             Ok(()) => *document_continued = true,
             Err(failure) => {
+                if failure.is_withheld() {
+                    went(page.fail_unleased(paused.id(), AbortReason::Aborted).await);
+                }
                 tracing::debug!(%failure, "the response went before it was sent on");
             }
         }
@@ -1364,16 +1367,24 @@ impl<'a> Load<'a> {
     }
 
     /// Sends an admitted hop on to CDP, surfacing lease withholding as an
-    /// error or recording the hop as sent once accepted.
+    /// error (after locally aborting the paused request via unleased
+    /// `Fetch.failRequest` so nothing stalls in Chromium and zero bytes leave)
+    /// or recording the hop as sent once accepted.
     async fn continue_admitted_hop(
         &mut self,
         command: ContinueRequest,
         url: String,
     ) -> Option<Result<FollowOutcome, CallError>> {
+        let paused_id = command.id.clone();
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
             self.network.proxy_permit = None;
             if failure.is_withheld() {
+                went(
+                    self.page
+                        .fail_unleased(&paused_id, AbortReason::Aborted)
+                        .await,
+                );
                 let error = self.page.raised(&Call::Navigation { url }, &failure).await;
                 return Some(Err(error));
             }
@@ -1995,25 +2006,39 @@ impl<'a> Load<'a> {
     }
 
     /// Sends the request, or its failed response, paused at `id` on as it
-    /// came.
+    /// came, aborting locally via unleased `Fetch.failRequest` if the attempt
+    /// lease already ended.
     async fn continue_as_it_came(&self, id: &PausedId) {
-        went(
-            self.page
-                .continue_request(ContinueRequest {
-                    id: id.clone(),
-                    url: None,
-                    method: None,
-                    post_data: None,
-                    headers: None,
-                    intercept_response: false,
-                })
-                .await,
-        );
+        if let Err(failure) = self
+            .page
+            .continue_request(ContinueRequest {
+                id: id.clone(),
+                url: None,
+                method: None,
+                post_data: None,
+                headers: None,
+                intercept_response: false,
+            })
+            .await
+        {
+            if failure.is_withheld() {
+                went(self.page.fail_unleased(id, AbortReason::Aborted).await);
+            } else {
+                went(Err(failure));
+            }
+        }
     }
 
-    /// Fails the paused request `id` with `reason`.
+    /// Fails the paused request `id` with `reason`, falling back to unleased
+    /// `Fetch.failRequest` when the work-item lease already ended (#761, #775).
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
-        went(self.page.fail(id, reason).await);
+        if let Err(failure) = self.page.fail(id, reason).await {
+            if failure.is_withheld() {
+                went(self.page.fail_unleased(id, reason).await);
+            } else {
+                went(Err(failure));
+            }
+        }
     }
 }
 

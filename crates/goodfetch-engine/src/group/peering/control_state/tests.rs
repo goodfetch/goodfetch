@@ -27,7 +27,7 @@ use serde_json::json;
 
 use super::super::loopback::{clock_at, identity, name, now};
 use super::super::wire::ask_peer;
-use super::super::{PeerServices, Peering};
+use super::super::{LoopbackPeerServices, Peering};
 use super::{replicate_control_state, sync_control_state};
 use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION};
 use crate::group::identity::KeptIdentity;
@@ -84,9 +84,9 @@ async fn start_lead_node(clock: crate::clock::Clock) -> PeerNode {
             epoch,
             vec![kept.name.clone()],
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -185,9 +185,9 @@ async fn start_worker_node(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -491,10 +491,10 @@ async fn start_ledger_lead_node(
             epoch,
             vec![kept.name.clone()],
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 ledger: Some(ledger.clone()),
                 owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -558,7 +558,7 @@ async fn run_one_sync(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices::default(),
+            LoopbackPeerServices::default(),
         )
         .unwrap(),
     );
@@ -692,9 +692,9 @@ async fn start_push_only_worker_node_with_notification(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),

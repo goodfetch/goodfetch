@@ -95,10 +95,12 @@ use crate::accounts::{Carriage, NamedTokenGrant, Principal};
 use crate::call_error::CallError;
 use crate::client::{Client, Outgoing};
 use crate::clock::Clock;
+#[cfg(test)]
+use crate::composition::DaemonDispatch;
 use crate::composition::params::{Arrived, Preamble};
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
-    ConnectionContext, DaemonDispatch, DaemonSide, Driver, GuardAnswer, Handler, Handlers,
+    ConnectionContext, DaemonDispatchSlot, DaemonSide, Driver, GuardAnswer, Handler, Handlers,
     InputSender, RunOfCall, TokenAcceptance,
 };
 use crate::crash_report;
@@ -2674,12 +2676,14 @@ pub(crate) fn local_dispatcher(
     runs: Runs,
     events: Events,
     engine: EngineContext,
+    daemon_dispatch: DaemonDispatchSlot,
 ) -> Arc<dyn LocalDispatcher> {
     Arc::new(RpcLocalDispatcher {
         dispatch,
         runs,
         events,
         engine,
+        daemon_dispatch,
     })
 }
 
@@ -2688,6 +2692,7 @@ struct RpcLocalDispatcher {
     runs: Runs,
     events: Events,
     engine: EngineContext,
+    daemon_dispatch: DaemonDispatchSlot,
 }
 
 impl LocalDispatcher for RpcLocalDispatcher {
@@ -2696,6 +2701,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
         let runs = self.runs.with_behind_gateway(call.behind_gateway);
         let events = self.events.clone();
         let engine = self.engine.clone();
+        let daemon_dispatch = self.daemon_dispatch.clone();
         Box::pin(async move {
             if let Some(error) = check_collie_recipe_operation_params(
                 &runs,
@@ -2722,7 +2728,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 return failure_line(Some(call.id), &error, call.form);
             }
             let (client, _requests) = Client::new();
-            let (daemon, exposed) = match engine.daemon_dispatch::<DaemonDispatch>() {
+            let (daemon, exposed) = match daemon_dispatch.get() {
                 Some(dispatch) => (Some(Arc::clone(&dispatch.side)), dispatch.exposed),
                 None => (None, engine.daemon_exposed()),
             };
@@ -3703,7 +3709,13 @@ mod tests {
                     assert!(reply.get("result").is_some(), "expected ok start: {reply}");
                 }
 
-                let dispatcher = local_dispatcher(forwarded_test_dispatch(identity), runs, events, engine_ctx);
+                let dispatcher = local_dispatcher(
+                    forwarded_test_dispatch(identity),
+                    runs,
+                    events,
+                    engine_ctx,
+                    super::DaemonDispatchSlot::new(),
+                );
                 let crawl_bytes = dispatcher.dispatch(forwarded_call(100, "crawl.start", r#"{"run_id":"r-collie-fwd"}"#)).await;
                 let query_bytes = dispatcher.dispatch(forwarded_call(101, "dataset.query", r#"{"sql":"SELECT 1","runs":["r-collie-fwd"]}"#)).await;
                 let normal_bytes = dispatcher.dispatch(forwarded_call(102, "crawl.start", r#"{"run_id":"r-normal-fwd"}"#)).await;
@@ -4062,7 +4074,14 @@ mod tests {
                     attempt_stagings: Arc::from([]),
                     http_records_operation: None,
                 });
-                let dispatcher = local_dispatcher(dispatch, runs, events, engine_ctx.clone());
+                let daemon_dispatch = super::DaemonDispatchSlot::new();
+                let dispatcher = local_dispatcher(
+                    dispatch,
+                    runs,
+                    events,
+                    engine_ctx.clone(),
+                    daemon_dispatch.clone(),
+                );
 
                 let inspect = |id| {
                     let dispatcher = Arc::clone(&dispatcher);
@@ -4082,12 +4101,13 @@ mod tests {
 
                 // Once daemon::serve installs DaemonSide + exposed, forwarded calls inherit both.
                 engine_ctx.set_daemon_flags(false, false);
-                engine_ctx.set_daemon_dispatch(Some(stub_daemon_dispatch(true, true)));
+                daemon_dispatch.set(Some(stub_daemon_dispatch(true, true)));
                 let accounts_on = inspect(3).await;
 
-                engine_ctx.set_daemon_dispatch(Some(stub_daemon_dispatch(false, false)));
+                daemon_dispatch.set(Some(stub_daemon_dispatch(false, false)));
                 let accounts_off = inspect(4).await;
 
+                daemon_dispatch.clear();
                 engine_ctx.clear_runtime_handles();
                 drop(dispatcher);
                 drop(lines);

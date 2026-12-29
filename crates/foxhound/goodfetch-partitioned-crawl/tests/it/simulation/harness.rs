@@ -32,7 +32,8 @@ use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::{
     AdoptPeerClient, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
-    GroupMembershipHook, GroupPeer, Identity, PeerExtensionHandler, RunAdoptHook, RunIndex,
+    GroupMembershipHook, GroupPeer, Identity, PeerExtensionContext, PeerExtensionHandler,
+    RunAdoptHook, RunIndex,
 };
 use goodfetch_memory_site::{MemorySite, Page};
 use goodfetch_partitioned_crawl::forwarding::PEER_FORWARD_LINKS;
@@ -361,16 +362,20 @@ pub(super) struct SimGroupPeer {
     owner: Arc<TaskOwner>,
     cluster: SimCluster,
     extensions: OnceLock<Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>>,
+    self_peer: OnceLock<std::sync::Weak<Self>>,
 }
 
 impl SimGroupPeer {
-    pub(super) fn new(member: &str, owner: TaskOwner, cluster: SimCluster) -> Self {
-        Self {
+    pub(super) fn new(member: &str, owner: TaskOwner, cluster: SimCluster) -> Arc<Self> {
+        let peer = Arc::new(Self {
             member: member.to_owned(),
             owner: Arc::new(owner),
             cluster,
             extensions: OnceLock::new(),
-        }
+            self_peer: OnceLock::new(),
+        });
+        let _ = peer.self_peer.set(Arc::downgrade(&peer));
+        peer
     }
 
     pub(super) fn set_extensions(
@@ -378,6 +383,13 @@ impl SimGroupPeer {
         extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     ) {
         let _ = self.extensions.set(extensions);
+    }
+
+    fn peer_handle(&self) -> Arc<dyn GroupPeer> {
+        self.self_peer
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("invariant: SimGroupPeer self_peer set at construction")
     }
 
     async fn dispatch_local_extension(
@@ -392,7 +404,12 @@ impl SimGroupPeer {
                 format!("unknown peer extension `{method}` on `{}`", self.member),
             ));
         };
-        handler.handle(sender, LeadEpoch::new(1), payload).await
+        let context = PeerExtensionContext {
+            sender_member: sender,
+            lead_epoch: LeadEpoch::new(1),
+            peer: self.peer_handle(),
+        };
+        handler.handle(context, payload).await
     }
 }
 
@@ -435,6 +452,7 @@ impl GroupPeer for SimGroupPeer {
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
         if member == self.member {
             let local_ext = self.extensions.get().cloned();
+            let peer = self.peer_handle();
             let sender = self.member.clone();
             let target = member;
             let is_forward = extension_method == PEER_FORWARD_LINKS;
@@ -454,7 +472,12 @@ impl GroupPeer for SimGroupPeer {
                         format!("unknown local peer extension `{extension_method}`"),
                     ));
                 };
-                let res = handler.handle(sender, LeadEpoch::new(1), payload).await;
+                let context = PeerExtensionContext {
+                    sender_member: sender,
+                    lead_epoch: LeadEpoch::new(1),
+                    peer,
+                };
+                let res = handler.handle(context, payload).await;
                 if fault == Some(PeerExtensionFault::DropReplyAfterExec) {
                     return Err(internal_err(format!(
                         "injected dropped reply after `{extension_method}` executed"
@@ -1041,11 +1064,7 @@ pub(super) async fn start_member_host_with_storage(
         None
     };
 
-    let peer = Arc::new(SimGroupPeer::new(
-        member,
-        host.owner().child(),
-        cluster.clone(),
-    ));
+    let peer = SimGroupPeer::new(member, host.owner().child(), cluster.clone());
     let (local_tx, mut local_rx) = tokio::sync::mpsc::unbounded_channel::<(
         Value,
         tokio::sync::oneshot::Sender<Result<Value, CallError>>,

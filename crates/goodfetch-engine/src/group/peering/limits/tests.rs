@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 use super::super::control_state::{replicate_control_state, sync_control_state};
 use super::super::erasure::{retry_pending_erasures, sync_pending_erasures};
 use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{PeerServices, Peering};
+use super::super::{LoopbackPeerServices, Peering};
 use super::{
     GroupMemberLedger, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, serve_local_redirect,
     start_local_redirect,
@@ -81,8 +81,8 @@ fn make_services(
     response_cache: &ResponseCache,
     events: &Events,
     metrics: &Metrics,
-) -> PeerServices {
-    PeerServices {
+) -> LoopbackPeerServices {
+    LoopbackPeerServices {
         settings: Some(settings.clone()),
         ledger: Some(ledger.clone()),
         response_cache: Some(response_cache.clone()),
@@ -90,7 +90,7 @@ fn make_services(
         metrics: Some(metrics.clone()),
         home: Some(home.clone()),
         owner: Some(Arc::clone(owner)),
-        ..PeerServices::default()
+        ..LoopbackPeerServices::default()
     }
 }
 
@@ -994,9 +994,9 @@ fn rejoining_group_member_syncs_pending_erasures_before_serving() {
                 lead.peering.highest_epoch().await,
                 Vec::new(),
                 clock,
-                PeerServices {
+                LoopbackPeerServices {
                     response_cache: Some(rejoined_cache.clone()),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .unwrap(),
@@ -1064,7 +1064,7 @@ fn erasure_sync_propagates_pending_erasures_store_read_error() {
                 lead.peering.highest_epoch().await,
                 vec!["lead".to_owned()],
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -1103,7 +1103,7 @@ fn erasure_sync_propagates_pending_erasures_store_read_error() {
                 lead.peering.highest_epoch().await,
                 Vec::new(),
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -1197,7 +1197,7 @@ fn erasure_sync_rejects_stale_lead_epoch_from_peer() {
                 raised_epoch,
                 Vec::new(),
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -1336,9 +1336,9 @@ fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
                 lead.peering.highest_epoch().await,
                 Vec::new(),
                 clock,
-                PeerServices {
+                LoopbackPeerServices {
                     response_cache: Some(rejoined_cache.clone()),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .unwrap(),

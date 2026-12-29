@@ -4114,14 +4114,12 @@ mod tests {
             let epoch = LeadEpoch::new(1);
             if notice.get("record").is_some() {
                 ReportIncompleteForwardHandler(Arc::clone(&lead)).handle(
-                    member,
-                    epoch,
+                    crate::coordinator::test_ext_ctx(member, epoch),
                     notice.clone(),
                 )
             } else {
                 crate::coordinator::handoff::ForwardRecoveredHandler(Arc::clone(&lead)).handle(
-                    member,
-                    epoch,
+                    crate::coordinator::test_ext_ctx(member, epoch),
                     notice.clone(),
                 )
             }
@@ -4515,7 +4513,10 @@ mod tests {
         router.forward(forwarded_items(3, "gamma.test", 1));
         owner.wait().await;
         ReportIncompleteForwardHandler(after)
-            .handle("part-0".to_owned(), LeadEpoch::new(1), earlier)
+            .handle(
+                crate::coordinator::test_ext_ctx("part-0".to_owned(), LeadEpoch::new(1)),
+                earlier,
+            )
             .await
             .unwrap();
         let persisted = crate::store::load_record(&fixture.store, &fixture.original.crawl_id)
@@ -4723,7 +4724,10 @@ mod tests {
             notice["settlement"]["lost"]["cancelled"] = json!(4);
             notice["record"]["undelivered_count"] = json!(4);
             crate::coordinator::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
-                .handle("part-0".to_owned(), LeadEpoch::new(1), notice)
+                .handle(
+                    crate::coordinator::test_ext_ctx("part-0".to_owned(), LeadEpoch::new(1)),
+                    notice,
+                )
                 .await
                 .unwrap();
         }
@@ -5138,7 +5142,10 @@ mod tests {
             .active_forwarders
             .insert(run.clone(), handle);
         ForwardStatusHandler(Arc::clone(state))
-            .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id":run}))
+            .handle(
+                crate::coordinator::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+                json!({"run_id":run}),
+            )
             .await
             .unwrap()
     }

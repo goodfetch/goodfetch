@@ -36,7 +36,7 @@ use crate::user_store::UserStore;
 /// Dropping the future stops reporting further writes; each completed
 /// report is idempotent (upsert by `run_id`).
 pub(super) async fn feed_run_index(peering: Arc<Peering>, owner: TaskOwner) {
-    let Some(run_index) = peering.services.run_index.clone() else {
+    let Some(run_index) = peering.services.run_index().cloned() else {
         return;
     };
     let mut writes = run_index.subscribe_writes();
@@ -138,7 +138,7 @@ impl Peering {
         let name = presented_name(presented, &params.member)?;
         let owner = name.as_str().to_owned();
         let mut reported = 0_u64;
-        if let Some(run_index) = &self.services.run_index {
+        if let Some(run_index) = self.services.run_index() {
             for mut row in params.rows {
                 // Passive reports (such as a restarted or re-added Group member
                 // syncing its kept volume) must never hijack a Run already

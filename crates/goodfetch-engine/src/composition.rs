@@ -294,12 +294,42 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn serves_accounts(&self) -> bool;
 }
 
-/// The Daemon handle and `exposed` flag installed on [`EngineContext`] while
-/// `daemon::serve` runs so locally dispatched group-forwarded calls see the
-/// real Daemon state (ADRs 0055, 0089 and 0149).
+/// The Daemon handle and `exposed` flag installed while `daemon::serve` runs
+/// so locally dispatched group-forwarded calls see the real Daemon state
+/// (ADRs 0055, 0089 and 0149).
 pub(crate) struct DaemonDispatch {
     pub(crate) side: Arc<dyn DaemonSide>,
     pub(crate) exposed: bool,
+}
+
+/// Typed shared holder wiring [`DaemonDispatch`] from `daemon::serve` to
+/// `rpc::connection::RpcLocalDispatcher` without type erasure on
+/// [`EngineContext`] (ADR 0126).
+#[derive(Clone, Default)]
+pub(crate) struct DaemonDispatchSlot {
+    inner: Arc<crate::sync::Mutex<Option<Arc<DaemonDispatch>>>>,
+}
+
+impl DaemonDispatchSlot {
+    /// Creates an initially empty slot.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs or replaces the running Daemon's dispatch handle.
+    pub(crate) fn set(&self, dispatch: Option<Arc<DaemonDispatch>>) {
+        *self.inner.lock() = dispatch;
+    }
+
+    /// Reads the running Daemon's dispatch handle, if serving.
+    pub(crate) fn get(&self) -> Option<Arc<DaemonDispatch>> {
+        self.inner.lock().clone()
+    }
+
+    /// Clears the stored handle at shutdown so no reference cycle survives.
+    pub(crate) fn clear(&self) {
+        *self.inner.lock() = None;
+    }
 }
 
 impl CallContext {
@@ -545,6 +575,12 @@ impl CallContext {
     /// engine.
     pub(crate) fn daemon(&self) -> Option<&Arc<dyn DaemonSide>> {
         self.connection.daemon.as_ref()
+    }
+
+    /// The Daemon's Live view driver when this call is served by a Daemon, or
+    /// `None` on an Attached engine.
+    pub(crate) fn daemon_live_view(&self) -> Option<LiveView> {
+        self.connection.daemon.as_deref().map(DaemonSide::live_view)
     }
 
     /// Whether this call is served by a Daemon rather than an Attached engine.
@@ -1078,9 +1114,9 @@ impl PreparedHandler<'_> {
 
 pub(crate) use crate::engine_context::NotificationDispatcher;
 pub use crate::engine_context::{
-    AdoptHookOutcome, AdoptPeerClient, GroupMembershipContext, GroupMembershipHook,
-    GroupRuntimeHandles, LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionHandler,
-    RunAdoptHook,
+    AdoptHookOutcome, AdoptPeerClient, GroupHostHandles, GroupMembershipContext,
+    GroupMembershipHook, LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionContext,
+    PeerExtensionHandler, RunAdoptHook,
 };
 pub use crate::run_state::LimitScopeReader;
 

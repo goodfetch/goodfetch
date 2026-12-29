@@ -11,7 +11,7 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_test_support::TestEnv;
 use secrecy::ExposeSecret;
 
-use super::{PeerServices, Peering};
+use super::{LoopbackPeerServices, PeerServices, Peering};
 use crate::clock::Clock;
 use crate::group::identity::KeptIdentity;
 use crate::group::store::{self, Certified, Joining, STORE};
@@ -73,14 +73,14 @@ pub(super) struct Lead {
 /// The Lead Daemon `lead` of a group formed at `now()`, its certificate
 /// due for renewal at `renew_at`, serving at `clock`.
 pub(super) async fn lead(clock: Clock, renew_at: SystemTime) -> Lead {
-    lead_with_services(clock, renew_at, PeerServices::default()).await
+    lead_with_services(clock, renew_at, LoopbackPeerServices::default()).await
 }
 
 /// As [`lead`], wired with custom `services` (such as a `RunIndex`).
 pub(super) async fn lead_with_services(
     clock: Clock,
     renew_at: SystemTime,
-    services: PeerServices,
+    services: impl Into<PeerServices>,
 ) -> Lead {
     let env = TestEnv::new();
     let store = opened(&env);
@@ -107,6 +107,7 @@ pub(super) async fn lead_with_services(
         )
         .unwrap(),
     );
+    peering.set_self_peer(Arc::downgrade(&peering));
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     Lead {
@@ -188,13 +189,13 @@ pub(super) struct Member {
 }
 
 pub(super) async fn joined(kept: &KeptIdentity, clock: Clock) -> Member {
-    joined_with_services(kept, clock, PeerServices::default()).await
+    joined_with_services(kept, clock, LoopbackPeerServices::default()).await
 }
 
 pub(super) async fn joined_with_services(
     kept: &KeptIdentity,
     clock: Clock,
-    services: PeerServices,
+    services: impl Into<PeerServices>,
 ) -> Member {
     let env = TestEnv::new();
     let store = opened(&env);

@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::super::loopback::{self, Lead, clock_at, identity, now, opened_store};
-use super::super::{PeerServices, Peering, ask_lead};
+use super::super::{LoopbackPeerServices, Peering, ask_lead};
 use crate::engine_context::{
     EventsRoute, ForwardedCall, LiveViewRoute, LocalDispatcher, RoutedCall,
 };
@@ -219,7 +219,7 @@ async fn spawn_member(
     lead: &Lead,
     name: &str,
     clock: crate::clock::Clock,
-    services: PeerServices,
+    services: LoopbackPeerServices,
 ) -> PeerNode {
     let env = TestEnv::new();
     let store = opened_store(&env);
@@ -285,10 +285,10 @@ async fn lead_with_index(clock: crate::clock::Clock) -> (Lead, RunIndex, Arc<Tas
         None,
         Arc::clone(&owner),
     );
-    let services = PeerServices {
+    let services = LoopbackPeerServices {
         run_index: Some(run_index.clone()),
         owner: Some(Arc::clone(&owner)),
-        ..PeerServices::default()
+        ..LoopbackPeerServices::default()
     };
     let lead =
         loopback::lead_with_services(clock, now() + Duration::from_hours(12), services).await;
@@ -330,14 +330,15 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
         let disp_b = RecordingDispatcher::new("member-b");
         let disp_c = RecordingDispatcher::new("member-c");
 
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -345,9 +346,9 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
             &lead,
             "member-c",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_c) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -692,9 +693,9 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 owner: Some(Arc::clone(&member_a_owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -711,9 +712,9 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 live_view: Some(lv_b),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -738,10 +739,10 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-c",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 events: Some(events_c.clone()),
                 live_view: Some(lv_c),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -794,7 +795,8 @@ fn lead_lookup_routes_lead_owned_daemon_run() {
     goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
 
         let lead_run = RunId::parse("run-on-lead").unwrap();
         let mut lead_row = index_row(lead_run.as_str(), "lead");
@@ -828,7 +830,8 @@ fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
     goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
 
         let lead_run = RunId::parse("run-on-lead-moved").unwrap();
         let mut lead_row = index_row(lead_run.as_str(), "lead");
@@ -870,14 +873,15 @@ fn placed_run_start_caches_engine_generated_run_id_route() {
             "member-b",
             json!({ "run_id": generated_run.as_str(), "served_by": "member-b" }),
         );
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -938,14 +942,15 @@ fn placed_run_start_error_reply_does_not_cache_route() {
             "member-b",
             json!({ "code": -32000, "message": "limit reached" }),
         );
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1045,9 +1050,9 @@ domains = ["example.com"]
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1101,9 +1106,9 @@ fn unreachable_group_member_dials_emit_group_member_unreachable() {
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 owner: Some(Arc::clone(&member_a_owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;

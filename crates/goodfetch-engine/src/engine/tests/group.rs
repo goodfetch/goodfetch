@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use super::{Client, attached_on, engine_with, opened, owed, request};
 use crate::call_error::CallError;
 use crate::composition::{
-    Contribution, GroupMembershipContext, GroupMembershipHook, GroupRuntimeHandles,
+    Contribution, GroupHostHandles, GroupMembershipContext, GroupMembershipHook,
 };
-use crate::engine_context::{EngineContext, GroupPeer};
+use crate::engine_context::GroupPeer;
 use crate::settings::Resolved;
 use crate::sync::Mutex;
 
@@ -158,38 +158,21 @@ impl GroupMembershipHook for RecordingMembershipHook {
         Box::pin(async { Ok(()) })
     }
 
-    fn bind_stores(&self, _engine: &EngineContext) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        self.0.events.lock().push("bind_stores");
+    fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.0.events.lock().push("bind_host");
+        self.0
+            .runtime_peer_present
+            .lock()
+            .push(host.peer.as_ref().and_then(Weak::upgrade).is_some());
+        if let Some(peer) = host.peer {
+            *self.0.last_peer.lock() = Some(peer);
+        }
         Box::pin(async {})
     }
 
-    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>) {
-        let mut events = self.0.events.lock();
-        match handles {
-            Some(handles) => {
-                events.push("bind_runtime:some");
-                self.0
-                    .runtime_peer_present
-                    .lock()
-                    .push(handles.peer.as_ref().and_then(Weak::upgrade).is_some());
-                if let Some(peer) = handles.peer {
-                    *self.0.last_peer.lock() = Some(peer);
-                }
-            }
-            None => {
-                events.push("bind_runtime:none");
-            }
-        }
-    }
-
-    fn bind_peer(&self, peer: Option<Weak<dyn GroupPeer>>) {
-        let mut events = self.0.events.lock();
-        if let Some(weak) = peer {
-            events.push("bind_peer:some");
-            *self.0.last_peer.lock() = Some(weak);
-        } else {
-            events.push("bind_peer:none");
-        }
+    fn unbind_host(&self) {
+        self.0.events.lock().push("unbind_host");
+        *self.0.last_peer.lock() = None;
     }
 
     fn on_member_added(
@@ -234,29 +217,21 @@ fn group_membership_hooks_bind_runtime_eagerly_follow_peer_and_clear_on_shutdown
         // Keep `client` open (with ZERO Client RPCs or `hello` sent) so the
         // Engine stays alive while we assert eager post-wiring binding order.
         for _ in 0..50 {
-            if log_during.events.lock().contains(&"bind_runtime:some") {
+            if log_during.events.lock().contains(&"bind_host") {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            *log_during.events.lock(),
-            vec!["bind_peer:some", "bind_stores", "bind_runtime:some"]
-        );
+        assert_eq!(*log_during.events.lock(), vec!["bind_host"]);
         assert_eq!(*log_during.runtime_peer_present.lock(), vec![true]);
         drop(client);
     });
 
-    // After engine shutdown (`clear_runtime_handles`), peer and runtime bindings
-    // must both be cleared.
+    // After engine shutdown (`clear_runtime_handles`), host binding must be cleared.
     let events = log.events.lock().clone();
     assert!(
-        events.contains(&"bind_peer:none"),
-        "expected bind_peer(None) on shutdown: {events:?}"
-    );
-    assert!(
-        events.contains(&"bind_runtime:none"),
-        "expected bind_runtime(None) on shutdown: {events:?}"
+        events.contains(&"unbind_host"),
+        "expected unbind_host on shutdown: {events:?}"
     );
     drop(engine);
     assert!(

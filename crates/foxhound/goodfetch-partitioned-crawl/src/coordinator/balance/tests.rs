@@ -491,8 +491,7 @@ async fn peer_handlers_reject_deferred_settlements_before_hydration() {
 
     let report_err = ReportIncompleteForwardHandler(Arc::clone(&state))
         .handle(
-            "worker-1".to_owned(),
-            LeadEpoch::new(1),
+            crate::coordinator::test_ext_ctx("worker-1".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(ReportIncompleteForwardRequest {
                 crawl_id: run_id("crawl"),
                 record: typed,
@@ -508,8 +507,7 @@ async fn peer_handlers_reject_deferred_settlements_before_hydration() {
     deferred_rec.deferred = Some(ForwardingOutcome::Recovered);
     let recovered_err = ForwardRecoveredHandler(state)
         .handle(
-            "worker-1".to_owned(),
-            LeadEpoch::new(1),
+            crate::coordinator::test_ext_ctx("worker-1".to_owned(), LeadEpoch::new(1)),
             serde_json::to_value(ForwardRecoveredRequest {
                 crawl_id: run_id("crawl"),
                 settlement: deferred_rec,

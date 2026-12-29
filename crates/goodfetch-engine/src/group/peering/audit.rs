@@ -82,7 +82,7 @@ async fn read_entries_after_with_retry(
 /// Dropping the future stops sending further entries; every completed send is
 /// idempotent on `(member, member_sequence)`.
 pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
-    let Some(audit) = peering.services.audit.clone() else {
+    let Some(audit) = peering.services.audit().cloned() else {
         return;
     };
     let mut appends = audit.subscribe_appends();
@@ -262,7 +262,7 @@ impl Peering {
                 "local retention Audit log entries cannot be appended over the peer link",
             ));
         }
-        let Some(audit) = self.services.audit.as_ref() else {
+        let Some(audit) = self.services.audit() else {
             return Err(internal(&"the Lead Daemon has no Audit log wired"));
         };
         let mut appended = 0_u64;
@@ -319,7 +319,7 @@ mod tests {
     use crate::audit::{AuditLog, Origin};
     use crate::clock::Clock;
     use crate::group::accepting;
-    use crate::group::peering::{PeerServices, ask_lead, loopback};
+    use crate::group::peering::{LoopbackPeerServices, ask_lead, loopback};
     use crate::home::Home;
     use crate::sync::Mutex;
     use crate::tasks::{BlockingPolicy, TaskOwner};
@@ -400,9 +400,9 @@ mod tests {
             let clock = loopback::clock_at(now);
             let (_lead_env, lead_audit) = test_audit_log("lead");
 
-            let services = PeerServices {
+            let services = LoopbackPeerServices {
                 audit: Some(lead_audit.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             };
             let lead =
                 loopback::lead_with_services(clock, now + Duration::from_hours(24), services).await;
@@ -499,9 +499,9 @@ mod tests {
             let lead = loopback::lead_with_services(
                 clock,
                 now + Duration::from_hours(24),
-                PeerServices {
+                LoopbackPeerServices {
                     audit: Some(lead_audit.clone()),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .await;
@@ -613,9 +613,9 @@ mod tests {
             let lead = loopback::lead_with_services(
                 clock,
                 now + Duration::from_hours(24),
-                PeerServices {
+                LoopbackPeerServices {
                     audit: Some(lead_audit.clone()),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .await;
@@ -630,9 +630,9 @@ mod tests {
             let member = loopback::joined_with_services(
                 &member_kept,
                 clock,
-                PeerServices {
+                LoopbackPeerServices {
                     audit: Some(member_audit.clone()),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .await;

@@ -254,6 +254,8 @@ interface Waiting {
   readonly onDispatch: (() => void) | undefined;
   /** In-flight timeout timer when `deadline.rewriteTimeoutParam === false`. */
   inFlightTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Reduced explicit wire timeout (ms) sent on first dispatch if queue wait lowered it. */
+  firstDispatchedTimeoutMs: number | undefined;
   /** Its timeout, which fails it while the Client holds it back; `undefined` for none. */
   readonly deadline: HeldDeadline | undefined;
 }
@@ -315,20 +317,22 @@ function heldDeadline(
 }
 
 /**
- * The request of the call `id` of `method` with `params`, sent once it
- * left the queue: with what is left of its own timeout as its `timeout`,
- * so the timeout counts from the call's start (ADR 0080; issue 3193), or
- * `request` as it was encoded when no time passed.
+ * Remaining explicit timeout milliseconds when leaving the queue, or
+ * `undefined` when no full millisecond elapsed (zero re-encode on nominal
+ * calls; ADR 0038, 2026-12-28).
  */
-function withTimeLeft(
-  id: MessageId,
-  { method, params, deadline }: Timed,
-  request: Uint8Array,
-): Uint8Array {
+function reducedTimeLeftMs(deadline: HeldDeadline): number | undefined {
   const left = Math.ceil(deadline.startedAt + deadline.limit.value - Date.now());
-  return left >= deadline.limit.value
-    ? request
-    : encodeMessage({ id, method, params: { ...params, timeout: Math.max(left, 1) } });
+  return left >= deadline.limit.value ? undefined : Math.max(left, 1);
+}
+
+/**
+ * The request of the call `id` of `method` with `params`, sent once it
+ * left the queue with `leftMs` remaining of its own timeout (ADR 0080;
+ * issue 3193).
+ */
+function withTimeLeft(id: MessageId, { method, params }: Timed, leftMs: number): Uint8Array {
+  return encodeMessage({ id, method, params: { ...params, timeout: leftMs } });
 }
 
 /** A queued call whose own timeout it is sent with: what it is encoded from again. */
@@ -496,6 +500,19 @@ export interface OpenCall {
   readonly result: Promise<unknown>;
 }
 
+/**
+ * Outcome of a call from `callOutcome`: preserves any reduced first-dispatched
+ * explicit wire timeout (ms) alongside failures without extra allocations or
+ * re-encodes on nominal dispatch (ADR 0038, 2026-12-28).
+ */
+export type ChannelCallOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | {
+      readonly ok: false;
+      readonly error: unknown;
+      readonly firstDispatchedTimeoutMs: number | undefined;
+    };
+
 /** One transport's calls. */
 export class Channel {
   /** The link calls are sent over: the first, then each one reached again. */
@@ -549,9 +566,33 @@ export class Channel {
   /** Sends `method` and answers its result, or fails with its error. */
   call(method: string, params: unknown, options: ChannelCallOptions = {}): Promise<unknown> {
     try {
-      return this.open(method, params, options).result;
+      return this.#openInternal(method, params, options).result;
     } catch (error) {
       return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Sends `method` and returns its typed outcome, carrying any reduced
+   * first-dispatched explicit wire timeout (ms) on failure so `run_moved`
+   * redirects preserve the reduced budget (ADR 0038, 2026-12-28).
+   */
+  async callOutcome(
+    method: string,
+    params: unknown,
+    options: ChannelCallOptions = {},
+  ): Promise<ChannelCallOutcome> {
+    let waiting: Waiting | undefined;
+    try {
+      const opened = this.#openInternal(method, params, options);
+      waiting = opened.waiting;
+      return { ok: true, value: await opened.result };
+    } catch (error) {
+      return {
+        ok: false,
+        error,
+        firstDispatchedTimeoutMs: waiting?.firstDispatchedTimeoutMs,
+      };
     }
   }
 
@@ -561,14 +602,27 @@ export class Channel {
    * `events.subscribe`, whose notifications `notified` hears.
    */
   open(method: string, params: unknown, options: ChannelOpenOptions = {}): OpenCall {
+    const { id, result } = this.#openInternal(method, params, options);
+    return { id, result };
+  }
+
+  #openInternal(
+    method: string,
+    params: unknown,
+    options: ChannelOpenOptions = {},
+  ): OpenCall & { readonly waiting: Waiting | undefined } {
     const { signal } = options;
     const id = this.#nextId;
     this.#nextId += 1;
     if (signal?.aborted === true) {
-      return { id, result: Promise.reject(signal.reason) };
+      return { id, result: Promise.reject(signal.reason), waiting: undefined };
     }
     if (this.#failure !== undefined) {
-      return { id, result: Promise.reject(this.#inCall(this.#failure, method)) };
+      return {
+        id,
+        result: Promise.reject(this.#inCall(this.#failure, method)),
+        waiting: undefined,
+      };
     }
     // Encoded before the call waits, so params that cannot be encoded, such
     // as a BigInt, fail this call alone and leave no waiter behind.
@@ -576,16 +630,17 @@ export class Channel {
     try {
       request = encodeMessage({ id, method, params });
     } catch (error) {
-      return { id, result: Promise.reject(error) };
+      return { id, result: Promise.reject(error), waiting: undefined };
     }
     const overloaded = this.#overloadedBy(request.length);
     if (overloaded !== undefined) {
-      return { id, result: Promise.reject(overloaded) };
+      return { id, result: Promise.reject(overloaded), waiting: undefined };
     }
     const again = this.#againOf(id, method, request, options);
     const deadline = heldDeadline(options.deadline, this.#settingTimeouts);
+    let waiting: Waiting | undefined;
     const answer = new Promise<unknown>((resolve, reject) => {
-      this.#waiting.set(id, {
+      waiting = {
         method,
         resolve,
         reject,
@@ -594,22 +649,24 @@ export class Channel {
         dispatched: undefined,
         onDispatch: options.onDispatch,
         inFlightTimer: undefined,
+        firstDispatchedTimeoutMs: undefined,
         deadline,
-      });
+      };
+      this.#waiting.set(id, waiting);
     });
     let result = answer;
     if (signal !== undefined) {
       const abort = (): void => {
-        const waiting = this.#waiting.get(id);
-        if (waiting !== undefined) {
+        const entry = this.#waiting.get(id);
+        if (entry !== undefined) {
           this.#waiting.delete(id);
-          clearTimeout(waiting.inFlightTimer);
-          waiting.inFlightTimer = undefined;
+          clearTimeout(entry.inFlightTimer);
+          entry.inFlightTimer = undefined;
           // A queued call leaves the queue unsent; a sent one is cancelled.
           if (this.#unqueue(id) === undefined) {
             this.#send({ method: CANCEL, params: { id } });
           }
-          waiting.reject(signal.reason);
+          entry.reject(signal.reason);
         }
       };
       signal.addEventListener("abort", abort, { once: true });
@@ -625,9 +682,9 @@ export class Channel {
       this.#enqueue(id, method, { request, timer: undefined, notes: [], timed, deadline });
     }
     if (signal === undefined) {
-      return { id, result: answer };
+      return { id, result: answer, waiting };
     }
-    return { id, result };
+    return { id, result, waiting };
   }
 
   /**
@@ -675,6 +732,7 @@ export class Channel {
         dispatched: undefined,
         onDispatch: undefined,
         inFlightTimer: undefined,
+        firstDispatchedTimeoutMs: undefined,
         deadline: undefined,
       });
     });
@@ -839,7 +897,18 @@ export class Channel {
         continue;
       }
       this.#unqueue(id);
-      this.#dispatch(id, timed === undefined ? request : withTimeLeft(id, timed, request));
+      let frame = request;
+      if (timed !== undefined) {
+        const reduced = reducedTimeLeftMs(timed.deadline);
+        if (reduced !== undefined) {
+          frame = withTimeLeft(id, timed, reduced);
+          const waiting = this.#waiting.get(id);
+          if (waiting !== undefined) {
+            waiting.firstDispatchedTimeoutMs = reduced;
+          }
+        }
+      }
+      this.#dispatch(id, frame);
       for (const note of notes) {
         this.#write(note);
       }

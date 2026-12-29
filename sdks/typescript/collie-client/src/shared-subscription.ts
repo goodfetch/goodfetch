@@ -27,27 +27,33 @@ export interface Reader {
 
 /** The Subscription in flight, and what cancels it. */
 interface Open {
+  readonly key: string | undefined;
   readonly stream: Stream;
   readonly cancel: AbortController;
   /** Counts one event settled, granting more credits as they add up. */
   readonly settle: () => void;
+  readers: Set<Reader>;
 }
 
-/** One Connection's Subscription, shared by the listeners that read it. */
+/**
+ * One Connection's shared Subscriptions, keyed by optional `Run ID`
+ * (`undefined` = local global with no peer fan-out; `string` = per-Run
+ * `events.subscribe { run_id }`; ADR 0055).
+ */
 export class SharedSubscription {
   /** How many events each listener's own queue holds, the one it has included: `connection.maxListenerQueue`. */
   readonly listenerQueue: number;
-  readonly #open: (options: ChannelOpenOptions) => Stream;
+  readonly #open: (options: ChannelOpenOptions, runId?: string) => Stream;
   readonly #logger: Logger | undefined;
-  #readers = new Set<Reader>();
-  #current: Open | undefined;
+  readonly #current = new Map<string | undefined, Open>();
 
   /**
-   * `open` sends `events.subscribe`; `logger` hears that the stream fell
-   * behind; `listenerQueue` bounds each listener's own queue.
+   * `open` sends `events.subscribe` (optionally scoped to `runId`); `logger`
+   * hears that the stream fell behind; `listenerQueue` bounds each listener's
+   * own queue.
    */
   constructor(
-    open: (options: ChannelOpenOptions) => Stream,
+    open: (options: ChannelOpenOptions, runId?: string) => Stream,
     logger: Logger | undefined,
     listenerQueue: number,
   ) {
@@ -57,33 +63,50 @@ export class SharedSubscription {
   }
 
   /**
-   * Adds `reader`, sending the Subscription with its credits when none is in
-   * flight; the function returned removes it, and cancels the Subscription
-   * once no reader is left. Removing it again changes nothing.
+   * Adds `reader` under `runId` (`undefined` for the local global Subscription,
+   * or a Run ID for a per-Run `events.subscribe { run_id }`), sending the
+   * Subscription with its credits when none is in flight for that key; the
+   * function returned removes it, and cancels that Subscription once no reader
+   * is left. Removing it again changes nothing.
    */
-  join(reader: Reader): () => void {
-    this.#current ??= this.#subscribe();
-    this.#readers.add(reader);
+  join(reader: Reader, runId?: string): () => void {
+    let entry = this.#current.get(runId);
+    if (entry === undefined) {
+      entry = this.#subscribe(runId);
+      this.#current.set(runId, entry);
+    }
+    const current = entry;
+    current.readers.add(reader);
     return () => {
-      if (this.#readers.delete(reader) && this.#readers.size === 0) {
-        const current = this.#current;
-        this.#current = undefined;
-        current?.cancel.abort();
+      if (current.readers.delete(reader) && current.readers.size === 0) {
+        if (this.#current.get(runId) === current) {
+          this.#current.delete(runId);
+        }
+        current.cancel.abort();
       }
     };
   }
 
-  #subscribe(): Open {
+  #subscribe(runId: string | undefined): Open {
     const cancel = new AbortController();
-    const stream = this.#open({
-      signal: cancel.signal,
-      notified: (method, params) => {
-        if (method === "$/events" && !cancel.signal.aborted) {
-          this.#received(current, batchOf(params));
-        }
+    const stream = this.#open(
+      {
+        signal: cancel.signal,
+        notified: (method, params) => {
+          if (method === "$/events" && !cancel.signal.aborted) {
+            this.#received(current, batchOf(params));
+          }
+        },
       },
-    });
-    const current: Open = { stream, cancel, settle: regranting(stream, cancel.signal) };
+      runId,
+    );
+    const current: Open = {
+      key: runId,
+      stream,
+      cancel,
+      settle: regranting(stream, cancel.signal),
+      readers: new Set(),
+    };
     stream.result.then(
       () => this.#ended(current, undefined),
       (error: unknown) => this.#ended(current, { error }),
@@ -100,7 +123,7 @@ export class SharedSubscription {
       }
       // First, as a reader that takes it may be the last to leave.
       current.settle();
-      for (const reader of this.#readers) {
+      for (const reader of current.readers) {
         if (reader.takes(event)) {
           reader.take(event);
         }
@@ -126,11 +149,11 @@ export class SharedSubscription {
       return;
     }
     current.cancel.abort();
-    if (this.#current === current) {
-      this.#current = undefined;
+    if (this.#current.get(current.key) === current) {
+      this.#current.delete(current.key);
     }
-    const readers = this.#readers;
-    this.#readers = new Set();
+    const readers = current.readers;
+    current.readers = new Set();
     for (const reader of readers) {
       reader.ended(failure);
     }

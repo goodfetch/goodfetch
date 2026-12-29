@@ -81,7 +81,6 @@ import {
   type Transport,
   type TransportEnd,
 } from "./rpc.ts";
-import { resumable } from "./resumed-stream.ts";
 import { declaredHandlers, serveSdkHandlers } from "./sdk-handlers.ts";
 import {
   carry,
@@ -91,7 +90,7 @@ import {
   type TraceContextRunner,
   type TraceContextSource,
 } from "./trace-context.ts";
-import { batchOf, type LastRead } from "./stream.ts";
+import { openEventsStream, type RedirectedEventsChannel } from "./stream.ts";
 import { normalizeRedirectUrl } from "./remote-address.ts";
 import { openWebSocket } from "./websocket-transport.ts";
 import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
@@ -375,6 +374,8 @@ export class ClientConnection implements AsyncDisposable {
   #engineInstance: string | undefined;
   /** Aborted once the Connection closes its link, which then ends it rather than reaching the engine again. */
   readonly #closingLink = new AbortController();
+  /** Aborted when the Connection closes to cancel any open redirected streams immediately. */
+  readonly #closingStreams = new AbortController();
   #ended = false;
   #closing: Promise<void> | undefined;
   /** Reads the Trace context each call the program makes carries (ADR 0132), set after `hello`, before the first post-`hello` call. */
@@ -423,7 +424,7 @@ export class ClientConnection implements AsyncDisposable {
       reachable: () => !this.#ended,
       stream: (method, params, opened) => this.stream(method, params, opened),
       published: new SharedSubscription(
-        (opened) => this.#subscribe(opened),
+        (opened, runId) => this.#subscribe(opened, runId),
         this.#logger,
         options.listenerQueue ?? MAX_LISTENER_QUEUE,
       ),
@@ -533,29 +534,38 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
-   * `events.subscribe`, which a reconnect sends again after the last event
-   * it read, as the engine instance that published it, with the credits it
-   * had left, so its readers lose no event (spec 606).
+   * `events.subscribe`, optionally scoped to `runId` (ADR 0055): preserves
+   * `run_id` alongside `after` across relinks, follows single-hop
+   * `StreamRedirect` for Run-scoped Subscriptions, and re-issues on the main
+   * Connection if a redirected Subscription drops mid-stream (spec 606).
    */
-  #subscribe(opened: ChannelOpenOptions): Stream {
+  #subscribe(opened: ChannelOpenOptions, runId?: string): Stream {
     // It belongs to no one caller, so it carries no Trace context (ADR 0132).
-    return resumable<LastRead>((options) => this.#open("events.subscribe", {}, options), opened, {
-      read: (method, params) => {
-        if (method !== "$/events") {
-          return undefined;
-        }
-        const events = batchOf(params);
-        const newest = events.at(-1);
-        const instance = this.#engineInstance;
-        return {
-          count: events.length,
-          last:
-            newest === undefined || instance === undefined
-              ? undefined
-              : { engine_instance: instance, position: newest.position },
-        };
-      },
-      params: (last) => (last === undefined ? {} : { after: last }),
+    return this.#openEventsSubscribe(runId === undefined ? {} : { run_id: runId }, opened);
+  }
+
+  /**
+   * Opens an `events.subscribe` stream with relink param preservation,
+   * single-hop `StreamRedirect` / `run_moved` handling, and mid-stream primary
+   * re-issue (ADR 0055).
+   */
+  #openEventsSubscribe(
+    params: Readonly<Record<string, unknown>>,
+    options: ChannelOpenOptions,
+  ): Stream {
+    this.#openOrThrow("events.subscribe");
+    const signal =
+      options.signal === undefined
+        ? this.#closingStreams.signal
+        : AbortSignal.any([options.signal, this.#closingStreams.signal]);
+    return openEventsStream(this.#channel, {
+      params,
+      signal,
+      notified: options.notified,
+      engineInstance: () => this.#engineInstance,
+      isPrimaryClosed: () => this.#ended || this.#closing !== undefined,
+      redirect: (url, originalError, redirectSignal) =>
+        this.#openRedirectChannel(url, { signal: redirectSignal }, originalError),
     });
   }
 
@@ -931,6 +941,13 @@ export class ClientConnection implements AsyncDisposable {
   /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */
   #open(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     this.#openOrThrow(method);
+    if (method === "events.subscribe") {
+      return this.#openEventsSubscribe(isRecord(params) ? params : {}, options);
+    }
+    const streamSignal =
+      options.signal === undefined
+        ? this.#closingStreams.signal
+        : AbortSignal.any([options.signal, this.#closingStreams.signal]);
     let receivedAny = false;
     const wrappedNotified =
       options.notified === undefined
@@ -970,29 +987,28 @@ export class ClientConnection implements AsyncDisposable {
         throw error;
       }
       redirecting = true;
-      let redirected: Channel;
+      let redirected: RedirectedEventsChannel;
       try {
-        redirected = await this.#openRedirectChannel(
-          advertiseUrl,
-          { signal: options.signal },
-          error,
-        );
+        redirected = await this.#openRedirectChannel(advertiseUrl, { signal: streamSignal }, error);
       } catch (redirectError) {
         redirecting = false;
         throw redirectError;
       }
       try {
-        const next = redirected.open(method, params, options);
-        activeChannel = redirected;
+        const next = redirected.channel.open(method, params, {
+          ...options,
+          signal: streamSignal,
+        });
+        activeChannel = redirected.channel;
         activeId = next.id;
         redirecting = false;
         const totalCredits = grantedBeforeRedirect + pendingGrants;
         pendingGrants = 0;
         if (totalCredits > 0) {
-          redirected.notify("$/credit", { id: next.id, credits: totalCredits });
+          redirected.channel.notify("$/credit", { id: next.id, credits: totalCredits });
         }
         for (const note of pendingNotes.splice(0)) {
-          redirected.notify(note.method, remapParams(note.params));
+          redirected.channel.notify(note.method, remapParams(note.params));
         }
         return await next.result;
       } finally {
@@ -1054,33 +1070,44 @@ export class ClientConnection implements AsyncDisposable {
     carried: unknown,
     options: CallOptions,
   ): Promise<unknown> {
-    try {
-      return await this.#channel.call(operation, carried, options);
-    } catch (error) {
-      const advertiseUrl = runMovedAdvertiseUrl(error);
-      if (advertiseUrl === undefined) {
-        throw error;
-      }
-      return await this.#followRunMoved(advertiseUrl, operation, carried, options, error);
+    const outcome = await this.#channel.callOutcome(operation, carried, options);
+    if (outcome.ok) {
+      return outcome.value;
     }
+    const advertiseUrl = runMovedAdvertiseUrl(outcome.error);
+    if (advertiseUrl === undefined) {
+      throw outcome.error;
+    }
+    return await this.#followRunMoved(
+      advertiseUrl,
+      operation,
+      carried,
+      options,
+      outcome.firstDispatchedTimeoutMs,
+      outcome.error,
+    );
   }
 
   /**
    * Opens a temporary WebSocket channel to `advertiseUrl`, completes `hello`
-   * bounded by the tighter of `timeout.connect` and the call deadline, and
-   * checks `speaks()` on the redirected `hello` reply (ADR 0055).
+   * bounded by the tighter of `timeout.connect` and the call's first-dispatched
+   * timeout (or explicit deadline), and checks `speaks()` on the redirected
+   * `hello` reply (ADR 0038, ADR 0055).
    */
   async #openRedirectChannel(
     advertiseUrl: string,
     options: CallOptions,
     originalError: unknown,
-  ): Promise<Channel> {
+    firstDispatchedTimeoutMs?: number,
+  ): Promise<RedirectedEventsChannel> {
     const target = normalizeRedirectUrl(advertiseUrl);
     if (target === undefined) {
       throw originalError;
     }
     const connect = connectLimit(this.#options.timeout, this.#options.project);
-    const callMs = typeof options.deadline?.value === "number" ? options.deadline.value : undefined;
+    const callMs =
+      firstDispatchedTimeoutMs ??
+      (typeof options.deadline?.value === "number" ? options.deadline.value : undefined);
     let boundMs: number | undefined = connect?.value;
     if (callMs !== undefined && (boundMs === undefined || callMs < boundMs)) {
       boundMs = callMs;
@@ -1136,16 +1163,19 @@ export class ClientConnection implements AsyncDisposable {
         );
       }
       const { errorClasses, operationNames, bounds } = this.#options;
+      let transportEnded = false;
       const channel = new Channel(
         transport,
         {
-          ended: async () =>
-            new ClosedError(
+          ended: async () => {
+            transportEnded = true;
+            return new ClosedError(
               runtimeMessage("the redirected Group member closed the connection", {
                 fix: CONNECT_AGAIN,
               }),
               { fix: CONNECT_AGAIN },
-            ),
+            );
+          },
           failure: (error) => errorOfReply(error, errorClasses),
           operationNames,
           serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
@@ -1157,11 +1187,22 @@ export class ClientConnection implements AsyncDisposable {
         },
         bounds,
       );
+      let engineInstance: string | undefined;
       try {
         const answer = await channel.call("hello", this.#helloParams(this.#options), {
           signal: handshakeSignal,
         });
         this.#assertProtocolVersion(answer);
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the one answer checked is the protocol version it speaks, above (STYLE.md).
+        const greeted = fromWire(
+          answer,
+          { type: "HelloResult" satisfies CollieWireType },
+          collieWire.types,
+        ) as HelloResult;
+        channel.capCallsInFlight(greeted.maxCallsInFlight ?? Number.POSITIVE_INFINITY);
+        channel.boundByTimeoutSettings(greeted.timeouts ?? []);
+        engineInstance =
+          typeof greeted.engineInstance === "string" ? greeted.engineInstance : undefined;
       } catch (error) {
         await channel.close();
         if (timedOut) {
@@ -1169,7 +1210,12 @@ export class ClientConnection implements AsyncDisposable {
         }
         throw error;
       }
-      return channel;
+      return {
+        channel,
+        engineInstance,
+        transportEnded: () => transportEnded,
+        close: () => channel.close(),
+      };
     } catch (error) {
       if (timedOut) {
         throw exceeded();
@@ -1184,20 +1230,36 @@ export class ClientConnection implements AsyncDisposable {
 
   /**
    * Follows a `run_moved` redirect to the named Group member's `advertise_url`
-   * once (ADR 0055). A second redirect or any failure on the target raises.
+   * once (ADR 0038, ADR 0055). Sends any reduced `firstDispatchedTimeoutMs`
+   * untouched as wire `params["timeout"]` without subtracting redirect RTT or
+   * handshake duration; resolved `timeout.*` defaults apply afresh on target.
    */
   async #followRunMoved(
     advertiseUrl: string,
     operation: string,
     params: unknown,
     options: CallOptions,
+    firstDispatchedTimeoutMs: number | undefined,
     originalError: unknown,
   ): Promise<unknown> {
-    const channel = await this.#openRedirectChannel(advertiseUrl, options, originalError);
+    const redirected = await this.#openRedirectChannel(
+      advertiseUrl,
+      options,
+      originalError,
+      firstDispatchedTimeoutMs,
+    );
+    const redirectParams =
+      firstDispatchedTimeoutMs !== undefined && isRecord(params)
+        ? { ...params, timeout: firstDispatchedTimeoutMs }
+        : params;
+    const redirectOptions: CallOptions =
+      firstDispatchedTimeoutMs !== undefined && options.deadline !== undefined
+        ? { ...options, deadline: { ...options.deadline, value: firstDispatchedTimeoutMs } }
+        : options;
     try {
-      return await channel.call(operation, params, options);
+      return await redirected.channel.call(operation, redirectParams, redirectOptions);
     } finally {
-      await channel.close();
+      await redirected.close();
     }
   }
 
@@ -1368,6 +1430,7 @@ export class ClientConnection implements AsyncDisposable {
     const startedAt = Date.now();
     const closed = await within(this.#closeInOrder(), CLOSE_TIMEOUT);
     if (closed === TIMED_OUT) {
+      this.#closingStreams.abort(cancelledByClose());
       this.#channel.cancelAll(cancelledByClose());
       this.#engine?.kill();
       this.#closingLink.abort();
@@ -1396,6 +1459,7 @@ export class ClientConnection implements AsyncDisposable {
         failure ??= error;
       }
     }
+    this.#closingStreams.abort(cancelledByClose());
     this.#channel.cancelAll(cancelledByClose());
     // The link this close ends is not reached again; a Run closed above
     // waited for a link that had dropped to be reached again.

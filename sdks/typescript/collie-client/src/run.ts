@@ -13,6 +13,13 @@
 // failure waits in the Run for the next call on that value, or the `close()`
 // that closes it, to raise `listener_failed`; a value released first logs it.
 import { basename } from "node:path";
+import {
+  startBorrow,
+  type ActiveBorrow,
+  type BorrowOptions,
+  type BorrowableBrowser,
+  type BorrowablePage,
+} from "./borrow.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import type { ClientConnection, Stream } from "./client-connection.ts";
 import { saveFile } from "./file-saving.ts";
@@ -687,6 +694,17 @@ export class Run extends RunMembers implements AsyncDisposable {
   readonly #scope: RunScope;
   /** Whether the Run outlives its program (ADR 0102): its close then frees only the value. */
   readonly #detached: boolean;
+  /** Active `run.borrow()` relays owned by this Run, ended on `run.close()` / `Collie.close()`. */
+  readonly #borrows = new Set<ActiveBorrow>();
+  /** Borrowed Sessions keyed by Session ID so two borrowed pages in one context share one Session. */
+  readonly #borrowedSessions = new Map<
+    SessionId,
+    {
+      readonly scope: ValueScope;
+      readonly session: Session;
+      readonly borrows: Set<ActiveBorrow>;
+    }
+  >();
   #closing: Promise<void> | undefined;
   /**
    * The Run's Key-value store (ADR 0103), kept in its run state across a
@@ -889,6 +907,141 @@ export class Run extends RunMembers implements AsyncDisposable {
   }
 
   /**
+   * Relays the program's own Chromium-family browser (Playwright or Puppeteer)
+   * over the SDK's JSON-RPC connection with no port, under credits (ADRs 0056,
+   * 0078 and 0089). Each borrowed browser context maps to one Session of the
+   * Run, never closed by Collie; results are unguarded, Secrets raise
+   * `secret_input_refused`, `session.save_identity` raises
+   * `session_not_savable`, and Playwright's Firefox or WebKit raises
+   * `borrow_requires_cdp`. `$/cancel` or retiring the browser ends the borrow.
+   *
+   * Pass a Playwright or Puppeteer page to get a Collie `Page`, or a browser to
+   * get a `Session`. Borrow a crawler handler's page in the scoped form
+   * (`await using page = await run.borrow(crawlerPage)`) so the borrow ends
+   * with the handler; ending a borrow never closes the caller's page or
+   * browser, and closing the page from the crawler makes the Collie `Page`
+   * report `closed`. A second Run borrowing the same browser raises
+   * `browser_borrowed`.
+   *
+   * **Turn-taking rule (ADR 0114):** on a borrowed page, the program and Collie
+   * take turns — await each Collie call before the crawler's own driver acts on
+   * that page again. The other driver's keystrokes, pointer moves, DOM writes
+   * within a document, and same-document navigations are invisible to Collie;
+   * an AI verb whose document a navigation it did not start replaces fails with
+   * `page_navigated_during_call`. `borrow()` has no `exclusive` option;
+   * `exclusive` stays a `cdp_url` declaration.
+   *
+   * **What a borrow keeps:** the Effect journal, Plans, Success checks, Usage
+   * and Limits.
+   *
+   * **What a borrow loses:** the Guard's guarantee, typed Secrets, egress
+   * enforced below the browser (interception only), stealth, the Session pool,
+   * and resuming elsewhere.
+   *
+   * @experimental
+   */
+  borrow(page: BorrowablePage, options?: BorrowOptions): Promise<Page>;
+  borrow(browser: BorrowableBrowser, options?: BorrowOptions): Promise<Session>;
+  async borrow(
+    target: BorrowablePage | BorrowableBrowser,
+    options?: BorrowOptions,
+  ): Promise<Page | Session> {
+    warnEntry(collieOperations, "run.borrow");
+    ensureOpen(this.#scope, "run.borrow");
+    const active = await startBorrow(this.#host.connection, this.#scope.id, target, options);
+    this.#borrows.add(active);
+    const sessionEntry = this.#borrowedSessionFor(active.sessionId);
+    sessionEntry.borrows.add(active);
+
+    if (active.pageId !== undefined) {
+      const pageScope = valueIn(sessionEntry.scope);
+      const basePageHost = hostIn(this.#host, this.#scope, pageScope, active.pageId);
+      const pageHost: HandleHost<PageId, CollieOperationTypes> = {
+        ...basePageHost,
+        close: async () => {
+          if (this.#scope.state === "closed" || isClosed(pageScope)) {
+            pageScope.closed = true;
+            return;
+          }
+          pageScope.closing ??= (async () => {
+            await active.end();
+            pageScope.closed = true;
+          })();
+          try {
+            await pageScope.closing;
+          } catch (error) {
+            pageScope.closing = undefined;
+            throw error;
+          }
+          raiseFailuresWithin(this.#scope, pageScope, this.#host.logger);
+        },
+      };
+      active.onEnded(() => {
+        pageScope.closed = true;
+        this.#borrows.delete(active);
+        sessionEntry.borrows.delete(active);
+      });
+      return new Page(pageHost, sessionEntry.session);
+    }
+
+    active.onEnded(() => {
+      this.#borrows.delete(active);
+      sessionEntry.borrows.delete(active);
+    });
+    return sessionEntry.session;
+  }
+
+  #borrowedSessionFor(sessionId: SessionId): {
+    readonly scope: ValueScope;
+    readonly session: Session;
+    readonly borrows: Set<ActiveBorrow>;
+  } {
+    const existing = this.#borrowedSessions.get(sessionId);
+    if (existing !== undefined && !existing.scope.closed) {
+      return existing;
+    }
+    const scope = valueIn(undefined);
+    const borrows = new Set<ActiveBorrow>();
+    const baseHost = hostIn(this.#host, this.#scope, scope, sessionId);
+    const sessionHost: HandleHost<SessionId, CollieOperationTypes> = {
+      ...baseHost,
+      close: async (operation, params) => {
+        if (this.#scope.state === "closed" || isClosed(scope)) {
+          scope.closed = true;
+          return;
+        }
+        scope.closing ??= (async () => {
+          if (this.#host.reachable()) {
+            try {
+              await this.#host.calls.call(operation, params, {});
+            } catch (error) {
+              // If the Session already ended with its borrow, still end relays cleanly.
+              if (!(error instanceof ClosedError)) {
+                throw error;
+              }
+            }
+          }
+          for (const borrow of Array.from(borrows)) {
+            await borrow.end();
+          }
+          scope.closed = true;
+          this.#borrowedSessions.delete(sessionId);
+        })();
+        try {
+          await scope.closing;
+        } catch (error) {
+          scope.closing = undefined;
+          throw error;
+        }
+        raiseFailuresWithin(this.#scope, scope, this.#host.logger);
+      },
+    };
+    const entry = { scope, session: new Session(sessionHost), borrows };
+    this.#borrowedSessions.set(sessionId, entry);
+    return entry;
+  }
+
+  /**
    * Leaving the scope or `close()` stops the Run with a Checkpoint.
    * `finish()` ends it.
    *
@@ -928,6 +1081,10 @@ export class Run extends RunMembers implements AsyncDisposable {
       this.#scope.saveRecordingOnEnd = undefined;
     }
     try {
+      for (const borrow of Array.from(this.#borrows)) {
+        await borrow.end();
+      }
+      this.#borrowedSessions.clear();
       if (stops && this.#host.reachable()) {
         try {
           await this.#host.calls.call("run.abort", { runId: this.#scope.id }, {});

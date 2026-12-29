@@ -20,7 +20,16 @@ import os
 import threading
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Literal,
+    Protocol,
+    TypeVar,
+    cast,
+    overload,
+)
 
 import anyio
 
@@ -29,6 +38,14 @@ from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client._opened import Opened
+from goodfetch_collie_client.borrow import (
+    ActiveBorrow,
+    AsyncBorrowableBrowser,
+    AsyncBorrowablePage,
+    BorrowableBrowser,
+    BorrowablePage,
+    start_borrow,
+)
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.effect import (
     Effect,
@@ -38,6 +55,7 @@ from goodfetch_collie_client.effect import (
 )
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
+    CapabilityUnavailableError,
     ClosedError,
     ListenerFailedError,
 )
@@ -74,14 +92,22 @@ if TYPE_CHECKING:
     from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client._shared_subscription import SharedSubscription
     from goodfetch_collie_client.connection import ClientConnection
+    from goodfetch_collie_client.generated.handles import (
+        AsyncPage,
+        AsyncSession,
+        Page,
+        Session,
+    )
     from goodfetch_collie_client.generated.models import (
         ConfigExplainParams,
         KeyValueStoreAttempt,
+        PageId,
         ProjectSettings,
         RecordingSaved,
         RunId,
         RunProgress,
         RunStarted,
+        SessionId,
         SettingsExplanation,
     )
     from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
@@ -877,6 +903,112 @@ class _SyncOpenedEvents:
         )
 
 
+@dataclass
+class _BorrowedSessionEntry:
+    """Tracks one borrowed Session and the active `run.borrow()` relays on it."""
+
+    scope: _ValueScope
+    session: AsyncSession
+    borrows: set[ActiveBorrow]
+
+
+class _BorrowedPageHost(_AsyncHost["PageId"]):
+    """Host for a borrowed `AsyncPage`: `close()` ends the borrow, not the tab."""
+
+    def __init__(
+        self,
+        connection: RunHost,
+        run: _RunScope,
+        value: _ValueScope,
+        handle_id: PageId,
+        borrow: ActiveBorrow,
+    ) -> None:
+        super().__init__(connection, run, value, handle_id)
+        self._borrow = borrow
+
+    async def close(self, operation: str, params: BaseModel) -> None:
+        del params
+        value = self._value
+        assert value is not None
+        self._connection.ensure_owner(operation)
+        waited = False
+        while True:
+            if self.run.state == "closed" or value.is_closed():
+                value.closed = True
+                if waited:
+                    self.run.raise_failures_within(value)
+                return
+            if value.closing is not None:
+                await value.closing.wait()
+                waited = True
+                continue
+            closing = anyio.Event()
+            value.closing = closing
+            try:
+                await self.run.order.settled()
+                await self._borrow.end()
+                value.closed = True
+            finally:
+                value.closing = None
+                closing.set()
+            await self.run.stop_listeners(value)
+            self.run.raise_failures_within(value)
+            return
+
+
+class _BorrowedSessionHost(_AsyncHost["SessionId"]):
+    """Host for a borrowed `AsyncSession`: `close()` ends the Session and borrows."""
+
+    def __init__(
+        self,
+        connection: RunHost,
+        run: _RunScope,
+        value: _ValueScope,
+        handle_id: SessionId,
+        borrows: set[ActiveBorrow],
+        on_closed: Callable[[], None],
+    ) -> None:
+        super().__init__(connection, run, value, handle_id)
+        self._borrows = borrows
+        self._on_closed = on_closed
+
+    async def close(self, operation: str, params: BaseModel) -> None:
+        value = self._value
+        assert value is not None
+        self._connection.ensure_owner(operation)
+        waited = False
+        while True:
+            if self.run.state == "closed" or value.is_closed():
+                value.closed = True
+                if waited:
+                    self.run.raise_failures_within(value)
+                return
+            if value.closing is not None:
+                await value.closing.wait()
+                waited = True
+                continue
+            closing = anyio.Event()
+            value.closing = closing
+            try:
+                await self.run.order.settled()
+                if self._connection.reachable():
+                    try:
+                        await self._connection.call(operation, params)
+                    except ClosedError:
+                        # Session already ended with its borrow; still tear down relays.
+                        pass
+                for borrow in list(self._borrows):
+                    await borrow.end()
+                value.closed = True
+                self._on_closed()
+            finally:
+                value.closing = None
+                closing.set()
+            await self.run.stop_listeners(value)
+            self.run.raise_failures_within(value)
+            return
+
+
 _held: weakref.WeakKeyDictionary[AsyncRun, tuple[_AsyncHost[RunId], RunStarted]] = (
     weakref.WeakKeyDictionary()
 )
@@ -911,6 +1043,8 @@ class AsyncRun(AsyncRunMembers):
         self._scope = scope
         self._detached = detached
         self._closing = Once()
+        self._borrows: set[ActiveBorrow] = set()
+        self._borrowed_sessions: dict[str, _BorrowedSessionEntry] = {}
         self.key_value_store = AsyncKeyValueStore(host)
         """Its Key-value store (ADR 0103), whose writes commit at once."""
         conn = cast("ClientConnection", connection)
@@ -1164,6 +1298,107 @@ class AsyncRun(AsyncRunMembers):
         spawner()(reading.run)
         return AsyncSequence(reading)
 
+    @overload
+    async def borrow(self, target: AsyncBorrowablePage) -> AsyncPage: ...
+
+    @overload
+    async def borrow(self, target: AsyncBorrowableBrowser) -> AsyncSession: ...
+
+    async def borrow(
+        self,
+        target: AsyncBorrowablePage | AsyncBorrowableBrowser,
+    ) -> AsyncPage | AsyncSession:
+        """Borrows the program's own Playwright or Puppeteer page or browser.
+
+        Relays the program's own Chromium-family browser (Playwright or
+        Puppeteer) over the SDK's JSON-RPC connection with no port, under
+        credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps
+        to one Session of the Run, never closed by Collie; results are
+        unguarded, Secrets raise `secret_input_refused`,
+        `session.save_identity` raises `session_not_savable`, and Playwright's
+        Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring
+        the browser ends the borrow.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+
+        Take turns driving the page (ADR 0114): do not interleave Playwright or
+        Puppeteer commands on the same page while a Collie call is in flight.
+
+        Keeps: the Effect journal, Plans, Success checks, Usage, and Limits.
+        Loses: the Guard's guarantee, typed Secrets (`secret_input_refused`),
+        egress below the browser, stealth, the Session pool, and resuming
+        elsewhere (`session_not_savable`).
+
+        Passing a page returns a Collie `AsyncPage` whose `async with` scope
+        or `close()` ends the borrow without closing the caller's page; passing
+        a browser returns the `AsyncSession` for its default browser context.
+        Two pages from different browser contexts become two `AsyncSession`s;
+        a second Run borrowing the same browser raises `browser_borrowed`.
+        """
+        warn_entry("run.borrow", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._connection.ensure_owner("run.borrow")
+        self._scope.ensure_open("run.borrow")
+        borrow = await start_borrow(self._connection, self._scope.id, target)
+        self._borrows.add(borrow)
+        session_entry = self._borrowed_session(borrow.session_id)
+        session_entry.borrows.add(borrow)
+
+        def _forget_borrow() -> None:
+            self._borrows.discard(borrow)
+            session_entry.borrows.discard(borrow)
+
+        borrow.on_ended(_forget_borrow)
+
+        if borrow.page_id is None:
+            return session_entry.session
+
+        from goodfetch_collie_client.generated.handles import AsyncPage
+        from goodfetch_collie_client.generated.models import PageId
+
+        page_scope = _ValueScope(session_entry.scope)
+
+        def _mark_page_closed() -> None:
+            page_scope.closed = True
+
+        borrow.on_ended(_mark_page_closed)
+        page_host = _BorrowedPageHost(
+            self._connection,
+            self._scope,
+            page_scope,
+            PageId(borrow.page_id),
+            borrow,
+        )
+        return AsyncPage(page_host, session_entry.session)
+
+    def _borrowed_session(self, session_id: str) -> _BorrowedSessionEntry:
+        existing = self._borrowed_sessions.get(session_id)
+        if existing is not None and not existing.scope.is_closed():
+            return existing
+        from goodfetch_collie_client.generated.handles import AsyncSession
+        from goodfetch_collie_client.generated.models import SessionId
+
+        scope = _ValueScope(None)
+        borrows: set[ActiveBorrow] = set()
+
+        def _forget_session() -> None:
+            self._borrowed_sessions.pop(session_id, None)
+
+        session_host = _BorrowedSessionHost(
+            self._connection,
+            self._scope,
+            scope,
+            SessionId(session_id),
+            borrows,
+            _forget_session,
+        )
+        entry = _BorrowedSessionEntry(
+            scope=scope,
+            session=AsyncSession(session_host),
+            borrows=borrows,
+        )
+        self._borrowed_sessions[session_id] = entry
+        return entry
+
     async def close(self) -> None:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -1199,6 +1434,9 @@ class AsyncRun(AsyncRunMembers):
         if save_on_end is not None:
             self._scope.save_recording_on_end = None
         try:
+            for borrow in list(self._borrows):
+                await borrow.end()
+            self._borrowed_sessions.clear()
             await self._scope.order.settled()
             if stops and self._connection.reachable():
                 try:
@@ -1406,6 +1644,63 @@ class Run(RunMembers):
             raise scope.closed_error("run.progress") from None
         return Sequence(
             self._loop, sequence, lambda: scope.closed_error("run.progress")
+        )
+
+    @overload
+    def borrow(self, target: BorrowablePage) -> Page: ...
+
+    @overload
+    def borrow(self, target: BorrowableBrowser) -> Session: ...
+
+    def borrow(
+        self,
+        target: BorrowablePage | BorrowableBrowser,
+    ) -> Page | Session:
+        """Borrows the program's own Playwright or Puppeteer page or browser.
+
+        Relays the program's own Chromium-family browser (Playwright or
+        Puppeteer) over the SDK's JSON-RPC connection with no port, under
+        credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps
+        to one Session of the Run, never closed by Collie; results are
+        unguarded, Secrets raise `secret_input_refused`,
+        `session.save_identity` raises `session_not_savable`, and Playwright's
+        Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring
+        the browser ends the borrow.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+
+        Take turns driving the page (ADR 0114): do not interleave Playwright or
+        Puppeteer commands on the same page while a Collie call is in flight.
+
+        Keeps: the Effect journal, Plans, Success checks, Usage, and Limits.
+        Loses: the Guard's guarantee, typed Secrets (`secret_input_refused`),
+        egress below the browser, stealth, the Session pool, and resuming
+        elsewhere (`session_not_savable`).
+
+        Sync `Run.borrow()` currently raises `CapabilityUnavailableError`
+        directing callers to `AsyncCollie`, because sync Playwright pages are
+        bound to their own greenlet thread while `Collie` drives the engine on
+        a background event loop (tracked in #1331).
+        """
+        del target
+        warn_entry("run.borrow", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        scope = _held[self._run][0].run
+        scope.ensure_open("run.borrow")
+        fix = (
+            "Use `AsyncCollie` (`await run.borrow(page)`) with Playwright's async"
+            " API, or connect to the browser via `cdp_url`."
+        )
+        message = runtime_message(
+            "`Run.borrow()` is not available on the sync `Collie` client yet;"
+            " use `AsyncCollie` (`await run.borrow(page)`).",
+            operation="run.borrow",
+            fix=fix,
+        )
+        raise CapabilityUnavailableError(
+            message,
+            operation="run.borrow",
+            fix=fix,
+            details={"capability": "run.borrow", "client": "sync"},
         )
 
     def close(self) -> None:

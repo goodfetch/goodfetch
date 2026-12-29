@@ -1179,3 +1179,126 @@ fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
     });
     let _ = debugged.process.stop();
 }
+
+/// Covers: `story:5-70`, `operation:run.borrow`, `error:browser_borrowed`
+#[test]
+fn run_borrow_refuses_a_second_run_on_the_same_browser_with_browser_borrowed() {
+    const SECOND_RUN: &str = "run_borrow_second";
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+
+            for run_id in [RUN, SECOND_RUN] {
+                let started = client.call("run.start", json!({ "run_id": run_id })).await;
+                assert!(
+                    started.get("result").is_some(),
+                    "run.start {run_id} failed: {started}"
+                );
+            }
+
+            let browser = FakeCrawlerBrowser::new(1, 1);
+            let default_target = browser.target(0).await;
+            let incognito_target = browser.target(1).await;
+
+            let (borrow_1, ready_1) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "target_id": default_target,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            let session_1 = ready_1["session_id"].as_str().unwrap().to_owned();
+
+            // A second Run attempting to borrow a page or the browser itself on
+            // the same Chromium instance fails with `browser_borrowed`.
+            for params in [
+                json!({ "run_id": SECOND_RUN, "target_id": incognito_target }),
+                json!({ "run_id": SECOND_RUN }),
+            ] {
+                let id = client.send_request("run.borrow", params).await;
+                client.relays.insert(id, browser.clone().into());
+                client.grant_credits(id, 64).await;
+                let reply = tokio::time::timeout(Duration::from_secs(5), client.wait_reply(id))
+                    .await
+                    .expect("expected immediate browser_borrowed refusal, not an active borrow");
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("browser_borrowed"),
+                    "expected browser_borrowed for second Run: {reply}"
+                );
+                assert_eq!(reply["error"]["data"]["source"], json!("client_browser"));
+            }
+
+            // The owning Run can still borrow another browser context on the
+            // same browser as a second Session of that Run.
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "target_id": incognito_target,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            assert_ne!(ready_2["session_id"], json!(session_1));
+
+            // Ending only one of the owning Run's two borrows still keeps the
+            // browser claimed by the owning Run.
+            client.cancel(borrow_1).await;
+            let _ = client.wait_reply(borrow_1).await;
+            let still_borrowed_id = client
+                .send_request("run.borrow", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client
+                .relays
+                .insert(still_borrowed_id, browser.clone().into());
+            client.grant_credits(still_borrowed_id, 64).await;
+            let still_borrowed =
+                tokio::time::timeout(Duration::from_secs(5), client.wait_reply(still_borrowed_id))
+                    .await
+                    .expect("expected immediate browser_borrowed refusal while Run 1 holds borrow");
+            assert_eq!(
+                still_borrowed["error"]["data"]["code"],
+                json!("browser_borrowed"),
+                "expected browser_borrowed while Run 1 still holds one borrow: {still_borrowed}"
+            );
+
+            // Once the owning Run ends its last borrow, the second Run can
+            // borrow the same browser cleanly.
+            client.cancel(borrow_2).await;
+            let _ = client.wait_reply(borrow_2).await;
+
+            let (second_borrow, second_ready) = client
+                .start_borrow(
+                    json!({
+                        "run_id": SECOND_RUN,
+                        "target_id": default_target,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            assert!(second_ready["session_id"].is_string());
+            assert!(second_ready["page_id"].is_string());
+
+            client.cancel(second_borrow).await;
+            let _ = client.wait_reply(second_borrow).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            let _ = client
+                .call("run.finish", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}

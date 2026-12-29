@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "82"
+version = "83"
 
 [[capability]]
 name = "lifecycle"
@@ -1411,3 +1411,31 @@ id = "daemon-group-client"
 covers = ["story:11-133", "error:run_moved", "error:lead_unreachable"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-typescript = ["daemon"], sdk-python = ["daemon"], sdk-rust = ["daemon"] }
+
+# Borrowing the program's own Playwright or Puppeteer page or browser
+# (`run.borrow()`, ADRs 0056, 0078, 0089, and 0114; ticket #1329):
+# - borrows a Chromium-family Playwright page and Puppeteer-shaped page into a
+#   Collie Page and runs Collie operations on them without closing the caller's
+#   page or browser when the scoped borrow ends;
+# - two browser contexts borrowed in one Run become two Sessions, borrowing a
+#   browser returns a Session, and `Collie.close()` ends every borrow;
+# - closing the page on the crawler's side makes Collie Page report `closed`;
+# - a second Run borrowing the same browser raises `browser_borrowed`, and a
+#   Firefox or WebKit page raises `borrow_requires_cdp`;
+# - typed Secrets raise `secret_input_refused` and `save_identity` raises
+#   `session_not_savable`.
+[[capability]]
+name = "borrow"
+
+[[capability.case]]
+id = "borrowed-page-and-browser"
+covers = [
+  "story:11-148",
+  "story:11-149",
+  "story:11-150",
+  "operation:run.borrow",
+  "error:browser_borrowed",
+  "error:borrow_requires_cdp",
+]
+surfaces = ["sdk-typescript", "sdk-python"]
+modes = ["attached"]

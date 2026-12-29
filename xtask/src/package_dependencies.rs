@@ -27,6 +27,19 @@ use serde::Deserialize;
 use crate::check::Finding;
 use crate::tree;
 
+/// Browser-automation libraries forbidden as declared runtime, peer, or
+/// optional dependencies of any SDK package under `sdks/` (G7, ADRs 0056 and
+/// 0089): `run.borrow()` matches Playwright and Puppeteer pages structurally
+/// so users pay no dependency on either library.
+const FORBIDDEN_SDK_BROWSER_AUTOMATION: &[&str] = &[
+    "playwright",
+    "playwright-core",
+    "@playwright/test",
+    "puppeteer",
+    "puppeteer-core",
+    "pyppeteer",
+];
+
 /// The folders whose packages the rule covers.
 const ROOTS: [&str; 3] = ["sdks", "adapters", "integrations"];
 
@@ -157,6 +170,20 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         .map(|package| (&package.declared.name, package.side))
         .collect();
     for package in &packages {
+        if package.manifest.starts_with("sdks/") {
+            for dependency in &package.declared.dependencies {
+                if FORBIDDEN_SDK_BROWSER_AUTOMATION.contains(&dependency.text.as_str()) {
+                    findings.push(Finding::new(
+                        "sdk-depends-on-browser-automation",
+                        &package.declared.name.text,
+                        format!(
+                            "{} depends on `{}`: SDK packages must match Playwright/Puppeteer structurally without declaring a dependency on them (G7, ADR 0089)",
+                            package.manifest, dependency.text
+                        ),
+                    ));
+                }
+            }
+        }
         for dependency in &package.declared.dependencies {
             let Some(&target) = sides.get(dependency) else {
                 continue;
@@ -252,5 +279,56 @@ fn side(manifest: &str) -> Option<Side> {
         "collie" => Some(Side::Collie),
         "foxhound" => Some(Side::Foxhound),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_playwright_and_puppeteer_dependencies_in_sdk_packages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ts_pkg = dir.path().join("sdks/typescript/collie-client");
+        std::fs::create_dir_all(&ts_pkg).expect("create ts dir");
+        std::fs::write(
+            ts_pkg.join("package.json"),
+            r#"{"name":"@goodfetch/collie-client","dependencies":{"playwright":"1.65.2"},"peerDependencies":{"puppeteer":"24.0.0"}}"#,
+        )
+        .expect("write package.json");
+        let py_pkg = dir.path().join("sdks/python/collie");
+        std::fs::create_dir_all(&py_pkg).expect("create py dir");
+        std::fs::write(
+            py_pkg.join("pyproject.toml"),
+            "[project]\nname = \"goodfetch-collie\"\ndependencies = [\"playwright>=1.0\"]\n",
+        )
+        .expect("write pyproject.toml");
+
+        let findings = check(dir.path()).expect("check");
+        assert_eq!(findings.len(), 3, "expected 3 G7 findings");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.kind == "sdk-depends-on-browser-automation")
+        );
+    }
+
+    #[test]
+    fn allows_playwright_in_sdk_dev_dependencies_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ts_pkg = dir.path().join("sdks/typescript/collie");
+        std::fs::create_dir_all(&ts_pkg).expect("create ts dir");
+        std::fs::write(
+            ts_pkg.join("package.json"),
+            r#"{"name":"@goodfetch/collie","dependencies":{},"devDependencies":{"playwright":"1.65.2"}}"#,
+        )
+        .expect("write package.json");
+
+        let findings = check(dir.path()).expect("check");
+        assert!(
+            findings.is_empty(),
+            "devDependencies must be allowed, got {} findings",
+            findings.len()
+        );
     }
 }

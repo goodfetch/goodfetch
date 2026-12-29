@@ -36,6 +36,31 @@ use crate::trace;
 /// flight to the engine under the engine's `$/credit` grants.
 const BORROW_INPUT_ROOM: usize = 64;
 
+/// RAII claim on a relayed browser's default context ID in `Sessions`'s
+/// engine-wide borrowed-browser table. Dropping it releases the claim even
+/// when `setup_borrow` fails or is cancelled mid-flight.
+struct RelayedBrowserClaim {
+    sessions: crate::sessions::Sessions,
+    run_id: goodfetch_protocol::run::RunId,
+    key: String,
+}
+
+impl Drop for RelayedBrowserClaim {
+    fn drop(&mut self) {
+        self.sessions
+            .release_relayed_browser_claim(&self.run_id, &self.key);
+    }
+}
+
+/// Output of `Pages::setup_borrow`, keeping the RAII browser claim alive for
+/// the full lifetime of the `run.borrow` call.
+struct SetupBorrow {
+    session_id: goodfetch_protocol::page::SessionId,
+    page_id: Option<goodfetch_protocol::page::PageId>,
+    browser_context_id: String,
+    browser_claim: RelayedBrowserClaim,
+}
+
 /// Registers the `run.borrow` handler.
 pub(super) fn with_borrow_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let borrowing = pages.clone();
@@ -109,7 +134,12 @@ impl Pages {
             });
         };
 
-        let (session_id, page_id, browser_context_id) = match setup_result {
+        let SetupBorrow {
+            session_id,
+            page_id,
+            browser_context_id,
+            browser_claim,
+        } = match setup_result {
             Ok(ready) => ready,
             Err(error) => {
                 relay_ended.cancel();
@@ -163,6 +193,7 @@ impl Pages {
         self.sessions
             .release_relayed_browser(&session_id, &borrowed_browser);
         borrowed_browser.stop().await;
+        drop(browser_claim);
         Ok(BorrowEnded {
             reason: reason.to_owned(),
         })
@@ -193,32 +224,41 @@ impl Pages {
         Ok(())
     }
 
-    /// Resolves the borrowed browser context, opens or joins its Session, and
-    /// attaches `params.target_id` when borrowing a specific page.
+    /// Resolves the borrowed browser context, claims the browser for this Run
+    /// (refusing a second Run on the same browser with `browser_borrowed`),
+    /// opens or joins its Session, and attaches `params.target_id` when
+    /// borrowing a specific page.
     async fn setup_borrow(
         &self,
         params: &RunBorrowParams,
         borrowed_browser: &Arc<BorrowedBrowser>,
         context: &CallContext,
-    ) -> Result<
-        (
-            goodfetch_protocol::page::SessionId,
-            Option<goodfetch_protocol::page::PageId>,
-            String,
-        ),
-        CallError,
-    > {
-        let (browser_context_id, is_default_context) = match &params.browser_context_id {
-            Some(ctx) if !ctx.is_empty() => {
-                let (default_ctx, _) = borrowed_browser.resolve_context(None).await?;
-                let is_default = ctx == &default_ctx;
-                (ctx.clone(), is_default)
-            }
-            _ => {
-                borrowed_browser
-                    .resolve_context(params.target_id.as_deref())
-                    .await?
-            }
+    ) -> Result<SetupBorrow, CallError> {
+        let (browser_context_id, default_browser_context_id, is_default_context) =
+            match &params.browser_context_id {
+                Some(ctx) if !ctx.is_empty() => {
+                    let resolved = borrowed_browser.resolve_context(None).await?;
+                    let is_default = ctx == &resolved.default_browser_context_id;
+                    (ctx.clone(), resolved.default_browser_context_id, is_default)
+                }
+                _ => {
+                    let resolved = borrowed_browser
+                        .resolve_context(params.target_id.as_deref())
+                        .await?;
+                    (
+                        resolved.browser_context_id,
+                        resolved.default_browser_context_id,
+                        resolved.is_default_context,
+                    )
+                }
+            };
+        let key = self
+            .sessions
+            .claim_relayed_browser(&params.run_id, &default_browser_context_id)?;
+        let browser_claim = RelayedBrowserClaim {
+            sessions: self.sessions.clone(),
+            run_id: params.run_id.clone(),
+            key,
         };
         let session_id = self
             .sessions
@@ -243,7 +283,12 @@ impl Pages {
             ),
             None => None,
         };
-        Ok((session_id, page_id, browser_context_id))
+        Ok(SetupBorrow {
+            session_id,
+            page_id,
+            browser_context_id,
+            browser_claim,
+        })
     }
 
     /// Watches a borrowed page's CDP events and marks the Collie Page closed

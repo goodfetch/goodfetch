@@ -2470,6 +2470,19 @@ enum BorrowedOrigin {
     Local(String),
 }
 
+/// Context identifiers resolved from a Borrowed browser during `run.borrow`.
+pub(crate) struct ResolvedBorrowContext {
+    /// Context owning the borrowed page (or the browser's default context
+    /// when borrowing the whole browser).
+    pub(crate) browser_context_id: String,
+    /// Browser's default context ID, shared across every context of the
+    /// same browser process and used to reject concurrent borrows from a
+    /// second Run with `browser_borrowed`.
+    pub(crate) default_browser_context_id: String,
+    /// Whether `browser_context_id` is the browser's default context.
+    pub(crate) is_default_context: bool,
+}
+
 /// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115),
 /// relayed through `run.borrow()` (ADRs 0056 and 0089), or an engine-managed
 /// loopback CDP WebSocket server (`lightpanda serve`, issue 1653): the engine
@@ -2562,11 +2575,12 @@ impl BorrowedBrowser {
 
     /// Resolves the browser context ID for `target_id` (via `Target.getTargetInfo`)
     /// or the browser's default context (via `Target.getBrowserContexts`),
-    /// returning `(context_id, is_default_context)`.
+    /// along with the browser-wide default context ID used to prevent two Runs
+    /// from borrowing the same browser concurrently.
     pub(crate) async fn resolve_context(
         &self,
         target_id: Option<&str>,
-    ) -> Result<(String, bool), CallError> {
+    ) -> Result<ResolvedBorrowContext, CallError> {
         let browser = self.connect().await?;
         let opening = browser.opening();
         let contexts = browser
@@ -2586,8 +2600,17 @@ impl BorrowedBrowser {
             if let Some(ctx) = info.target_info.browser_context_id
                 && !ctx.is_empty()
             {
-                let is_default = ctx == default_ctx;
-                return Ok((ctx, is_default));
+                let default_browser_context_id = if default_ctx.is_empty() {
+                    ctx.clone()
+                } else {
+                    default_ctx
+                };
+                let is_default_context = ctx == default_browser_context_id;
+                return Ok(ResolvedBorrowContext {
+                    browser_context_id: ctx,
+                    default_browser_context_id,
+                    is_default_context,
+                });
             }
         }
         if default_ctx.is_empty() {
@@ -2600,7 +2623,11 @@ impl BorrowedBrowser {
                 },
             ));
         }
-        Ok((default_ctx, true))
+        Ok(ResolvedBorrowContext {
+            browser_context_id: default_ctx.clone(),
+            default_browser_context_id: default_ctx,
+            is_default_context: true,
+        })
     }
 
     /// The starting side of the browser's owner, whose tasks end with it.

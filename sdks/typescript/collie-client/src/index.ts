@@ -26,6 +26,19 @@ export type {
   TextOptions,
 } from "./locator.ts";
 export { Run } from "./run.ts";
+export type {
+  BorrowOptions,
+  BorrowableBrowser,
+  BorrowableBrowserType,
+  BorrowableCDPSession,
+  BorrowablePage,
+  BorrowablePlaywrightBrowser,
+  BorrowablePlaywrightContext,
+  BorrowablePlaywrightPage,
+  BorrowablePuppeteerBrowser,
+  BorrowablePuppeteerPage,
+  BorrowablePuppeteerTarget,
+} from "./borrow.ts";
 export type { Effect, EffectOptions, EffectResult } from "./effect.ts";
 export {
   Checkpoint,

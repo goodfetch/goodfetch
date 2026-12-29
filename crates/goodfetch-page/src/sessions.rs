@@ -3245,6 +3245,27 @@ impl Sessions {
         Ok(session)
     }
 
+    /// Claims a relayed browser (identified by its browser-wide default context
+    /// ID) for `run_id` so a second Run borrowing the same browser fails with
+    /// `browser_borrowed` (ADRs 0056 and 0089).
+    pub(crate) fn claim_relayed_browser(
+        &self,
+        run_id: &RunId,
+        default_browser_context_id: &str,
+    ) -> Result<String, CallError> {
+        self.index.claim_borrowed_key(
+            run_id,
+            format!("client_browser:{default_browser_context_id}"),
+            "client_browser",
+        )
+    }
+
+    /// Releases one relayed-browser claim held by `run_id` when a `run.borrow`
+    /// call ends or fails setup.
+    pub(crate) fn release_relayed_browser_claim(&self, run_id: &RunId, key: &str) {
+        self.index.release_borrowed_browser(run_id, key);
+    }
+
     /// Unregisters one `run.borrow()` relayed browser from `session` when that
     /// borrow call ends so sibling borrows keep driving the Session.
     pub(crate) fn release_relayed_browser(

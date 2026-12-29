@@ -31,6 +31,29 @@ import {
   RunNotFoundError,
 } from "./generated/errors.ts";
 import { collieOperationClasses, collieOperationNames } from "./generated/operations.ts";
+import {
+  APPLE_OS_CODES,
+  CALL_PLACEHOLDER,
+  FILE_CALL_PATH_FIX_DEFAULT,
+  FILE_CALL_PATH_FIX_TEMPLATES,
+  FILE_PATH_FIX_DEFAULT,
+  FILE_PATH_FIX_MESSAGES,
+  FOLDER_CALL_PATH_FIX_DEFAULT,
+  FOLDER_CALL_PATH_FIX_TEMPLATES,
+  FOLDER_PATH_FIX_DEFAULT,
+  FOLDER_PATH_FIX_MESSAGES,
+  FORBIDDEN_CHARS,
+  LINUX_OS_CODES,
+  NAME_MAX_BYTES,
+  PATH_REASONS,
+  POSIX_COMMON_OS_CODES,
+  POSIX_ERROR_REASONS,
+  UNSUPPORTED_DIR_SYNC_APPLE_CODES,
+  UNSUPPORTED_DIR_SYNC_POSIX_CODES,
+  WINDOWS_ERROR_NAMES,
+  WINDOWS_ERROR_REASONS,
+  WINDOWS_RESERVED_DEVICE_NAMES,
+} from "./generated/saved-file.ts";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 
 let folder: string;
@@ -841,6 +864,76 @@ describe("saveFile", () => {
     [undefined, false],
   ] as const)("classifies dir-sync code %s as unsupported=%s", ([code, expected]) => {
     expect(isUnsupportedDirSyncCode(code)).toBe(expected);
+  });
+
+  test("classifies ENODEV as unsupported dir-sync no-op only on Apple darwin (ADR 0116)", () => {
+    expect(isUnsupportedDirSyncCode("ENODEV", "darwin")).toBe(true);
+    expect(isUnsupportedDirSyncCode("ENODEV", "linux")).toBe(false);
+    expect(isUnsupportedDirSyncCode("ENODEV", "freebsd")).toBe(false);
+    for (const portable of ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]) {
+      expect(isUnsupportedDirSyncCode(portable, "darwin")).toBe(true);
+      expect(isUnsupportedDirSyncCode(portable, "linux")).toBe(true);
+    }
+    for (const realErr of ["EIO", "ENOSPC", "EACCES", "EBADF", "EROFS"]) {
+      expect(isUnsupportedDirSyncCode(realErr, "darwin")).toBe(false);
+      expect(isUnsupportedDirSyncCode(realErr, "linux")).toBe(false);
+    }
+  });
+
+  test("imports canonical ADR 0116 generated Saved-file tables with full cross-language parity", () => {
+    expect([...PATH_REASONS]).toEqual([
+      "permission_denied",
+      "read_only_filesystem",
+      "is_a_directory",
+      "not_a_directory",
+      "invalid_filename",
+      "file_too_large",
+      "not_found",
+    ]);
+    expect(NAME_MAX_BYTES).toBe(255);
+    expect([...FORBIDDEN_CHARS]).toEqual(["<", ">", '"', "|", "?", "*"]);
+    expect(WINDOWS_RESERVED_DEVICE_NAMES.size).toBe(32);
+    expect(WINDOWS_RESERVED_DEVICE_NAMES.has("COM\u00b9")).toBe(true);
+    expect(WINDOWS_RESERVED_DEVICE_NAMES.has("LPT\u00b3")).toBe(true);
+    expect(WINDOWS_RESERVED_DEVICE_NAMES.has("CONIN$")).toBe(true);
+    expect(WINDOWS_RESERVED_DEVICE_NAMES.has("CONOUT$")).toBe(true);
+    expect(POSIX_ERROR_REASONS["ENOSPC"]).toBe("storage_full");
+    expect(POSIX_ERROR_REASONS["EDQUOT"]).toBe("quota_exceeded");
+    expect(POSIX_COMMON_OS_CODES[9]).toBe("EBADF");
+    expect(LINUX_OS_CODES[36]).toBe("ENAMETOOLONG");
+    expect(APPLE_OS_CODES[63]).toBe("ENAMETOOLONG");
+    expect(WINDOWS_ERROR_REASONS[112]).toBe("storage_full");
+    expect(WINDOWS_ERROR_NAMES[112]).toBe("ERROR_DISK_FULL");
+    expect([...UNSUPPORTED_DIR_SYNC_POSIX_CODES]).toEqual([
+      "EINVAL",
+      "ENOTSUP",
+      "EOPNOTSUPP",
+      "ENOSYS",
+    ]);
+    expect([...UNSUPPORTED_DIR_SYNC_APPLE_CODES]).toEqual(["ENODEV"]);
+    expect(CALL_PLACEHOLDER).toBe("{call}");
+    expect(FILE_CALL_PATH_FIX_TEMPLATES["is_a_directory"]).toBe(
+      "Give `{call}` a file name, not a folder.",
+    );
+    expect(FILE_CALL_PATH_FIX_DEFAULT).toBe(
+      "Give `{call}` a path in a folder this user can write.",
+    );
+    expect(FOLDER_CALL_PATH_FIX_TEMPLATES["invalid_filename"]).toBe(
+      "Give `{call}` a folder name this filesystem accepts.",
+    );
+    expect(FOLDER_CALL_PATH_FIX_DEFAULT).toBe(
+      "Give `{call}` a folder path in a parent folder this user can write.",
+    );
+    expect(FILE_PATH_FIX_MESSAGES["invalid_filename"]).toBe(
+      "Give a file name this filesystem accepts.",
+    );
+    expect(FILE_PATH_FIX_DEFAULT).toBe("Give a path in a folder this user can write.");
+    expect(FOLDER_PATH_FIX_MESSAGES["invalid_filename"]).toBe(
+      "Give a folder path this filesystem accepts.",
+    );
+    expect(FOLDER_PATH_FIX_DEFAULT).toBe(
+      "Give a folder path in a parent folder this user can write.",
+    );
   });
 
   test.skipIf(process.platform === "win32")(

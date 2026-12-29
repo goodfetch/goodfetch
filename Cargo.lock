@@ -4220,6 +4220,7 @@ name = "goodfetch-saved-file"
 version = "0.0.0"
 dependencies = [
  "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "gungraun",
  "icu_normalizer",

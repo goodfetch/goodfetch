@@ -1756,3 +1756,61 @@ async def test_plan_json_bytes_publication_leaves_intervening_writer_untouched(
         assert names_in(write_only) == ["site.plan.json"]
     finally:
         write_only.chmod(0o700)
+
+
+def test_is_unsupported_dir_sync_errno_handles_apple_enodev_only_on_darwin() -> None:
+    """ADR 0116 (2026-12-21): ENODEV is an unsupported dir-sync no-op on darwin only."""
+    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="darwin") is True
+    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="linux") is False
+    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="freebsd") is False
+    assert is_unsupported_dir_sync_errno(errno.EINVAL, platform="linux") is True
+    assert is_unsupported_dir_sync_errno(errno.EINVAL, platform="darwin") is True
+    assert is_unsupported_dir_sync_errno(errno.EIO, platform="darwin") is False
+
+
+def test_generated_saved_file_tables_hold_canonical_adr_0116_parity() -> None:
+    """Generated `saved_file` tables match Rust and TypeScript ADR 0116 tables."""
+    from goodfetch_collie_client.generated import saved_file
+
+    assert saved_file.PATH_REASONS == frozenset(
+        {
+            "permission_denied",
+            "read_only_filesystem",
+            "is_a_directory",
+            "not_a_directory",
+            "invalid_filename",
+            "file_too_large",
+            "not_found",
+        }
+    )
+    assert saved_file.NAME_MAX_BYTES == 255
+    assert saved_file.FORBIDDEN_CHARS == frozenset('<>"|?*')
+    assert len(saved_file.WINDOWS_RESERVED_DEVICE_NAMES) == 32
+    assert "COM\u00b9" in saved_file.WINDOWS_RESERVED_DEVICE_NAMES
+    assert "LPT\u00b3" in saved_file.WINDOWS_RESERVED_DEVICE_NAMES
+    assert "CONIN$" in saved_file.WINDOWS_RESERVED_DEVICE_NAMES
+    assert "CONOUT$" in saved_file.WINDOWS_RESERVED_DEVICE_NAMES
+    assert saved_file.POSIX_ERROR_REASONS["ENOSPC"] == "storage_full"
+    assert saved_file.POSIX_ERROR_REASONS["EDQUOT"] == "quota_exceeded"
+    assert saved_file.POSIX_COMMON_OS_CODES[9] == "EBADF"
+    assert saved_file.LINUX_OS_CODES[36] == "ENAMETOOLONG"
+    assert saved_file.APPLE_OS_CODES[63] == "ENAMETOOLONG"
+    assert saved_file.WINDOWS_ERROR_REASONS[112] == "storage_full"
+    assert saved_file.WINDOWS_ERROR_NAMES[112] == "ERROR_DISK_FULL"
+    assert saved_file.UNSUPPORTED_DIR_SYNC_POSIX_CODES == frozenset(
+        {"EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"}
+    )
+    assert saved_file.UNSUPPORTED_DIR_SYNC_APPLE_CODES == frozenset({"ENODEV"})
+    assert saved_file.CALL_PLACEHOLDER == "{call}"
+    assert (
+        saved_file.FILE_CALL_PATH_FIX_TEMPLATES["is_a_directory"]
+        == "Give `{call}` a file name, not a folder."
+    )
+    assert (
+        saved_file.FOLDER_CALL_PATH_FIX_TEMPLATES["invalid_filename"]
+        == "Give `{call}` a folder name this filesystem accepts."
+    )
+    assert (
+        saved_file.FOLDER_PATH_FIX_MESSAGES["invalid_filename"]
+        == "Give a folder path this filesystem accepts."
+    )

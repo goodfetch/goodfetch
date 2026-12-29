@@ -10,6 +10,8 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(unix, test))]
+use goodfetch_protocol::saved_file;
 use tempfile::NamedTempFile;
 
 /// A file on its way to a path, in a hidden temporary file of its own beside
@@ -197,17 +199,38 @@ fn ignore_unsupported_dir_sync(result: io::Result<()>) -> io::Result<()> {
 
 #[cfg(any(unix, test))]
 fn is_unsupported_dir_sync(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    ) {
-        return true;
+    is_unsupported_dir_sync_for(error, cfg!(target_vendor = "apple"))
+}
+
+#[cfg(any(unix, test))]
+fn is_unsupported_dir_sync_for(error: &io::Error, is_apple: bool) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error().and_then(dir_sync_errno_name) {
+        return saved_file::is_unsupported_dir_sync_code(code, is_apple);
     }
-    #[cfg(target_vendor = "apple")]
-    if error.raw_os_error() == Some(libc::ENODEV) {
-        return true;
+    let kind_code = match error.kind() {
+        io::ErrorKind::InvalidInput => Some("EINVAL"),
+        io::ErrorKind::Unsupported => Some("ENOTSUP"),
+        _ => None,
+    };
+    kind_code.is_some_and(|code| saved_file::is_unsupported_dir_sync_code(code, is_apple))
+}
+
+#[cfg(unix)]
+fn dir_sync_errno_name(raw: i32) -> Option<&'static str> {
+    if raw == libc::EINVAL {
+        Some("EINVAL")
+    } else if raw == libc::ENOTSUP {
+        Some("ENOTSUP")
+    } else if raw == libc::EOPNOTSUPP {
+        Some("EOPNOTSUPP")
+    } else if raw == libc::ENOSYS {
+        Some("ENOSYS")
+    } else if raw == libc::ENODEV {
+        Some("ENODEV")
+    } else {
+        None
     }
-    false
 }
 
 #[cfg(test)]
@@ -272,6 +295,25 @@ mod tests {
         let error = ignore_unsupported_dir_sync(Err(io::Error::from_raw_os_error(libc::ENODEV)))
             .expect_err("non-Apple ENODEV must propagate");
         assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sync_classifier_handles_apple_and_non_apple_enodev_deterministically() {
+        let enodev = io::Error::from_raw_os_error(libc::ENODEV);
+        assert!(is_unsupported_dir_sync_for(&enodev, true));
+        assert!(!is_unsupported_dir_sync_for(&enodev, false));
+
+        for raw in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert!(is_unsupported_dir_sync_for(&err, true), "raw={raw}");
+            assert!(is_unsupported_dir_sync_for(&err, false), "raw={raw}");
+        }
+        for raw in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EBADF] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert!(!is_unsupported_dir_sync_for(&err, true), "raw={raw}");
+            assert!(!is_unsupported_dir_sync_for(&err, false), "raw={raw}");
+        }
     }
 
     #[cfg(unix)]

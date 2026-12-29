@@ -16,6 +16,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, PathNotWritableDetails, WriteSide};
+use goodfetch_protocol::saved_file::{
+    SaveTargetKind as ProtocolSaveTargetKind, render_call_path_fix,
+};
 use goodfetch_saved_file::{
     FolderBundleDecoder, FolderError, PartialFolder, PartialSave, PathShape, blames_path,
     check_path, os_code, reason_of, sync_folder, unix_code,
@@ -214,33 +217,11 @@ impl SaveTargetKind {
     }
 
     fn path_fix(self, reason: &'static str, call: &str) -> String {
-        match (self, reason) {
-            (Self::File, "is_a_directory") => {
-                format!("Give `{call}` a file name, not a folder.")
-            }
-            (Self::File, "not_a_directory") => {
-                format!("Give `{call}` a path whose parent folders are folders, not files.")
-            }
-            (Self::Folder, "not_a_directory") => format!(
-                "Give `{call}` a folder path whose target and parent folders are folders, not files or links."
-            ),
-            (_, "invalid_filename") => {
-                format!(
-                    "Give `{call}` a {} name this filesystem accepts.",
-                    self.noun()
-                )
-            }
-            (_, "file_too_large") => format!(
-                "Give `{call}` a path on a filesystem that holds a {} this size.",
-                self.noun()
-            ),
-            (Self::File, _) => {
-                format!("Give `{call}` a path in a folder this user can write.")
-            }
-            (Self::Folder, _) => {
-                format!("Give `{call}` a folder path in a parent folder this user can write.")
-            }
-        }
+        let target = match self {
+            Self::File => ProtocolSaveTargetKind::File,
+            Self::Folder => ProtocolSaveTargetKind::Folder,
+        };
+        render_call_path_fix(target, call, reason)
     }
 }
 

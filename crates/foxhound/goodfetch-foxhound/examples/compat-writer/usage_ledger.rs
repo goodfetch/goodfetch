@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use goodfetch_engine::ledger::{Charging, Holder, Ledger, Placement, Probed, SliceSizing};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::group::JournaledUsageReport;
 use goodfetch_protocol::run::LimitSetter;
 use goodfetch_protocol::run::{LimitScope, Period, PeriodLength, RunLimit};
 use goodfetch_protocol::usage::{Limit, ManagedLimit};
@@ -158,6 +159,15 @@ pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::err
         "unreadable-run" => Probed::Unreadable,
         _ => Probed::Live,
     })?;
+    ledger.report_journaled_usage(&[JournaledUsageReport {
+        run_id: "reclaimed-run".to_owned(),
+        journal_position: 1,
+        usage_kind: "paid_fetch".to_owned(),
+        currency: Some("USD".to_owned()),
+        amount: 1_000,
+        scopes: vec![scope("install", "")],
+        recorded_at: START.to_owned(),
+    }])?;
     let connection = rusqlite::Connection::open(&path)?;
     std::fs::create_dir_all(&output)?;
     std::fs::write(

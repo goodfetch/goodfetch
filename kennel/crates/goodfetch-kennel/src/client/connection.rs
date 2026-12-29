@@ -425,7 +425,7 @@ impl Connection {
             }
         };
         let next = (!progress.last).then_some(progress.position);
-        report.report(Report::Progress(progress)).await;
+        report.report(Report::Progress(Box::new(progress))).await;
         if let Some(position) = next {
             self.read_progress(reads, run, Some(position)).await
         } else {

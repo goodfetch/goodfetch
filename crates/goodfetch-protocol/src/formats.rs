@@ -18,7 +18,7 @@ use crate::catalog::{PROTOCOL_VERSION, ProtocolVersion, SchemaOf, Setting, Value
 use crate::clean_up_rules::CleanUpRulesManifest;
 use crate::entries::MODULES;
 use crate::executables::InstalledExecutables;
-use crate::group::PEER_PROTOCOL_VERSION;
+use crate::group::{GROUP_BACKUP_VERSION, GroupBackupDocument, PEER_PROTOCOL_VERSION};
 use crate::jsonrpc::Message;
 use crate::notifications::{NOTIFICATION_PAYLOAD_VERSION, NotificationPayload};
 use crate::plugin::lockfile::{LOCKFILE_VERSION, PluginLockfile};
@@ -572,6 +572,18 @@ pub const PUBLISHED_CATALOG: Format = Format {
     schema: schema_of::<PublishedCatalog>,
 };
 
+/// A Daemon group's backup (ADRs 0055 and 0066): a consistent copy of the Lead
+/// Daemon's stores, with the group's certificate authority key wrapped by the
+/// shared Secret provider's key-encryption key.
+pub const GROUP_BACKUP: Format = Format {
+    name: "group-backup",
+    version: GROUP_BACKUP_VERSION,
+    storage: Storage::Json,
+    rule: Rule::Default,
+    hello_from: &[],
+    schema: schema_of::<GroupBackupDocument>,
+};
+
 /// Every registered format.
 pub const FORMATS: &[&Format] = &[
     &PROTOCOL,
@@ -599,6 +611,7 @@ pub const FORMATS: &[&Format] = &[
     &NOTIFICATION_PAYLOAD,
     &WARC,
     &PUBLISHED_CATALOG,
+    &GROUP_BACKUP,
 ];
 
 /// A settings file's schema: its `version` and each of `tables`, a table

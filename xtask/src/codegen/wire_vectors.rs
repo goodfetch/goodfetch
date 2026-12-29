@@ -236,6 +236,7 @@ fn run_progress_vectors() -> Result<Value> {
         warning: None,
         stop_reason: None,
         last: false,
+        raw_cdp_attaches: Vec::new(),
         kind_parts,
     };
 
@@ -254,6 +255,7 @@ fn run_progress_vectors() -> Result<Value> {
         warning: None,
         stop_reason: Some(StopReason::Timeout),
         last: true,
+        raw_cdp_attaches: Vec::new(),
         kind_parts: Map::new(),
     };
 

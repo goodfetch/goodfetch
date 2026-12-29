@@ -529,6 +529,16 @@ impl Settings {
             .expect("invariant: the first call keeps a read before it answers")
     }
 
+    /// Returns the currently kept machine settings snapshot without I/O, or
+    /// reads the machine's layers once synchronously on the calling thread
+    /// before the first snapshot load completes. Blocking.
+    pub(crate) fn snapshot_blocking(&self) -> Arc<MachineSettings> {
+        if let Some(machine) = self.0.snapshot.kept.borrow().machine.clone() {
+            return machine;
+        }
+        self.read_blocking()
+    }
+
     /// Derived wait durations from the currently kept settings snapshot,
     /// reading no file and performing no I/O (ADR 0059, ADR 0140). Falls back
     /// to [`crate::waits::Waits::catalog_defaults`] before the first snapshot

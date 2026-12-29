@@ -282,6 +282,7 @@ fn the_registry_lists_every_format_under_its_rule() {
             ("notification-payload", Rule::FrozenMajor),
             ("warc", Rule::Default),
             ("published-catalog", Rule::Default),
+            ("group-backup", Rule::Default),
         ]
     );
 }

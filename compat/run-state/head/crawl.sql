@@ -302,6 +302,15 @@ CREATE TABLE rate_limit_retries (
             recovery_attempt INTEGER NOT NULL
         ) STRICT;
 INSERT INTO "rate_limit_retries" VALUES('21',0,2);
+CREATE TABLE raw_cdp_attaches (
+    attach_id TEXT NOT NULL PRIMARY KEY,
+    page_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    work_item_id TEXT,
+    opened_at TEXT NOT NULL,
+    cut_reason TEXT,
+    cut_at TEXT
+) STRICT;
 CREATE TABLE record_counts (
             dataset TEXT NOT NULL PRIMARY KEY,
             committed INTEGER NOT NULL,

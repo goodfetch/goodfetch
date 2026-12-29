@@ -92,6 +92,40 @@ pub fn client_verifier(
     )
 }
 
+/// Verifies that `revocations` is a syntactically valid DER CRL issued and
+/// validly signed by `authority` at `at` (ADR 0055).
+///
+/// # Errors
+///
+/// [`PeerTlsError`] when `revocations` fails DER parsing, names a different
+/// issuer, or carries an invalid signature under `authority`.
+pub(crate) fn verify_crl_for_authority(
+    authority: &super::GroupAuthority,
+    revocations: &CertificateRevocationListDer<'static>,
+    at: std::time::SystemTime,
+) -> Result<(), PeerTlsError> {
+    let trust = PeerTrust {
+        authority: authority.certificate().clone(),
+        revocations: revocations.clone(),
+    };
+    let verifier = client_verifier(&trust)?;
+    let probe_key = super::GroupMemberKey::generate()
+        .map_err(|error| PeerTlsError::Identity(rustls::Error::General(error.to_string())))?;
+    let probe_name = super::GroupMemberName::new("crl-probe")
+        .expect("invariant: `crl-probe` is a valid Group member name");
+    let probe_cert = authority
+        .sign(&probe_name, &probe_key.public_key(), at)
+        .map_err(|error| PeerTlsError::Identity(rustls::Error::General(error.to_string())))?;
+    let now = UnixTime::since_unix_epoch(
+        at.duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
+    );
+    verifier
+        .verify_client_cert(&probe_cert.certificate, &[], now)
+        .map_err(PeerTlsError::Identity)?;
+    Ok(())
+}
+
 /// The configuration of the side that accepts peer links: it asks every
 /// connecting Group member for its certificate and refuses one the
 /// group's authority did not sign; a link without one is a Daemon that

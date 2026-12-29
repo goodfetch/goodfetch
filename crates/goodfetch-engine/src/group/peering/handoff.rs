@@ -536,6 +536,9 @@ impl Peering {
             return Vec::new();
         };
         let assigned = if kept.is_lead() {
+            if self.require_confirmed_lead().is_err() {
+                return Vec::new();
+            }
             self.assigned_rows_on_lead(&self.name)
                 .await
                 .unwrap_or_default()

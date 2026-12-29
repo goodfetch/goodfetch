@@ -28,15 +28,18 @@
 //! listener, which [`resume`] opens again when the Daemon restarts.
 
 mod authority;
+mod backup;
 pub mod drain;
 mod errors;
 mod identity;
 mod join_tokens;
+mod kubernetes;
 mod leadership;
 mod operations;
 mod peer_tls;
 mod peering;
 pub mod placement;
+mod protection;
 mod store;
 
 pub use crate::control_state::{
@@ -50,6 +53,7 @@ pub use authority::{
     GroupMemberCertificate, GroupMemberKey, GroupMemberName, GroupMemberNameInvalid,
     GroupMemberPublicKey, GroupMemberPublicKeyInvalid, RevocationList,
 };
+pub use backup::serialize_backup;
 pub use drain::{DrainMode, classify_drain, classify_sigterm_drain, pod_ordinal};
 pub use join_tokens::{JOIN_TOKEN_LIFETIME, JoinToken, JoinTokenRefused};
 pub use leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
@@ -62,6 +66,119 @@ pub use peering::{
     AdoptedSummary, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, adopt_runs, adopt_runs_with_hooks,
     reindex_to_lead,
 };
+pub use protection::{ControlProtection, ProtectionRefusal, RecoveryState};
+
+/// Verifies that `engine` is genuinely standalone when no peer listener is
+/// running: refuses with `not_lead_daemon` if `engine` is marked in a group or
+/// `group-store.sqlite` records group membership, and fails closed if the group
+/// store cannot be read.
+async fn ensure_standalone_or_not_lead(
+    engine: &crate::engine_context::EngineContext,
+) -> Result<(), CallError> {
+    if engine.in_group() {
+        return Err(errors::not_lead());
+    }
+    if let Some(store) = engine.user_store(&store::STORE)
+        && store::is_in_a_group(store)
+            .await
+            .map_err(|error| errors::store_failed(&error))?
+    {
+        return Err(errors::not_lead());
+    }
+    Ok(())
+}
+
+/// Checks whether a protected control-state action (ADR 0055,
+/// `## Confirmation across promotion`) may proceed on `engine` right now:
+/// allows standalone Daemons outside a group, requires a confirmed and
+/// reconciled Lead Daemon when in a group, and refuses non-lead cached
+/// authority or unreconciled promoted Lead Daemons.
+///
+/// # Cancel safety
+///
+/// Cancel-safe: reads only in-memory peering state or `group-store.sqlite`
+/// without mutating state.
+///
+/// # Errors
+///
+/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`,
+/// `group_re_reporting`, or a group-store error if group membership cannot be
+/// verified.
+pub async fn require_protected_action_allowed(
+    engine: &crate::engine_context::EngineContext,
+) -> Result<(), CallError> {
+    let Some(peering) = peering::running(engine) else {
+        return ensure_standalone_or_not_lead(engine).await;
+    };
+    peering.require_protected_action_allowed().map(|_| ())
+}
+
+/// Publishes a protected control-state change for `store_name` on `engine` and
+/// confirms it only once a strict majority of current Group members (the Lead
+/// Daemon included) has durably persisted at least the published version
+/// (ADR 0055, `## Confirmation across promotion`).
+///
+/// Returns `Ok(None)` when `engine` is standalone (not in a Daemon group) or
+/// when `content` is `None` for a store that has never been published.
+///
+/// # Cancel safety
+///
+/// Not cancel-safe: dropping the future stops waiting for majority
+/// confirmation, while any locally persisted snapshot remains durable and
+/// continues replicating in the background.
+///
+/// # Errors
+///
+/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`,
+/// `group_re_reporting`, `group_member_unreachable` (when protection is
+/// unavailable before `deadline`), `call_cancelled`, or a group-store error if
+/// group membership cannot be verified.
+pub async fn publish_protected_control_store(
+    engine: &crate::engine_context::EngineContext,
+    store_name: &str,
+    content: Option<String>,
+    deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<goodfetch_protocol::group::ControlStateSnapshot>, CallError> {
+    let Some(peering) = peering::running(engine) else {
+        ensure_standalone_or_not_lead(engine).await?;
+        return Ok(None);
+    };
+    peering
+        .publish_protected_control_store(store_name, content, deadline, cancel)
+        .await
+}
+
+/// Retains an encrypted Saved identity write-back on a non-lead Group member
+/// until the Lead Daemon announces a covering Group backup (ADR 0055).
+///
+/// # Cancel safety
+///
+/// Not cancel-safe: dropping the future may still commit the retained record.
+pub async fn retain_saved_identity_writeback(
+    engine: &crate::engine_context::EngineContext,
+    name: String,
+) {
+    let Some(peering) = peering::running(engine) else {
+        return;
+    };
+    if peering.is_lead_member().await.unwrap_or(true) {
+        return;
+    }
+    let Ok(Some(sealed_record_base64)) = engine
+        .saved_identities()
+        .export_sealed_row(name.clone())
+        .await
+    else {
+        return;
+    };
+    if let Err(error) = peering
+        .retain_saved_identity_writeback(name, sealed_record_base64)
+        .await
+    {
+        tracing::warn!(%error, "could not retain saved-identity write-back on Group member");
+    }
+}
 
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::connection::{
@@ -322,7 +439,7 @@ impl PeerLink {
 }
 
 /// `lead_epoch_stale` for `details`.
-fn stale(details: &LeadEpochStaleDetails) -> CallError {
+pub(in crate::group) fn stale(details: &LeadEpochStaleDetails) -> CallError {
     CallError::new(
         &LEAD_EPOCH_STALE,
         format!(

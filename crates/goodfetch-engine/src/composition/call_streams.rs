@@ -339,9 +339,37 @@ impl CallStream {
     /// Dropping the future stops sending further chunks; chunks already sent
     /// stay sent.
     pub async fn send_bytes(&self, bytes: &[u8]) -> u64 {
+        match self
+            .send_bytes_checked(bytes, || Ok::<(), std::convert::Infallible>(()))
+            .await
+        {
+            Ok(sent) => sent,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`CallStream::send_bytes`], rechecking `check` before each chunk
+    /// and after each credit grant so revoked callers stop immediately without
+    /// receiving further bytes (ADR 0103).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(error)` when `check` rejects the call.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops sending further chunks; chunks already sent
+    /// stay sent.
+    pub async fn send_bytes_checked<E>(
+        &self,
+        bytes: &[u8],
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<u64, E> {
         let mut offset: u64 = 0;
         for slice in bytes.chunks(CHUNK_BYTES) {
+            check()?;
             let _ = self.spend(1).await;
+            check()?;
             let sent = self
                 .notify(
                     CHUNK,
@@ -353,11 +381,11 @@ impl CallStream {
                 )
                 .await;
             if !sent {
-                return offset;
+                return Ok(offset);
             }
             offset += u64::try_from(slice.len()).unwrap_or(u64::MAX);
         }
-        offset
+        Ok(offset)
     }
 }
 
@@ -483,5 +511,50 @@ impl CallInput {
     /// the line.
     pub async fn notify(&self, method: &str, params: &impl Serialize) -> bool {
         self.notifier.notify(method, params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sync::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn send_bytes_checked_stops_before_next_chunk_when_authority_revokes_while_paused() {
+        goodfetch_test_support::runtime().block_on(async {
+            let (tx, mut rx) = mpsc::channel(8);
+            let credits = Credits::new();
+            credits.grant(1);
+            let stream =
+                CallStream::new(CallNotifier::new(RequestId::Number(1), tx), credits.clone());
+            let revoked = Arc::new(AtomicBool::new(false));
+            let revoked_check = Arc::clone(&revoked);
+            let payload = vec![b'a'; CHUNK_BYTES + 128];
+
+            let send_fut = stream.send_bytes_checked(&payload, move || {
+                if revoked_check.load(Ordering::Acquire) {
+                    Err("revoked")
+                } else {
+                    Ok(())
+                }
+            });
+            let drive_fut = async {
+                // First chunk arrives immediately under initial credit.
+                let first = rx.recv().await.expect("first chunk must arrive");
+                assert_ne!(first.bytes.len(), 0);
+
+                // Revoke authority while paused awaiting credit for chunk 2, then grant credit.
+                revoked.store(true, Ordering::Release);
+                credits.grant(1);
+            };
+
+            let (result, ()) = tokio::join!(send_fut, drive_fut);
+            assert_eq!(result, Err("revoked"));
+            assert!(
+                rx.try_recv().is_err(),
+                "revoked stream must not emit a second chunk"
+            );
+        });
     }
 }

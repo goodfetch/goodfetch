@@ -1603,6 +1603,7 @@ export function readCrawlRecords<I extends object, O>(
   dataset: Dataset<I, O>,
   options: RecordsOptions,
   reach: Reach,
+  actingForModel = false,
 ): Sequence<DatasetRecord<O>> {
   warnEntry(foxhoundOperations, "run.records");
   ensureOpen("run.records");
@@ -1624,19 +1625,26 @@ export function readCrawlRecords<I extends object, O>(
     ...(options.fresh ? { fresh: true } : {}),
   };
   const send = (opened: Opened, sending: typeof params): Stream =>
-    resumable<number>((sent) => connection.stream("run.records", sending, sent), opened, {
-      read: (method, notification) => {
-        const number = method === "$/record" ? recordNumberOf(notification) : undefined;
-        return number === undefined ? undefined : { count: 1, last: number };
+    resumable<number>(
+      (sent) =>
+        actingForModel
+          ? connection.openModelStream("run.records", sending, sent)
+          : connection.stream("run.records", sending, sent),
+      opened,
+      {
+        read: (method, notification) => {
+          const number = method === "$/record" ? recordNumberOf(notification) : undefined;
+          return number === undefined ? undefined : { count: 1, last: number };
+        },
+        params: (last) => {
+          if (last === undefined) {
+            return sending;
+          }
+          const { fresh: _fresh, ...continuing } = sending;
+          return { ...continuing, after: last };
+        },
       },
-      params: (last) => {
-        if (last === undefined) {
-          return sending;
-        }
-        const { fresh: _fresh, ...continuing } = sending;
-        return { ...continuing, after: last };
-      },
-    });
+    );
   return new Sequence({
     open: (opened) =>
       reach === "follows" || options.through !== undefined

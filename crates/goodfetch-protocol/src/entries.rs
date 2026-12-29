@@ -739,7 +739,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 183] = [
+    const COLLIE: [&str; 189] = [
         "document.convert",
         "connection.set_log_level",
         "daemon.status",
@@ -772,6 +772,8 @@ mod tests {
         "page.content",
         "page.formats",
         "page.read",
+        "page.locate_text",
+        "page.suggest_related",
         "page.aria_snapshot",
         "page.body",
         "locator.click",
@@ -854,6 +856,8 @@ mod tests {
         "page.lend",
         "cdp_endpoint.close",
         "run.borrow",
+        "run.upload_file",
+        "file_chooser.set_files",
         "identity.list",
         "identity.import",
         "identity.delete",
@@ -885,6 +889,8 @@ mod tests {
         "run.trace",
         "trace.save_as",
         "trace.stream",
+        "run.timeline",
+        "trace.step_artifact",
         "key_value_store.get",
         "key_value_store.set",
         "key_value_store.get_bytes",

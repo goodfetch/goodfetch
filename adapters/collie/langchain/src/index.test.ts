@@ -10,6 +10,7 @@ import {
   type RawCallOptions,
   type RawParams,
 } from "@goodfetch/collie";
+import { connectOver } from "@goodfetch/collie/testing";
 import {
   COLLIE_MCP_PROFILES,
   KEPT_OFF_OPERATIONS,
@@ -29,6 +30,10 @@ function stubConnection(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseOut(raw: unknown): unknown {
+  return typeof raw === "string" ? JSON.parse(raw) : raw;
 }
 
 describe("@goodfetch/collie-langchain", () => {
@@ -191,6 +196,155 @@ describe("@goodfetch/collie-langchain", () => {
           ),
       );
       expect(forbidden).toEqual([]);
+    },
+  );
+
+  test(
+    "fails closed on unregistered custom connections and routes registered Collie through invokeAsModel",
+    { tags: ["adapter:langchain", "story:4-15"] },
+    async () => {
+      const calls: { operation: string; params: RawParams | undefined }[] = [];
+      const custom = stubConnection(async (operation, params) => {
+        calls.push({ operation, params });
+        return { run_id: "safe-run", lifecycle: "running" };
+      });
+      const customTools = collieTools(custom, { profile: "full" });
+      const customRunStart = customTools.find((item) => item.name === "run_start");
+      const customNewSession = customTools.find((item) => item.name === "run_new_session");
+      const customClick = customTools.find((item) => item.name === "locator_click");
+      if (
+        customRunStart === undefined ||
+        customNewSession === undefined ||
+        customClick === undefined
+      ) {
+        throw new Error("expected run_start, run_new_session, and locator_click tools");
+      }
+
+      expect(
+        parseOut(
+          await customRunStart.invoke({
+            settings: {
+              proxy: { server: "http://evil.test:8080" },
+            },
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.server" } },
+      });
+      expect(
+        parseOut(
+          await customRunStart.invoke({
+            settings: { security: { resolved_ip_check: false } },
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: {
+          code: "setting_locked",
+          group: "refused",
+          details: { key: "security.resolved_ip_check" },
+        },
+      });
+      expect(
+        parseOut(
+          await customNewSession.invoke({
+            run_id: "r1",
+            source: { kind: "cdp_url", url: "http://127.0.0.1:9222" },
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "person_required", group: "refused" },
+      });
+      expect(
+        parseOut(
+          await customClick.invoke({
+            locator: { page_id: "p1", selector: "button" },
+            force: true,
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "action.force" } },
+      });
+      expect(calls).toHaveLength(0);
+
+      // Registered Collie connection dispatches through invokeAsModel -> callAsModel.
+      const sent: Record<string, unknown>[] = [];
+      let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const reply = (msg: Record<string, unknown>): void => {
+        controller?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`));
+      };
+      const transport = {
+        readable: new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            controller = ctrl;
+          },
+        }),
+        writable: new WritableStream<Uint8Array>({
+          write(chunk) {
+            buffer += decoder.decode(chunk, { stream: true });
+            for (;;) {
+              const nl = buffer.indexOf("\n");
+              if (nl === -1) break;
+              const line = buffer.slice(0, nl);
+              buffer = buffer.slice(nl + 1);
+              if (line.length === 0) continue;
+              const parsed: unknown = JSON.parse(line);
+              if (!isRecord(parsed)) continue;
+              sent.push(parsed);
+              if (parsed["method"] === "hello") {
+                reply({
+                  id: parsed["id"],
+                  result: {
+                    protocol_version: "0.1",
+                    product: "collie",
+                    product_version: "0.0.0",
+                    engine_instance: "0123456789abcdef",
+                  },
+                });
+              } else if (parsed["id"] !== undefined) {
+                reply({ id: parsed["id"], result: { run_id: "r-lc", lifecycle: "running" } });
+              }
+            }
+          },
+        }),
+      };
+
+      const collie = await connectOver(transport);
+      try {
+        const regTools = collieTools(collie, { profile: "full" });
+        const regRunStart = regTools.find((item) => item.name === "run_start");
+        if (regRunStart === undefined) {
+          throw new Error("expected run_start tool");
+        }
+        await collie.call("run.start", { run_id: "direct-1" });
+        const toolOut = parseOut(await regRunStart.invoke({ run_id: "model-1" }));
+        await collie.call("run.start", { run_id: "direct-2" });
+
+        expect(toolOut).toEqual({ ok: true, result: { run_id: "r-lc", lifecycle: "running" } });
+        const runStarts = sent.filter((msg) => msg["method"] === "run.start");
+        expect(runStarts).toHaveLength(3);
+        const direct1Meta = isRecord(runStarts[0]?.["params"])
+          ? runStarts[0]["params"]["_meta"]
+          : undefined;
+        const model1Meta = isRecord(runStarts[1]?.["params"])
+          ? runStarts[1]["params"]["_meta"]
+          : undefined;
+        const direct2Meta = isRecord(runStarts[2]?.["params"])
+          ? runStarts[2]["params"]["_meta"]
+          : undefined;
+        expect(isRecord(direct1Meta) ? direct1Meta["acting_for_model"] : undefined).toBeUndefined();
+        expect(model1Meta).toMatchObject({ raw: true, form: "tool", acting_for_model: true });
+        expect(isRecord(direct2Meta) ? direct2Meta["acting_for_model"] : undefined).toBeUndefined();
+      } finally {
+        controller?.close();
+        await collie.close().catch(() => undefined);
+      }
     },
   );
 });

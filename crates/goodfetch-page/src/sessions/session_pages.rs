@@ -163,13 +163,16 @@ struct TakenIn {
     walls: Walls,
     /// Its hiding, once live hiding and the Consent prompt runner started.
     hiding: Option<Hiding>,
+    /// Shared Live view screencast frame slot reused by Timeline capture.
+    latest_frame: crate::cdp::LatestFrame,
 }
 
 impl TakenIn {
     /// The page goes into its Session's table with nothing awaited first,
     /// where its close, its Session's end or its Run's takes it out:
-    /// answers its place in its browser, and the inputs to start its owner.
-    fn kept(mut self) -> (InBrowser, PageOwnerStart) {
+    /// answers its place in its browser, the inputs to start its owner, and
+    /// its shared latest screencast frame slot.
+    fn kept(mut self) -> (InBrowser, PageOwnerStart, crate::cdp::LatestFrame) {
         let in_browser = self
             .in_browser
             .take()
@@ -207,6 +210,7 @@ impl TakenIn {
                 interception,
                 tasks: self.tasks.clone(),
             },
+            self.latest_frame.clone(),
         )
     }
 }
@@ -299,7 +303,11 @@ impl Sessions {
             run,
             tasks,
         } = page_ctx;
-        let TakingInEvents { stream, observer } = event_ctx;
+        let TakingInEvents {
+            stream,
+            observer,
+            trace_capture,
+        } = event_ctx;
         let refusals = Refusals::default();
         let served = Arc::new(watch::Sender::new(page.clone()));
         let events = PageEvents::start(
@@ -312,8 +320,12 @@ impl Sessions {
             stream.clone(),
             refusals.clone(),
             wait_deadline(&run.identity),
-            observer,
+            page_events::PageEventsOptions {
+                observer,
+                trace_capture,
+            },
         );
+        let latest_frame = events.latest_frame();
         let cdp = CdpPage::of(driver);
         let init_scripts = InitScripts::new(cdp.clone(), tasks.clone(), served.subscribe());
         let in_frames = vec![events.frames(), init_scripts.frames()];
@@ -331,6 +343,7 @@ impl Sessions {
             interception: None,
             walls: Walls::default(),
             hiding: None,
+            latest_frame,
         };
         (taken_in, refusals, in_frames)
     }
@@ -390,6 +403,7 @@ impl Sessions {
             TakingInEvents {
                 stream: &stream,
                 observer,
+                trace_capture: open.trace_capture.clone(),
             },
         );
         if let (Some(refused), Some(events)) = (
@@ -454,7 +468,7 @@ impl Sessions {
         };
         // Nothing awaits from here until `Ok(Adopted)` returns, so a
         // committed page can never be dropped by a timeout wrapper.
-        let (in_browser, parts) = taken_in.kept();
+        let (in_browser, parts, latest_frame) = taken_in.kept();
         let owner = PageOwner::start(
             (&open.owner, tasks),
             run.identity.span(),
@@ -501,6 +515,8 @@ impl Sessions {
             session_quarantine: Arc::clone(&open.lend_quarantine),
             page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
+            trace_capture: open.trace_capture.clone(),
+            latest_frame,
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
@@ -1065,6 +1081,7 @@ struct TakingInPage<'a> {
 struct TakingInEvents<'a> {
     stream: &'a Events,
     observer: Option<Observer>,
+    trace_capture: Option<crate::cdp::TraceCaptureStage>,
 }
 
 /// Page adoption context passed to [`Sessions::hold`].

@@ -10,7 +10,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path";
 import { AttachedEngine, type EngineExit } from "./attached-engine.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
-import { isRecord, type MessageId } from "./framing.ts";
+import { isRecord, META, type MessageId } from "./framing.ts";
 import {
   runtimeMessage,
   spelledOperation,
@@ -921,11 +921,67 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
+   * @internal Sends `operation` as a model-acting tool call on this shared
+   * SDK Connection (`acting_for_model: true`, ADR 0092). Used only by
+   * Framework adapters through `@goodfetch/collie-client/runtime`.
+   */
+  callAsModel(
+    operation: string,
+    params: RawParams = {},
+    options: RawCallOptions = {},
+  ): Promise<JSONValue> {
+    return rawCall(
+      (name, sent, callOptions) => this.#raw(name, sent, callOptions),
+      operation,
+      params,
+      options,
+      undefined,
+      true,
+    );
+  }
+
+  /**
    * Sends `method`, which the engine answers once it has streamed what the
    * Client granted credits for; `notified` hears each notification.
    */
   stream(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     return this.#open(method, carry(params, this.#traceContext()), options);
+  }
+
+  /**
+   * @internal Sends a streamed call (such as `run.records`) marked with
+   * `form: "tool"` and `acting_for_model: true` (ADR 0092), preserving the
+   * model-acting `_meta` envelope across both initial send and `resumable`
+   * reconnects.
+   */
+  openModelStream(
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    options: ChannelOpenOptions,
+  ): Stream {
+    const tag = (payload: unknown): unknown => {
+      const base = isRecord(payload) ? payload : {};
+      const existing = isRecord(base[META]) ? base[META] : {};
+      return carry(
+        {
+          ...base,
+          [META]: { ...existing, form: "tool", acting_for_model: true },
+        },
+        this.#traceContext(),
+      );
+    };
+    const { resume } = options;
+    const wrappedOptions: ChannelOpenOptions =
+      resume === undefined
+        ? options
+        : {
+            ...options,
+            resume: () => {
+              const resumed = resume();
+              return { ...resumed, params: tag(resumed.params) };
+            },
+          };
+    return this.#open(method, tag(params), wrappedOptions);
   }
 
   /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */

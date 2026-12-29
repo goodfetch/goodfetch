@@ -48,6 +48,13 @@ pub(super) enum RelayedOpen {
     Opened(SessionId, Arc<Session>),
 }
 
+/// Outcome of [`Index::run_ended`].
+pub(super) struct RunEnded {
+    pub(super) runs: Option<RunSessions>,
+    pub(super) had_uploads: bool,
+    pub(super) ended: Vec<(SessionId, Arc<Session>)>,
+}
+
 /// What the unified engine-wide membership table holds.
 #[derive(Default)]
 pub(super) struct Entries {
@@ -69,6 +76,10 @@ pub(super) struct Entries {
     /// `(owning_run_id, open_session_count)` so a second Run is refused with
     /// `browser_borrowed` (ADR 0056; ticket #742).
     pub(super) borrowed_browsers: BTreeMap<String, (RunId, usize)>,
+    /// Per-Run registries of staged upload files in `<run_folder>/uploads/`
+    /// (ADRs 0056 and 0085), shared across every `run.upload_file`,
+    /// `locator.set_input_files`, and `file_chooser.set_files` call of a Run.
+    uploads: BTreeMap<RunId, crate::uploads::RunUploads>,
 }
 
 impl Entries {
@@ -308,6 +319,52 @@ impl Index {
         self.entries().release_borrowed_browser(run_id, key);
     }
 
+    /// Returns the existing [`RunUploads`](crate::uploads::RunUploads) registry
+    /// for `run_id`, if already initialized.
+    pub(super) fn run_uploads(&self, run_id: &RunId) -> Option<crate::uploads::RunUploads> {
+        self.entries().uploads.get(run_id).cloned()
+    }
+
+    /// Returns the existing [`RunUploads`](crate::uploads::RunUploads) registry
+    /// for `run_id` or inserts `fresh`, returning `(uploads, created)`. Any
+    /// unused `fresh` handle is dropped strictly outside the membership lock.
+    pub(super) fn get_or_insert_run_uploads(
+        &self,
+        run_id: RunId,
+        fresh: crate::uploads::RunUploads,
+    ) -> (crate::uploads::RunUploads, bool) {
+        let result = {
+            let mut entries = self.entries();
+            if let Some(existing) = entries.uploads.get(&run_id) {
+                (existing.clone(), false, Some(fresh))
+            } else {
+                entries.uploads.insert(run_id, fresh.clone());
+                (fresh, true, None)
+            }
+        };
+        drop(result.2);
+        (result.0, result.1)
+    }
+
+    /// Removes `run_id`'s upload registry when the Run was never reached by
+    /// `Sessions::reach` (or its `leave_with` already ran), dropping the
+    /// removed handle strictly outside the membership lock. Returns `false`
+    /// while `run_id` is still in `entries.runs` so `leave_with` owns removal
+    /// after stopping the Run's browser pool.
+    pub(super) fn remove_run_uploads_if_unreached(&self, run_id: &RunId) -> bool {
+        let removed = {
+            let mut entries = self.entries();
+            if entries.runs.contains_key(run_id) {
+                None
+            } else {
+                entries.uploads.remove(run_id)
+            }
+        };
+        let had_uploads = removed.is_some();
+        drop(removed);
+        had_uploads
+    }
+
     // ── Session registration & lifecycle ────────────────────────────────────
 
     /// The open Session `session`.
@@ -491,17 +548,15 @@ impl Index {
         drop(removed_session);
     }
 
-    /// Every Session, page, crashed record, panicked record, and borrowed
-    /// browser claim of `run` ends with it atomically in one critical section.
-    /// Notifies [`WatchedTabs`] and drops non-returned handles strictly
-    /// outside the lock.
-    pub(super) fn run_ended(
-        &self,
-        run: &RunId,
-    ) -> (Option<RunSessions>, Vec<(SessionId, Arc<Session>)>) {
-        let (runs, ended, removed_holders, removed_crashed, removed_panicked) = {
+    /// Every Session, page, crashed record, panicked record, borrowed
+    /// browser claim, and upload registry of `run` ends with it atomically in
+    /// one critical section. Notifies [`WatchedTabs`] and drops non-returned
+    /// handles strictly outside the lock.
+    pub(super) fn run_ended(&self, run: &RunId) -> RunEnded {
+        let (runs, removed_uploads, ended, removed_holders, removed_crashed, removed_panicked) = {
             let mut entries = self.entries();
             let runs = entries.runs.remove(run);
+            let removed_uploads = entries.uploads.remove(run);
             entries.borrowed_browsers.retain(|_, (r, _)| r != run);
 
             let crashed_keys: Vec<PageId> = entries
@@ -559,6 +614,7 @@ impl Index {
 
             (
                 runs,
+                removed_uploads,
                 ended,
                 removed_holders,
                 removed_crashed,
@@ -568,11 +624,17 @@ impl Index {
         for (session, _) in &ended {
             self.watched.session_closed(session);
         }
+        let had_uploads = removed_uploads.is_some();
         // Dropped strictly outside the lock.
+        drop(removed_uploads);
         drop(removed_holders);
         drop(removed_crashed);
         drop(removed_panicked);
-        (runs, ended)
+        RunEnded {
+            runs,
+            had_uploads,
+            ended,
+        }
     }
 
     // ── Page membership & atomic open -> crashed/ended transitions ──────────
@@ -593,8 +655,12 @@ impl Index {
             named
         };
         if named && let Some(held) = open.pages.get(page) {
-            self.watched
-                .page_opened(session, page, Arc::new(held.driver.clone()));
+            self.watched.page_opened(
+                session,
+                page,
+                Arc::new(held.driver.clone()),
+                held.latest_frame.clone(),
+            );
         }
         named
     }

@@ -5,6 +5,7 @@ use std::path::Path;
 use goodfetch_protocol::run::{
     RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
 };
+use goodfetch_protocol::run_trace::{RunTimelineParams, RunTimelineResult};
 
 use super::{Call, EventIter, KeyValueStoreView, RunTrace, SaveFile};
 use crate::answer::Answer;
@@ -79,6 +80,13 @@ impl RunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn stop(&self) -> Call<Answer<RunReport>, RunStopParams> {
         Call::new(self.inner.stop(), self.inner.runtime())
+    }
+
+    /// Reads paged Run trace Timeline steps.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn timeline(&self) -> Call<Answer<RunTimelineResult>, RunTimelineParams> {
+        Call::new(self.inner.timeline(), self.inner.runtime())
     }
 
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps

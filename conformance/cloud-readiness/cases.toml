@@ -19,7 +19,7 @@
 
 [suite]
 name = "cloud-readiness"
-version = "3"
+version = "4"
 
 [[capability]]
 name = "gateway.clients"

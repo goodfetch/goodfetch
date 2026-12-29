@@ -334,6 +334,30 @@ exit: 0
             ],
             "type": "object"
           },
+          "GridPosition": {
+            "description": "0-based `(row, col)` coordinate in an expanded table grid.",
+            "properties": {
+              "col": {
+                "arrived_in": "0.1",
+                "description": "0-based expanded grid column index.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "row": {
+                "arrived_in": "0.1",
+                "description": "0-based expanded grid row index.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "row",
+              "col"
+            ],
+            "type": "object"
+          },
           "Image": {
             "additionalProperties": false,
             "description": "An image of the page: an `<img src>`, in document order.",
@@ -1202,7 +1226,7 @@ exit: 0
           },
           "Table": {
             "additionalProperties": false,
-            "description": "A table of the page, in document order, a table inside another listed\non its own: each row its cells' text, white space collapsed, a row's\nheader kept as its first cell.",
+            "description": "A table of the page, in document order, a table inside another listed\non its own: each row its cells' text, white space collapsed, a row's\nheader kept as its first cell. Optional grid fields appear only when\n`tables.expand_grid` is enabled (`#4861`).",
             "properties": {
               "body_rows": {
                 "arrived_in": "0.1",
@@ -1223,6 +1247,11 @@ exit: 0
                   "null"
                 ]
               },
+              "grid": {
+                "$ref": "#/$defs/TableGridOutcome",
+                "arrived_in": "0.1",
+                "description": "Expanded 2D grid or pre-allocation refusal when `expand_grid` is enabled."
+              },
               "header_rows": {
                 "arrived_in": "0.1",
                 "description": "Its header rows: its `<thead>`'s, else the rows it begins with whose\ncells are all `<th>`.",
@@ -1233,6 +1262,20 @@ exit: 0
                   "type": "array"
                 },
                 "type": "array"
+              },
+              "parent_table_index": {
+                "arrived_in": "0.1",
+                "description": "Enclosing table's index when nested and `expand_grid` is enabled.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "table_index": {
+                "arrived_in": "0.1",
+                "description": "0-based document-order table index when `expand_grid` is enabled.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -1241,6 +1284,911 @@ exit: 0
               "body_rows"
             ],
             "type": "object"
+          },
+          "TableAnomaly": {
+            "description": "Structural or malformed-input anomaly detected while building a [`TableGrid`].",
+            "oneOf": [
+              {
+                "description": "Two source cells cover the same `(row, col)` position.",
+                "properties": {
+                  "col": {
+                    "arrived_in": "0.1",
+                    "description": "Grid column coordinate.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "existing_cell": {
+                    "arrived_in": "0.1",
+                    "description": "First source cell occupying the slot.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "overlap",
+                    "type": "string"
+                  },
+                  "overlapping_cell": {
+                    "arrived_in": "0.1",
+                    "description": "Later source cell overlapping the slot.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "row": {
+                    "arrived_in": "0.1",
+                    "description": "Grid row coordinate.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "row",
+                  "col",
+                  "existing_cell",
+                  "overlapping_cell"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "No source cell occupies `(row, col)` inside the grid rectangle.",
+                "properties": {
+                  "col": {
+                    "arrived_in": "0.1",
+                    "description": "Grid column coordinate.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "hole",
+                    "type": "string"
+                  },
+                  "row": {
+                    "arrived_in": "0.1",
+                    "description": "Grid row coordinate.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "row",
+                  "col"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A `colspan` or `rowspan` attribute had a malformed value and fell back to `fallback`.",
+                "properties": {
+                  "attribute": {
+                    "$ref": "#/$defs/TableSpanAttribute",
+                    "arrived_in": "0.1",
+                    "description": "Which attribute was malformed."
+                  },
+                  "cell_id": {
+                    "arrived_in": "0.1",
+                    "description": "Source cell carrying the malformed attribute.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "fallback": {
+                    "arrived_in": "0.1",
+                    "description": "Fallback span used (`1`).",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "malformed_span",
+                    "type": "string"
+                  },
+                  "raw_value": {
+                    "arrived_in": "0.1",
+                    "description": "Raw attribute string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cell_id",
+                  "attribute",
+                  "raw_value",
+                  "fallback"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A `colspan` or `rowspan` attribute overflowed arithmetic bounds.",
+                "properties": {
+                  "attribute": {
+                    "$ref": "#/$defs/TableSpanAttribute",
+                    "arrived_in": "0.1",
+                    "description": "Which attribute overflowed."
+                  },
+                  "cell_id": {
+                    "arrived_in": "0.1",
+                    "description": "Source cell carrying the overflowing attribute.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "span_overflow",
+                    "type": "string"
+                  },
+                  "raw_value": {
+                    "arrived_in": "0.1",
+                    "description": "Raw attribute string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cell_id",
+                  "attribute",
+                  "raw_value"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The expanded grid was explicitly truncated to fit bounds.",
+                "properties": {
+                  "kind": {
+                    "const": "truncated",
+                    "type": "string"
+                  },
+                  "truncation": {
+                    "$ref": "#/$defs/TableTruncation",
+                    "arrived_in": "0.1",
+                    "description": "Truncation details."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "truncation"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Header-reference resolution hit `max_header_refs` under `truncate` policy.",
+                "properties": {
+                  "kind": {
+                    "const": "header_refs_truncated",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_header_refs` limit.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "observed": {
+                    "arrived_in": "0.1",
+                    "description": "Total header-reference associations observed before capping, omitted on overflow.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "limit"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Recorded overlaps hit `max_overlaps` under `truncate` policy.",
+                "properties": {
+                  "kind": {
+                    "const": "overlaps_truncated",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_overlaps` limit.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "limit"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TableCellKind": {
+            "description": "Whether an original cell is a header (`<th>`) or data (`<td>`) cell.",
+            "oneOf": [
+              {
+                "const": "header",
+                "description": "`<th>`.",
+                "type": "string"
+              },
+              {
+                "const": "data",
+                "description": "`<td>`.",
+                "type": "string"
+              }
+            ]
+          },
+          "TableCellScope": {
+            "description": "Explicit HTML `scope` attribute on a `<th>` cell.",
+            "oneOf": [
+              {
+                "const": "row",
+                "description": "`scope=\"row\"`.",
+                "type": "string"
+              },
+              {
+                "const": "col",
+                "description": "`scope=\"col\"`.",
+                "type": "string"
+              },
+              {
+                "const": "row_group",
+                "description": "`scope=\"rowgroup\"`.",
+                "type": "string"
+              },
+              {
+                "const": "col_group",
+                "description": "`scope=\"colgroup\"`.",
+                "type": "string"
+              }
+            ]
+          },
+          "TableGrid": {
+            "description": "Expanded 2D grid linking every position to its original cell and ordered headers.",
+            "properties": {
+              "anomalies": {
+                "arrived_in": "0.1",
+                "description": "Explicit anomalies (overlaps, holes, malformed spans, overflow, truncation).",
+                "items": {
+                  "$ref": "#/$defs/TableAnomaly"
+                },
+                "type": "array"
+              },
+              "cells": {
+                "arrived_in": "0.1",
+                "description": "All original cells in source order.",
+                "items": {
+                  "$ref": "#/$defs/TableSourceCell"
+                },
+                "type": "array"
+              },
+              "col_count": {
+                "arrived_in": "0.1",
+                "description": "Number of columns in each row of `rows`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "row_count": {
+                "arrived_in": "0.1",
+                "description": "Number of rows in `rows`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rows": {
+                "arrived_in": "0.1",
+                "description": "Rectangular `row_count x col_count` expanded grid.",
+                "items": {
+                  "items": {
+                    "$ref": "#/$defs/TableGridSlot"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "sections": {
+                "arrived_in": "0.1",
+                "description": "Ordered sections (`head`, `body`, `foot`) and their grid row ranges.",
+                "items": {
+                  "$ref": "#/$defs/TableSection"
+                },
+                "type": "array"
+              },
+              "truncated": {
+                "$ref": "#/$defs/TableTruncation",
+                "arrived_in": "0.1",
+                "description": "Truncation details when truncated under `overflow_policy: \"truncate\"`."
+              }
+            },
+            "required": [
+              "row_count",
+              "col_count",
+              "sections",
+              "cells",
+              "rows"
+            ],
+            "type": "object"
+          },
+          "TableGridOutcome": {
+            "description": "Result of optional 2D grid expansion for one table.",
+            "oneOf": [
+              {
+                "description": "Grid expanded within configured bounds.",
+                "properties": {
+                  "grid": {
+                    "$ref": "#/$defs/TableGrid",
+                    "arrived_in": "0.1",
+                    "description": "Expanded 2D table grid."
+                  },
+                  "status": {
+                    "const": "expanded",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "grid"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Grid refused before allocating the matrix.",
+                "properties": {
+                  "refusal": {
+                    "$ref": "#/$defs/TableGridRefusal",
+                    "arrived_in": "0.1",
+                    "description": "Pre-allocation refusal details."
+                  },
+                  "status": {
+                    "const": "refused",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "refusal"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TableGridRefusal": {
+            "description": "Why expanded grid generation was refused before allocation.",
+            "oneOf": [
+              {
+                "description": "Required dimensions or checked area exceeded bounds before allocation.",
+                "properties": {
+                  "kind": {
+                    "const": "excessive_area",
+                    "type": "string"
+                  },
+                  "max_area": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_area`.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_cols": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_cols`.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_rows": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_rows`.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "required_area": {
+                    "arrived_in": "0.1",
+                    "description": "Checked product `required_rows * required_cols`, omitted on overflow.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "required_cols": {
+                    "arrived_in": "0.1",
+                    "description": "Required expanded column count.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "required_rows": {
+                    "arrived_in": "0.1",
+                    "description": "Required expanded row count.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "required_rows",
+                  "required_cols",
+                  "max_rows",
+                  "max_cols",
+                  "max_area"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A cell's span value overflowed integer arithmetic before allocation.",
+                "properties": {
+                  "attribute": {
+                    "$ref": "#/$defs/TableSpanAttribute",
+                    "arrived_in": "0.1",
+                    "description": "Which attribute overflowed."
+                  },
+                  "cell_id": {
+                    "arrived_in": "0.1",
+                    "description": "Source cell carrying the overflowing attribute.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "span_arithmetic_overflow",
+                    "type": "string"
+                  },
+                  "raw_value": {
+                    "arrived_in": "0.1",
+                    "description": "Raw attribute string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cell_id",
+                  "attribute",
+                  "raw_value"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Required header-reference associations exceeded `max_header_refs` before allocation.",
+                "properties": {
+                  "kind": {
+                    "const": "excessive_header_refs",
+                    "type": "string"
+                  },
+                  "max_header_refs": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_header_refs`.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "required_header_refs": {
+                    "arrived_in": "0.1",
+                    "description": "Total header-reference associations required, omitted on overflow.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "max_header_refs"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Malformed overlapping spans exceeded `max_overlaps`.",
+                "properties": {
+                  "kind": {
+                    "const": "excessive_overlaps",
+                    "type": "string"
+                  },
+                  "max_overlaps": {
+                    "arrived_in": "0.1",
+                    "description": "Configured `max_overlaps`.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "max_overlaps"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TableGridSlot": {
+            "description": "One position in an expanded 2D table grid: occupied by a source cell or an absent hole.",
+            "oneOf": [
+              {
+                "description": "Covered by one (or overlapping) source cell(s).",
+                "properties": {
+                  "cell_id": {
+                    "arrived_in": "0.1",
+                    "description": "Identity of the original cell occupying this slot.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "col_offset": {
+                    "arrived_in": "0.1",
+                    "description": "Column offset from the cell's origin (`0` at origin).",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "column_headers": {
+                    "arrived_in": "0.1",
+                    "description": "Ordered parent-to-child column headers for this slot.",
+                    "items": {
+                      "$ref": "#/$defs/TableHeaderRef"
+                    },
+                    "type": "array"
+                  },
+                  "explicit_headers": {
+                    "arrived_in": "0.1",
+                    "description": "Ordered headers explicitly named via HTML `headers=\"...\"`.",
+                    "items": {
+                      "$ref": "#/$defs/TableHeaderRef"
+                    },
+                    "type": "array"
+                  },
+                  "headers": {
+                    "arrived_in": "0.1",
+                    "description": "Canonical ordered headers (`explicit_headers` when non-empty, else `column_headers` + deduplicated `row_headers`).",
+                    "items": {
+                      "$ref": "#/$defs/TableHeaderRef"
+                    },
+                    "type": "array"
+                  },
+                  "is_origin": {
+                    "arrived_in": "0.1",
+                    "description": "`true` only at the cell's top-left origin position.",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "occupied",
+                    "type": "string"
+                  },
+                  "overlapping_cells": {
+                    "arrived_in": "0.1",
+                    "description": "Additional original cell IDs that malformedly overlapped this slot.",
+                    "items": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
+                  "row_headers": {
+                    "arrived_in": "0.1",
+                    "description": "Ordered left-to-right row headers for this slot.",
+                    "items": {
+                      "$ref": "#/$defs/TableHeaderRef"
+                    },
+                    "type": "array"
+                  },
+                  "row_offset": {
+                    "arrived_in": "0.1",
+                    "description": "Row offset from the cell's origin (`0` at origin).",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cell_id",
+                  "is_origin",
+                  "row_offset",
+                  "col_offset"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Unoccupied gap in an irregular row or extended span.",
+                "properties": {
+                  "kind": {
+                    "const": "hole",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TableHeaderRef": {
+            "description": "Reference to an original header cell associated with a grid slot.",
+            "properties": {
+              "cell_id": {
+                "arrived_in": "0.1",
+                "description": "Original header cell identity.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "arrived_in": "0.1",
+                "description": "Collapsed text of the header cell.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "cell_id",
+              "text"
+            ],
+            "type": "object"
+          },
+          "TableSection": {
+            "description": "One row-group section in an expanded table grid.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/TableSectionKind",
+                "arrived_in": "0.1",
+                "description": "Section kind (`head`, `body`, `foot`)."
+              },
+              "row_count": {
+                "arrived_in": "0.1",
+                "description": "Number of expanded grid rows in this section.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_row": {
+                "arrived_in": "0.1",
+                "description": "First expanded grid row index belonging to this section.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "start_row",
+              "row_count"
+            ],
+            "type": "object"
+          },
+          "TableSectionKind": {
+            "description": "Structural section of an HTML `<table>`.",
+            "oneOf": [
+              {
+                "const": "head",
+                "description": "`<thead>` or leading all-`<th>` rows.",
+                "type": "string"
+              },
+              {
+                "const": "body",
+                "description": "`<tbody>` or direct `<tr>` rows.",
+                "type": "string"
+              },
+              {
+                "const": "foot",
+                "description": "`<tfoot>` rows.",
+                "type": "string"
+              }
+            ]
+          },
+          "TableSourceCell": {
+            "description": "One original `<th>`/`<td>` cell in source order, preserving its identity\nacross every spanned grid position.",
+            "properties": {
+              "colspan": {
+                "arrived_in": "0.1",
+                "description": "Effective `colspan` (>= 1).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "headers_attr": {
+                "arrived_in": "0.1",
+                "description": "Whitespace-separated HTML `headers` attribute tokens.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "html_id": {
+                "arrived_in": "0.1",
+                "description": "Element `id` attribute when non-empty.",
+                "type": "string"
+              },
+              "id": {
+                "arrived_in": "0.1",
+                "description": "0-based stable cell identity within this table.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/$defs/TableCellKind",
+                "arrived_in": "0.1",
+                "description": "Header (`<th>`) or data (`<td>`)."
+              },
+              "nested_table_indices": {
+                "arrived_in": "0.1",
+                "description": "Document-order indices of nested tables directly contained in this cell.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "origin": {
+                "$ref": "#/$defs/GridPosition",
+                "arrived_in": "0.1",
+                "description": "Top-left anchor coordinate in the expanded grid, omitted if truncated before placement."
+              },
+              "rowspan": {
+                "arrived_in": "0.1",
+                "description": "Effective `rowspan` (>= 1).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/$defs/TableCellScope",
+                "arrived_in": "0.1",
+                "description": "Explicit HTML `scope` attribute when present and valid."
+              },
+              "section": {
+                "$ref": "#/$defs/TableSectionKind",
+                "arrived_in": "0.1",
+                "description": "Section containing this cell."
+              },
+              "section_row_index": {
+                "arrived_in": "0.1",
+                "description": "0-based row index within its section.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "source_cell_index": {
+                "arrived_in": "0.1",
+                "description": "0-based cell index within its `<tr>`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "source_row_index": {
+                "arrived_in": "0.1",
+                "description": "0-based row index across the table's ordered rows.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "arrived_in": "0.1",
+                "description": "Collapsed cell text excluding nested tables.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "section",
+              "section_row_index",
+              "source_row_index",
+              "source_cell_index",
+              "kind",
+              "text",
+              "colspan",
+              "rowspan"
+            ],
+            "type": "object"
+          },
+          "TableSpanAttribute": {
+            "description": "Span attribute that carried a malformed or overflowing value.",
+            "oneOf": [
+              {
+                "const": "colspan",
+                "description": "`colspan`.",
+                "type": "string"
+              },
+              {
+                "const": "rowspan",
+                "description": "`rowspan`.",
+                "type": "string"
+              }
+            ]
+          },
+          "TableTruncation": {
+            "description": "Details of explicit bounded truncation on an expanded table grid.",
+            "properties": {
+              "kept_cols": {
+                "arrived_in": "0.1",
+                "description": "Actual columns kept in the allocated grid.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kept_rows": {
+                "arrived_in": "0.1",
+                "description": "Actual rows kept in the allocated grid.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_area": {
+                "arrived_in": "0.1",
+                "description": "Configured `max_area`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_cols": {
+                "arrived_in": "0.1",
+                "description": "Configured `max_cols`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_rows": {
+                "arrived_in": "0.1",
+                "description": "Configured `max_rows`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "observed_cols": {
+                "arrived_in": "0.1",
+                "description": "Required columns observed before truncation.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "observed_rows": {
+                "arrived_in": "0.1",
+                "description": "Required rows observed before truncation.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "$ref": "#/$defs/TableTruncationReason",
+                "arrived_in": "0.1",
+                "description": "Primary bound that triggered truncation."
+              }
+            },
+            "required": [
+              "reason",
+              "max_rows",
+              "max_cols",
+              "max_area",
+              "observed_rows",
+              "observed_cols",
+              "kept_rows",
+              "kept_cols"
+            ],
+            "type": "object"
+          },
+          "TableTruncationReason": {
+            "description": "Which bound triggered explicit truncation of an expanded table grid.",
+            "oneOf": [
+              {
+                "const": "max_rows",
+                "description": "Row count exceeded `max_rows`.",
+                "type": "string"
+              },
+              {
+                "const": "max_cols",
+                "description": "Column count exceeded `max_cols`.",
+                "type": "string"
+              },
+              {
+                "const": "max_area",
+                "description": "Checked area (`rows * cols`) exceeded `max_area`.",
+                "type": "string"
+              }
+            ]
           },
           "TokenCount": {
             "additionalProperties": false,

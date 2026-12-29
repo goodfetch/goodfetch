@@ -25,7 +25,7 @@ use crate::engine_context::CALLER;
 use crate::{
     audit_operations, cache_operations, certs_operations, config, daemon, effect, key_value_store,
     needs_you, needs_you_operations, plugin_add, plugin_index_operations, plugin_manage,
-    plugin_setup, plugin_update, robots_txt, rpc, run, run_files, run_files_operations,
+    plugin_setup, plugin_update, robots_txt, rpc, run, run_files, run_files_operations, run_trace,
     signing_key_operations, usage,
 };
 
@@ -41,7 +41,8 @@ pub fn browser_host_contribution() -> Contribution {
         .fold(
             Contribution::new("goodfetch-engine-browser-host")
                 .with_handler(Handler::new(&ENGINE_INFO, engine_info))
-                .with_run_state_tables(robots_txt::TABLES),
+                .with_run_state_tables(robots_txt::TABLES)
+                .with_run_state_tables(run_trace::TABLES),
             Contribution::with_handler,
         );
     SECURITY_CONTROLS
@@ -82,6 +83,7 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
                 .with_handler(Handler::new(&PLUGIN_SETUP, plugin_setup_operation))
                 .with_run_state_tables(key_value_store::TABLES)
                 .with_run_state_tables(run_files::TABLES)
+                .with_run_state_tables(run_trace::TABLES)
                 .with_run_state_tables(robots_txt::TABLES)
                 .with_run_state_tables(effect::TABLES)
                 .with_report_part(Arc::new(effect::Report))

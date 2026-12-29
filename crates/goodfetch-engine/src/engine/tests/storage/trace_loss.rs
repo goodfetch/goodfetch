@@ -22,7 +22,7 @@ use goodfetch_protocol::home::{RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_test_support::TestEnv;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::super::disk_view::DiskView;
 use super::super::run::{call, run_folder};
@@ -185,13 +185,8 @@ fn try_trace_ops() -> Contribution {
                     .settings()
                     .open(Opening {
                         run: Some(Product::Foxhound),
-                        project: None,
-                        recipe: None,
                         settings,
-                        origin: None,
-                        registered: Map::new(),
-                        acting_for_model: false,
-                        exposed: false,
+                        ..Opening::default()
                     })
                     .await
                     .unwrap();

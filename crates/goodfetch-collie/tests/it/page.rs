@@ -31,6 +31,8 @@ use serde_json::{Map, Value, json};
 
 use goodfetch_test_client::{Attached, Hello};
 
+mod uploads;
+
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
 /// The Proving ground's own seed for these tests.
@@ -648,7 +650,7 @@ pub(crate) fn traced_methods(env: &TestEnv, run_id: &str) -> BTreeSet<String> {
 /// The checks the Proving ground's CDP probe page reported, once it
 /// reported that it ran (within 10 s).
 #[cfg(unix)]
-fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
+pub(crate) fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
     let ran = ("ran".to_owned(), "content".to_owned());
     let mut reports = Vec::new();
     for _ in 0..100 {
@@ -675,7 +677,7 @@ fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
 /// its isolated world. `navigator.webdriver`, which it also reports, is
 /// the same with a window or without (#696); hiding it is area 8's.
 #[cfg(unix)]
-const SIDE_EFFECTS: [&str; 2] = ["runtime_enable", "automation_bindings"];
+pub(crate) const SIDE_EFFECTS: [&str; 2] = ["runtime_enable", "automation_bindings"];
 
 /// The browser runs over a pipe with no debugging port, `Runtime` is never
 /// enabled (a headless browser's identity is read with `Runtime.evaluate`
@@ -990,6 +992,107 @@ fn page_read_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
             &checked.documents[0]["error"]["operation"],
         ),
         (Some(3), &json!("closed"), &json!("page.read"))
+    );
+}
+
+/// `page formats` with `tables.expand_grid` options (#4861) through the CLI:
+/// accepted by the CLI schema and reaches the engine (failing with `closed`
+/// on an unknown page rather than rejecting the JSON options).
+/// Covers: `command:page.formats`
+#[rstest]
+#[case::attached(Mode::Attached)]
+#[case::daemon(Mode::Daemon)]
+fn page_formats_with_expand_grid_options_reaches_engine(#[case] mode: Mode) {
+    let env = TestEnv::new();
+
+    let checked = cli(&env, COLLIE)
+        .args([
+            "page",
+            "formats",
+            "page-1",
+            "--formats",
+            r#"{"tables":{"expand_grid":true,"max_area":1024,"overflow_policy":"refuse"}}"#,
+            "--json",
+        ])
+        .mode(mode)
+        .json("CommandFailed")
+        .unwrap();
+
+    assert_eq!(
+        (
+            checked.output.exit,
+            &checked.documents[0]["error"]["code"],
+            &checked.documents[0]["error"]["operation"],
+        ),
+        (Some(3), &json!("closed"), &json!("page.formats"))
+    );
+}
+
+/// `page locate-text` through the command generated from the catalog (#4862),
+/// including `--allow-positional-selectors=false`: accepted by the CLI and
+/// reaches the engine (failing cleanly with `closed` on an unknown page).
+/// Covers: `command:page.locate-text`
+#[rstest]
+#[case::attached(Mode::Attached)]
+#[case::daemon(Mode::Daemon)]
+fn page_locate_text_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
+    let env = TestEnv::new();
+
+    let checked = cli(&env, COLLIE)
+        .args([
+            "page",
+            "locate-text",
+            "page-1",
+            "--query",
+            r#"{"kind":"literal","needle":"Price"}"#,
+            "--allow-positional-selectors=false",
+            "--json",
+        ])
+        .mode(mode)
+        .json("CommandFailed")
+        .unwrap();
+
+    assert_eq!(
+        (
+            checked.output.exit,
+            &checked.documents[0]["error"]["code"],
+            &checked.documents[0]["error"]["operation"],
+        ),
+        (Some(3), &json!("closed"), &json!("page.locate_text"))
+    );
+}
+
+/// `page suggest-related` through the command generated from the catalog (#4863),
+/// including `--include-singleton=false`: accepted by the CLI and reaches the
+/// engine (failing cleanly with `closed` on an unknown page).
+/// Covers: `command:page.suggest-related`
+#[rstest]
+#[case::attached(Mode::Attached)]
+#[case::daemon(Mode::Daemon)]
+fn page_suggest_related_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
+    let env = TestEnv::new();
+
+    let checked = cli(&env, COLLIE)
+        .args([
+            "page",
+            "suggest-related",
+            "page-1",
+            "--example",
+            r#"{"revision":"rev-1","locator":{"kind":"selector","selector":"span.price"}}"#,
+            "--include-singleton=false",
+            "--json",
+        ])
+        .mode(mode)
+        .json("CommandFailed")
+        .unwrap();
+
+    assert_eq!(
+        (
+            checked.output.exit,
+            &checked.documents[0]["error"]["code"],
+            &checked.documents[0]["error"]["operation"],
+        ),
+        (Some(3), &json!("closed"), &json!("page.suggest_related"))
     );
 }
 

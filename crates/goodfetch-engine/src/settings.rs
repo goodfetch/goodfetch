@@ -54,9 +54,9 @@ pub use resolve::{
     get_or_default, resolve, value_as,
 };
 pub use scopes::{
-    InheritedUnapplied, beneath_connection, beneath_connection_for_run,
-    beneath_connection_for_staging, check_client_bounds, check_scope,
+    InheritedUnapplied, SplitSettings, beneath_connection, check_client_bounds, check_scope,
 };
+pub(crate) use scopes::{split_connection_for_run, split_connection_for_staging};
 pub(crate) use values::by_entry;
 pub use values::{
     Values, check_session_source, check_session_source_for_key, is_valid_html_attribute,
@@ -263,6 +263,14 @@ pub struct Opening {
     pub project: Option<ProjectSettings>,
     /// The Recipe, when the Run is one's.
     pub recipe: Option<RecipeManifest>,
+    /// The Connection's own settings, nested by key: resolved at the run layer
+    /// beneath `settings` with `connection_acting_for_model`, so a per-call
+    /// model invocation on a shared SDK Connection inherits trusted Connection
+    /// settings without relaxing per-call restrictions (ADR 0092).
+    pub connection_settings: Map<String, Value>,
+    /// Whether the Connection itself acts for a model (`hello.surface`),
+    /// independent of per-call `acting_for_model`.
+    pub connection_acting_for_model: bool,
     /// The run layer's values, nested by key.
     pub settings: Map<String, Value>,
     /// Where the run layer's values came from.
@@ -751,7 +759,7 @@ impl Settings {
             )?,
             None => Values::default(),
         };
-        let recipe = match &opening.recipe {
+        let mut recipe = match &opening.recipe {
             Some(manifest) => Some(Recipe::read(manifest, engine)?),
             None => recipe_identity
                 .as_ref()
@@ -759,14 +767,22 @@ impl Settings {
                 .transpose()?,
         };
         let registered = Values::read(SettingsLayer::Run, &opening.registered, engine)?;
+        let mut connection =
+            Values::read(SettingsLayer::Run, &opening.connection_settings, engine)?;
         let mut run = Values::read(SettingsLayer::Run, &opening.settings, engine)?;
         if let Some(origin) = opening.origin {
+            connection = connection.from_origin(origin);
             run = run.from_origin(origin);
         }
+        if opening.connection_acting_for_model {
+            connection = connection.from_model();
+        }
         if opening.acting_for_model {
-            // The Client sends the project configuration it found, so a
-            // model gives it as much as the run layer (ADR 0092).
+            // The Client sends the project configuration and any inline
+            // Recipe manifest it supplies, so a model gets no higher
+            // authority there than in the run layer (ADR 0092).
             project = project.from_model();
+            recipe = recipe.map(Recipe::for_model);
             run = run.from_model();
         }
         if opening.exposed {
@@ -786,6 +802,7 @@ impl Settings {
             project_configuration: project,
             recipe,
             registered,
+            connection,
             run,
         };
         let mut resolved = resolve(&layers, engine, run_product)

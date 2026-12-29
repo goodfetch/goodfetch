@@ -508,12 +508,14 @@ async fn options(
             run: None,
             project: params.project.clone(),
             recipe: None,
+            connection_settings: serde_json::Map::new(),
+            connection_acting_for_model: false,
             settings: params.settings.clone(),
             origin: Some(RunOrigin::Settings),
             // An export takes the call's own settings, never the
             // Connection's, and so none of its `registered` values.
             registered: serde_json::Map::new(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await

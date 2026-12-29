@@ -242,7 +242,7 @@ fn page_after<P: serde::de::DeserializeOwned>(json: &str) -> (Option<String>, u6
     let arrived = Arrived::new(Some(json), &work);
     let params = arrived.params();
     params.read::<P>().unwrap();
-    params.taken().unwrap();
+    params.check_meta().unwrap();
     (
         params.page().map(Cow::into_owned),
         work.read(Row::MessageDecodes),
@@ -438,7 +438,7 @@ fn a_meta_the_engine_refuses_fails_what_dispatch_takes(#[case] json: &str) {
 
     let _ = params.read::<Named>();
 
-    let refusal = params.taken().unwrap_err();
+    let refusal = params.check_meta().unwrap_err();
     assert_eq!(
         (refusal.code(), refusal.to_string().contains("`_meta`")),
         ("invalid_params", true)
@@ -514,7 +514,7 @@ fn meta_reads_all_four_fields_and_every_form_variant_in_one_pass(
 ) {
     let work = CountedWork::default();
     let json = format!(
-        r#"{{"_meta":{{"traceparent":"00-abc","tracestate":"k=v","raw":true,"form":"{form_wire}"}},"run_id":"run-a"}}"#
+        r#"{{"_meta":{{"traceparent":"00-abc","tracestate":"k=v","raw":true,"form":"{form_wire}","acting_for_model":true}},"run_id":"run-a"}}"#
     );
     let arrived = Arrived::new(Some(&json), &work);
     let params = arrived.params();
@@ -528,7 +528,46 @@ fn meta_reads_all_four_fields_and_every_form_variant_in_one_pass(
     assert_eq!(meta.tracestate.as_deref(), Some("k=v"));
     assert!(preamble.raw);
     assert_eq!(preamble.form, Some(expected_form));
+    assert!(preamble.acting_for_model);
     assert_eq!(work.read(Row::MessageDecodes), 1);
+    assert_eq!(work.read(Row::MessageDeepCopies), 0);
+}
+
+/// Spec #4875 / #4935: `acting_for_model` (`true`/`false`) is parsed in one
+/// pass with zero deep copies on both the `MetaVisitor` path (`params.read`)
+/// and the `parse_simple_meta_only` (`arrived.preamble()` without reading
+/// params) path.
+/// Covers: `story:4-15`
+#[rstest]
+#[case::true_flag(true)]
+#[case::false_flag(false)]
+fn acting_for_model_reads_in_one_pass_on_visitor_and_simple_meta_paths(#[case] flag: bool) {
+    let json =
+        format!(r#"{{"_meta":{{"form":"tool","acting_for_model":{flag}}},"run_id":"run-a"}}"#);
+
+    let visitor_work = CountedWork::default();
+    let arrived = Arrived::new(Some(&json), &visitor_work);
+    let named = arrived.params().read::<Named>().unwrap();
+    let preamble = arrived.preamble().unwrap();
+    assert_eq!(named.run_id, "run-a");
+    assert_eq!(
+        preamble.form,
+        Some(goodfetch_protocol::connection::Form::Tool)
+    );
+    assert_eq!(preamble.acting_for_model, flag);
+    assert_eq!(visitor_work.read(Row::MessageDecodes), 1);
+    assert_eq!(visitor_work.read(Row::MessageDeepCopies), 0);
+
+    let simple_work = CountedWork::default();
+    let simple = Arrived::new(Some(&json), &simple_work);
+    let simple_preamble = simple.preamble().unwrap();
+    assert_eq!(
+        simple_preamble.form,
+        Some(goodfetch_protocol::connection::Form::Tool)
+    );
+    assert_eq!(simple_preamble.acting_for_model, flag);
+    assert_eq!(simple_work.read(Row::MessageDecodes), 1);
+    assert_eq!(simple_work.read(Row::MessageDeepCopies), 0);
 }
 
 #[test]
@@ -594,6 +633,13 @@ fn meta_accepts_null_optionals_empty_object_and_escaped_keys() {
 )]
 #[case::duplicate_raw(r#"{"_meta":{"raw":false,"raw":true},"run_id":"run-a"}"#)]
 #[case::duplicate_form(r#"{"_meta":{"form":null,"form":"tool"},"run_id":"run-a"}"#)]
+#[case::non_bool_string_for_acting_for_model(
+    r#"{"_meta":{"acting_for_model":"true"},"run_id":"run-a"}"#
+)]
+#[case::null_for_acting_for_model(r#"{"_meta":{"acting_for_model":null},"run_id":"run-a"}"#)]
+#[case::duplicate_acting_for_model(
+    r#"{"_meta":{"acting_for_model":false,"acting_for_model":true},"run_id":"run-a"}"#
+)]
 fn malformed_meta_before_required_fields_keeps_deserializer_synchronized(#[case] json: &str) {
     let work = CountedWork::default();
     let arrived = Arrived::new(Some(json), &work);
@@ -603,7 +649,7 @@ fn malformed_meta_before_required_fields_keeps_deserializer_synchronized(#[case]
     assert_eq!(named.run_id, "run-a");
     assert_eq!(work.read(Row::MessageDecodes), 1);
 
-    let refusal = params.taken().unwrap_err();
+    let refusal = params.check_meta().unwrap_err();
     assert_eq!(refusal.code(), "invalid_params");
     assert!(refusal.to_string().contains("`_meta`"), "{refusal}");
 
@@ -1013,7 +1059,7 @@ fn unread_and_ignored_paths_refuse_lone_surrogate_meta_with_baseline_error(
     // Unread (`MAX_IN_FLIGHT` / `arrived.preamble()`) path.
     let unread_work = CountedWork::default();
     let unread = Arrived::new(call.params(), &unread_work);
-    let taken_err = unread.params().taken().unwrap_err();
+    let taken_err = unread.params().check_meta().unwrap_err();
     assert_eq!(taken_err.code(), "invalid_params");
     assert_eq!(taken_err.message(), expected);
     let preamble_err = unread.preamble().unwrap_err();
@@ -1024,7 +1070,7 @@ fn unread_and_ignored_paths_refuse_lone_surrogate_meta_with_baseline_error(
     let ignored_work = CountedWork::default();
     let ignored = Arrived::new(call.params(), &ignored_work);
     ignored.params().read::<serde::de::IgnoredAny>().unwrap();
-    let ignored_taken_err = ignored.params().taken().unwrap_err();
+    let ignored_taken_err = ignored.params().check_meta().unwrap_err();
     assert_eq!(ignored_taken_err.code(), "invalid_params");
     assert_eq!(ignored_taken_err.message(), expected);
     let ignored_preamble_err = ignored.preamble().unwrap_err();
@@ -1057,7 +1103,7 @@ fn read_defers_lone_surrogate_meta_refusal_to_taken_and_preamble(#[case] meta_js
     assert_eq!(named.run_id, "run-a");
     assert_eq!(work.read(Row::MessageDecodes), 1);
 
-    let taken_err = params.taken().unwrap_err();
+    let taken_err = params.check_meta().unwrap_err();
     assert_eq!(taken_err.code(), "invalid_params");
     assert_eq!(taken_err.message(), expected);
 
@@ -1086,7 +1132,7 @@ fn lone_surrogate_meta_with_invalid_handler_param_preserves_both_errors(#[case] 
         "expected handler type error, got {read_err}"
     );
 
-    let taken_err = params.taken().unwrap_err();
+    let taken_err = params.check_meta().unwrap_err();
     assert_eq!(taken_err.code(), "invalid_params");
     assert_eq!(taken_err.message(), expected_meta);
 }
@@ -1111,7 +1157,7 @@ fn duplicate_meta_last_member_wins_over_earlier_lone_surrogate(#[case] json: &st
 
     let named = params.read::<Named>().unwrap();
     assert_eq!(named.run_id, "run-a");
-    params.taken().unwrap();
+    params.check_meta().unwrap();
     let preamble = arrived.preamble().unwrap();
     assert_eq!(
         preamble.meta.and_then(|meta| meta.traceparent).as_deref(),
@@ -1123,7 +1169,7 @@ fn duplicate_meta_last_member_wins_over_earlier_lone_surrogate(#[case] json: &st
     // Unread `scan_noted` path must also preserve last-member-wins.
     let unread_work = CountedWork::default();
     let unread = Arrived::new(Some(json), &unread_work);
-    unread.params().taken().unwrap();
+    unread.params().check_meta().unwrap();
     let unread_preamble = unread.preamble().unwrap();
     assert_eq!(
         unread_preamble
@@ -1145,7 +1191,7 @@ fn duplicate_meta_valid_then_lone_surrogate_refuses_last_member() {
     let arrived = Arrived::new(Some(json), &work);
     let named = arrived.params().read::<Named>().unwrap();
     assert_eq!(named.run_id, "run-a");
-    let err = arrived.params().taken().unwrap_err();
+    let err = arrived.params().check_meta().unwrap_err();
     assert_eq!(err.code(), "invalid_params");
     assert_eq!(err.message(), expected);
 
@@ -1163,7 +1209,7 @@ fn externally_tagged_form_object_matches_serde_json_request_meta_parity() {
     let arrived = Arrived::new(Some(json), &work);
     let named = arrived.params().read::<Named>().unwrap();
     assert_eq!(named.run_id, "run-a");
-    arrived.params().taken().unwrap();
+    arrived.params().check_meta().unwrap();
     let preamble = arrived.preamble().unwrap();
     assert_eq!(
         preamble.form,

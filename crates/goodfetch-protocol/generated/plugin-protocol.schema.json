@@ -977,6 +977,11 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "acting_for_model": {
+          "arrived_in": "0.1",
+          "description": "Whether this invocation acts for a model on a shared SDK Connection\n(ADR 0092): a Framework adapter's runtime sets this per call so the\nengine enforces model permissions for this invocation alone without\nchanging the Connection's own role. Strictly monotonic: `false` never\nrelaxes a restricted surface (`mcp`, `worker`, `http_listener`).",
+          "type": "boolean"
+        },
         "form": {
           "anyOf": [
             {
@@ -987,7 +992,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form. Strictly cosmetic:\nnaming form confers no authority."
         },
         "raw": {
           "arrived_in": "0.1",

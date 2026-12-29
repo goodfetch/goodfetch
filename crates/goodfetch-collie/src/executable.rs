@@ -134,6 +134,7 @@ mod plugin;
 mod plugin_test;
 pub mod prompts;
 mod recipe;
+pub mod run_timeline;
 mod runs;
 mod saved_identities;
 mod service;
@@ -142,6 +143,24 @@ mod skills;
 mod upgrade;
 mod usage;
 mod wire_record;
+
+/// The commands Collie's executable writes by hand among its generated ones.
+const COLLIE_OWN: &[OwnCommand] = &[run_timeline::COMMAND];
+
+/// The commands of the group `group` of Collie's executable.
+fn collies_members(group: clap::Command) -> clap::Command {
+    catalog_commands::members(group, Product::Collie, COLLIE_OWN)
+}
+
+impl OwnCommands {
+    /// Collie's executable's own commands.
+    pub const COLLIE: Self = Self {
+        commands: COLLIE_OWN,
+        standalone: &[],
+        members: collies_members,
+        answers: &[],
+    };
+}
 
 /// The Goodfetch home's folder of crash reports, which stay on the machine
 /// (ADR 0043).

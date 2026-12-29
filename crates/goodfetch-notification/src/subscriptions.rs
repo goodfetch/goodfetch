@@ -496,20 +496,13 @@ pub fn contribution_with(store: SubscriptionStore, endpoints: ProviderEndpoints)
 }
 
 fn check_allowed_surface(context: &CallContext) -> Result<(), CallError> {
-    match context.surface() {
-        Surface::Mcp | Surface::Worker => Err(CallError::protocol(
+    if context.acts_for_model() && context.surface() != Surface::HttpListener {
+        return Err(CallError::protocol(
             ProtocolFailure::MethodNotFound,
             "notification subscriptions are kept off agent surfaces",
-        )),
-        Surface::HttpListener
-        | Surface::Cli
-        | Surface::SdkTypescript
-        | Surface::SdkPython
-        | Surface::Rust
-        | Surface::Kennel
-        | Surface::Cloud
-        | Surface::BrowserHost => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 async fn subscribe(

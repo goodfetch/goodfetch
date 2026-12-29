@@ -3,6 +3,7 @@
 //! spec #576, ticket #3275).
 
 mod actions;
+mod uploads;
 
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ pub(crate) enum Case {
     ForceAndProvenance,
     EveryActionThroughGuard,
     FrameLocatorsAcrossFrames,
+    SetInputFilesUploads,
+    FileChooserEventAndSetFiles,
 }
 
 impl Case {
@@ -66,6 +69,12 @@ impl Case {
             }
             "frame-locators-reach-same-origin-and-cross-origin-frames-and-round-trip-owner" => {
                 Self::FrameLocatorsAcrossFrames
+            }
+            "set-input-files-uploads-streamed-in-memory-and-path-files-to-the-proving-ground" => {
+                Self::SetInputFilesUploads
+            }
+            "file-chooser-event-intercepts-dialog-and-set-files-sets-chosen-files" => {
+                Self::FileChooserEventAndSetFiles
             }
             _ => return None,
         })
@@ -103,6 +112,12 @@ impl Case {
             }
             Self::FrameLocatorsAcrossFrames => {
                 frame_locators_across_frames(connection, site, checks)
+            }
+            Self::SetInputFilesUploads => {
+                uploads::set_input_files_uploads(connection, target, site, checks)
+            }
+            Self::FileChooserEventAndSetFiles => {
+                uploads::file_chooser_event_and_set_files(connection, site, checks)
             }
         }
     }

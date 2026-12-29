@@ -115,7 +115,18 @@ pub use crawl::{
     RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl, StaticExport,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
-pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
+pub use goodfetch_collie::{
+    AmbiguityReason, EngineChoice, EngineFallback, EngineInfo, EngineKind, ExampleLocator,
+    ExampleTarget, GridOverflowPolicy, GridPosition, LocateTextLimits, LocateTextParams,
+    LocateTextResult, MatchSelector, RelatedNode, RelatedSuggestion, RemoteDaemon,
+    SearchTruncation, SnapshotStaleDetails, SuggestRelatedLimits, SuggestRelatedParams,
+    SuggestRelatedResult, SuggestTruncation, SuggestionAmbiguity, SuggestionExampleInvalidDetails,
+    SuggestionExampleInvalidReason, TableAnomaly, TableCellKind, TableCellScope, TableGrid,
+    TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef, TableSection,
+    TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
+    TablesFormat, TablesOptions, TextLocationMatch, TextPatternInvalidDetails, TextQuery,
+    UniqueSelectorFailureReason,
+};
 pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, CallCancelledDetails, CancelledBy, Checkpoint, ClosedValue,
     Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult,
@@ -125,14 +136,15 @@ pub use goodfetch_collie_client::{
     HandlerlessStart, HumanPause, HumanPauseDeclinedDetails, HumanPauseResult, Identities,
     InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, LayoutBlock,
     LayoutBlockKind, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
-    MoneyError, Page, PauseResolvedBy, PauseUntil, PlannedRun, Query, RawCall, Response,
-    RoleOptions, Run, RunSelection, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
-    SchemaError, SecretPlaceholder, SecretRequest, SelectedRunKind, SelectedRunSpec,
-    SelectionCancel, SelectionReview, Session, Start, StartRunOutcome, StartSelectionOptions,
-    StopRunOutcome, StopRunTarget, StopRunsOptions, StoredBytes, TextInput, TextMatch, TextOptions,
-    UnsentReason, UrlMatcher, UsageKind, VerifyWebhookOptions, WaitedFor, events, inspect_runs,
-    logging, new_planned_run_id, schemars, secret, sort_needs_you_items, stop_runs, verify_webhook,
-    verify_webhook_with,
+    MoneyError, NoTraceMark, Page, PauseResolvedBy, PauseUntil, PlannedRun, Query, RawCall,
+    Response, RoleOptions, Run, RunSelection, RunTimelineParams, RunTimelineResult, RunTrace,
+    RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest,
+    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, Session, Start,
+    StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
+    StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineKind, TimelineStep,
+    TraceKeep, TraceSaved, TraceStepArtifact, UnsentReason, UrlMatcher, UsageKind,
+    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, schemars,
+    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::batch::{
     AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,

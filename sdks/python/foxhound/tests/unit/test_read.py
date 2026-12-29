@@ -18,8 +18,12 @@ from goodfetch_collie_client.generated.models import (
     FieldLocator,
     FieldLocator2,
     FormatsRequest,
+    GridOverflowPolicy,
     MarkdownFormat,
     PageField,
+    TableGridOutcome1,
+    TablesFormat,
+    TablesOptions,
     ValueField,
 )
 from goodfetch_foxhound import CrawlReadResult
@@ -277,3 +281,75 @@ async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
     assert result.passages is not None
     assert result.passages.source_sha256 == digest
     assert result.passages.passages[0].excerpt == "Body text."
+
+
+@pytest.mark.anyio
+async def test_async_read_with_expanded_table_grid_frames_and_decodes_grid() -> None:
+    """`crawl.read` with `tables.expand_grid` frames options and decodes `TableGrid`."""
+    fake = _ReadFakeEngine(
+        lambda _params: {
+            "result": {
+                "run_id": "read-tables",
+                "source_url": "https://prices.test/eu",
+                "final_url": "https://prices.test/eu",
+                "base_url": "https://prices.test/eu",
+                "status": 200,
+                "fetched_at": "2026-12-16T00:00:00Z",
+                "title": "EU Prices",
+                "main_content": "found",
+                "tables": [
+                    {
+                        "caption": "EU Prices",
+                        "header_rows": [["Country", "Price"]],
+                        "body_rows": [["France", "100 EUR"]],
+                        "table_index": 0,
+                        "grid": {
+                            "status": "expanded",
+                            "grid": {
+                                "row_count": 2,
+                                "col_count": 2,
+                                "sections": [
+                                    {"kind": "head", "start_row": 0, "row_count": 1},
+                                    {"kind": "body", "start_row": 1, "row_count": 1},
+                                ],
+                                "cells": [],
+                                "rows": [],
+                            },
+                        },
+                    }
+                ],
+                "seed": {
+                    "kind": "added",
+                    "id": "req-1",
+                    "url": "https://prices.test/eu",
+                },
+            }
+        }
+    )
+    async with async_connect_over(fake) as foxhound:
+        result = await foxhound.read(
+            "https://prices.test/eu",
+            formats=FormatsRequest(
+                tables=TablesFormat(
+                    TablesOptions(
+                        expand_grid=True,
+                        max_area=1024,
+                        overflow_policy=GridOverflowPolicy.refuse,
+                    )
+                )
+            ),
+        )
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["formats"] == {
+        "tables": {
+            "expand_grid": True,
+            "max_area": 1024,
+            "overflow_policy": "refuse",
+        }
+    }
+    assert result.tables is not None
+    assert result.tables[0].table_index == 0
+    assert result.tables[0].grid is not None
+    assert isinstance(result.tables[0].grid.root, TableGridOutcome1)
+    assert result.tables[0].grid.root.grid.row_count == 2

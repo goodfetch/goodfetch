@@ -19,9 +19,9 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::BROWSER_CACHE;
 
 use super::HeldArtifact;
-use super::artifact::content_digest;
+use super::artifact::{file_digest, single_file_tree_digest};
+use super::record;
 use super::store::{self, Locking, Read};
-use crate::pinned_download::Digest;
 
 /// How many hex digits of the file's digest a copy's build ID carries.
 const DIGEST_DIGITS: usize = 16;
@@ -53,13 +53,12 @@ pub fn place_executable_copy(
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an executable is a file"))?
         .to_owned();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an executable places its copy before its runtime starts"
-    )]
-    let bytes = fs::read(source)?;
-    let digest = Digest::of(&bytes).to_string();
-    let hex = digest.trim_start_matches("sha256:");
+    let name_str = name
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a file name is not UTF-8"))?;
+    let source_before = record::stat_target(source)?;
+    let source_digest = file_digest(source)?;
+    let hex = source_digest.hex();
     let id = ArtifactId {
         kind: ArtifactKind::ExecutableCopy,
         name: product.executable_name().to_owned(),
@@ -68,13 +67,24 @@ pub fn place_executable_copy(
     let folder = store::entry_folder(root, &id);
     let executable = store::files(&folder).join(&name);
     match store::read_entry(&folder, &id) {
-        Read::Entry(entry)
-            if content_digest(&store::files(&folder))
-                .is_ok_and(|found| found.to_string() == entry.digest) =>
-        {
-            return Ok(ExecutableCopy { id, executable });
+        Read::Entry(entry) => {
+            let existing_files = store::files(&folder);
+            let record_matches = record::walk_stats(&existing_files).is_ok_and(|current| {
+                record::read(&folder).is_some_and(|saved| saved.matches(&entry.digest, &current))
+            });
+            if record_matches {
+                return Ok(ExecutableCopy { id, executable });
+            }
+            if let Ok((found, stats)) = record::digest_with_stats(&existing_files)
+                && found.to_string() == entry.digest
+            {
+                if let Some(stats) = stats {
+                    let _ = record::write(&folder, &entry.digest, stats);
+                }
+                return Ok(ExecutableCopy { id, executable });
+            }
+            store::delete(root, &folder, None)?.gone(&folder)?;
         }
-        Read::Entry(_) => store::delete(root, &folder, None)?.gone(&folder)?,
         Read::Absent => {}
         // An entry it cannot read is never touched: this engine cannot
         // make the copy there, so it says so.
@@ -95,16 +105,35 @@ pub fn place_executable_copy(
         reason = "an executable places its copy before its runtime starts"
     )]
     fs::create_dir_all(&files)?;
+    let destination = files.join(&name);
     // `fs::copy` keeps the executable's permissions.
     #[expect(
         clippy::disallowed_methods,
         reason = "an executable places its copy before its runtime starts"
     )]
-    fs::copy(source, files.join(&name))?;
+    fs::copy(source, &destination)?;
+    let source_unchanged = record::stat_target(source)
+        .ok()
+        .zip(record::stat_target(&destination).ok())
+        .is_some_and(|(source_after, dest_stat)| {
+            source_after == source_before && dest_stat.size == source_before.size
+        });
+    let (digest, stats) = if source_unchanged {
+        (
+            single_file_tree_digest(name_str, source_digest),
+            record::walk_stats(&files).ok(),
+        )
+    } else {
+        record::digest_with_stats(&files)?
+    };
+    let digest_text = digest.to_string();
+    if let Some(stats) = stats {
+        record::write(partial.path(), &digest_text, stats)?;
+    }
     let entry = BrowserCacheEntry {
         format_version: BROWSER_CACHE.version,
         artifact: id.clone(),
-        digest: content_digest(&files)?.to_string(),
+        digest: digest_text,
         installed_at: SystemTime::from(now),
         used_at: SystemTime::from(now),
     };

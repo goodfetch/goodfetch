@@ -34,7 +34,7 @@ async function check(
     click_offsets,
     force,
     options,
-    files,
+    file_count,
     expected_identity,
     fast_miss,
   },
@@ -290,7 +290,7 @@ async function check(
       if (control.localName !== "input" || control.type !== "file") {
         return unsupported('an <input type="file"> element', control);
       }
-      if ((files?.length ?? 0) > 1 && !control.multiple) {
+      if ((file_count ?? 0) > 1 && !control.multiple) {
         return unsupported('an <input type="file" multiple> element for multiple files', control);
       }
     }
@@ -354,16 +354,8 @@ async function check(
       if (!force && disabled(control)) {
         return waiting("enabled", `${describe(control)} is disabled`);
       }
-      const transfer = new DataTransfer();
-      for (const file of files ?? []) {
-        const binary = atob(file.content_base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-        transfer.items.add(new File([bytes], file.name, { type: file.mime_type ?? "" }));
-      }
-      control.files = transfer.files;
-      emitChange(control);
-      return { state: "done" };
+      world[Symbol.for("goodfetch.guard.fileInput")] = control;
+      return { state: "file_input_ready" };
     }
     if (action === "select_option") {
       if (!force && !shown(control)) {

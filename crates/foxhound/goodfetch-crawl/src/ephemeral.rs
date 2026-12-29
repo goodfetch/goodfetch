@@ -14,7 +14,7 @@ use data_encoding::BASE64;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::response_recording::{Replayed, recording_invalid_error};
-use goodfetch_engine::run::{run_layer, start_error};
+use goodfetch_engine::run::{run_opening_layers, start_error};
 use goodfetch_engine::runs::{EndedBy, Ending, RunParts, RunSendWindow, Start, Started};
 use goodfetch_engine::settings::{Opening, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
@@ -233,6 +233,7 @@ pub(crate) async fn prepare_ephemeral_setup(
         ));
     }
 
+    let (connection_settings, run_settings) = run_opening_layers(raw_settings, context)?;
     let (settings, _) = context
         .engine()
         .settings()
@@ -240,10 +241,12 @@ pub(crate) async fn prepare_ephemeral_setup(
             run: Some(Product::Foxhound),
             project: None,
             recipe: None,
-            settings: run_layer(raw_settings, context)?,
+            connection_settings,
+            connection_acting_for_model: context.connection_acts_for_model(),
+            settings: run_settings,
             origin: Some(RunOrigin::Settings),
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await

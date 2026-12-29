@@ -66,23 +66,26 @@
 //! that wrote it sees it and a process killed then has written it. The Run's
 //! end stops the writer once it wrote what its mailbox held.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use data_encoding::BASE64;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Event;
 use goodfetch_protocol::home::{
     RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PAUSES,
     RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
-    RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
+    RUN_TRACE_SEGMENT_PREFIX, RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::run_trace::{NoTraceMark, TraceKeep};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
@@ -90,9 +93,9 @@ use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use crate::clock::Clock;
 use crate::durable;
-use crate::mask::{Mask, Scope};
+use crate::mask::{Mask, Masks, Scope};
 use crate::response_recording::SanitizedExchange;
-use crate::sync::{Arc as SyncArc, AtomicBool, Ordering};
+use crate::sync::{Arc as SyncArc, AtomicBool, AtomicU64, Ordering};
 use crate::tasks::{TaskOwner, TaskStarter};
 use crate::wire;
 
@@ -172,7 +175,20 @@ impl TraceMirror {
     }
 }
 
+pub mod har;
+pub mod index;
+pub mod segments;
+pub mod timeline;
 mod warc;
+
+pub use index::TABLES;
+pub use segments::{
+    NetworkTraceDetail, SEGMENT_MAX_BYTES, SegmentMeta, StoredArtifact, TimelineRecord,
+    parse_segment_id, segment_filename,
+};
+pub use timeline::{
+    ArtifactSlot, ParsedHandle, TimelineRead, parse_handle, read_step_artifact, read_timeline,
+};
 pub use warc::{CommittedWarcFile, WarcOutputConfig, warc_filename};
 
 /// How many entries wait for the writer before a sender waits.
@@ -223,6 +239,30 @@ impl TraceStopped {
     pub(crate) fn storage_critical_fallback(folder: &Path) -> Self {
         Self::storage_critical(folder, String::new())
     }
+
+    /// Stop record for a Run configured with `trace.keep: never` (ADR 0031):
+    /// records zero files and emits `"no_trace"` with reason `"never"` on the
+    /// Run report and Timeline without opening any trace file.
+    pub(crate) fn kept_never(folder: &Path) -> Self {
+        Self {
+            mark: "no_trace".to_owned(),
+            reason: "never".to_owned(),
+            folder: folder.display().to_string(),
+            stopped_at: String::new(),
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// Projects this stop record into the wire [`NoTraceMark`].
+    #[must_use]
+    pub fn to_no_trace_mark(&self) -> NoTraceMark {
+        NoTraceMark {
+            mark: self.mark.clone(),
+            reason: self.reason.clone(),
+            folder: Some(self.folder.clone()),
+            stopped_at: (!self.stopped_at.is_empty()).then(|| self.stopped_at.clone()),
+        }
+    }
 }
 
 /// One failed Notification delivery attempt recorded in the Run trace
@@ -267,6 +307,22 @@ impl OnTraceStopped {
     }
 }
 
+/// Callback invoked when a 16 MiB Timeline segment rolls over and closes so
+/// run state indexes it in `trace_segments` without per-action transactions
+/// (ADR 0031, ADR 0140).
+#[derive(Clone)]
+pub(crate) struct OnSegmentClosed(Arc<dyn Fn(SegmentMeta) + Send + Sync>);
+
+impl OnSegmentClosed {
+    pub(crate) fn new(f: impl Fn(SegmentMeta) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn call(&self, meta: SegmentMeta) {
+        (self.0)(meta);
+    }
+}
+
 /// Construction arguments for [`RunTrace::new_for_run`].
 pub(crate) struct RunTraceParts<'a> {
     pub(crate) owner: Arc<TaskOwner>,
@@ -274,9 +330,13 @@ pub(crate) struct RunTraceParts<'a> {
     pub(crate) mask: Mask,
     pub(crate) work: CountedWork,
     pub(crate) logs_provenance: bool,
+    pub(crate) trace_keep: TraceKeep,
+    pub(crate) frame_interval: Duration,
+    pub(crate) initial_seq: u64,
     pub(crate) mirror: Option<TraceMirror>,
     pub(crate) clock: Clock,
     pub(crate) on_stopped: Option<OnTraceStopped>,
+    pub(crate) on_segment_closed: Option<OnSegmentClosed>,
 }
 
 /// What every handle of a Run's Run trace shares.
@@ -291,6 +351,12 @@ struct Trace {
     work: CountedWork,
     /// Whether the Run writes its Provenance log (`provenance.log`).
     logs_provenance: bool,
+    /// Retention policy (`trace.keep`).
+    keep: TraceKeep,
+    /// Periodic visual frame interval (`trace.frame_interval`, zero disables).
+    frame_interval: Duration,
+    /// Monotonic 1-based sequence number for Timeline segment records.
+    next_seq: AtomicU64,
     /// The writer's mailbox, once the Run's first entry started it.
     writer: OnceCell<mpsc::Sender<Entry>>,
     /// Whether an entry tried to start the writer: the first try is the
@@ -298,12 +364,14 @@ struct Trace {
     tried: AtomicBool,
     /// Optional Browser-host mirror forwarding Run trace lines to the engine.
     mirror: Option<TraceMirror>,
-    /// Clock used to timestamp a diagnostic stop triggered by a write failure.
+    /// Clock used to timestamp Timeline entries and write-failure stops.
     clock: Clock,
     /// Optional hook fired once when diagnostic tracing stops on write failure.
     on_stopped: Option<OnTraceStopped>,
-    /// Whether diagnostic tracing has stopped (critical storage or write failure;
-    /// ADRs 0031 and 0122).
+    /// Optional hook fired when a 16 MiB Timeline segment rolls over.
+    on_segment_closed: Option<OnSegmentClosed>,
+    /// Whether diagnostic tracing has stopped (critical storage, write failure,
+    /// or `trace.keep: never`; ADRs 0031 and 0122).
     stopped: SyncArc<AtomicBool>,
     /// Details of why and where diagnostic tracing stopped, once stopped.
     stop_info: Arc<OnceLock<TraceStopped>>,
@@ -327,6 +395,16 @@ enum Entry {
         log: Log,
         line: Vec<u8>,
         written: Option<oneshot::Sender<io::Result<()>>>,
+    },
+    /// Append one masked JSONL record into the active Timeline segment.
+    TimelineAppend {
+        seq: u64,
+        line: Vec<u8>,
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    },
+    /// Flush the active Timeline segment and snapshot all segment metadata.
+    FlushSegments {
+        done: oneshot::Sender<io::Result<Vec<SegmentMeta>>>,
     },
     /// Stop tracing at `critical` storage, write the stop mark into every open
     /// log file and `trace/stopped.json`, and close all handles (ADR 0122).
@@ -458,30 +536,87 @@ impl RunTrace {
             mask,
             work,
             logs_provenance,
+            trace_keep: TraceKeep::WhenNeeded,
+            frame_interval: Duration::from_secs(1),
+            initial_seq: 1,
             mirror: None,
             clock: Clock::system(),
             on_stopped: None,
+            on_segment_closed: None,
         })
     }
 
-    /// As [`Self::new`], wiring Browser-host mirroring, the engine's `clock`,
-    /// and an `on_stopped` hook fired once if diagnostic trace output stops due
-    /// to a write failure (#4902; ADRs 0031 and 0122).
+    /// As [`Self::new`], wiring Browser-host mirroring, `trace.keep` /
+    /// `trace.frame_interval`, the engine's `clock`, `on_stopped`, and
+    /// `on_segment_closed` (#1026, #4902; ADRs 0031 and 0122).
     pub(crate) fn new_for_run(parts: RunTraceParts<'_>) -> Self {
+        let never = parts.trace_keep == TraceKeep::Never;
+        let stop_info = Arc::new(OnceLock::new());
+        if never {
+            let _ = stop_info.set(TraceStopped::kept_never(&parts.run_folder.join("trace")));
+        }
         Self(Arc::new(Trace {
             folder: parts.run_folder.to_owned(),
             owner: parts.owner,
             mask: parts.mask,
             work: parts.work,
             logs_provenance: parts.logs_provenance,
+            keep: parts.trace_keep,
+            frame_interval: parts.frame_interval,
+            next_seq: AtomicU64::new(parts.initial_seq.max(1)),
             writer: OnceCell::new(),
             tried: AtomicBool::new(false),
             mirror: parts.mirror,
             clock: parts.clock,
             on_stopped: parts.on_stopped,
-            stopped: SyncArc::new(AtomicBool::new(false)),
-            stop_info: Arc::new(OnceLock::new()),
+            on_segment_closed: parts.on_segment_closed,
+            stopped: SyncArc::new(AtomicBool::new(never)),
+            stop_info,
         }))
+    }
+
+    /// Retention policy (`trace.keep`) configured for this Run.
+    #[must_use]
+    pub fn keep(&self) -> TraceKeep {
+        self.0.keep
+    }
+
+    /// Periodic frame capture interval (`trace.frame_interval`, 0 disables).
+    #[must_use]
+    pub fn frame_interval(&self) -> Duration {
+        self.0.frame_interval
+    }
+
+    /// Whether Timeline recording is active (`trace.keep != never` and
+    /// diagnostic tracing has not stopped). Callers check this before sending
+    /// capture commands or formatting entries (`E5.formatting_off == 0`,
+    /// `C3.commands` 0 when off).
+    #[must_use]
+    pub fn is_timeline_active(&self) -> bool {
+        self.0.keep != TraceKeep::Never && !self.is_stopped()
+    }
+
+    /// The wire [`NoTraceMark`] if this Run kept no trace or stopped tracing.
+    #[must_use]
+    pub fn no_trace_mark(&self) -> Option<NoTraceMark> {
+        if let Some(info) = self.stopped_info() {
+            return Some(info.to_no_trace_mark());
+        }
+        self.is_stopped().then(|| {
+            TraceStopped::storage_critical_fallback(&self.0.folder.join("trace")).to_no_trace_mark()
+        })
+    }
+
+    /// Current RFC 3339 UTC timestamp from the engine's clock.
+    #[must_use]
+    pub fn timestamp_now(&self) -> String {
+        self.0.clock.timestamp().to_string()
+    }
+
+    /// Allocates the next monotonic 1-based Timeline sequence number.
+    #[must_use]
+    pub fn next_timeline_seq(&self) -> u64 {
+        self.0.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Appends a pre-formatted line mirrored from a Browser host into `file`
@@ -494,16 +629,152 @@ impl RunTrace {
         if self.is_stopped() {
             return Ok(());
         }
+        if file == RUN_TRACE_SEGMENT_PREFIX {
+            if !self.is_timeline_active() {
+                return Ok(());
+            }
+            let seq = self.next_timeline_seq();
+            let line = rewrite_mirrored_seq(line, seq);
+            return self.write_timeline_line(seq, line, true).await;
+        }
         let Some(log) = Log::from_file(file) else {
             return Ok(());
         };
         if matches!(log, Log::Provenance) && !self.0.logs_provenance {
             return Ok(());
         }
-        if !line.ends_with(b"\n") {
+        if matches!(log, Log::Requests) {
+            let seq = self.next_timeline_seq();
+            line = rewrite_mirrored_seq(line, seq);
+        } else if !line.ends_with(b"\n") {
             line.push(b'\n');
         }
         self.written(log, line).await
+    }
+
+    /// Encodes and masks `record`, writes it to the active Timeline segment,
+    /// and waits until it is flushed to disk so an immediate `run.timeline`
+    /// read observes it. Does nothing when [`Self::is_timeline_active`] is
+    /// false (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if encoding, starting the writer, or writing the
+    /// segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
+    pub async fn timeline_append(&self, mut record: TimelineRecord) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        if record.seq == 0 {
+            record.seq = self.next_timeline_seq();
+        }
+        if record.timestamp.is_empty() {
+            record.timestamp = self.timestamp_now();
+        }
+        let seq = record.seq;
+        let line = self.encode_timeline_record(record)?;
+        self.write_timeline_line(seq, line, true).await
+    }
+
+    /// Encodes and masks `record` and sends it to the Timeline segment writer
+    /// without waiting for a flush (for streaming console, network, and
+    /// periodic frame events). Does nothing when [`Self::is_timeline_active`]
+    /// is false (`E5.formatting_off == 0`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before the channel accepts the entry drops it.
+    pub async fn timeline_enqueue(&self, mut record: TimelineRecord) {
+        if !self.is_timeline_active() {
+            return;
+        }
+        if record.seq == 0 {
+            record.seq = self.next_timeline_seq();
+        }
+        if record.timestamp.is_empty() {
+            record.timestamp = self.timestamp_now();
+        }
+        let seq = record.seq;
+        let line = match self.encode_timeline_record(record) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::warn!(%error, "a Timeline record of the Run trace cannot be encoded");
+                return;
+            }
+        };
+        if let Err(error) = self.write_timeline_line(seq, line, false).await {
+            tracing::warn!(%error, "the Run trace did not take a Timeline record");
+        }
+    }
+
+    /// Flushes the active Timeline segment and returns metadata for all
+    /// segments written by this Run's actor. Does not start the writer actor
+    /// if no entry has been written yet (`E5.run_spawns`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if flushing the active segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; the flush still completes on the
+    /// actor.
+    pub async fn flush_segments_snapshot(&self) -> io::Result<Vec<SegmentMeta>> {
+        let Some(writer) = self.0.writer.get() else {
+            return Ok(Vec::new());
+        };
+        let (done, rx) = oneshot::channel();
+        if writer.send(Entry::FlushSegments { done }).await.is_err() {
+            return Ok(Vec::new());
+        }
+        rx.await.unwrap_or_else(|_| Ok(Vec::new()))
+    }
+
+    fn encode_timeline_record(&self, mut record: TimelineRecord) -> io::Result<Vec<u8>> {
+        mask_timeline_record(&mut record, self.0.mask.masks());
+        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
+    async fn write_timeline_line(&self, seq: u64, line: Vec<u8>, wait: bool) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        if let Some(mirror) = &self.0.mirror {
+            if wait {
+                mirror.send(RUN_TRACE_SEGMENT_PREFIX, &line).await;
+            } else {
+                mirror.try_send(RUN_TRACE_SEGMENT_PREFIX, &line);
+            }
+        }
+        let writer = self.writer().await?;
+        if wait {
+            let (written, wrote) = oneshot::channel();
+            writer
+                .send(Entry::TimelineAppend {
+                    seq,
+                    line,
+                    written: Some(written),
+                })
+                .await
+                .map_err(|_| ended())?;
+            wrote.await.unwrap_or_else(|_| Err(ended()))
+        } else {
+            writer
+                .send(Entry::TimelineAppend {
+                    seq,
+                    line,
+                    written: None,
+                })
+                .await
+                .map_err(|_| ended())
+        }
     }
 
     /// Whether diagnostic tracing has stopped (at the `critical` storage level
@@ -611,15 +882,16 @@ impl RunTrace {
             .writer
             .get_or_try_init(|| async {
                 let (entries, mailbox) = mpsc::channel(QUEUE);
-                let mut files = Files::new_shared(
-                    &self.0.folder,
-                    self.0.work.clone(),
-                    SyncArc::clone(&self.0.stopped),
-                    Arc::clone(&self.0.stop_info),
-                    self.0.clock,
-                    self.0.on_stopped.clone(),
-                    tokio::runtime::Handle::try_current().ok(),
-                );
+                let mut files = Files::new_shared(FilesParts {
+                    run_folder: &self.0.folder,
+                    work: self.0.work.clone(),
+                    stopped: SyncArc::clone(&self.0.stopped),
+                    stop_info: Arc::clone(&self.0.stop_info),
+                    clock: self.0.clock,
+                    on_stopped: self.0.on_stopped.clone(),
+                    on_segment_closed: self.0.on_segment_closed.clone(),
+                    runtime: tokio::runtime::Handle::try_current().ok(),
+                });
                 // `get_or_try_init` runs one start at a time.
                 let again = self.0.tried.swap(true, Ordering::Relaxed);
                 self.0.work.count(if again {
@@ -1355,18 +1627,110 @@ impl RequestLog {
     /// call's answer is (#1882's E5-1); it counts on `C5.entries`.
     fn line(&self, name: &str, data: &impl Serialize) -> serde_json::Result<Vec<u8>> {
         /// A line of the request log, its members in the order of their
-        /// names.
+        /// names, stamped with a shared monotonic Timeline `seq` and RFC 3339
+        /// UTC `timestamp` so `run.timeline` merges `requests.jsonl` with
+        /// `segment-*.jsonl` stably on live Runs without shifting cursors.
         #[derive(Serialize)]
         struct Line<'l, D> {
             data: &'l D,
             event: &'l str,
+            seq: u64,
+            timestamp: Timestamp,
         }
         let trace = &self.trace.0;
-        let mut line = serde_json::to_vec(&Line { data, event: name })?;
+        let seq = self.trace.next_timeline_seq();
+        let timestamp = trace.clock.timestamp();
+        let mut line = serde_json::to_vec(&Line {
+            data,
+            event: name,
+            seq,
+            timestamp,
+        })?;
         line.push(b'\n');
         let line = trace.mask.masks().apply_json_line(line, Scope::KeptOutput);
         trace.work.count(Row::InterceptedEntries);
         Ok(line)
+    }
+}
+
+/// Rewrites the `"seq"` field of a Browser-host mirrored JSON line to the
+/// engine-allocated monotonic sequence number `seq` so mirrored records never
+/// collide with local engine records in Timeline pagination or artifact
+/// handles.
+fn rewrite_mirrored_seq(mut line: Vec<u8>, seq: u64) -> Vec<u8> {
+    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&line)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("seq".to_owned(), serde_json::Value::from(seq));
+        if let Ok(mut encoded) = serde_json::to_vec(&value) {
+            encoded.push(b'\n');
+            return encoded;
+        }
+    }
+    if !line.ends_with(b"\n") {
+        line.push(b'\n');
+    }
+    line
+}
+
+fn mask_string(text: &mut String, masks: &Masks) {
+    if let Cow::Owned(masked) = masks.apply(text, Scope::KeptOutput) {
+        *text = masked;
+    }
+}
+
+fn mask_opt_string(slot: &mut Option<String>, masks: &Masks) {
+    if let Some(text) = slot.as_mut() {
+        mask_string(text, masks);
+    }
+}
+
+/// Masks every text field and text/JSON inline artifact of `record` under
+/// `Scope::KeptOutput` BEFORE Base64 encoding so resolved Secrets inside DOM
+/// snapshots are masked cleanly without corrupting Base64 payloads or SHA-256
+/// digests.
+fn mask_timeline_record(record: &mut TimelineRecord, masks: &Masks) {
+    if !masks.has_masks(Scope::KeptOutput) {
+        return;
+    }
+    mask_string(&mut record.timestamp, masks);
+    mask_opt_string(&mut record.page_id, masks);
+    mask_opt_string(&mut record.name, masks);
+    mask_opt_string(&mut record.url, masks);
+    mask_opt_string(&mut record.outcome, masks);
+    mask_opt_string(&mut record.method, masks);
+    mask_opt_string(&mut record.level, masks);
+    mask_opt_string(&mut record.message, masks);
+    if let Some(network) = record.network.as_mut() {
+        mask_opt_string(&mut network.resource_type, masks);
+        mask_opt_string(&mut network.mime_type, masks);
+        mask_opt_string(&mut network.tier, masks);
+        for (name, value) in &mut network.request_headers {
+            mask_string(name, masks);
+            mask_string(value, masks);
+        }
+        for (name, value) in &mut network.response_headers {
+            mask_string(name, masks);
+            mask_string(value, masks);
+        }
+    }
+    if let Some(frame) = record.frame.as_mut() {
+        mask_string(&mut frame.content_type, masks);
+    }
+    if let Some(dom) = record.dom_snapshot.as_mut() {
+        mask_string(&mut dom.content_type, masks);
+        if (dom.content_type == "application/json" || dom.content_type.starts_with("text/"))
+            && let Ok(decoded) = BASE64.decode(dom.data_base64.as_bytes())
+        {
+            let masked = if dom.content_type == "application/json" {
+                masks.apply_json_line(decoded.clone(), Scope::KeptOutput)
+            } else {
+                masks.apply_bytes(&decoded, Scope::KeptOutput).into_owned()
+            };
+            if masked != decoded {
+                *dom = StoredArtifact::from_bytes(dom.content_type.clone(), &masked);
+            }
+        }
     }
 }
 
@@ -1393,11 +1757,15 @@ struct Files {
     clock: Clock,
     /// Optional hook invoked once when diagnostic tracing stops on write failure.
     on_stopped: Option<OnTraceStopped>,
-    /// Tokio runtime entered before invoking `on_stopped` on a dedicated actor
-    /// thread (`BlockingPolicy::Threads`).
+    /// Optional hook invoked when a 16 MiB Timeline segment rolls over.
+    on_segment_closed: Option<OnSegmentClosed>,
+    /// Tokio runtime entered before invoking `on_stopped` or `on_segment_closed`
+    /// on a dedicated actor thread (`BlockingPolicy::Threads`).
     runtime: Option<tokio::runtime::Handle>,
     /// Whether this actor has already closed diagnostic logs and written markers.
     stopped_local: bool,
+    /// Append-only 16 MiB Timeline segment writer (ADR 0031, ADR 0140).
+    segments: segments::SegmentWriter,
     /// WARC 1.1 output writer when `warc.enabled` is true for this Run
     /// (ADRs 0105, 0122 and 0140 D9).
     warc: Option<warc::WarcOutput>,
@@ -1410,6 +1778,9 @@ struct WriteBatch {
     touched: [bool; Log::COUNT],
     pending_lines: [u64; Log::COUNT],
     waiting: Vec<(usize, oneshot::Sender<io::Result<()>>)>,
+    segments_touched: bool,
+    segments_failed: Option<io::ErrorKind>,
+    segments_waiting: Vec<oneshot::Sender<io::Result<()>>>,
 }
 
 impl WriteBatch {
@@ -1419,50 +1790,59 @@ impl WriteBatch {
             touched: [false; Log::COUNT],
             pending_lines: [0_u64; Log::COUNT],
             waiting: Vec::new(),
+            segments_touched: false,
+            segments_failed: None,
+            segments_waiting: Vec::new(),
         }
     }
 
     fn any_failed(&self) -> bool {
-        self.failed.iter().any(Option::is_some)
+        self.failed.iter().any(Option::is_some) || self.segments_failed.is_some()
     }
+}
+
+struct FilesParts<'a> {
+    run_folder: &'a Path,
+    work: CountedWork,
+    stopped: SyncArc<AtomicBool>,
+    stop_info: Arc<OnceLock<TraceStopped>>,
+    clock: Clock,
+    on_stopped: Option<OnTraceStopped>,
+    on_segment_closed: Option<OnSegmentClosed>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Files {
     fn new(run_folder: &Path, work: CountedWork) -> Self {
-        Self::new_shared(
+        Self::new_shared(FilesParts {
             run_folder,
             work,
-            SyncArc::new(AtomicBool::new(false)),
-            Arc::new(OnceLock::new()),
-            Clock::system(),
-            None,
-            None,
-        )
+            stopped: SyncArc::new(AtomicBool::new(false)),
+            stop_info: Arc::new(OnceLock::new()),
+            clock: Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            runtime: None,
+        })
     }
 
-    fn new_shared(
-        run_folder: &Path,
-        work: CountedWork,
-        stopped: SyncArc<AtomicBool>,
-        stop_info: Arc<OnceLock<TraceStopped>>,
-        clock: Clock,
-        on_stopped: Option<OnTraceStopped>,
-        runtime: Option<tokio::runtime::Handle>,
-    ) -> Self {
+    fn new_shared(parts: FilesParts<'_>) -> Self {
         Self {
-            folder: run_folder.to_owned(),
-            work,
+            folder: parts.run_folder.to_owned(),
+            work: parts.work,
             made: false,
             folder_tried: false,
             file_tried: [false; Log::COUNT],
             held: [const { None }; Log::COUNT],
             lines: [0; Log::COUNT],
-            stopped,
-            stop_info,
-            clock,
-            on_stopped,
-            runtime,
+            stopped: parts.stopped,
+            stop_info: parts.stop_info,
+            clock: parts.clock,
+            on_stopped: parts.on_stopped,
+            on_segment_closed: parts.on_segment_closed,
+            runtime: parts.runtime,
             stopped_local: false,
+            segments: segments::SegmentWriter::new(),
             warc: None,
         }
     }
@@ -1479,6 +1859,14 @@ impl Files {
             match entry {
                 Entry::Append { log, line, written } => {
                     self.append_entry(&mut batch, log, &line, written);
+                }
+                Entry::TimelineAppend { seq, line, written } => {
+                    self.append_timeline_entry(&mut batch, seq, &line, written);
+                }
+                Entry::FlushSegments { done } => {
+                    let result = self.segments.snapshot_metas();
+                    batch.segments_touched = false;
+                    let _ = done.send(result);
                 }
                 Entry::Stop {
                     folder,
@@ -1504,7 +1892,17 @@ impl Files {
             }
         }
         self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+        if batch.segments_touched
+            && batch.segments_failed.is_none()
+            && let Err(error) = self.segments.flush()
+        {
+            tracing::warn!(%error, "the Run trace Timeline segment cannot be flushed");
+            batch.segments_failed.get_or_insert(error.kind());
+        }
         self.discard_failed(&batch.failed);
+        if batch.segments_failed.is_some() {
+            self.segments.discard_current();
+        }
         if batch.any_failed() && !self.stopped_local {
             let stopped_at = Timestamp::try_from(self.clock.point_in_time())
                 .map_or_else(|_| "1970-01-01T00:00:00Z".to_owned(), |ts| ts.to_string());
@@ -1514,6 +1912,69 @@ impl Files {
             let _ = written.send(batch.failed[at].map_or(Ok(()), |kind| {
                 Err(io::Error::new(kind, "the Run trace cannot be written"))
             }));
+        }
+        for written in batch.segments_waiting {
+            let _ = written.send(batch.segments_failed.map_or(Ok(()), |kind| {
+                Err(io::Error::new(
+                    kind,
+                    "the Run trace Timeline segment cannot be written",
+                ))
+            }));
+        }
+    }
+
+    fn append_timeline_entry(
+        &mut self,
+        batch: &mut WriteBatch,
+        seq: u64,
+        line: &[u8],
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    ) {
+        if self.stopped_local || self.stopped.load(Ordering::Acquire) {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        if batch.segments_failed.is_some() {
+            if let Some(written) = written {
+                batch.segments_waiting.push(written);
+            }
+            return;
+        }
+        if batch.any_failed() {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        batch.segments_touched = true;
+        match self.segments.append(
+            &self.folder,
+            &self.work,
+            &mut self.made,
+            &mut self.folder_tried,
+            seq,
+            line,
+        ) {
+            Ok(Some(closed_meta)) => {
+                self.notify_segment_closed(closed_meta);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "the Run trace Timeline segment cannot be written");
+                batch.segments_failed.get_or_insert(error.kind());
+            }
+        }
+        if let Some(written) = written {
+            batch.segments_waiting.push(written);
+        }
+    }
+
+    fn notify_segment_closed(&self, meta: SegmentMeta) {
+        if let Some(on_closed) = &self.on_segment_closed {
+            let _entered = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
+            on_closed.call(meta);
         }
     }
 
@@ -1566,7 +2027,18 @@ impl Files {
     ) -> TraceStopped {
         self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
         batch.touched = [false; Log::COUNT];
+        if batch.segments_touched
+            && batch.segments_failed.is_none()
+            && let Err(error) = self.segments.flush()
+        {
+            tracing::warn!(%error, "the Run trace Timeline segment cannot be flushed");
+            batch.segments_failed.get_or_insert(error.kind());
+        }
+        batch.segments_touched = false;
         self.discard_failed(&batch.failed);
+        if batch.segments_failed.is_some() {
+            self.segments.discard_current();
+        }
         if self.stopped_local {
             self.stop_info
                 .get()
@@ -1649,6 +2121,9 @@ impl Files {
             if self.lines[at] > 0 {
                 files.insert(log.file().to_owned(), self.lines[at]);
             }
+        }
+        if let Some((name, count)) = self.segments.stop_and_close() {
+            files.insert(name, count);
         }
         let info = TraceStopped {
             mark: "no_trace".to_owned(),

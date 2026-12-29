@@ -50,7 +50,7 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
-    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
+    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_opening_layers,
     start_error,
 };
 use goodfetch_engine::run_state::run_row;
@@ -2549,6 +2549,7 @@ async fn opened_settings(
     params: &mut CrawlStartParams,
     context: &CallContext,
 ) -> Result<RunSettings, CallError> {
+    let (connection_settings, settings) = run_opening_layers(&params.settings, context)?;
     let (settings, _) = context
         .engine()
         .settings()
@@ -2556,10 +2557,12 @@ async fn opened_settings(
             run: Some(Product::Foxhound),
             project: params.project.take(),
             recipe: None,
-            settings: run_layer(&params.settings, context)?,
+            connection_settings,
+            connection_acting_for_model: context.connection_acts_for_model(),
+            settings,
             origin: Some(RunOrigin::Settings),
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await

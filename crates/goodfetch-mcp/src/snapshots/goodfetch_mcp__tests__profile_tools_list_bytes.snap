@@ -5,54 +5,54 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
 {
   "collie": {
     "agent": {
-      "tool_count": 54,
-      "tools_list_bytes": 136615
+      "tool_count": 56,
+      "tools_list_bytes": 132693
     },
     "browser": {
-      "tool_count": 54,
-      "tools_list_bytes": 136615
+      "tool_count": 56,
+      "tools_list_bytes": 132693
     },
     "code": {
       "tool_count": 0,
       "tools_list_bytes": 36
     },
     "full": {
-      "tool_count": 108,
-      "tools_list_bytes": 196694
+      "tool_count": 111,
+      "tools_list_bytes": 192942
     },
     "run": {
-      "tool_count": 22,
-      "tools_list_bytes": 33102
+      "tool_count": 23,
+      "tools_list_bytes": 33451
     }
   },
   "foxhound": {
     "agent": {
-      "tool_count": 54,
-      "tools_list_bytes": 136615
+      "tool_count": 56,
+      "tools_list_bytes": 132693
     },
     "browser": {
-      "tool_count": 54,
-      "tools_list_bytes": 136615
+      "tool_count": 56,
+      "tools_list_bytes": 132693
     },
     "code": {
       "tool_count": 0,
       "tools_list_bytes": 36
     },
     "crawl": {
-      "tool_count": 65,
-      "tools_list_bytes": 165180
+      "tool_count": 67,
+      "tools_list_bytes": 161313
     },
     "data": {
       "tool_count": 11,
-      "tools_list_bytes": 16443
+      "tools_list_bytes": 16417
     },
     "full": {
-      "tool_count": 135,
-      "tools_list_bytes": 248665
+      "tool_count": 138,
+      "tools_list_bytes": 245169
     },
     "run": {
-      "tool_count": 22,
-      "tools_list_bytes": 33102
+      "tool_count": 23,
+      "tools_list_bytes": 33451
     }
   }
 }

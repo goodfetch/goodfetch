@@ -62,6 +62,7 @@ pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs"
 
 /// The commands Foxhound's executable writes by hand.
 const OWN: &[OwnCommand] = &[
+    goodfetch_collie::executable::run_timeline::COMMAND,
     batch::COMMAND,
     crawl_start::COMMAND,
     map::COMMAND,

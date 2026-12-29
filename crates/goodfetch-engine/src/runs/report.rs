@@ -155,6 +155,10 @@ pub(super) fn no_trace_warning(info: &crate::run_trace::TraceStopped) -> RunWarn
             "The Run trace in `{}` stopped after a diagnostic write failed (no trace).",
             info.folder
         ),
+        "never" => format!(
+            "The Run kept no trace (`trace.keep: never`) in `{}` (no trace).",
+            info.folder
+        ),
         _ => format!(
             "The Run trace in `{}` stopped at the `critical` storage level (no trace).",
             info.folder

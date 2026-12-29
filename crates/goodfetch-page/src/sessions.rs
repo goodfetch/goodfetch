@@ -359,6 +359,9 @@ struct Session {
     /// The live hiding its pages share: the clicks' lifted rules and its
     /// pages under live hiding.
     hiding: Arc<SessionHiding>,
+    /// Per-Session Run trace Timeline capture stage built once at open;
+    /// `None` when `trace.keep: never` so action paths send zero commands.
+    trace_capture: Option<crate::cdp::TraceCaptureStage>,
     /// Its side of the interception: its routes, its pages' pending
     /// navigations, its lookups and its signer.
     interception: Arc<SessionInterception>,
@@ -493,6 +496,7 @@ impl Session {
             Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
         });
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
+        let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
@@ -517,6 +521,7 @@ impl Session {
             fingerprint: init.fingerprint,
             human_input: init.human_input,
             hiding: Arc::default(),
+            trace_capture,
             interception: init.interception,
             page_listeners: session_pages::PageListeners::default(),
             run_index: context.engine().run_index().clone(),
@@ -1328,6 +1333,11 @@ pub(crate) struct OpenPageInner {
     /// departed origin's `localStorage` without adding a capture per click
     /// (#4784).
     pub(crate) last_origin: Arc<crate::sync::Mutex<Option<String>>>,
+    /// Per-Session Timeline capture stage (`None` when `trace.keep: never`).
+    pub(crate) trace_capture: Option<crate::cdp::TraceCaptureStage>,
+    /// Shared Live view screencast frame slot reused by Timeline capture when
+    /// a viewer is watching this tab.
+    pub(crate) latest_frame: crate::cdp::LatestFrame,
 }
 
 impl OpenPage {
@@ -1772,6 +1782,13 @@ fn lease_holds(value: &PageValue) -> Result<(), CallError> {
 }
 
 impl Sessions {
+    /// Returns the most recently opened active page belonging to `run`, if any,
+    /// for capturing visual frames and DOM snapshots on declared Effects
+    /// (ADRs 0031 and 0145).
+    pub(crate) fn active_page_for_run(&self, run: &RunId) -> Option<(PageId, OpenPage)> {
+        self.index.pages_of(run).into_iter().last()
+    }
+
     /// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
     /// fast-paths when capacity is free, otherwise evicts the Run's oldest Spare
     /// page if one exists (`session_waited`, ADR 0143), names the wait on the
@@ -3061,6 +3078,31 @@ impl Sessions {
         live(run_id, context).await
     }
 
+    /// Returns the shared [`RunUploads`](crate::uploads::RunUploads) registry
+    /// for `run`, creating it lazily (seeded past any prior staged directories
+    /// on disk after `run.resume`) and removing `<run_folder>/uploads/` when
+    /// the Run ends (ADRs 0056 and 0085).
+    pub(crate) async fn run_uploads(&self, run: &Arc<BrowserRun>) -> crate::uploads::RunUploads {
+        let run_id = run.identity.id().clone();
+        if let Some(existing) = self.index.run_uploads(&run_id) {
+            return existing;
+        }
+        let fresh = crate::uploads::RunUploads::open(&run.identity).await;
+        let (uploads, created) = self.index.get_or_insert_run_uploads(run_id, fresh);
+        if created {
+            let index = self.index.clone();
+            let identity = run.identity.clone();
+            let stopping = run.identity.owner().child_token();
+            run.identity.spawn(async move {
+                stopping.cancelled().await;
+                if index.remove_run_uploads_if_unreached(identity.id()) {
+                    crate::uploads::remove_run_uploads_dir(&identity).await;
+                }
+            });
+        }
+        uploads
+    }
+
     /// Opens or joins the Session of `run_id` mapped to `browser_context_id`
     /// on a `run.borrow()` relayed browser (ADRs 0056 and 0089).
     #[expect(
@@ -3148,6 +3190,7 @@ impl Sessions {
                     fingerprint: None,
                     human_input: None,
                     hiding: Arc::default(),
+                    trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
                     interception,
                     page_listeners: session_pages::PageListeners::default(),
                     run_index: context.engine().run_index().clone(),
@@ -3322,7 +3365,7 @@ impl Sessions {
             return Err(failed.clone());
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
-        if context.surface().acts_for_model() || is_recipe_run {
+        if context.acts_for_model() || is_recipe_run {
             let domains: Vec<String> = open
                 .saved_state
                 .lock()
@@ -3698,7 +3741,7 @@ impl Sessions {
             &open.run,
             source,
             layer,
-            context.surface().acts_for_model(),
+            context.acts_for_model(),
             &self.pins,
             context,
         )
@@ -5604,11 +5647,16 @@ impl Sessions {
     /// stops its browsers' owners.
     fn leave_with(&self, run: &Arc<BrowserRun>) {
         let sessions = self.clone();
-        let stopping = run.identity.owner().child_token();
-        let run_id = run.identity.id().clone();
+        let identity = run.identity.clone();
+        let stopping = identity.owner().child_token();
+        let run_id = identity.id().clone();
         run.identity.spawn(async move {
             stopping.cancelled().await;
-            let (runs, ended) = sessions.index.run_ended(&run_id);
+            let index::RunEnded {
+                runs,
+                had_uploads,
+                ended,
+            } = sessions.index.run_ended(&run_id);
             // Each Session ends with its Run: one that outlived its proxy's
             // sticky lifetime is named in the Run report, which is written
             // once the Run's tasks, this one among them, have ended (ADR
@@ -5665,6 +5713,9 @@ impl Sessions {
             // connection ended, before the Run report is written.
             if let Some(runs) = runs {
                 runs.pool.stop().await;
+            }
+            if had_uploads {
+                crate::uploads::remove_run_uploads_dir(&identity).await;
             }
         });
     }
@@ -6006,7 +6057,7 @@ fn read_scope_settings(
         }
         values
     };
-    if context.surface().acts_for_model() {
+    if context.acts_for_model() {
         values = values.from_model();
     }
     Ok(values)
@@ -6049,6 +6100,12 @@ fn own_settings(
         ));
     }
     let values = not_locked(values, run, "Session", context)?;
+    if let Some(run_settings) = run.identity.settings() {
+        run_settings
+            .resolved()
+            .check_beneath(&values)
+            .map_err(|error| settings_error(&error, context))?;
+    }
     Ok(values)
 }
 
@@ -7223,6 +7280,7 @@ async fn reopened_session(
         fingerprint,
         human_input,
         hiding: Arc::default(),
+        trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
         interception,
         page_listeners: session_pages::PageListeners::default(),
         run_index: context.engine().run_index().clone(),
@@ -7288,7 +7346,7 @@ fn named_source(
     source_origin: Option<crate::page_value::PooledSourceOrigin>,
     context: &CallContext,
 ) -> Option<NamedSource> {
-    let opener_for_model = context.surface().acts_for_model();
+    let opener_for_model = context.acts_for_model();
     match own {
         Some(own) => {
             let (layer, for_model) = source_origin.map_or((SettingsLayer::Run, false), |origin| {

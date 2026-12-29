@@ -705,7 +705,9 @@ fn dispatch_nested_html(
             goodfetch_protocol::page::Asked,
         )),
         text: Some(goodfetch_protocol::page::Asked),
-        tables: Some(goodfetch_protocol::page::Asked),
+        tables: Some(goodfetch_protocol::page::TablesFormat::Asked(
+            goodfetch_protocol::page::Asked,
+        )),
         ..FormatsRequest::default()
     };
     let document = crate::formats::Document {

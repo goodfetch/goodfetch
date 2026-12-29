@@ -2949,6 +2949,7 @@ dependencies = [
 name = "goodfetch-saved-file"
 version = "0.0.0"
 dependencies = [
+ "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "icu_normalizer",
  "libc",

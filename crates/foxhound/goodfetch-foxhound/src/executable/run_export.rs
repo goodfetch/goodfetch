@@ -580,15 +580,11 @@ fn folder_save_failed(error: &ClientError, path: &Path) -> ErrorObject {
                 path: shown.clone(),
                 fix: String::new(),
             });
-        details.fix = match details.reason.as_str() {
-            "not_a_directory" => {
-                "Give `--out` a folder path whose target and parent folders are folders, not files or links.".to_owned()
-            }
-            "invalid_filename" => {
-                "Give `--out` a folder name this filesystem accepts.".to_owned()
-            }
-            _ => "Give `--out` a folder path in a parent folder this user can write.".to_owned(),
-        };
+        details.fix = goodfetch_protocol::saved_file::render_call_path_fix(
+            goodfetch_protocol::saved_file::SaveTargetKind::Folder,
+            "--out",
+            &details.reason,
+        );
         return failure(&PATH_NOT_WRITABLE, error.message().to_owned(), &details);
     }
     let details = error

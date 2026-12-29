@@ -251,12 +251,8 @@ pub(super) fn folder_call_error(error: FolderError, path: &str, run_folder: &Pat
 }
 
 fn folder_path_fix(reason: &str) -> &'static str {
-    match reason {
-        "not_a_directory" => {
-            "Give a folder path whose target and parent folders are folders, not files or links."
-        }
-        "invalid_filename" => "Give a folder path this filesystem accepts.",
-        "file_too_large" => "Give a path on a filesystem that holds a folder this size.",
-        _ => "Give a folder path in a parent folder this user can write.",
-    }
+    goodfetch_protocol::saved_file::path_fix(
+        goodfetch_protocol::saved_file::SaveTargetKind::Folder,
+        reason,
+    )
 }

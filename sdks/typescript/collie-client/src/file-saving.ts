@@ -19,6 +19,21 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { ClientConnection } from "./client-connection.ts";
 import type { RunCopyConnection } from "./handle.ts";
 import { FileWriteFailedError, PathNotWritableError } from "./generated/errors.ts";
+import {
+  CALL_PLACEHOLDER,
+  FILE_CALL_PATH_FIX_DEFAULT,
+  FILE_CALL_PATH_FIX_TEMPLATES,
+  FOLDER_CALL_PATH_FIX_DEFAULT,
+  FOLDER_CALL_PATH_FIX_TEMPLATES,
+  FORBIDDEN_CHARS,
+  NAME_MAX_BYTES,
+  PATH_REASONS,
+  POSIX_ERROR_REASONS,
+  REASON_OTHER,
+  UNSUPPORTED_DIR_SYNC_APPLE_CODES,
+  UNSUPPORTED_DIR_SYNC_POSIX_CODES,
+  WINDOWS_RESERVED_DEVICE_NAMES,
+} from "./generated/saved-file.ts";
 
 /** What a write names in its errors' `fix`: the call whose path argument it was, such as `saveAs`. */
 export interface FileWriteOptions {
@@ -29,31 +44,6 @@ export interface FileWriteOptions {
 }
 
 type SaveKind = "file" | "folder";
-
-/** The reasons ADR 0116 gives `path_not_writable`; every other one is the storage's. */
-const PATH_REASONS: ReadonlySet<string> = new Set([
-  "permission_denied",
-  "read_only_filesystem",
-  "is_a_directory",
-  "not_a_directory",
-  "invalid_filename",
-  "file_too_large",
-  "not_found",
-]);
-
-/** ADR 0116's reason for each Node error code a file write meets; any other is `other`. */
-const REASONS: Readonly<Record<string, string>> = {
-  ENOSPC: "storage_full",
-  EDQUOT: "quota_exceeded",
-  EACCES: "permission_denied",
-  EPERM: "permission_denied",
-  EROFS: "read_only_filesystem",
-  EISDIR: "is_a_directory",
-  ENOTDIR: "not_a_directory",
-  ENAMETOOLONG: "invalid_filename",
-  EFBIG: "file_too_large",
-  ENOENT: "not_found",
-};
 
 /** What ADR 0116 tells of a failure: its reason, and the OS's name for it. */
 interface Failure {
@@ -77,7 +67,7 @@ function failureOf(error: unknown, doing: string): Failure {
   const code = codeOf(error);
   const told = error instanceof Error ? error.message : String(error);
   return {
-    reason: (code === undefined ? undefined : REASONS[code]) ?? "other",
+    reason: (code === undefined ? undefined : POSIX_ERROR_REASONS[code]) ?? REASON_OTHER,
     osCode: code ?? null,
     message: `could not ${doing}: ${told}`,
     cause: error,
@@ -86,25 +76,11 @@ function failureOf(error: unknown, doing: string): Failure {
 
 /** What to change in the path argument of `call`, for `reason`. */
 function pathFix(kind: SaveKind, call: string, reason: string): string {
-  if (reason === "invalid_filename") {
-    return `Give \`${call}\` a ${kind} name this filesystem accepts.`;
-  }
-  if (reason === "file_too_large") {
-    return `Give \`${call}\` a path on a filesystem that holds a ${kind} this size.`;
-  }
-  if (kind === "folder") {
-    if (reason === "not_a_directory") {
-      return `Give \`${call}\` a folder path whose target and parent folders are folders, not files or links.`;
-    }
-    return `Give \`${call}\` a folder path in a parent folder this user can write.`;
-  }
-  if (reason === "is_a_directory") {
-    return `Give \`${call}\` a file name, not a folder.`;
-  }
-  if (reason === "not_a_directory") {
-    return `Give \`${call}\` a path whose parent folders are folders, not files.`;
-  }
-  return `Give \`${call}\` a path in a folder this user can write.`;
+  const template =
+    kind === "folder"
+      ? (FOLDER_CALL_PATH_FIX_TEMPLATES[reason] ?? FOLDER_CALL_PATH_FIX_DEFAULT)
+      : (FILE_CALL_PATH_FIX_TEMPLATES[reason] ?? FILE_CALL_PATH_FIX_DEFAULT);
+  return template.replaceAll(CALL_PLACEHOLDER, call);
 }
 
 /** The error the program sees for `failure` at `path`, the path as given. */
@@ -170,57 +146,23 @@ function invalidBundleError(message: string, path: string, call: string): FileWr
   );
 }
 
-/** POSIX error codes that mean `fsync(2)` on a directory is unsupported on this filesystem. */
-const UNSUPPORTED_DIR_SYNC_CODES: ReadonlySet<string> = new Set([
-  "EINVAL",
-  "ENOTSUP",
-  "EOPNOTSUPP",
-  "ENOSYS",
-]);
-
-/** Whether `code` reports that directory `fsync(2)` is unsupported on the filesystem. */
-export function isUnsupportedDirSyncCode(code: string | undefined): boolean {
-  return code !== undefined && UNSUPPORTED_DIR_SYNC_CODES.has(code);
+/**
+ * Whether `code` reports that directory `fsync(2)` is unsupported on
+ * `platform` (defaulting to the host OS): portable POSIX codes everywhere,
+ * plus Apple `ENODEV` on `darwin` (ADR 0116, 2026-12-21 amendment).
+ */
+export function isUnsupportedDirSyncCode(
+  code: string | undefined,
+  platform: string = process.platform,
+): boolean {
+  if (code === undefined) {
+    return false;
+  }
+  if (UNSUPPORTED_DIR_SYNC_POSIX_CODES.has(code)) {
+    return true;
+  }
+  return platform === "darwin" && UNSUPPORTED_DIR_SYNC_APPLE_CODES.has(code);
 }
-
-/** The most bytes one path segment may hold: a file system's name limit. */
-const NAME_MAX_BYTES = 255;
-
-/** Windows reserved device names, in upper case (matching `goodfetch-saved-file`). */
-const RESERVED_NAMES: ReadonlySet<string> = new Set([
-  "CON",
-  "PRN",
-  "AUX",
-  "NUL",
-  "COM0",
-  "COM1",
-  "COM2",
-  "COM3",
-  "COM4",
-  "COM5",
-  "COM6",
-  "COM7",
-  "COM8",
-  "COM9",
-  "COM\u00b9",
-  "COM\u00b2",
-  "COM\u00b3",
-  "LPT0",
-  "LPT1",
-  "LPT2",
-  "LPT3",
-  "LPT4",
-  "LPT5",
-  "LPT6",
-  "LPT7",
-  "LPT8",
-  "LPT9",
-  "LPT\u00b9",
-  "LPT\u00b2",
-  "LPT\u00b3",
-  "CONIN$",
-  "CONOUT$",
-]);
 
 /** Whether `text` contains any Unicode control character (C0, DEL, or C1). */
 function hasControlCharacter(text: string): boolean {
@@ -238,11 +180,21 @@ function isSeparator(character: string | undefined): boolean {
   return character === "/" || character === "\\";
 }
 
+/** Whether `part` contains any character Windows forbids in a file or folder name. */
+function hasForbiddenCharacter(part: string): boolean {
+  for (const ch of part) {
+    if (FORBIDDEN_CHARS.has(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Whether `part` is a Windows reserved device name, alone or before an extension. */
 function isReservedName(part: string): boolean {
   const dot = part.indexOf(".");
   const stem = (dot === -1 ? part : part.slice(0, dot)).replace(/ +$/u, "");
-  return RESERVED_NAMES.has(stem.toUpperCase());
+  return WINDOWS_RESERVED_DEVICE_NAMES.has(stem.toUpperCase());
 }
 
 /** Strips a host-native root prefix or reports a hostile root prefix. */
@@ -285,7 +237,7 @@ function segmentIssue(part: string): string | undefined {
   if (part.includes(":")) {
     return "it contains a colon (alternate data stream)";
   }
-  if (/[<>"|?*]/u.test(part)) {
+  if (hasForbiddenCharacter(part)) {
     return "it contains a character forbidden on Windows";
   }
   if (part.endsWith(".") || part.endsWith(" ")) {
@@ -295,7 +247,7 @@ function segmentIssue(part: string): string | undefined {
     return "it uses a Windows reserved device name";
   }
   if (Buffer.byteLength(part, "utf8") > NAME_MAX_BYTES) {
-    return "a path segment exceeds 255 bytes";
+    return `a path segment exceeds ${NAME_MAX_BYTES} bytes`;
   }
   if (part.normalize("NFC") !== part) {
     return "it is not in Unicode composed form (NFC)";
@@ -920,7 +872,8 @@ async function setHidden(path: string, hidden: boolean): Promise<void> {
  * Syncs the folder at `folder`, so the rename survives a crash, where the OS
  * lets a folder be synced (ADR 0116). Propagates directory-open failures and
  * real `fsync` errors; ignores only documented unsupported-`fsync` codes
- * (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`) on POSIX and is a documented
+ * (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, plus `ENODEV` on Apple
+ * `darwin` per ADR 0116's 2026-12-21 amendment) on POSIX and is a documented
  * no-op on Windows.
  */
 export async function syncFolder(folder: string): Promise<void> {

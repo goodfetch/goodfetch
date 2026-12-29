@@ -864,60 +864,7 @@ mod tests {
     }
 
     async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, EngLines, EngWrite) {
-        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
-        let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
-        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
-        let mut eng_lines = BufReader::new(eng_r).lines();
-
-        let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
-        let (writes, writer_rx) = write_queue();
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(
-            bounds,
-            Unwritten::new(),
-            writes.unwritten(),
-            wake_tx,
-            3,
-            tokio::runtime::Handle::current(),
-        );
-        let (hello_tx, hello_rx) = oneshot::channel();
-        let config = EngineLinkConfig {
-            product: Product::Foxhound,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
-        let actor = Actor::new(
-            config,
-            Arc::clone(&admission),
-            wake_rx,
-            tasks.clone(),
-            CancellationToken::new(),
-        );
-        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
-
-        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
-            panic!("expected hello");
-        };
-        send_msg(
-            &mut eng_w,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": hello.id,
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.1.0",
-                    "engine_instance": "01actortest00000000000",
-                    "max_calls_in_flight": 4
-                }
-            }),
-        )
-        .await;
-        let _ = hello_rx.await.unwrap().expect("hello ok");
-        (admission, eng_lines, eng_w)
+        start_actor_with_cap(tasks, 4, Vec::new()).await
     }
 
     async fn submit_records_cap_one(
@@ -1101,6 +1048,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test verifies Admission::submit from a non-Tokio OS thread"
+    )]
     fn inbox_wait_counts_toward_expiry_and_wire_timeout_subtraction() {
         let rt = goodfetch_runtime::current_thread()
             .enable_time()

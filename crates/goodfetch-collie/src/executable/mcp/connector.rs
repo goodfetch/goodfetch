@@ -18,6 +18,7 @@ use goodfetch_engine::Identity;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::sync::Mutex;
 use goodfetch_engine::transport::InMemoryDialer;
 use goodfetch_mcp::engine::{
     DialFuture, EngineConnector, EngineLink, EngineLinkConfig, EngineLinkError, RedirectDialError,
@@ -29,7 +30,7 @@ use goodfetch_protocol::daemon::{DaemonRuntimeFile, DaemonToken};
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
+use tokio_util::task::TaskTracker;
 
 use super::super::daemon::{
     DaemonTarget, Failure, FoundDaemon, Machine, MajorsPick, connect_target,
@@ -216,14 +217,14 @@ pub(super) enum McpDaemonOpenError {
     /// A local Daemon refused `hello` by Product or protocol version without
     /// handing over; `fix` is already enriched with `<executable> daemon restart`.
     RefusedByProductOrVersion {
-        error: ErrorObject,
+        error: Box<ErrorObject>,
         target: DaemonTarget,
     },
     /// A remote Daemon refused `hello`, or a local Daemon refused `hello` for
     /// a non-Product/non-version reason.
-    Refused(ErrorObject),
+    Refused(Box<ErrorObject>),
     /// `timeout.connect` expired during socket/hello handshake or handover wait.
-    DeadlineExceeded(ErrorObject),
+    DeadlineExceeded(Box<ErrorObject>),
     /// The Daemon could not be connected to or closed before answering `hello`.
     Unreachable {
         target: DaemonTarget,
@@ -231,7 +232,7 @@ pub(super) enum McpDaemonOpenError {
         message: String,
     },
     /// Local Daemon runtime-file discovery failed during handover polling.
-    DiscoveryFailed(ErrorObject),
+    DiscoveryFailed(Box<ErrorObject>),
 }
 
 impl McpDaemonOpenError {
@@ -240,9 +241,62 @@ impl McpDaemonOpenError {
             Self::RefusedByProductOrVersion { error, .. }
             | Self::Refused(error)
             | Self::DeadlineExceeded(error)
-            | Self::DiscoveryFailed(error) => EngineLinkError::Refused(error),
+            | Self::DiscoveryFailed(error) => EngineLinkError::Refused(*error),
             Self::Unreachable { message, .. } => EngineLinkError::Transport(message),
         }
+    }
+}
+
+async fn connect_and_hello_once(
+    current: &DiscoveredMcpDaemon,
+    context: &McpDaemonContext,
+    remaining: ConnectTimeout,
+) -> Result<EngineLink, McpDaemonOpenError> {
+    let config = daemon_link_config(
+        context.identity.product,
+        context.identity.product_version.clone(),
+        &current.token,
+        &current.target,
+        &context.environment,
+        remaining.remaining(),
+    );
+
+    let connect_and_hello = async {
+        let connection = connect_target(&current.target).await.map_err(|err| {
+            McpDaemonOpenError::Unreachable {
+                target: current.target.clone(),
+                remote: current.remote,
+                message: format!("the Daemon at {} does not answer: {err}", current.target),
+            }
+        })?;
+        let (read, write) = connection.split();
+        EngineLink::connect_split(read, write, config)
+            .await
+            .map(|(link, _hello)| link)
+            .map_err(|err| match err {
+                EngineLinkError::Refused(obj) => McpDaemonOpenError::Refused(Box::new(obj)),
+                EngineLinkError::Transport(msg) => McpDaemonOpenError::Unreachable {
+                    target: current.target.clone(),
+                    remote: current.remote,
+                    message: format!("the Daemon at {} failed hello: {msg}", current.target),
+                },
+            })
+    };
+
+    match remaining.remaining() {
+        Some(budget) => {
+            if let Ok(outcome) = tokio::time::timeout(budget, connect_and_hello).await {
+                outcome
+            } else {
+                let exceeded = remaining
+                    .exceeded()
+                    .expect("invariant: bounded ConnectTimeout produces deadline_exceeded");
+                Err(McpDaemonOpenError::DeadlineExceeded(Box::new(
+                    exceeded.to_error_object(),
+                )))
+            }
+        }
+        None => connect_and_hello.await,
     }
 }
 
@@ -255,64 +309,20 @@ pub(super) async fn open_verified_daemon_link(
     handle: &Handle,
 ) -> Result<(EngineLink, DiscoveredMcpDaemon), McpDaemonOpenError> {
     let started = context.clock.now();
+    let tasks = TaskTracker::new();
     let mut current = initial;
     loop {
         let remaining = discovery::rest(context.connect_timeout, context.clock, started)
-            .map_err(|err| McpDaemonOpenError::DeadlineExceeded(err.to_error_object()))?;
-        let config = daemon_link_config(
-            context.identity.product,
-            context.identity.product_version.clone(),
-            &current.token,
-            &current.target,
-            &context.environment,
-            remaining.remaining(),
-        );
+            .map_err(|err| McpDaemonOpenError::DeadlineExceeded(Box::new(err.to_error_object())))?;
 
-        let connect_and_hello = async {
-            let connection = connect_target(&current.target).await.map_err(|err| {
-                McpDaemonOpenError::Unreachable {
-                    target: current.target.clone(),
-                    remote: current.remote,
-                    message: format!("the Daemon at {} does not answer: {err}", current.target),
-                }
-            })?;
-            let (read, write) = connection.split();
-            EngineLink::connect_split(read, write, config)
-                .await
-                .map(|(link, _hello)| link)
-                .map_err(|err| match err {
-                    EngineLinkError::Refused(obj) => McpDaemonOpenError::Refused(obj),
-                    EngineLinkError::Transport(msg) => McpDaemonOpenError::Unreachable {
-                        target: current.target.clone(),
-                        remote: current.remote,
-                        message: format!("the Daemon at {} failed hello: {msg}", current.target),
-                    },
-                })
-        };
-
-        let attempt = match remaining.remaining() {
-            Some(budget) => match tokio::time::timeout(budget, connect_and_hello).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    let exceeded = remaining
-                        .exceeded()
-                        .expect("invariant: bounded ConnectTimeout produces deadline_exceeded");
-                    return Err(McpDaemonOpenError::DeadlineExceeded(
-                        exceeded.to_error_object(),
-                    ));
-                }
-            },
-            None => connect_and_hello.await,
-        };
-
-        let mut refused = match attempt {
+        let mut refused = match connect_and_hello_once(&current, context, remaining).await {
             Ok(link) => return Ok((link, current)),
-            Err(McpDaemonOpenError::Refused(obj)) => obj,
+            Err(McpDaemonOpenError::Refused(obj)) => *obj,
             Err(other) => return Err(other),
         };
 
         if current.remote {
-            return Err(McpDaemonOpenError::Refused(refused));
+            return Err(McpDaemonOpenError::Refused(Box::new(refused)));
         }
 
         match discovery::classify_refusal_object(&refused) {
@@ -329,10 +339,11 @@ pub(super) async fn open_verified_daemon_link(
                     )
                     .await
                     .map_err(|err| {
+                        let obj = Box::new(err.to_error_object());
                         if err.code() == ErrorCode::DEADLINE_EXCEEDED {
-                            McpDaemonOpenError::DeadlineExceeded(err.to_error_object())
+                            McpDaemonOpenError::DeadlineExceeded(obj)
                         } else {
-                            McpDaemonOpenError::DiscoveryFailed(err.to_error_object())
+                            McpDaemonOpenError::DiscoveryFailed(obj)
                         }
                     })?;
                     current = DiscoveredMcpDaemon::from_runtime_file(replacement);
@@ -341,7 +352,7 @@ pub(super) async fn open_verified_daemon_link(
                 if current.service {
                     let left = discovery::rest(context.connect_timeout, context.clock, started)
                         .map_err(|err| {
-                            McpDaemonOpenError::DeadlineExceeded(err.to_error_object())
+                            McpDaemonOpenError::DeadlineExceeded(Box::new(err.to_error_object()))
                         })?;
                     let sleep_for = left
                         .remaining()
@@ -349,8 +360,11 @@ pub(super) async fn open_verified_daemon_link(
                     tokio::time::sleep(sleep_for).await;
                     let home = context.home.clone();
                     let version = context.identity.product_version.clone();
-                    if let Ok(Ok(Some(found))) = handle
-                        .spawn_blocking(move || discovery::running_local_daemon(&home, &version))
+                    if let Ok(Ok(Some(found))) = tasks
+                        .spawn_blocking_on(
+                            move || discovery::running_local_daemon(&home, &version),
+                            handle,
+                        )
                         .await
                     {
                         current = DiscoveredMcpDaemon::from_runtime_file(found);
@@ -359,18 +373,18 @@ pub(super) async fn open_verified_daemon_link(
                 }
                 context.enrich_refusal(&mut refused);
                 return Err(McpDaemonOpenError::RefusedByProductOrVersion {
-                    error: refused,
+                    error: Box::new(refused),
                     target: current.target,
                 });
             }
             Some(DaemonRefusalKind::NonHandover) => {
                 context.enrich_refusal(&mut refused);
                 return Err(McpDaemonOpenError::RefusedByProductOrVersion {
-                    error: refused,
+                    error: Box::new(refused),
                     target: current.target,
                 });
             }
-            None => return Err(McpDaemonOpenError::Refused(refused)),
+            None => return Err(McpDaemonOpenError::Refused(Box::new(refused))),
         }
     }
 }
@@ -389,7 +403,7 @@ pub(super) fn handle_mcp_daemon_open_error(
     match error {
         McpDaemonOpenError::RefusedByProductOrVersion { error, target } => {
             if choice == Choice::Daemon {
-                return Err(Failure::DaemonRefused(error));
+                return Err(Failure::DaemonRefused(*error));
             }
             let fix = error
                 .data
@@ -428,7 +442,7 @@ pub(super) fn handle_mcp_daemon_open_error(
         }
         McpDaemonOpenError::Refused(error)
         | McpDaemonOpenError::DeadlineExceeded(error)
-        | McpDaemonOpenError::DiscoveryFailed(error) => Err(Failure::of(error)),
+        | McpDaemonOpenError::DiscoveryFailed(error) => Err(Failure::of(*error)),
     }
 }
 
@@ -462,16 +476,16 @@ impl EngineConnector for DaemonConnector {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
         Box::pin(async move {
-            if let Some(link) = self.initial_link.lock().await.take()
+            if let Some(link) = self.initial_link.lock().take()
                 && !link.is_closed()
             {
                 return Ok(link);
             }
-            let initial = self.current.lock().await.clone();
+            let initial = self.current.lock().clone();
             let (link, resolved) = open_verified_daemon_link(initial, &self.context, &self.handle)
                 .await
                 .map_err(McpDaemonOpenError::into_engine_link_error)?;
-            *self.current.lock().await = resolved;
+            *self.current.lock() = resolved;
             Ok(link)
         })
     }
@@ -513,7 +527,6 @@ mod tests {
     use serde_json::{Map, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio_util::sync::CancellationToken;
-    use tokio_util::task::TaskTracker;
 
     use super::*;
     use crate::runtime::{self, Threads};
@@ -629,7 +642,7 @@ mod tests {
 
     #[test]
     #[expect(
-        clippy::disallowed_methods,
+        clippy::disallowed_types,
         reason = "unit test uses a loopback TCP listener to exercise DaemonConnector ADR 0098 handover"
     )]
     fn daemon_connector_follows_local_adr_0098_handover_within_connect_timeout() {
@@ -717,8 +730,8 @@ mod tests {
                 let (stream2, _) = new_listener.accept().await.unwrap();
                 let (read2, mut write2) = stream2.into_split();
                 let mut lines2 = BufReader::new(read2).lines();
-                let line2 = lines2.next_line().await.unwrap().unwrap();
-                let Message::Request(hello2) = serde_json::from_str(&line2).unwrap() else {
+                let second_line = lines2.next_line().await.unwrap().unwrap();
+                let Message::Request(hello2) = serde_json::from_str(&second_line).unwrap() else {
                     panic!("expected replacement hello");
                 };
                 assert_eq!(hello2.params.unwrap()["token"], "new-tok");

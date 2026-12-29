@@ -31,7 +31,6 @@ mod again;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::io;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
@@ -39,7 +38,7 @@ use std::time::Duration;
 
 use goodfetch_protocol::connection::{CANCEL, EngineExitedDetails, EngineInstance};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId, Version};
 use goodfetch_protocol::log::LOG;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
@@ -67,12 +66,12 @@ use crate::handler::Streams;
 use crate::logging;
 use crate::opening_process::OpeningProcess;
 use crate::relink::Relinking;
-use crate::run::DispatchEvidence;
 use crate::trace_context::{self, TraceContext, TraceContextSource};
 use crate::transport::{Exit, Link};
 
+pub use self::admission::DispatchEvidence;
 use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
-use self::again::Again;
+use self::again::{Again, Ended};
 
 /// How long a Connection whose engine ended it waits to hear how, before
 /// its calls fail without that evidence, as the other SDKs wait.
@@ -175,7 +174,7 @@ impl CallId {
 /// What the Connection's correlating task acts on.
 enum Command {
     /// An admitted call and the deadline to arm when taken.
-    Call(Held, Option<SubmittedDeadline>),
+    Call(Box<Held>, Option<SubmittedDeadline>),
     /// A notification, its call's id and the credits it grants, if any.
     Notify(Frame, Option<i64>, Option<u32>),
     /// A caller left after the correlator took its call.
@@ -193,49 +192,6 @@ enum Command {
     /// Ends the Connection: no more calls, the output closed, every call
     /// in flight or queued failed as cancelled by the close.
     Close,
-}
-
-/// How a Connection ended, which fails each call left waiting and every
-/// later one alike.
-#[derive(Debug)]
-enum Ended {
-    /// The Client closed it.
-    Closed,
-    /// The engine's side ended it, with nothing to tell how its engine
-    /// ended.
-    Dropped,
-    /// Its engine ended, as `details` tell.
-    Exited(EngineExitedDetails),
-    /// The engine, reached again, refused its greeting with this error.
-    Refused(ErrorObject),
-    /// The engine, reached again, answered its greeting unreadably so.
-    Unreadable(String),
-    /// Reaching the engine again failed within `timeout.connect`, the last
-    /// attempt for this cause.
-    GaveUp(String),
-}
-
-impl Ended {
-    fn error(&self) -> Error {
-        match self {
-            Self::Closed => Error::closed(),
-            Self::Dropped => Error::dropped(),
-            Self::Exited(details) => Error::engine_exited(details),
-            Self::Refused(error) => Error::answered(error.clone()),
-            Self::Unreadable(cause) => Error::shape(serde::de::Error::custom(cause)),
-            Self::GaveUp(cause) => Error::gave_up(io::Error::other(cause.clone())),
-        }
-    }
-
-    /// The error a call still in flight or queued when the Connection
-    /// ended fails with: the Client's close cancelled it (ADR 0078), and
-    /// any other end fails it as it fails a later call.
-    fn in_flight_error(&self) -> Error {
-        match self {
-            Self::Closed => Error::cancelled_by_close(),
-            ended => ended.error(),
-        }
-    }
 }
 
 /// The handle every call goes through: cheap to clone, `Send + Sync`.
@@ -529,7 +485,7 @@ impl Calls {
     /// Acts on `command`: false once the Connection is to end.
     fn command(&mut self, command: Option<Command>) -> bool {
         match command {
-            Some(Command::Call(call, timeout)) => self.take(call, timeout),
+            Some(Command::Call(call, timeout)) => self.take(*call, timeout),
             Some(Command::Notify(frame, id, credits)) => self.notify(frame, id, credits),
             Some(Command::Cancel(ticket, frame)) => self.cancel_call(ticket, frame),
             Some(Command::Greeted { cap, timeouts }) => {

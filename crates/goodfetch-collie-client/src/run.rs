@@ -14,7 +14,6 @@ use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Product, SettingScope};
@@ -42,36 +41,8 @@ use crate::host::{HeldRun, Host, Kept};
 use crate::limits::Limits;
 use crate::logging::{self, engine_log_level};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
-use crate::sync::AtomicBool;
 
-/// Authoritative evidence recorded synchronously by the Connection's RPC
-/// admission state when a Run-opening call crosses `Admission::dispatch` from
-/// queued to sent (used by multi-Run selection starts to distinguish unsent
-/// withdrawal from in-flight cancellation, ADR 0081).
-#[doc(hidden)]
-#[derive(Clone, Debug, Default)]
-pub struct DispatchEvidence(Arc<AtomicBool>);
-
-impl DispatchEvidence {
-    /// Creates an undispatched evidence handle.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Records authoritatively that the request crossed `Admission::dispatch`
-    /// from queued to sent under the admission mutex.
-    pub(crate) fn mark_dispatched(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    /// Returns whether the Connection's RPC admission transitioned this call
-    /// from queued to sent.
-    #[must_use]
-    pub fn is_dispatched(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
+pub use crate::call::DispatchEvidence;
 
 /// Internal transport-dispatch controls for Run-opening calls (`run.start`,
 /// `recipe.start`, `catalog_run.start`, `crawl.start`).

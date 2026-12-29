@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
 use goodfetch_rpc_client::call_bounds::CallBounds;
@@ -18,8 +19,36 @@ use tokio::sync::mpsc;
 use super::again::Retry;
 use super::{Again, CallId, Command, Ended, Held, Outgoing, Waiting, encode_notification};
 use crate::error::Error;
-use crate::run::DispatchEvidence;
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex};
+
+/// Authoritative evidence recorded synchronously by the Connection's RPC
+/// admission state when a Run-opening call crosses `Admission::dispatch` from
+/// queued to sent (used by multi-Run selection starts to distinguish unsent
+/// withdrawal from in-flight cancellation, ADR 0081).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct DispatchEvidence(Arc<AtomicBool>);
+
+impl DispatchEvidence {
+    /// Creates an undispatched evidence handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Records authoritatively that the request crossed `Admission::dispatch`
+    /// from queued to sent under the admission mutex.
+    pub(crate) fn mark_dispatched(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the Connection's RPC admission transitioned this call
+    /// from queued to sent.
+    #[must_use]
+    pub fn is_dispatched(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// Concurrent callers may finish encoding out of id order. Admission
 /// order is the FIFO key on every link, including after a reconnect.
@@ -362,7 +391,7 @@ impl Commands {
         state.commands.insert(
             ticket.order,
             Command::Call(
-                Held {
+                Box::new(Held {
                     waiting: Waiting {
                         permit,
                         method: call.method,
@@ -375,7 +404,7 @@ impl Commands {
                     credits,
                     streams_itself: call.streams_itself,
                     resend: call.resend,
-                },
+                }),
                 submitted_deadline,
             ),
         );

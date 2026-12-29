@@ -38,7 +38,7 @@ impl ProjectChoice {
     pub(super) fn read(self) -> Result<Option<Project>, Error> {
         match self {
             Self::Found => read_project_from_dir(std::env::current_dir()),
-            Self::Named(file) => read_project_named(file).map(Some),
+            Self::Named(file) => read_project_named(&file).map(Some),
             Self::Skipped => Ok(None),
         }
     }

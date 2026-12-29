@@ -3595,7 +3595,7 @@ fn mcp_rejects_invalid_project_goodfetch_toml_and_connect_timeout() {
         .output()
         .unwrap();
     assert!(!http_out.status.success());
-    assert!(http_out.stdout.is_empty());
+    assert_eq!(http_out.stdout, b"");
     assert!(
         String::from_utf8_lossy(&http_out.stderr).contains("setting_invalid"),
         "stderr: {}",
@@ -3640,7 +3640,7 @@ fn mcp_auto_fails_closed_on_discovery_errors_and_remote_daemon_failures() {
         .output()
         .unwrap();
     assert!(!missing_token.status.success());
-    assert!(missing_token.stdout.is_empty());
+    assert_eq!(missing_token.stdout, b"");
     let stderr = String::from_utf8_lossy(&missing_token.stderr);
     assert!(
         stderr.contains("setting_invalid") && stderr.contains("GOODFETCH_TOKEN"),
@@ -3682,7 +3682,7 @@ fn mcp_auto_fails_closed_on_discovery_errors_and_remote_daemon_failures() {
         .output()
         .unwrap();
     assert_eq!(unreachable_out.status.code(), Some(8));
-    assert!(unreachable_out.stdout.is_empty());
+    assert_eq!(unreachable_out.stdout, b"");
     let stderr = String::from_utf8_lossy(&unreachable_out.stderr);
     assert!(stderr.contains("daemon_unreachable"), "stderr={stderr}");
 
@@ -3831,7 +3831,7 @@ fn mcp_stdio_and_http_verify_hello_follow_adr_0098_handover_and_apply_refusal_po
         }
 
         let (stdio_run_id, stdio_stderr) = run_stdio_init_and_start(&env, &["mcp"], &[], None);
-        assert!(!stdio_run_id.is_empty());
+        assert_ne!(stdio_run_id, "");
         assert!(
             stdio_stderr.contains("protocol_version_unsupported")
                 && stdio_stderr.contains("daemon restart"),
@@ -3840,7 +3840,7 @@ fn mcp_stdio_and_http_verify_hello_follow_adr_0098_handover_and_apply_refusal_po
 
         let (http_run_id, http_stderr) =
             run_http_start_and_stop(&env, &["mcp", "--http", "127.0.0.1:0"], None);
-        assert!(!http_run_id.is_empty());
+        assert_ne!(http_run_id, "");
         assert!(
             http_stderr.contains("protocol_version_unsupported")
                 && http_stderr.contains("daemon restart"),
@@ -3901,7 +3901,7 @@ fn mcp_stdio_and_http_verify_hello_follow_adr_0098_handover_and_apply_refusal_po
         silent_thread.join().unwrap();
 
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("deadline_exceeded"), "stderr={stderr}");
     }

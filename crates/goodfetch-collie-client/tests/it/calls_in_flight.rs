@@ -2831,6 +2831,10 @@ fn empty_wheel_resets_past_delay_queue_horizon_and_across_relink_hold() {
 /// the Connection's runtime handle without panicking (ADR 0081, #5198) and
 /// honors the admission-time deadline against the paused clock.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test spawns an in-memory peer and non-Tokio OS thread to verify admission-time deadlines"
+)]
 fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
     let (network, incoming) = scripted();
     let rt = goodfetch_test_support::runtime();

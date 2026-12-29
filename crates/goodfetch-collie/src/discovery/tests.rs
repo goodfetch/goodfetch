@@ -73,18 +73,22 @@ fn validated_remote_from_environment_validates_url_token_and_ssl_cert_file() {
         Some(PathBuf::from("/etc/ssl/custom-ca.pem"))
     );
     assert_eq!(remote.token.expose(), "secret-tok");
+    assert!(matches!(remote.endpoint(), Endpoint::Exposed(ref e) if e.tls && e.port == 8443));
 
     #[cfg(feature = "executable")]
-    assert_eq!(
-        remote.daemon_target().unwrap(),
-        DaemonTarget::Tls {
-            host: "daemon.example".to_owned(),
-            port: 8443,
-            label: "wss://daemon.example:8443".to_owned(),
-            ca_file: Some(PathBuf::from("/etc/ssl/custom-ca.pem")),
-            loopback_localhost_fallback: false,
-        }
-    );
+    {
+        let plain_env = env_of(&[
+            (URL_VARIABLE, "ws://127.0.0.1:7878"),
+            (TOKEN_VARIABLE, "secret-tok"),
+        ]);
+        let plain = ValidatedRemote::from_environment(&plain_env)
+            .unwrap()
+            .expect("loopback plain remote");
+        assert_eq!(
+            plain.plain_tcp_addr().unwrap(),
+            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 7878)
+        );
+    }
 }
 
 #[test]
@@ -229,8 +233,8 @@ fn read_project_from_dir_rejects_unreadable_project_path() {
     assert_eq!(err.code(), ErrorCode::SETTING_INVALID);
 
     // Explicitly naming a directory as a project file also fails with setting_invalid.
-    let err = read_project_named(dir.path().to_path_buf())
-        .expect_err("directory named as project file must fail");
+    let err =
+        read_project_named(dir.path()).expect_err("directory named as project file must fail");
     assert_eq!(err.code(), ErrorCode::SETTING_INVALID);
 }
 

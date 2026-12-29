@@ -721,7 +721,6 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
@@ -810,138 +809,125 @@ mod tests {
         connection
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns an in-memory JSON-RPC peer task"
+    )]
+    async fn assert_cancelled_unpolled_start_is_uncertain<F, Fut>(
+        label: &str,
+        message: &str,
+        answer_start_immediately: bool,
+        before_cancel: F,
+    ) where
+        F: FnOnce(ClientConnection, Arc<Notify>) -> Fut,
+        Fut: Future<Output = ClientConnection>,
+    {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let start_arrived = Arc::new(Notify::new());
+        let peer_arrived = Arc::clone(&start_arrived);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
+                    "run.start" => {
+                        if answer_start_immediately {
+                            let run_id = msg["params"]["run_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            write_line(&mut writer, &run_started_reply(&id, &run_id)).await;
+                        } else {
+                            peer_arrived.notify_one();
+                        }
+                    }
+                    "engine.info" => {
+                        write_line(
+                            &mut writer,
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let connection = open_in_memory_connection(client_end).await;
+        let mut selection = RunSelection::new();
+        selection.add(SelectedRunSpec::run().label(label));
+        let review = selection.review();
+        let cancel = SelectionCancel::new();
+
+        let mut start_fut = Box::pin(selection.start_on_client(
+            &review,
+            &connection,
+            StartSelectionOptions::new().cancel(cancel.clone()),
+        ));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
+            "first poll submits run.start and suspends"
+        );
+
+        let connection = before_cancel(connection.clone(), start_arrived).await;
+        cancel.cancel();
+
+        let outcomes = start_fut.await.expect("valid review");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(&outcomes[0], StartRunOutcome::Uncertain { position: 0, .. }),
+            "{message}, got {:?}",
+            outcomes[0]
+        );
+
+        drop(connection);
+        peer.abort();
+    }
+
     #[test]
     fn cancel_after_dispatch_without_caller_poll_and_after_reply_yields_uncertain() {
         goodfetch_test_support::real_time_runtime().block_on(async {
             // Case 1: cancel after RPC actor dispatches `run.start` onto the wire
             // without polling the caller future in between (reply held open).
-            {
-                let (client_end, server_end) = tokio::io::duplex(64 * 1024);
-                let start_arrived = Arc::new(Notify::new());
-                let peer_arrived = Arc::clone(&start_arrived);
-                let peer = tokio::spawn(async move {
-                    let (reader, mut writer) = tokio::io::split(server_end);
-                    let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let msg: Value = serde_json::from_str(&line).unwrap();
-                        let method = msg["method"].as_str().unwrap_or("");
-                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                        match method {
-                            "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
-                            "run.start" => {
-                                peer_arrived.notify_one();
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-
-                let connection = open_in_memory_connection(client_end).await;
-                let mut selection = RunSelection::new();
-                selection.add(SelectedRunSpec::run().label("unpolled-in-flight"));
-                let review = selection.review();
-                let cancel = SelectionCancel::new();
-
-                let mut start_fut = Box::pin(selection.start_on_client(
-                    &review,
-                    &connection,
-                    StartSelectionOptions::new().cancel(cancel.clone()),
-                ));
-                let mut noop_cx = Context::from_waker(Waker::noop());
-                assert!(
-                    matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
-                    "first poll submits run.start and suspends"
-                );
-
-                // Wait for the RPC actor to cross Admission::dispatch and write the wire frame
-                // without ever polling `start_fut` again.
-                start_arrived.notified().await;
-                cancel.cancel();
-
-                let outcomes = start_fut.await.expect("valid review");
-                assert_eq!(outcomes.len(), 1);
-                assert!(
-                    matches!(&outcomes[0], StartRunOutcome::Uncertain { position: 0, .. }),
-                    "dispatched start cancelled without caller poll must be Uncertain, got {:?}",
-                    outcomes[0]
-                );
-
-                drop(connection);
-                peer.abort();
-            }
+            assert_cancelled_unpolled_start_is_uncertain(
+                "unpolled-in-flight",
+                "dispatched start cancelled without caller poll must be Uncertain",
+                false,
+                |connection, start_arrived| async move {
+                    start_arrived.notified().await;
+                    connection
+                },
+            )
+            .await;
 
             // Case 2: engine already replied (and RPC actor removed Pending/Permit) before
             // biased `SelectionCancel::race` drops the unpolled caller future.
-            {
-                let (client_end, server_end) = tokio::io::duplex(64 * 1024);
-                let peer = tokio::spawn(async move {
-                    let (reader, mut writer) = tokio::io::split(server_end);
-                    let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let msg: Value = serde_json::from_str(&line).unwrap();
-                        let method = msg["method"].as_str().unwrap_or("");
-                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                        match method {
-                            "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
-                            "run.start" => {
-                                let run_id = msg["params"]["run_id"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                write_line(&mut writer, &run_started_reply(&id, &run_id)).await;
-                            }
-                            "engine.info" => {
-                                write_line(
-                                    &mut writer,
-                                    &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-                                )
-                                .await;
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-
-                let connection = open_in_memory_connection(client_end).await;
-                let mut selection = RunSelection::new();
-                selection.add(SelectedRunSpec::run().label("already-answered"));
-                let review = selection.review();
-                let cancel = SelectionCancel::new();
-
-                let mut start_fut = Box::pin(selection.start_on_client(
-                    &review,
-                    &connection,
-                    StartSelectionOptions::new().cancel(cancel.clone()),
-                ));
-                let mut noop_cx = Context::from_waker(Waker::noop());
-                assert!(
-                    matches!(start_fut.as_mut().poll(&mut noop_cx), Poll::Pending),
-                    "first poll submits run.start and suspends"
-                );
-
-                // Completing a subsequent RPC on the same FIFO connection proves the RPC actor
-                // already processed `run.start`'s reply and dropped its Pending/Permit entry.
-                connection
-                    .call::<Value>("engine.info", &json!({}))
-                    .await
-                    .expect("sync barrier call succeeds");
-                cancel.cancel();
-
-                let outcomes = start_fut.await.expect("valid review");
-                assert_eq!(outcomes.len(), 1);
-                assert!(
-                    matches!(&outcomes[0], StartRunOutcome::Uncertain { position: 0, .. }),
-                    "already-answered start dropped by biased cancel must be Uncertain, got {:?}",
-                    outcomes[0]
-                );
-
-                drop(connection);
-                peer.abort();
-            }
+            assert_cancelled_unpolled_start_is_uncertain(
+                "already-answered",
+                "already-answered start dropped by biased cancel must be Uncertain",
+                true,
+                |connection, _| async move {
+                    connection
+                        .call::<Value>("engine.info", &json!({}))
+                        .await
+                        .expect("sync barrier call succeeds");
+                    connection
+                },
+            )
+            .await;
         });
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns an in-memory JSON-RPC peer and cancellation trigger task"
+    )]
     fn cancel_before_dispatch_on_semaphore_and_calls_in_flight_writes_zero_frames_and_yields_unsent()
      {
         goodfetch_test_support::real_time_runtime().block_on(async {
@@ -989,7 +975,7 @@ mod tests {
             let review = selection.review();
             let cancel = SelectionCancel::new();
             let third_authorized = Arc::new(Notify::new());
-            let auth_count = Arc::new(AtomicUsize::new(0));
+            let auth_count = Arc::new(Mutex::new(0usize));
 
             let cancel_trigger = cancel.clone();
             let wait_second = Arc::clone(&second_arrived);
@@ -1011,7 +997,9 @@ mod tests {
                         .max_concurrency(2)
                         .cancel(cancel)
                         .authorize(move |_| {
-                            if auth_count.fetch_add(1, Ordering::AcqRel) + 1 == 3 {
+                            let mut count = auth_count.lock();
+                            *count += 1;
+                            if *count == 3 {
                                 auth_notify.notify_one();
                             }
                             DispatchDecision::allow()

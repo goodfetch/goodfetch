@@ -80,11 +80,6 @@ use super::output::{self, Human};
 #[cfg(any(windows, test))]
 pub(super) use crate::discovery::read_with_transient_retry;
 use crate::discovery::{self, AutoStartPolicy, DiscoveredDaemon, DiscoveryPolicy, RefusalSurface};
-#[cfg(test)]
-use crate::discovery::{
-    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, TRANSIENT_READ_RETRIES,
-    is_transient_windows_read_error, read_with_retry_policy,
-};
 
 mod for_attached;
 mod foreground;
@@ -778,8 +773,7 @@ impl Machine<'_> {
         )?;
         match found {
             Some(DiscoveredDaemon::Remote(remote)) => {
-                let target = remote
-                    .daemon_target()
+                let target = remote::daemon_target_of(&remote)
                     .map_err(|err| Failure::of(err.into_cli_error(self.identity)))?;
                 Ok(Some(FoundDaemon {
                     reach: Reach {

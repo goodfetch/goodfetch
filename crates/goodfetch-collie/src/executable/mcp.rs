@@ -770,7 +770,7 @@ async fn serve_http_on_daemon(
         token: startup_token,
     });
     let result = bound.serve().await.map_err(|err| err.to_string());
-    if let Some(unused) = initial_link.lock().await.take() {
+    if let Some(unused) = initial_link.lock().take() {
         unused.close().await;
     }
     result

@@ -24,8 +24,8 @@ use tokio::sync::oneshot;
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
+pub use crate::rpc::DispatchEvidence;
 use crate::rpc::{CallId, Deadline, Outgoing, OutgoingParams, Sender};
-use crate::run::DispatchEvidence;
 use crate::trace_context::{self, TraceContext};
 
 /// A call's reply, as `.await` gives it.

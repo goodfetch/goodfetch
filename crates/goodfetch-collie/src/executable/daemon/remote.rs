@@ -3,10 +3,29 @@
 //! `SSL_CERT_FILE` resolution to [`crate::discovery::ValidatedRemote`] (ADRs
 //! 0049 and 0083).
 
+use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::jsonrpc::ErrorObject;
 
-use super::{Machine, Reach};
-use crate::discovery::ValidatedRemote;
+use super::{DaemonTarget, Machine, Reach};
+use crate::discovery::{RemoteValidationError, ValidatedRemote};
+
+/// Adapts a validated remote Daemon descriptor to the CLI/MCP [`DaemonTarget`]
+/// for newline-delimited JSON-RPC over plain TCP or TLS (ADR 0049).
+pub(super) fn daemon_target_of(
+    remote: &ValidatedRemote,
+) -> Result<DaemonTarget, RemoteValidationError> {
+    if remote.exposed.tls {
+        return Ok(DaemonTarget::Tls {
+            host: remote.exposed.host.clone(),
+            port: remote.exposed.port,
+            label: remote.url.clone(),
+            ca_file: remote.exposed.ca_file.clone(),
+            loopback_localhost_fallback: false,
+        });
+    }
+    let addr = remote.plain_tcp_addr()?;
+    Ok(DaemonTarget::Plain(DaemonEndpoint::Tcp(addr)))
+}
 
 impl Machine<'_> {
     /// The remote Daemon `GOODFETCH_URL` names, with `GOODFETCH_TOKEN`'s
@@ -23,9 +42,7 @@ impl Machine<'_> {
         else {
             return Ok(None);
         };
-        let target = remote
-            .daemon_target()
-            .map_err(|err| err.into_cli_error(self.identity))?;
+        let target = daemon_target_of(&remote).map_err(|err| err.into_cli_error(self.identity))?;
         Ok(Some(Reach {
             target,
             token: remote.token,

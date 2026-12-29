@@ -19,9 +19,8 @@ use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
 use super::admission::Admission;
-use super::{Calls, Command, Deadline, Outgoing, OutgoingParams, start};
+use super::{Calls, Command, Deadline, DispatchEvidence, Outgoing, OutgoingParams, start};
 use crate::handler::Streams;
-use crate::run::DispatchEvidence;
 use crate::transport::Link;
 
 #[test]
@@ -435,6 +434,10 @@ fn admission_dispatch_and_cancel_form_strict_total_order_for_dispatch_evidence()
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test verifies Commands::submit from a non-Tokio OS thread"
+)]
 fn inbox_wait_counts_toward_immediate_dispatch_expiry_wire_subtraction_and_client_timeout() {
     goodfetch_test_support::runtime().block_on(async {
         let (writes, mut lines) = write_queue::write_queue();

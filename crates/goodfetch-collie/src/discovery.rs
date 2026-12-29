@@ -19,9 +19,7 @@ use std::ffi::OsString;
 use std::io;
 #[cfg(feature = "executable")]
 use std::net::{IpAddr, SocketAddr};
-#[cfg(any(feature = "executable", test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon};
@@ -47,8 +45,6 @@ use goodfetch_protocol::connection::{NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTE
 use goodfetch_protocol::connection::{
     NotInProductDetails, ProductVersion, ProtocolVersionUnsupportedDetails,
 };
-#[cfg(feature = "executable")]
-use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::daemon::{DaemonRuntimeFile, DaemonToken};
 use goodfetch_protocol::formats::Compatibility;
 #[cfg(any(feature = "executable", test))]
@@ -61,9 +57,6 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
-
-#[cfg(feature = "executable")]
-use crate::executable::DaemonTarget;
 
 /// How often a Client whose local Daemon handed over polls for the replacement
 /// major's pick (ADR 0098).
@@ -129,7 +122,7 @@ pub(crate) fn ca_file_of(environment: &BTreeMap<OsString, OsString>) -> Option<P
 
 /// A validated remote Daemon descriptor built once on top of
 /// [`ExposedDaemon::parse_remote_url`], adaptable to the SDK's [`Endpoint`] and
-/// the CLI/MCP [`DaemonTarget`].
+/// the CLI/MCP `DaemonTarget`.
 #[derive(Clone)]
 pub(crate) struct ValidatedRemote {
     pub(crate) url: String,
@@ -328,19 +321,10 @@ impl ValidatedRemote {
         Endpoint::Exposed(self.exposed.clone())
     }
 
-    /// Adapts this validated remote descriptor to the CLI/MCP [`DaemonTarget`]
-    /// for newline-delimited JSON-RPC over plain TCP or TLS (ADR 0049).
+    /// Parses the host of a plain-TCP (`ws://`) remote Daemon into a
+    /// [`SocketAddr`] for the CLI/MCP transport (ADR 0049).
     #[cfg(feature = "executable")]
-    pub(crate) fn daemon_target(&self) -> Result<DaemonTarget, RemoteValidationError> {
-        if self.exposed.tls {
-            return Ok(DaemonTarget::Tls {
-                host: self.exposed.host.clone(),
-                port: self.exposed.port,
-                label: self.url.clone(),
-                ca_file: self.exposed.ca_file.clone(),
-                loopback_localhost_fallback: false,
-            });
-        }
+    pub(crate) fn plain_tcp_addr(&self) -> Result<SocketAddr, RemoteValidationError> {
         let ip: IpAddr =
             self.exposed
                 .host
@@ -348,10 +332,7 @@ impl ValidatedRemote {
                 .map_err(|_| RemoteValidationError::InvalidPlainHost {
                     url: self.url.clone(),
                 })?;
-        Ok(DaemonTarget::Plain(DaemonEndpoint::Tcp(SocketAddr::new(
-            ip,
-            self.exposed.port,
-        ))))
+        Ok(SocketAddr::new(ip, self.exposed.port))
     }
 }
 
@@ -519,8 +500,8 @@ pub(crate) fn read_project_from_dir(
 /// Reads an explicitly named project file, failing if the working directory
 /// cannot be read (for relative paths), the file is missing, unreadable,
 /// malformed, or of an unsupported format version.
-pub(crate) fn read_project_named(file: PathBuf) -> Result<ProjectFile, Error> {
-    let absolute = std::path::absolute(&file).map_err(|error| no_working_directory(&error))?;
+pub(crate) fn read_project_named(file: &Path) -> Result<ProjectFile, Error> {
+    let absolute = std::path::absolute(file).map_err(|error| no_working_directory(&error))?;
     read_project_file(absolute)
 }
 
@@ -702,6 +683,7 @@ pub(crate) fn classify_refusal_object(error: &ErrorObject) -> Option<DaemonRefus
 }
 
 /// Surface identity controlling ADR 0098 refusal `fix` enrichment.
+#[derive(Clone, Copy)]
 pub(crate) enum RefusalSurface<'a> {
     /// Linked Rust SDK: instructs installing the executable from crates.io,
     /// then running `daemon restart`.

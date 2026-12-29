@@ -712,6 +712,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test verifies calling now_on and SubmittedDeadline::stamp from a non-Tokio OS thread"
+    )]
     fn now_on_and_submitted_deadline_work_from_non_tokio_thread_on_paused_clock() {
         let rt = goodfetch_runtime::current_thread()
             .enable_time()

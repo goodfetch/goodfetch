@@ -692,7 +692,7 @@ pub trait BrowserPages: Send + Sync {
     ) -> Opening<'a, Result<crate::turns::TurnWatch, CallError>> {
         let url = initial_url.to_owned();
         Box::pin(std::future::ready(Ok(crate::turns::TurnWatch::detached(
-            url, "", false,
+            url, false,
         ))))
     }
 }

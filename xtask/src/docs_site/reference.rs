@@ -668,3 +668,6 @@ fn render_metric(owner: ProtocolProduct, metric: &Metric) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

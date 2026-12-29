@@ -3,10 +3,20 @@
 // listener gets its events one at a time, in order, a credit goes back only
 // once it settled, and one that throws is removed, its call cancelled.
 import { describe, expect, onTestFinished, test } from "vitest";
+import { playedEngine } from "../tests/helpers/played-engine.ts";
+import { ClientConnection, type Stream } from "./client-connection.ts";
+import { collieErrorClasses, collieOperationNames } from "./generated/index.ts";
 import type { Listener } from "./handle.ts";
-import type { Stream } from "./client-connection.ts";
-import { subscribe, type Listening } from "./listeners.ts";
+import {
+  CREDITS,
+  MAX_LISTENER_QUEUE,
+  REGRANT,
+  subscribe,
+  subscribePublished,
+  type Listening,
+} from "./listeners.ts";
 import type { ChannelOpenOptions } from "./rpc.ts";
+import { SharedSubscription } from "./shared-subscription.ts";
 import type { StreamedEvent } from "./stream.ts";
 
 /** A subscription on a faked call: its grants, its failures, and the engine's side of it. */
@@ -217,6 +227,247 @@ describe("a listener's subscription", () => {
       await settled();
 
       expect(call.endings).toEqual([lost]);
+    },
+  );
+
+  test(
+    "stops without cancelling its call and suppresses $/credit regrants when queued events cross REGRANT",
+    { tags: ["story:11-88"] },
+    async () => {
+      const seen: number[] = [];
+      const first = gate();
+      const call = subscribed<number>("cdp_session.event", async (index) => {
+        seen.push(index);
+        await first.opened;
+      });
+      expect(call.granted).toEqual([CREDITS]);
+
+      call.send(
+        ...Array.from({ length: REGRANT + 2 }, (_, index) => streamed("cdp_session.event", index)),
+      );
+      await settled();
+      expect(call.granted).toEqual([CREDITS]);
+
+      call.subscription.stop();
+      first.open();
+      await settled();
+
+      expect(call.granted).toEqual([CREDITS]);
+      expect(call.cancelled()).toBe(false);
+      expect(seen).toEqual([0]);
+      expect(call.endings).toEqual([]);
+    },
+  );
+
+  test(
+    "ignores a late rejection from an in-flight async listener after stop() without cancelling or recording a failure",
+    { tags: ["story:11-88"] },
+    async () => {
+      const inFlight = Promise.withResolvers<void>();
+      const call = subscribed("cdp_session.event", async () => {
+        await inFlight.promise;
+      });
+
+      call.send(streamed("cdp_session.event", "1"), streamed("cdp_session.event", "2"));
+      await settled();
+
+      call.subscription.stop();
+      inFlight.reject(new Error("late failure after close"));
+      await settled();
+
+      expect(call.cancelled()).toBe(false);
+      expect(call.failures).toEqual([]);
+      expect(call.endings).toEqual([]);
+    },
+  );
+
+  test(
+    "subscribePublished invokes onEnded when its arming call resolves cleanly while still delivering taken events",
+    { tags: ["story:11-62"] },
+    async () => {
+      let subOptions: ChannelOpenOptions | undefined;
+      let armResolve: ((value: unknown) => void) | undefined;
+      const shared = new SharedSubscription(
+        (options) => {
+          subOptions = options;
+          const { promise, reject } = Promise.withResolvers<unknown>();
+          options.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+          return { result: promise, grant: () => undefined };
+        },
+        undefined,
+        MAX_LISTENER_QUEUE,
+      );
+      const seen: unknown[] = [];
+      let ended = 0;
+      const subscription = subscribePublished(
+        (options) => {
+          const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+          armResolve = resolve;
+          options.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+          return { result: promise, grant: () => undefined };
+        },
+        shared,
+        (data) =>
+          typeof data === "object" &&
+          data !== null &&
+          Reflect.get(data, "session_id") === "session-1",
+        {
+          event: "session.page",
+          listener: (page) => {
+            seen.push(page);
+          },
+          failed: () => undefined,
+          ended: () => undefined,
+        },
+        () => {
+          ended += 1;
+        },
+      );
+      onTestFinished(() => {
+        subscription.close();
+      });
+
+      subOptions?.notified?.("$/events", {
+        id: 1,
+        events: [streamed("session.page", { session_id: "session-1", page_id: "page-1" })],
+      });
+      armResolve?.({});
+      await settled();
+
+      expect(seen).toEqual([{ session_id: "session-1", page_id: "page-1" }]);
+      expect(ended).toBe(1);
+
+      subscription.close();
+      expect(ended).toBe(1);
+    },
+  );
+
+  test(
+    "public subscriptions omit internal stop() and handle close suppresses $/credit, $/cancel, and late rejections",
+    { tags: ["story:11-88"] },
+    async () => {
+      const engine = playedEngine();
+      const opening = ClientConnection.open({
+        transport: engine.transport,
+        needs: "collie",
+        errorClasses: collieErrorClasses,
+        operationNames: collieOperationNames,
+      });
+      const hello = await engine.next();
+      expect(hello["method"]).toBe("hello");
+      engine.send({
+        id: hello["id"],
+        result: {
+          protocol_version: "0.1",
+          product: "collie",
+          product_version: "0.0.0",
+          engine_instance: "0123456789abcdef",
+        },
+      });
+      const connection = await opening;
+      onTestFinished(async () => {
+        engine.end();
+        await connection.close().catch(() => undefined);
+      });
+
+      const starting = connection.start();
+      const startReq = await engine.next();
+      expect(startReq["method"]).toBe("run.start");
+      engine.send({
+        id: startReq["id"],
+        result: {
+          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          lifecycle: "running",
+          needs: "collie",
+          started_as: "new",
+        },
+      });
+      const run = await starting;
+
+      const openingPage = run.newPage();
+      const pageReq = await engine.next();
+      expect(pageReq["method"]).toBe("run.new_page");
+      engine.send({
+        id: pageReq["id"],
+        result: { page_id: "page-1", session_id: "session-1" },
+      });
+      const page = await openingPage;
+
+      const openingCdp = page.newCDPSession();
+      const cdpReq = await engine.next();
+      expect(cdpReq["method"]).toBe("page.new_cdp_session");
+      engine.send({
+        id: cdpReq["id"],
+        result: { cdp_session_id: "page-1.cdp-1" },
+      });
+      const cdp = await openingCdp;
+
+      const inFlight = Promise.withResolvers<void>();
+      const cdpSub = cdp.on("Network.requestWillBeSent", async () => {
+        await inFlight.promise;
+      });
+      const onReq = await engine.next();
+      expect(onReq["method"]).toBe("cdp_session.on");
+      const initialCredit = await engine.next();
+      expect(initialCredit["method"]).toBe("$/credit");
+
+      const sessionSub = page.session().on("page", () => undefined);
+      const eventsSubReq = await engine.next();
+      expect(eventsSubReq["method"]).toBe("events.subscribe");
+      const sharedCredit = await engine.next();
+      expect(sharedCredit["method"]).toBe("$/credit");
+      const sessionOnReq = await engine.next();
+      expect(sessionOnReq["method"]).toBe("session.on");
+
+      expect("stop" in cdpSub).toBe(false);
+      expect(Object.keys(cdpSub)).toEqual(["close"]);
+      expect(typeof cdpSub[Symbol.dispose]).toBe("function");
+      expect("stop" in sessionSub).toBe(false);
+      expect(Object.keys(sessionSub)).toEqual(["close"]);
+      expect(typeof sessionSub[Symbol.dispose]).toBe("function");
+
+      engine.send({
+        method: "$/events",
+        params: {
+          id: onReq["id"],
+          events: Array.from({ length: REGRANT + 2 }, (_, index) => ({
+            position: index + 1,
+            event: "cdp_session.event",
+            data: {
+              cdp_session_id: "page-1.cdp-1",
+              method: "Network.requestWillBeSent",
+              params: { requestId: `r-${index}` },
+            },
+          })),
+        },
+      });
+      await settled();
+
+      const closingCdp = cdp.close();
+      const closeReq = await engine.next();
+      expect(closeReq["method"]).toBe("cdp_session.close");
+      const sentAtCdpClose = engine.written.length;
+      engine.send({ id: closeReq["id"], result: {} });
+      await closingCdp;
+
+      inFlight.reject(new Error("late failure after cdp.close"));
+      await settled();
+
+      const sentAfterCdpClose = engine.written.slice(sentAtCdpClose);
+      expect(sentAfterCdpClose).toEqual([]);
+
+      const closingRun = run.close();
+      const abortReq = await engine.next();
+      expect(abortReq["method"]).toBe("run.abort");
+      engine.send({
+        id: abortReq["id"],
+        result: {
+          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          lifecycle: "stopped",
+          outcome: "incomplete",
+        },
+      });
+      await expect(closingRun).resolves.toBeUndefined();
     },
   );
 });

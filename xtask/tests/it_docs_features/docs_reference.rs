@@ -364,19 +364,13 @@ fn crawl_start_names_the_rust_seed_and_result_types() {
 #[rstest]
 #[case::collie("collie")]
 #[case::foxhound("foxhound")]
-fn operations_without_sdk_handles_distinguish_person_only_from_unreached(#[case] product: &str) {
+fn person_only_operations_omit_surface_tabs(#[case] product: &str) {
     let workspace = rendered_site();
     let operations = workspace
         .path()
         .join(DOCS)
         .join(product)
         .join("reference/operations");
-    let cdp = fs::read_to_string(operations.join("cdp-session-on.mdx")).unwrap();
-    let surfaces = between(&cdp, "## Surfaces\n", "\n## ");
-    assert!(cdp.contains("| `cdp_session_id` |"), "{product} {cdp}");
-    assert!(!surfaces.contains("<Tabs"), "{product} {surfaces}");
-    assert!(!surfaces.contains("person"), "{product} {surfaces}");
-
     let pause = fs::read_to_string(operations.join("page-pause-answer.mdx")).unwrap();
     let surfaces = between(&pause, "## Surfaces\n", "\n## ");
     assert!(
@@ -390,10 +384,51 @@ fn operations_without_sdk_handles_distinguish_person_only_from_unreached(#[case]
     assert!(!surfaces.contains("<Tabs"), "{product} {surfaces}");
 }
 
+/// Covers: `story:1-42`, `story:1-47`
+#[rstest]
+#[case::collie("collie")]
+#[case::foxhound("foxhound")]
+fn cdp_session_on_renders_sdk_tabs_and_api_index_entries(#[case] product: &str) {
+    let workspace = rendered_site();
+    let root = workspace.path().join(DOCS).join(product);
+    let cdp = fs::read_to_string(root.join("reference/operations/cdp-session-on.mdx")).unwrap();
+    let surfaces = between(&cdp, "## Surfaces\n", "\n## ");
+    assert!(cdp.contains("| `cdp_session_id` |"), "{product} {cdp}");
+    assert!(
+        surfaces.contains("<Tabs groupId=\"surface\">"),
+        "{product} {surfaces}"
+    );
+    assert!(!surfaces.contains("label=\"CLI\""), "{product} {surfaces}");
+    assert!(!surfaces.contains("label=\"MCP\""), "{product} {surfaces}");
+
+    let ts = Sdk::TypeScript.source("generated/handles.ts");
+    let ts_class = between(&ts, "export class CDPSession ", "\n}");
+    let ts_tab = indexed_tab(&root, &cdp, "cdp_session.on", "typescript");
+    assert_handle(ts_tab, "// CDPSession", sdk_method(ts_class, "on(", " {\n"));
+
+    let py = Sdk::Python.source("generated/handles.py");
+    let py_class = between(&py, "class AsyncCDPSession(", "\nclass ");
+    let py_tab = indexed_tab(&root, &cdp, "cdp_session.on", "python");
+    assert_handle(
+        py_tab,
+        "# AsyncCDPSession",
+        sdk_method(py_class, "def on(", ":\n"),
+    );
+
+    let rs = Sdk::Rust.source("generated/handles.rs");
+    let rs_handle = between(&rs, "impl CdpSession {", "\n}");
+    let rs_tab = tab_signature(&cdp, "rust");
+    assert_handle(
+        rs_tab,
+        "// CDPSession",
+        sdk_method(rs_handle, "pub fn on(", "{"),
+    );
+}
+
 /// Covers: `story:1-47`
 #[rstest]
-#[case::cdp_session_on("cdp_session.on")]
 #[case::page_pause_answer("page.pause_answer")]
+#[case::usage_raise("usage.raise")]
 fn the_api_index_omits_operations_without_sdk_handles(
     #[case] operation: &str,
     #[values("collie", "foxhound")] product: &str,

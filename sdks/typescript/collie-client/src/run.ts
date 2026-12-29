@@ -186,6 +186,14 @@ function stopListenersWithin(run: RunScope, value: ValueScope | undefined): void
   }
 }
 
+/** Exposes only the public `Subscription` surface without leaking internal `.stop()`. */
+function subscriptionOf(subscribed: Subscription): Subscription {
+  const close = (): void => {
+    subscribed.close();
+  };
+  return { close, [Symbol.dispose]: close };
+}
+
 /** Takes from `run` the failed listeners `which` picks. */
 function takeFailures(
   run: RunScope,
@@ -477,7 +485,7 @@ function hostIn<Id>(
         },
       };
       run.listeners.add(active);
-      return subscribed;
+      return subscriptionOf(subscribed);
     },
     listenPublished<Name extends keyof CollieOperationTypes, Payload>(
       operation: Name,
@@ -510,7 +518,7 @@ function hostIn<Id>(
         },
       };
       run.listeners.add(active);
-      return subscribed;
+      return subscriptionOf(subscribed);
     },
   };
   return host;

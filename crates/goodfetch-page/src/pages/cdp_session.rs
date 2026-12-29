@@ -423,6 +423,9 @@ impl Pages {
                 _ = closed.wait_for(|&is_closed| is_closed) => break,
                 credits = stream.spend(BATCH_LIMIT) => credits,
             };
+            if credits == 0 {
+                break;
+            }
             position += 1;
             let data = encode_cdp_session_event(&open.id, &event, open.page.driver.work());
             stream.refund(credits - 1);

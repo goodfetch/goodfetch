@@ -123,6 +123,9 @@ export class Delivery<Payload> {
             await this.#listening.opened.deliver(next.event);
           }
         } catch (error) {
+          if (this.#stopped) {
+            return;
+          }
           this.#threw();
           this.stop();
           this.#listening.failed(error);
@@ -208,7 +211,12 @@ export function subscribe<Payload>(
       }
     },
   );
-  const regrant = regranting(call, cancel.signal);
+  const grant = regranting(call, cancel.signal);
+  const regrant = (): void => {
+    if (!stopped) {
+      grant();
+    }
+  };
   call.grant(CREDITS);
 
   function stop(): void {
@@ -306,7 +314,11 @@ export function subscribePublished<Payload>(
   open({ signal: cancel.signal }).result.then(
     // An `on` that answered, as when its Session closed, arms nothing more;
     // what the listener already took still reaches it.
-    leave,
+    () => {
+      leave();
+      finish();
+      return undefined;
+    },
     (error: unknown) => {
       if (!closed && !drainingEnd && !cancel.signal.aborted) {
         drainingEnd = true;

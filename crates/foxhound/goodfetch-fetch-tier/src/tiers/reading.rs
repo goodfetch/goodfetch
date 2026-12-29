@@ -89,18 +89,18 @@ impl BrowserReader {
         if !chain::follows(refresh, following.refresh_max_delay, url) {
             return None;
         }
-        match self.hand_over.browser_chain.check_limit(url, following.max) {
+        match self
+            .hand_over
+            .check_browser_redirect_limit(url, following.max)
+        {
             Ok(()) => {
-                self.hand_over.browser_chain.stage_refresh(
-                    url.clone(),
-                    refresh.url.clone(),
-                    status,
-                );
+                self.hand_over
+                    .stage_browser_refresh(url.clone(), refresh.url.clone(), status);
                 Some(Reading::Redirect(refresh.url.to_string()))
             }
             Err(error) => {
                 let message = error.message().to_owned();
-                self.hand_over.browser_stop.record(Stop::failed(error));
+                self.hand_over.record_browser_stop(Stop::failed(error));
                 Some(Reading::Abort(message))
             }
         }
@@ -118,8 +118,7 @@ impl BrowserReader {
         if let Err(exceeded) = limits.judge_decoded(document.url, decoded, declared) {
             if document.own {
                 self.hand_over
-                    .browser_stop
-                    .record(Stop::failed(exceeded.error()));
+                    .record_browser_stop(Stop::failed(exceeded.error()));
                 return Reading::Abort(exceeded.error().message().to_owned());
             }
             return Reading::Stop;
@@ -187,7 +186,7 @@ impl DocumentReader for BrowserReader {
             (None, Some(body)) => typed(None, body, &path),
         };
         if document.own {
-            if let Some(kept) = &self.hand_over.kept_responses {
+            if let Some(kept) = self.hand_over.kept_responses() {
                 kept.exclude_own_document(document.request_id);
             }
             let accepts = Accepts {

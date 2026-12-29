@@ -12,9 +12,10 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HttpFrom,
-    HttpTier, KeptResponsesConfig, LocalSource, PooledSession, ReservedSend, RobotsTxtFetch,
-    RunHandOver, RunTier, TierChoice, UntouchedDemand, UntouchedReaders,
+    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver,
+    HandOverInputs, HttpFrom, HttpTier, KeptResponsesConfig, LocalSource, PooledSession,
+    ReservedSend, RobotsTxtFetch, RunHandOver, RunTier, TierChoice, UntouchedDemand,
+    UntouchedReaders,
 };
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
 use goodfetch_frontier::revisit::SiteHintSwitches;
@@ -105,7 +106,7 @@ fn build_hand_over(parts: HandOverParts<'_>) -> std::sync::Arc<HandOver> {
     let handle_statuses = parts
         .labels
         .handle_statuses(parts.label, &parts.of_run.following.handled);
-    std::sync::Arc::new(HandOver {
+    std::sync::Arc::new(HandOver::new(HandOverInputs {
         of_run: parts.of_run,
         crawl_request: parts.crawl_request,
         lease_epoch: parts.lease_epoch,
@@ -120,19 +121,13 @@ fn build_hand_over(parts: HandOverParts<'_>) -> std::sync::Arc<HandOver> {
         content_types: overrides.content_types,
         handle_statuses,
         untouched: parts.untouched,
-        capture: None,
         kept_config: parts.kept_config,
-        kept_responses: None,
         warc: parts.warc,
         site_files: parts.site_files,
         conditional_revisit: parts.conditional_revisit,
         label_settings: overrides.label_settings,
-        secret_headers: BTreeMap::new(),
-        browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
-        browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
         attempt_bytes: parts.attempt_bytes,
-        navigation_cancelled: None,
-    })
+    }))
 }
 
 /// Inputs for building a canonical single-attempt [`HandOver`] for

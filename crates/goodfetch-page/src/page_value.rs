@@ -744,25 +744,55 @@ pub struct EngineFetched {
     pub observation: FetchObservation,
 }
 
-/// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays
-/// decoupled from `browser_fetch` and `sessions` (ADR 0126).
+/// A finished browser-fetch body whose transfer has ended, either whole or cut
+/// before completion (ADR 0118). Returned by [`PendingBody::read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishedBody {
+    /// Whole: its bytes after any content coding.
+    Whole(Vec<u8>),
+    /// Broken off after `received` bytes of the `expected` its
+    /// `Content-Length` declared (ADR 0118).
+    Cut {
+        /// The bytes that arrived.
+        received: u64,
+        /// What its `Content-Length` declared, if it declared one.
+        expected: Option<u64>,
+    },
+}
+
+impl From<FinishedBody> for FetchedBody {
+    fn from(body: FinishedBody) -> Self {
+        match body {
+            FinishedBody::Whole(bytes) => Self::Whole(bytes),
+            FinishedBody::Cut { received, expected } => Self::Cut { received, expected },
+        }
+    }
+}
+
+/// Driver backing a [`PendingBody`], implemented by `pages` so `page_value`
+/// stays decoupled from `browser_fetch` and `sessions` (ADR 0126).
 pub(crate) trait PendingBodyDriver: Send {
-    fn read(self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>>;
+    /// Reads the paused response's body to a terminal [`FinishedBody`] and
+    /// disposes of its engine page.
+    fn read(self: Box<Self>) -> Opening<'static, Result<FinishedBody, CallError>>;
+
+    /// Fails the paused response unread and closes its engine page.
     fn abort(self: Box<Self>) -> Opening<'static, ()>;
 }
 
 /// A response body still paused at the browser's response stage: reading it
-/// reads the whole body and closes the page; aborting or dropping it fails
-/// the paused response unread and closes the page (issue 1632).
+/// reads the whole body and releases or closes the page; aborting or dropping
+/// it fails the paused response unread and closes the page (issue 1632).
 pub struct PendingBody(Box<dyn PendingBodyDriver>);
 
 impl PendingBody {
+    /// Wraps `driver` as a paused [`PendingBody`].
     pub(crate) fn new(driver: Box<dyn PendingBodyDriver>) -> Self {
         Self(driver)
     }
 
-    /// Reads the paused response's body whole from the browser and closes its
-    /// page.
+    /// Reads the paused response's body to a terminal [`FinishedBody`] and
+    /// disposes of its page.
     ///
     /// # Errors
     ///
@@ -774,7 +804,7 @@ impl PendingBody {
     ///
     /// Not cancel safe: dropping the future mid-await leaves the paused
     /// response unread and its engine page open until the driver or Run drops.
-    pub async fn read(self) -> Result<FetchedBody, CallError> {
+    pub async fn read(self) -> Result<FinishedBody, CallError> {
         self.0.read().await
     }
 
@@ -1685,5 +1715,139 @@ impl HandlerPages for ProgramPages {
         _opening: PageOpening<'_>,
     ) -> Option<Observer> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+
+    use super::{FetchedBody, FinishedBody, Opening, PendingBody, PendingBodyDriver};
+    use crate::sync::{AtomicBool, AtomicU64, Ordering};
+
+    #[derive(Default)]
+    struct PendingSpy {
+        reads: AtomicU64,
+        aborts: AtomicU64,
+        dropped_unread: AtomicBool,
+    }
+
+    struct ScriptedPendingDriver {
+        outcome: Option<Result<FinishedBody, CallError>>,
+        spy: Arc<PendingSpy>,
+    }
+
+    impl ScriptedPendingDriver {
+        fn pending(outcome: Result<FinishedBody, CallError>) -> (PendingBody, Arc<PendingSpy>) {
+            let spy = Arc::new(PendingSpy::default());
+            let driver = Self {
+                outcome: Some(outcome),
+                spy: Arc::clone(&spy),
+            };
+            (PendingBody::new(Box::new(driver)), spy)
+        }
+    }
+
+    impl PendingBodyDriver for ScriptedPendingDriver {
+        fn read(mut self: Box<Self>) -> Opening<'static, Result<FinishedBody, CallError>> {
+            self.spy.reads.fetch_add(1, Ordering::AcqRel);
+            let outcome = self
+                .outcome
+                .take()
+                .expect("invariant: scripted pending driver read at most once");
+            Box::pin(async move { outcome })
+        }
+
+        fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
+            self.spy.aborts.fetch_add(1, Ordering::AcqRel);
+            let _ = self.outcome.take();
+            Box::pin(async {})
+        }
+    }
+
+    impl Drop for ScriptedPendingDriver {
+        fn drop(&mut self) {
+            if self.outcome.is_some() {
+                self.spy.dropped_unread.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_body_reads_terminal_whole_cut_and_error_outcomes() {
+        let rt = goodfetch_runtime::current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (whole, whole_spy) =
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"<p>paused</p>".to_vec())));
+            let got = whole.read().await.expect("whole pending read succeeds");
+            assert_eq!(got, FinishedBody::Whole(b"<p>paused</p>".to_vec()));
+            assert!(matches!(
+                FetchedBody::from(got),
+                FetchedBody::Whole(ref bytes) if bytes == b"<p>paused</p>"
+            ));
+            assert_eq!(whole_spy.reads.load(Ordering::Acquire), 1);
+            assert_eq!(whole_spy.aborts.load(Ordering::Acquire), 0);
+            assert!(!whole_spy.dropped_unread.load(Ordering::Acquire));
+
+            let (cut, cut_spy) = ScriptedPendingDriver::pending(Ok(FinishedBody::Cut {
+                received: 5,
+                expected: Some(50),
+            }));
+            let got_cut = cut.read().await.expect("cut pending read succeeds");
+            assert_eq!(
+                got_cut,
+                FinishedBody::Cut {
+                    received: 5,
+                    expected: Some(50),
+                }
+            );
+            assert!(matches!(
+                FetchedBody::from(got_cut),
+                FetchedBody::Cut {
+                    received: 5,
+                    expected: Some(50)
+                }
+            ));
+            assert_eq!(cut_spy.reads.load(Ordering::Acquire), 1);
+            assert_eq!(cut_spy.aborts.load(Ordering::Acquire), 0);
+            assert!(!cut_spy.dropped_unread.load(Ordering::Acquire));
+
+            let (errored, err_spy) = ScriptedPendingDriver::pending(Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "browser body decode failed",
+            )));
+            let err = errored.read().await.expect_err("read error propagates");
+            assert_eq!(err.message(), "browser body decode failed");
+            assert_eq!(err_spy.reads.load(Ordering::Acquire), 1);
+            assert_eq!(err_spy.aborts.load(Ordering::Acquire), 0);
+            assert!(!err_spy.dropped_unread.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn pending_body_abort_and_unread_drop_cleanup_without_reading() {
+        let rt = goodfetch_runtime::current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (aborted, abort_spy) =
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"never-read".to_vec())));
+            aborted.abort().await;
+            assert_eq!(abort_spy.reads.load(Ordering::Acquire), 0);
+            assert_eq!(abort_spy.aborts.load(Ordering::Acquire), 1);
+            assert!(!abort_spy.dropped_unread.load(Ordering::Acquire));
+
+            let (dropped, drop_spy) =
+                ScriptedPendingDriver::pending(Ok(FinishedBody::Whole(b"dropped-unread".to_vec())));
+            drop(dropped);
+            assert_eq!(drop_spy.reads.load(Ordering::Acquire), 0);
+            assert_eq!(drop_spy.aborts.load(Ordering::Acquire), 0);
+            assert!(drop_spy.dropped_unread.load(Ordering::Acquire));
+        });
     }
 }

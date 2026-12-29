@@ -186,11 +186,13 @@ impl NavigationCancel {
     }
 }
 
-/// What a crawl's attempt hands over with its pages, built once per
-/// attempt: what every attempt of its Run hands over alike, and what its
-/// own request adds. Every tier the attempt runs on takes it whole.
+/// Immutable caller-supplied attempt inputs used to construct a [`HandOver`].
+/// Fetch-tier-private mutable coordination state (`browser_stop`,
+/// `browser_chain`, `kept_responses`, `navigation_cancelled`, `secret_headers`,
+/// and `capture`) is initialized inside `goodfetch-fetch-tier` by
+/// [`HandOver::new`].
 #[derive(Clone)]
-pub struct HandOver {
+pub struct HandOverInputs {
     /// What every attempt of its Run hands over alike.
     pub of_run: Arc<RunHandOver>,
     /// The ID of its crawl request.
@@ -234,17 +236,9 @@ pub struct HandOver {
     /// The readers of the untouched page its crawl request's Label reads
     /// each document it is served with, built once per Run (ADR 0138).
     pub untouched: Arc<crate::untouched::UntouchedReaders>,
-    /// What a sample's browser run captures of the JSON calls its page
-    /// makes, for the `discovered_api` tier's plan (ADR 0020); none on
-    /// any other run ([`HandOver::capturing`]).
-    pub capture: Option<Capture>,
     /// Kept-responses configuration compiled once for this request's scope
     /// (ADRs 0110 and 0140); `None` when `fetch.kept_responses.urls` is empty.
     pub kept_config: Option<crate::kept_responses::KeptResponsesConfig>,
-    /// Kept responses collected on this attempt's own page for the handler's
-    /// `keptResponse` / `keptResponses` (ADRs 0110 and 0121); created fresh
-    /// per `browser` or `light_browser` navigation from `kept_config`.
-    pub kept_responses: Option<crate::kept_responses::KeptResponses>,
     /// Per-attempt WARC 1.1 capture tap when `warc.enabled` is true (ADRs 0105,
     /// 0122 and 0140 C5); observed through the browser page's existing
     /// response observer.
@@ -261,25 +255,50 @@ pub struct HandOver {
     /// The Label-scoped Session settings (such as `secrets.placeholders`,
     /// ADRs 0092 and 0093) its crawl request's Label declares over the Run's.
     pub label_settings: goodfetch_engine::settings::Values,
+    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
+    /// (spec #2194).
+    pub attempt_bytes: AttemptBytes,
+}
+
+/// What a crawl's attempt hands over with its pages, built once per
+/// attempt: what every attempt of its Run hands over alike, and what its
+/// own request adds. Every tier the attempt runs on takes it whole.
+#[derive(Clone)]
+pub struct HandOver {
+    /// Immutable caller-supplied attempt inputs exposed via [`std::ops::Deref`].
+    inputs: HandOverInputs,
+    /// What a sample's browser run captures of the JSON calls its page
+    /// makes, for the `discovered_api` tier's plan (ADR 0020); none on
+    /// any other run ([`HandOver::capturing`]).
+    capture: Option<Capture>,
+    /// Kept responses collected on this attempt's own page for the handler's
+    /// `keptResponse` / `keptResponses` (ADRs 0110 and 0121); created fresh
+    /// per `browser` or `light_browser` navigation from `kept_config`.
+    kept_responses: Option<crate::kept_responses::KeptResponses>,
     /// Secret placeholder headers returned by the attempt's `before_request`
     /// Hooks (ADRs 0092 and 0104), bound and checked at every hop.
-    pub secret_headers:
+    secret_headers:
         std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader>,
     /// Crawl-level stop reason recorded when the browser tier's navigation
     /// gate refuses a crawl request's own document fetch (such as a route
     /// rewrite leaving scope or hitting robots.txt, ADR 0104).
-    pub browser_stop: BrowserStop,
+    browser_stop: BrowserStop,
     /// Redirect hops followed by a crawl request's own browser navigation
     /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
     /// Frontier.
-    pub browser_chain: BrowserChain,
-    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
-    /// (spec #2194).
-    pub attempt_bytes: AttemptBytes,
+    browser_chain: BrowserChain,
     /// Per-navigation cancellation flag set when a tier-race navigation loses,
     /// preventing late document reads from charging or recording bytes after
     /// the losing branch's reservation was released (spec #2194).
-    pub navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
+    navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
+}
+
+impl std::ops::Deref for HandOver {
+    type Target = HandOverInputs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inputs
+    }
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -404,17 +423,17 @@ pub struct RunHandOver {
 /// refuses a crawl request's own document fetch (ADRs 0104 and 0118). Clones
 /// share the cell; the first recorded stop wins until taken.
 #[derive(Clone, Debug, Default)]
-pub struct BrowserStop(Arc<crate::sync::Mutex<Option<Stop>>>);
+pub(crate) struct BrowserStop(Arc<crate::sync::Mutex<Option<Stop>>>);
 
 impl BrowserStop {
     /// Records `stop` if none is already recorded.
-    pub fn record(&self, stop: Stop) {
+    pub(crate) fn record(&self, stop: Stop) {
         self.0.lock().get_or_insert(stop);
     }
 
     /// Takes the recorded stop reason, if any.
     #[must_use]
-    pub fn take(&self) -> Option<Stop> {
+    pub(crate) fn take(&self) -> Option<Stop> {
         self.0.lock().take()
     }
 }
@@ -441,12 +460,12 @@ struct BrowserChainState {
 /// Redirect chain state shared across the interception callbacks of one
 /// browser crawl navigation (ADR 0118).
 #[derive(Clone, Debug, Default)]
-pub struct BrowserChain(Arc<crate::sync::Mutex<BrowserChainState>>);
+pub(crate) struct BrowserChain(Arc<crate::sync::Mutex<BrowserChainState>>);
 
 impl BrowserChain {
     /// Resets the chain for a new browser navigation starting at `first_url`
     /// with `method` and `body`.
-    pub fn start(&self, first_url: &str, method: &HttpMethod, body: Option<Bytes>) {
+    pub(crate) fn start(&self, first_url: &str, method: &HttpMethod, body: Option<Bytes>) {
         let mut state = self.0.lock();
         first_url.clone_into(&mut state.first_url);
         state.current_method =
@@ -576,14 +595,14 @@ impl BrowserChain {
 
     /// Snapshots the redirect hops followed during this navigation.
     #[must_use]
-    pub fn redirects(&self) -> Arc<[Redirected]> {
+    pub(crate) fn redirects(&self) -> Arc<[Redirected]> {
         Arc::from(self.0.lock().redirects.as_slice())
     }
 
     /// Builds the final [`ChainHop`] for [`HopChecks::reached`] using the
     /// chain's post-redirect method and body when `final_url` parses as a URL.
     #[must_use]
-    pub fn final_hop(&self, crawl_request: &str, final_url: &str) -> Option<ChainHop> {
+    pub(crate) fn final_hop(&self, crawl_request: &str, final_url: &str) -> Option<ChainHop> {
         let url = Url::parse(final_url).ok()?;
         let state = self.0.lock();
         let method =
@@ -679,6 +698,97 @@ fn nanos(at: Option<SystemTime>) -> u64 {
 }
 
 impl HandOver {
+    /// Constructs a [`HandOver`] from immutable caller-supplied attempt
+    /// inputs, initializing all fetch-tier-private coordination state cleanly.
+    #[must_use]
+    pub fn new(inputs: HandOverInputs) -> Self {
+        Self {
+            inputs,
+            capture: None,
+            kept_responses: None,
+            secret_headers: std::collections::BTreeMap::new(),
+            browser_stop: BrowserStop::default(),
+            browser_chain: BrowserChain::default(),
+            navigation_cancelled: None,
+        }
+    }
+
+    /// Whether this attempt carries any secret placeholder headers from its
+    /// crawl request or `before_request` Hooks.
+    #[must_use]
+    pub fn has_secret_headers(&self) -> bool {
+        !self.secret_headers.is_empty()
+    }
+
+    /// Takes the crawl-level stop reason recorded by the browser navigation
+    /// gate for this attempt, if any.
+    #[must_use]
+    pub fn take_browser_stop(&self) -> Option<Stop> {
+        self.browser_stop.take()
+    }
+
+    /// Snapshots the redirect hops followed during this attempt's browser
+    /// navigation.
+    #[must_use]
+    pub fn browser_redirects(&self) -> Arc<[Redirected]> {
+        self.browser_chain.redirects()
+    }
+
+    /// Builds the final [`ChainHop`] for [`HopChecks::reached`] using the
+    /// browser navigation's post-redirect method and body when `final_url`
+    /// parses as a URL.
+    #[must_use]
+    pub fn browser_final_hop(&self, final_url: &str) -> Option<ChainHop> {
+        self.browser_chain.final_hop(&self.crawl_request, final_url)
+    }
+
+    pub(crate) fn capture(&self) -> Option<&Capture> {
+        self.capture.as_ref()
+    }
+
+    pub(crate) fn kept_responses(&self) -> Option<&crate::kept_responses::KeptResponses> {
+        self.kept_responses.as_ref()
+    }
+
+    pub(crate) fn secret_headers(
+        &self,
+    ) -> &std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader> {
+        &self.secret_headers
+    }
+
+    pub(crate) fn record_browser_stop(&self, stop: Stop) {
+        self.browser_stop.record(stop);
+    }
+
+    pub(crate) fn start_browser_chain(
+        &self,
+        first_url: &str,
+        method: &HttpMethod,
+        body: Option<Bytes>,
+    ) {
+        self.browser_chain.start(first_url, method, body);
+    }
+
+    pub(crate) fn record_observed_browser_chain(
+        &self,
+        hops: &[goodfetch_protocol::page::ResponseRedirect],
+        final_url: &str,
+    ) {
+        self.browser_chain.record_observed_chain(hops, final_url);
+    }
+
+    pub(crate) fn check_browser_redirect_limit(
+        &self,
+        from: &Url,
+        max: u32,
+    ) -> Result<(), CallError> {
+        self.browser_chain.check_limit(from, max)
+    }
+
+    pub(crate) fn stage_browser_refresh(&self, from: Url, to: Url, status: u16) {
+        self.browser_chain.stage_refresh(from, to, status);
+    }
+
     /// The attempt's Run.
     pub(crate) fn run(&self) -> &Arc<BrowserRun> {
         &self.of_run.run
@@ -2008,7 +2118,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 
     use super::{
-        BrowserChain, BrowserStop, ChainHop, FetchAdmission, HandOver, HopAnswer, HopChecks, Lease,
+        ChainHop, FetchAdmission, HandOver, HandOverInputs, HopAnswer, HopChecks, Lease,
         ReservedSend, RunHandOver,
     };
     use crate::chain::Following;
@@ -2170,7 +2280,7 @@ mod tests {
                         pending_bytes: crate::PendingBytes::for_run(parts.identity.metrics()),
                     });
                     let work = parts.identity.metrics().counted_work();
-                    let hand_over = Arc::new(HandOver {
+                    let hand_over = Arc::new(HandOver::new(HandOverInputs {
                         of_run: Arc::clone(&of_run),
                         crawl_request: "req-pause".to_owned(),
                         lease_epoch: 1,
@@ -2185,19 +2295,13 @@ mod tests {
                         content_types: ContentTypes::default(),
                         handle_statuses: of_run.following.handled.clone(),
                         untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
-                        capture: None,
                         kept_config: None,
-                        kept_responses: None,
                         warc: None,
                         site_files: None,
                         conditional_revisit: None,
                         label_settings: Values::default(),
-                        secret_headers: BTreeMap::new(),
-                        browser_stop: BrowserStop::default(),
-                        browser_chain: BrowserChain::default(),
                         attempt_bytes: of_run.pending_bytes.attempt(),
-                        navigation_cancelled: None,
-                    });
+                    }));
 
                     let wrapped = Lease::new(hand_over);
                     let hold = wrapped.pause_wait();

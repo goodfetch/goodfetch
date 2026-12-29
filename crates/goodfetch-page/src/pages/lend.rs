@@ -24,8 +24,9 @@ use tokio_util::sync::CancellationToken;
 use super::{Pages, check_chromium_family, in_call};
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
+use crate::page_value::PageValue;
 use crate::pool::Hold;
-use crate::sessions::{LendRestorationOutcome, OpenPage};
+use crate::sessions::{LendRestorationOutcome, OpenPage, StartingLend};
 use crate::sync::Mutex;
 use crate::trace;
 
@@ -270,6 +271,14 @@ impl<T> LendRegistry<T> {
     }
 }
 
+struct PreparedLend {
+    cdp_endpoint_id: CdpEndpointId,
+    starting: StartingLend,
+    external_driver: ExternalDriverGuard,
+    reservation: Option<AttachReservation>,
+    pool_hold: Hold,
+}
+
 struct OpenLend {
     id: CdpEndpointId,
     endpoint: LendEndpoint,
@@ -440,14 +449,13 @@ impl Pages {
         }
     }
 
-    async fn open_lend(
+    async fn prepare_lend(
         &self,
-        params: PageLendParams,
+        page_id: &PageId,
         page: &OpenPage,
-        context: &CallContext,
-    ) -> Result<CdpEndpointOpened, CallError> {
-        let value = page.driver.value();
-        self.sessions.check_lend(&params.page_id, page, &value)?;
+        value: &PageValue,
+    ) -> Result<PreparedLend, CallError> {
+        self.sessions.check_lend(page_id, page, value)?;
         let pool_hold = page.hold(PageHold::Held);
 
         // In a crawl handler, reserve the Session at once, wait for any other
@@ -473,13 +481,13 @@ impl Pages {
         let pre_reserved = reservation
             .as_ref()
             .and_then(AttachReservation::take_commit);
-        let mut starting = self
+        let starting = self
             .sessions
-            .begin_lend(&params.page_id, page, &value, pre_reserved)
+            .begin_lend(page_id, page, value, pre_reserved)
             .await?;
-        self.sessions.check_lend(&params.page_id, page, &value)?;
+        self.sessions.check_lend(page_id, page, value)?;
 
-        let cdp_endpoint_id = self.lends.next_id(&params.page_id);
+        let cdp_endpoint_id = self.lends.next_id(page_id);
         if reservation.is_none() {
             // On a Browser host, bind any lease grant delivered via
             // `$/attach_lease` before `page.lend` arrived (ADR 0003).
@@ -487,8 +495,32 @@ impl Pages {
                 .run
                 .engine
                 .attach_leases()
-                .take_grant(&params.page_id.0, &cdp_endpoint_id.0);
+                .take_grant(&page_id.0, &cdp_endpoint_id.0);
         }
+
+        Ok(PreparedLend {
+            cdp_endpoint_id,
+            starting,
+            external_driver,
+            reservation,
+            pool_hold,
+        })
+    }
+
+    async fn open_lend(
+        &self,
+        params: PageLendParams,
+        page: &OpenPage,
+        context: &CallContext,
+    ) -> Result<CdpEndpointOpened, CallError> {
+        let value = page.driver.value();
+        let PreparedLend {
+            pool_hold,
+            reservation,
+            external_driver,
+            mut starting,
+            cdp_endpoint_id,
+        } = self.prepare_lend(&params.page_id, page, &value).await?;
 
         let work_item_id = reservation
             .as_ref()

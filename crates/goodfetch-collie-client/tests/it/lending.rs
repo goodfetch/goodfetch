@@ -201,7 +201,7 @@ fn assert_outcome(outcome: &LendPlayOutcome) {
 /// Exposed Daemon (`websocket`), plus the blocking `blocking::CdpEndpoint`
 /// twin.
 ///
-/// Covers: `story:11-138`, `story:11-141`, `story:11-142`, `story:11-143`, `story:11-146`, `operation:page.lend`, `operation:cdp_endpoint.close`, `error:session_reserved`, `error:attach_ended`, `error:capability_unavailable`
+/// Covers: `story:11-138`, `story:11-141`, `story:11-142`, `story:11-143`, `story:11-146`, `error:session_reserved`, `error:attach_ended`, `error:capability_unavailable`
 #[test]
 fn page_lend_behaves_identically_through_daemon_and_exposed_daemon() {
     let _case = ClientCaseRun::start(

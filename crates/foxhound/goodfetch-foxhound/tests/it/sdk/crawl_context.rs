@@ -2438,6 +2438,7 @@ fn drive_lent_ws(
 #[derive(Default)]
 struct LentOutcome {
     held_ws: Option<(LoopbackWs, String)>,
+    held_endpoint: Option<goodfetch_foxhound::CdpEndpoint>,
     attempts: Vec<(String, u32)>,
     sessions: Vec<goodfetch_protocol::page::SessionId>,
     nav_error: Option<String>,
@@ -2634,12 +2635,12 @@ async fn handle_lent_attempt(
     if ctx.attempt() == 1 {
         let opened = ctx.page()?.lend().await?;
         let auth = opened
-            .headers
+            .headers()
             .get("Authorization")
-            .or_else(|| opened.headers.get("authorization"))
+            .or_else(|| opened.headers().get("authorization"))
             .cloned()
             .expect("lend Authorization header");
-        let ws_url = opened.url.clone();
+        let ws_url = opened.url().to_owned();
         let (ws, sid, nav_err, allowed_ok) = tokio::task::spawn_blocking(move || {
             drive_lent_ws(&ws_url, &auth, &disallowed, &allowed)
         })
@@ -2650,6 +2651,7 @@ async fn handle_lent_attempt(
             guard.nav_error = nav_err;
             guard.allowed_ok = allowed_ok;
             guard.held_ws = Some((ws, sid));
+            guard.held_endpoint = Some(opened);
         }
         return Err(ctx.retry("discard after lend"));
     }
@@ -3066,8 +3068,8 @@ fn returning_a_borrowed_browser_closes_only_the_loan_tabs() {
                 let owner_allowed = owner_allowed.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let tabs = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut library = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -3338,8 +3340,8 @@ fn loan_tab_close_failures_are_recorded_without_skipping_remaining_loan_tabs() {
             let session = run.new_session().source(Some(source)).await.unwrap();
             let page = session.new_page().await.unwrap();
             let loan = page.lend().await.unwrap();
-            let loan_url = loan.url.clone();
-            let loan_auth = loan.headers["Authorization"].clone();
+            let loan_url = loan.url().to_owned();
+            let loan_auth = loan.headers()["Authorization"].clone();
 
             let fail_slot = Arc::clone(&failing_targets);
             let url_for_client = loan_url.clone();
@@ -3960,8 +3962,8 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                 let pop2 = pop2.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -4201,8 +4203,8 @@ fn loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown()
                 let err_pop = err_pop.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -4388,8 +4390,8 @@ fn loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teard
                 let blank_in = blank_in.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let result = TaskTracker::new()
                     .spawn_blocking(move || {
                         let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -4642,8 +4644,8 @@ fn direct_create_target_url_enforces_d3_for_off_scope_and_loads_in_scope() {
                 let direct_in = direct_in.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -4782,8 +4784,8 @@ fn early_closed_loan_tabs_produce_no_spurious_cleanup_failure() {
                 let self_close = self_close.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let result = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -5014,8 +5016,8 @@ fn running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_
         let p2 = s2.new_page().await.unwrap();
         let loan2 = p2.lend().await.unwrap();
         let s2_res = probe_running_browser_loan_tab(
-            loan2.url.clone(),
-            loan2.headers["Authorization"].clone(),
+            loan2.url().to_owned(),
+            loan2.headers()["Authorization"].clone(),
             off_scope_s2.clone(),
             in_scope_s2.clone(),
         )
@@ -5033,8 +5035,8 @@ fn running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_
         let p4 = s4.new_page().await.unwrap();
         let loan4 = p4.lend().await.unwrap();
         let s4_res = probe_running_browser_loan_tab(
-            loan4.url.clone(),
-            loan4.headers["Authorization"].clone(),
+            loan4.url().to_owned(),
+            loan4.headers()["Authorization"].clone(),
             off_scope_s4.clone(),
             in_scope_s4.clone(),
         )
@@ -5206,8 +5208,8 @@ fn about_blank_create_target_enforces_egress_before_returning_to_borrower() {
                 let in_scope_ctrl = in_scope_ctrl.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let ok = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();
@@ -5413,8 +5415,8 @@ fn closed_loan_launcher_still_closes_orphan_popup_on_teardown() {
                 let owner_ws_url = owner_ws_url.clone();
                 async move {
                     let loan = ctx.page()?.lend().await?;
-                    let loan_url = loan.url.clone();
-                    let loan_auth = loan.headers["Authorization"].clone();
+                    let loan_url = loan.url().to_owned();
+                    let loan_auth = loan.headers()["Authorization"].clone();
                     let obs = TaskTracker::new()
                         .spawn_blocking(move || {
                             let mut lib = LoopbackWs::connect(&loan_url, &loan_auth).unwrap();

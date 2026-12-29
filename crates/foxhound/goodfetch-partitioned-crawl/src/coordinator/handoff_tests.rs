@@ -8890,20 +8890,21 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             let publish_handler = session.extension(PEER_PUBLISH_MAP);
 
             // 1. Withdrawn source with NO prior handoff ack MUST NOT unfence.
+            let activate_withdrawn_req = serde_json::to_value(ActivateDomainRequest {
+                crawl_id: crawl_id.clone(),
+                from_member: "worker-a".to_owned(),
+                from_partition: 0,
+                target_run_id: target_run_id.clone(),
+                member: "worker-b".to_owned(),
+                domain_key: "moving.test".to_owned(),
+                map_epoch: 2,
+                reconcile_withdrawn_source: true,
+            })
+            .unwrap();
             let unacked_resp = activate_handler
                 .handle(
                     super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                    serde_json::to_value(ActivateDomainRequest {
-                        crawl_id: crawl_id.clone(),
-                        from_member: "worker-a".to_owned(),
-                        from_partition: 0,
-                        target_run_id: target_run_id.clone(),
-                        member: "worker-b".to_owned(),
-                        domain_key: "moving.test".to_owned(),
-                        map_epoch: 2,
-                        reconcile_withdrawn_source: true,
-                    })
-                    .unwrap(),
+                    activate_withdrawn_req.clone(),
                 )
                 .await
                 .unwrap();
@@ -8942,17 +8943,7 @@ async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming
             let acked_resp = activate_handler
                 .handle(
                     super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                    serde_json::to_value(ActivateDomainRequest {
-                        crawl_id: crawl_id.clone(),
-                        from_member: "worker-a".to_owned(),
-                        from_partition: 0,
-                        target_run_id: target_run_id.clone(),
-                        member: "worker-b".to_owned(),
-                        domain_key: "moving.test".to_owned(),
-                        map_epoch: 2,
-                        reconcile_withdrawn_source: true,
-                    })
-                    .unwrap(),
+                    activate_withdrawn_req,
                 )
                 .await
                 .unwrap();

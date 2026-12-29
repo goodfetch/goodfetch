@@ -7910,9 +7910,14 @@ impl Registry {
         let essential = self.engine_folders().essential();
         let opening = self.opening(&run_id, client, essential, start.settings.as_ref());
         self.beside(Some(run_id), async move {
-            let started = opening
-                .start(declared, start, extra_limit_scopes, secrets, (row, syncing))
-                .await;
+            let started = Box::pin(opening.start(
+                declared,
+                start,
+                extra_limit_scopes,
+                secrets,
+                (row, syncing),
+            ))
+            .await;
             if let Ok(Started::New(run)) = &started {
                 link.add_to(run.identity.span());
             }
@@ -7957,9 +7962,7 @@ impl Registry {
         ];
         let opening = self.opening(&run_id, client, essential, resume.settings.as_ref());
         self.beside(Some(run_id), async move {
-            let resumed = opening
-                .resume(resume, fixed, unlocked, *expected, ready)
-                .await;
+            let resumed = Box::pin(opening.resume(resume, fixed, unlocked, *expected, ready)).await;
             if let Ok(Resumed::New { run, .. }) = &resumed {
                 link.add_to(run.identity.span());
             }
@@ -8174,7 +8177,7 @@ impl Registry {
                     },
                 )))
             }
-            Ok(None) => Ok(opening::ResumeClaim::Unchanged(held)),
+            Ok(None) => Ok(opening::ResumeClaim::Unchanged(Box::new(held))),
             Err(error) => Err(error),
         };
         ClaimResumeReply::Done(decided)
@@ -8226,7 +8229,7 @@ impl Registry {
         });
         let (ended_by, lifecycle, progress_message) = match mode {
             opening::ActivationMode::Started { charging, ended_by } => {
-                run.shared.charging.hold(charging);
+                run.shared.charging.hold(*charging);
                 (ended_by, Lifecycle::Running, None)
             }
             opening::ActivationMode::Resumed {

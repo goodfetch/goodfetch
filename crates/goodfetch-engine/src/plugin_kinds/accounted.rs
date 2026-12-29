@@ -99,7 +99,6 @@ where
     reason = "unit tests drive accounted Plugin calls on a paused Clock (ADR 0059)"
 )]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
     use futures_util::future::BoxFuture;
@@ -109,7 +108,7 @@ mod tests {
     use crate::call_error::CallError;
     use crate::clock::Clock;
     use crate::plugin_kinds::{Accounts, PluginCall, Primitive};
-    use crate::sync::Mutex;
+    use crate::sync::{AtomicBool, Mutex, Ordering};
 
     #[derive(Debug, Default)]
     struct StubAccounts {
@@ -255,8 +254,7 @@ mod tests {
                 &clock,
                 async { Err(TestErr::Failed("secret_unavailable")) },
                 |err| match err {
-                    TestErr::Failed(code) => Some(*code),
-                    TestErr::Refused(_, code) => Some(*code),
+                    TestErr::Failed(code) | TestErr::Refused(_, code) => Some(*code),
                 },
                 |phase, err| TestErr::Refused(phase, err.code()),
             )

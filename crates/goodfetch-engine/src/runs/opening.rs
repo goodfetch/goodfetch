@@ -79,7 +79,7 @@ pub(super) struct ClaimedResume {
 /// Outcome of the resume claim phase.
 pub(super) enum ResumeClaim {
     /// The transition table leaves the Run as it is.
-    Unchanged(checkpoint::Held),
+    Unchanged(Box<checkpoint::Held>),
     /// The Run may reopen using these registry facts; ended/unrecorded entries
     /// stay intact in the registry until commit.
     Claimed(Box<ClaimedResume>),
@@ -88,7 +88,7 @@ pub(super) enum ResumeClaim {
 /// Start-versus-resume specifics for [`Activation`].
 pub(super) enum ActivationMode {
     Started {
-        charging: Charging,
+        charging: Box<Charging>,
         ended_by: EndedBy,
     },
     Resumed {
@@ -960,7 +960,10 @@ impl Opening {
                 detached,
                 timeout,
                 checkpoint_interval,
-                mode: ActivationMode::Started { charging, ended_by },
+                mode: ActivationMode::Started {
+                    charging: Box::new(charging),
+                    ended_by,
+                },
             })
             .await?;
         Ok(Started::New(run))

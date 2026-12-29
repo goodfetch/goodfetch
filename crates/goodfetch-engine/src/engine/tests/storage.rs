@@ -1756,7 +1756,7 @@ fn a_failed_stop_record_gives_waiter_resources_exhausted_and_reopen_run_interrup
 /// Covers: `row:RT-03`, `operation:run.resume`, `operation:run.report`
 #[test]
 fn a_failed_resume_before_commit_preserves_unrecorded_stop_and_prior_redone_counts() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::sync::{AtomicBool, Ordering};
 
     let env = TestEnv::new();
     configure(

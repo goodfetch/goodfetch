@@ -123,7 +123,7 @@ impl<'a> SecretProviderDriver<'a> {
     ) -> Result<SecretString, ProviderFailure> {
         let plugin = self.implementation.name();
         let call = PluginCall::of(plugin, Primitive::SecretResolve);
-        accounted::run(
+        Box::pin(accounted::run(
             call,
             self.accounts,
             self.clock,
@@ -141,7 +141,7 @@ impl<'a> SecretProviderDriver<'a> {
                     ),
                 }
             },
-        )
+        ))
         .await
     }
 

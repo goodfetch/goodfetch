@@ -366,10 +366,10 @@ impl CapturedRuntimeRefs {
 
 fn daemon_group_engine(
     hook_log: Arc<HookLog>,
-    captured: Arc<Mutex<Option<CapturedRuntimeRefs>>>,
+    captured: &Arc<Mutex<Option<CapturedRuntimeRefs>>>,
 ) -> Engine {
     let hook = Arc::new(RecordingMembershipHook(hook_log));
-    let inspect_capture = Arc::clone(&captured);
+    let inspect_capture = Arc::clone(captured);
     let contribution = Contribution::new("daemon-group-cycle-test")
         .with_group_membership_hook(hook)
         .with_handler(Handler::new(
@@ -480,7 +480,7 @@ fn daemon_group_shutdown_breaks_all_runtime_reference_cycles_across_init_and_res
     // Boot 1: form the Daemon group via `group.init`, inspect live handles,
     // stop cleanly, drop the Boot 1 Engine, and verify every runtime weak
     // reference drops to `None`.
-    let boot1_engine = daemon_group_engine(Arc::clone(&hook_log), Arc::clone(&captured));
+    let boot1_engine = daemon_group_engine(Arc::clone(&hook_log), &captured);
     let (boot1_end, boot1_info) = daemon(&boot1_engine, &env, the_pick(), |dialer| async move {
         let mut client = daemon_opened(&dialer, cli_hello()).await;
         let formed = call(
@@ -540,7 +540,7 @@ fn daemon_group_shutdown_breaks_all_runtime_reference_cycles_across_init_and_res
     // BEFORE `group::resume` starts peering, and `clear_runtime_handles` drops
     // every strong cycle even when `daemon::serve` never runs.
     hook_log.clear();
-    let pre_serve_engine = daemon_group_engine(Arc::clone(&hook_log), Arc::clone(&captured));
+    let pre_serve_engine = daemon_group_engine(Arc::clone(&hook_log), &captured);
     let pre_serve_refs = goodfetch_test_support::runtime().block_on(async {
         let deps = Dependencies {
             blocking: BlockingPolicy::Inline,
@@ -618,7 +618,7 @@ fn daemon_group_shutdown_breaks_all_runtime_reference_cycles_across_init_and_res
     // `on_ready` and `daemon::serve`, serves a forwarded call through
     // `LocalDispatcher` + `DaemonDispatchSlot`, then stops cleanly.
     hook_log.clear();
-    let boot2_engine = daemon_group_engine(Arc::clone(&hook_log), Arc::clone(&captured));
+    let boot2_engine = daemon_group_engine(Arc::clone(&hook_log), &captured);
     let hook_in_ready = Arc::clone(&hook_log);
     let engine_ref = &boot2_engine;
     let (boot2_end, (ready_events, ready_peer_live, boot2_info)) =

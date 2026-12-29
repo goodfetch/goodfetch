@@ -174,14 +174,14 @@ impl<'a> HookDriver<'a> {
         page_callback: Option<Arc<dyn PageCallBack>>,
     ) -> Result<(), CallError> {
         let call = PluginCall::of(self.implementation.name(), Primitive::HookCall);
-        accounted::run(
+        Box::pin(accounted::run(
             call,
             self.accounts,
             self.clock,
             self.invoke(params, page_callback),
             |error| Some(error.code()),
             |_, refused| refused,
-        )
+        ))
         .await
     }
 

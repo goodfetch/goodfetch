@@ -136,6 +136,62 @@ impl RawCdpWs {
         }
     }
 
+    fn send_cdp_no_wait(&mut self, method: &str, session_id: Option<&str>, params: &Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut payload = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            payload["sessionId"] = Value::String(sid.to_owned());
+        }
+        self.ws
+            .send(Message::Text(payload.to_string().into()))
+            .expect("send raw CDP frame");
+        id
+    }
+
+    fn wait_attach_ended_and_close(
+        &mut self,
+        expected_id: u64,
+        expected_reason: &str,
+    ) -> (CloseCode, String) {
+        let mut saw_error = false;
+        loop {
+            match self.ws.read() {
+                Ok(Message::Text(text)) => {
+                    let parsed: Value =
+                        serde_json::from_str(text.as_str()).expect("valid JSON from CDP endpoint");
+                    if parsed.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                        assert_eq!(
+                            parsed["error"]["data"]["code"],
+                            json!("attach_ended"),
+                            "expected attach_ended JSON-RPC error: {parsed}"
+                        );
+                        assert_eq!(
+                            parsed["error"]["data"]["reason"],
+                            json!(expected_reason),
+                            "unexpected attach_ended reason: {parsed}"
+                        );
+                        saw_error = true;
+                    }
+                }
+                Ok(Message::Close(Some(frame))) => {
+                    assert!(
+                        saw_error,
+                        "expected attach_ended error for id={expected_id} before CloseFrame"
+                    );
+                    let reason = frame.reason.to_string();
+                    self.ended_reason = Some(reason.clone());
+                    return (frame.code, reason);
+                }
+                Ok(Message::Close(None)) => {
+                    panic!("expected CloseFrame(Policy, {expected_reason:?}), got empty close");
+                }
+                Ok(_) => {}
+                Err(err) => panic!("expected attach_ended + CloseFrame, got error: {err}"),
+            }
+        }
+    }
+
     fn wait_close_frame(&mut self) -> (CloseCode, String) {
         loop {
             match self.ws.read() {
@@ -373,6 +429,81 @@ fn raw_websocket_client_attaches_to_lent_page_sees_only_its_session_and_drives_p
         .unwrap();
         drop(ws_disc);
         ep_disconnect.close().await.unwrap();
+
+        // 1d. Unresolved Runtime.evaluate(awaitPromise: true) in-flight on real Chromium
+        //     must be cut promptly on endpoint.close() with attach_ended error + CloseFrame.
+        let ep_inflight = lent_page.lend().await.unwrap();
+        let ws_inflight = ws_connect(
+            &tracker,
+            ep_inflight.url().to_owned(),
+            ep_inflight.headers().clone(),
+        )
+        .await
+        .unwrap();
+        let (ws_inflight, targets_inf) =
+            ws_send(&tracker, ws_inflight, "Target.getTargets", None, json!({})).await;
+        let tid_inf = targets_inf.unwrap()["targetInfos"][0]["targetId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (ws_inflight, attached_inf) = ws_send(
+            &tracker,
+            ws_inflight,
+            "Target.attachToTarget",
+            None,
+            json!({ "targetId": tid_inf, "flatten": true }),
+        )
+        .await;
+        let sid_inf = attached_inf.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (ws_inflight, eval_id) = tracker
+            .spawn_blocking(move || {
+                let mut ws = ws_inflight;
+                let id = ws.send_cdp_no_wait(
+                    "Runtime.evaluate",
+                    Some(&sid_inf),
+                    &json!({
+                        "expression": "(() => { window.__lendEvalInFlight = true; return new Promise(() => {}); })()",
+                        "awaitPromise": true
+                    }),
+                );
+                (ws, id)
+            })
+            .await
+            .unwrap();
+        // Wait deterministically until V8 has started the unresolved Promise,
+        // proving `serve_connection` is parked inside `forward_raw_while_leased`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lent_page
+                    .evaluate("Boolean(window.__lendEvalInFlight)")
+                    .await
+                    .unwrap()
+                    == Some(json!(true))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unresolved Runtime.evaluate started in V8");
+        tokio::time::timeout(Duration::from_secs(5), ep_inflight.close())
+            .await
+            .expect("endpoint.close() must not hang while Runtime.evaluate(awaitPromise: true) is in flight")
+            .unwrap();
+        let (ws_inflight, (code_inf, reason_inf)) = tracker
+            .spawn_blocking(move || {
+                let mut ws = ws_inflight;
+                let frame = ws.wait_attach_ended_and_close(eval_id, "closed");
+                (ws, frame)
+            })
+            .await
+            .unwrap();
+        assert_eq!((code_inf, reason_inf.as_str()), (CloseCode::Policy, "closed"));
+        drop(ws_inflight);
 
         // 2. page.close() while attached -> CloseFrame(Policy, "page_closed").
         let ep_page_close = lent_page.lend().await.unwrap();

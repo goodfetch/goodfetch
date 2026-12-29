@@ -8,7 +8,17 @@ import type { RawHost } from "./raw-call.ts";
 // The errors module itself, not the package index, which re-exports the
 // handles that import this module.
 import { SettingInvalidError } from "./generated/errors.ts";
-import type { EdgeRuntime } from "./generated/types.ts";
+
+/**
+ * Edge or serverless runtime identifiers matching protocol `EdgeRuntime`
+ * (ADR 0049), kept free of `./generated/types.ts` so `handle.ts` type-checks
+ * against synthetic `codegen-forms` catalogs.
+ */
+type ConnectionEdgeRuntime =
+  | "cloudflare_workers"
+  | "vercel_edge"
+  | "vercel_functions"
+  | "deno_deploy";
 
 /** The narrow stream handle `saveFile` and Run copies read from a Connection. */
 export interface HandleStream {
@@ -21,7 +31,7 @@ export interface HandleStream {
 /** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`) and `saveFile` need. */
 export interface RunCopyConnection {
   engine(): { readonly kind: string };
-  edgeRuntime?(): EdgeRuntime | undefined;
+  edgeRuntime?(): ConnectionEdgeRuntime | undefined;
   stream(
     method: string,
     params: unknown,

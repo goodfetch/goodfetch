@@ -66,7 +66,6 @@ def _opened(headers: Mapping[str, str] | None = None) -> models.CdpEndpointOpene
 
 
 @pytest.mark.anyio
-@pytest.mark.covers("story:11-141", "story:11-142", "story:11-146")
 async def test_async_cdp_endpoint_properties_redaction_and_async_with() -> None:
     """AsyncCDPEndpoint exposes properties, redacts repr, and closes idempotently."""
     opened = _opened()
@@ -100,7 +99,6 @@ async def test_async_cdp_endpoint_properties_redaction_and_async_with() -> None:
     assert len(host.closes) == 1
 
 
-@pytest.mark.covers("story:11-141", "story:11-142", "story:11-146")
 def test_sync_cdp_endpoint_properties_redaction_and_with() -> None:
     """CDPEndpoint exposes properties, redacts repr, and closes idempotently."""
     opened = _opened()

@@ -248,7 +248,6 @@ async def _play_page_lend(
 
 @pytest.mark.covers(
     "story:11-138",
-    "story:11-141",
     "story:11-142",
     "story:11-143",
     "story:11-146",
@@ -274,7 +273,6 @@ async def test_page_lend_endpoint_attached(
 
 @pytest.mark.covers(
     "story:11-138",
-    "story:11-141",
     "story:11-142",
     "story:11-143",
     "story:11-146",
@@ -331,7 +329,6 @@ def with_browser() -> bool:
 
 @pytest.mark.covers(
     "story:11-138",
-    "story:11-141",
     "story:11-142",
     "story:11-143",
     "story:11-146",

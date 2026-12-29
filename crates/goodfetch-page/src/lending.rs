@@ -21,7 +21,7 @@
 //! Size: one concern, the scoped WebSocket CDP lending endpoint, its command
 //! classifier, and its target-tree filter.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +51,12 @@ use crate::trace;
 /// The maximum WebSocket frame / message size for a lent CDP connection
 /// (matching Chromium's large snapshots and screenshots).
 const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Upper bound on pipelined client WebSocket frames buffered while an in-flight
+/// CDP command awaits completion and watches for client disconnect. Beyond this
+/// bound, reading pauses so TCP backpressure applies instead of unbounded
+/// buffering.
+const MAX_BUFFERED_WS_MESSAGES: usize = 1024;
 
 /// Maximum time allowed for a single incoming TCP connection to complete the
 /// WebSocket upgrade handshake before the listener drops it (ADR 0067).
@@ -541,7 +547,10 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let accept = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.cancelled() => break,
+                () = page.owner.cancelled() => {
+                    page_end_reason = Some(owner_cancel_cut_reason(&page));
+                    break;
+                }
                 reason = lease_guard.ended() => {
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
@@ -601,7 +610,10 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let upgraded = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.cancelled() => break,
+                () = page.owner.cancelled() => {
+                    page_end_reason = Some(owner_cancel_cut_reason(&page));
+                    break;
+                }
                 reason = lease_guard.ended() => {
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
@@ -669,11 +681,27 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             task_shutdown.cancel();
             (on_detached)(ended.reason).await;
             drop(ended.teardown_guard.take());
-            // (d) Now send the deferred `Browser.close` `{}` reply (if any), flush a
-            //     clean RFC 6455 WebSocket Close frame, and drop the socket.
+            // (d) Now send any deferred `Browser.close` `{}` reply, deferred
+            //     `attach_ended` error for an interrupted in-flight command,
+            //     and deferred RFC 6455 `CloseFrame` for `Closed`/`PageClosed`/
+            //     `RunEnded`, then flush a clean WebSocket close and drop the
+            //     socket (ADR 0089; #4748/#921).
             if let Some((id, session_id)) = ended.pending_close_reply.take() {
                 let _ =
                     send_ws_result(&mut ended.ws_tx, &id, session_id.as_deref(), json!({})).await;
+            }
+            if let Some(err) = ended.pending_attach_ended_error.take() {
+                let _ = send_attach_ended_error(
+                    &mut ended.ws_tx,
+                    &err.id,
+                    err.session_id.as_deref(),
+                    &err.reason,
+                    err.work_item_id.as_deref(),
+                )
+                .await;
+            }
+            if let Some(close_reason) = ended.pending_close_frame.take() {
+                let _ = send_ws_close(&mut ended.ws_tx, &close_reason).await;
             }
             let _ = ended.ws_tx.close().await;
             drop(ended);
@@ -715,15 +743,158 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     })
 }
 
-/// Deferred reply + WebSocket handles kept open across teardown so the client
-/// only observes `Browser.close` `{}` or WebSocket EOF after cleanup,
-/// Fingerprint re-apply, and `Session` `Lent -> Open` have completed.
+/// Deferred `attach_ended` JSON-RPC error for a command interrupted by a
+/// non-lease attach end (`closed`, `page_closed`, `run_ended`), sent in step
+/// `(d)` after cleanup, listener revocation, and `on_detached` (ADR 0089;
+/// #4748/#921).
+struct PendingAttachEndedError {
+    id: Value,
+    session_id: Option<String>,
+    reason: AttachEndReason,
+    work_item_id: Option<String>,
+}
+
+/// Deferred reply, error, close frame, and WebSocket handles kept open across
+/// teardown so the client only observes `Browser.close` `{}`, a non-lease
+/// `attach_ended` error, or WebSocket close after cleanup, listener
+/// revocation, Fingerprint re-apply, and `Session` `Lent -> Open` have
+/// completed (ADR 0089; #4748/#921).
 struct ConnectionEnded<S> {
     reason: AttachCutReason,
     pending_close_reply: Option<(Value, Option<String>)>,
+    pending_attach_ended_error: Option<Box<PendingAttachEndedError>>,
+    pending_close_frame: Option<AttachEndReason>,
     ws_tx: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     _ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
     teardown_guard: Option<LendTeardownGuard>,
+}
+
+/// Reads client WebSocket frames while allowing in-flight CDP command awaits
+/// to observe client close/disconnect immediately without dropping pipelined
+/// messages.
+struct WsInbox<S> {
+    ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    buffered: VecDeque<Message>,
+}
+
+impl<S> WsInbox<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    fn new(
+        ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    ) -> Self {
+        Self {
+            ws_rx,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    async fn next_message(&mut self) -> Option<Message> {
+        if let Some(message) = self.buffered.pop_front() {
+            return Some(message);
+        }
+        match self.ws_rx.next().await {
+            Some(Ok(message)) => Some(message),
+            Some(Err(_)) | None => None,
+        }
+    }
+
+    async fn wait_for_close(&mut self) {
+        loop {
+            if self.buffered.len() >= MAX_BUFFERED_WS_MESSAGES {
+                std::future::pending::<()>().await;
+            }
+            match self.ws_rx.next().await {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(message)) => self.buffered.push_back(message),
+            }
+        }
+    }
+
+    fn into_stream(
+        self,
+    ) -> futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>> {
+        self.ws_rx
+    }
+}
+
+/// Why an attach or in-flight CDP command was cut.
+enum CommandInterrupt {
+    /// Urgent handler lease cut (ADR 0003): send `attach_ended` error and
+    /// WebSocket `CloseFrame` immediately before teardown.
+    Lease(AttachEndReason),
+    /// Non-lease attach end (`closed`, `page_closed`, `run_ended`): defer
+    /// `attach_ended` error and `CloseFrame` until teardown step `(d)` after
+    /// cleanup, listener revocation, and `on_detached` (ADR 0089; #4748/#921).
+    Deferred {
+        cut: AttachCutReason,
+        close: AttachEndReason,
+    },
+    /// Client closed or dropped the WebSocket while the command was in flight.
+    ClientDisconnected,
+}
+
+/// Resolved outcome of an interrupted in-flight CDP command.
+struct InterruptedCommand {
+    reason: AttachCutReason,
+    pending_error: Option<Box<PendingAttachEndedError>>,
+    pending_close_frame: Option<AttachEndReason>,
+}
+
+/// Bundles all five attach-cut signals monitored while a CDP command is in
+/// flight (`shutdown`, `lease_guard`, `page.owner`, `page_ended`, and client
+/// WebSocket close).
+struct CommandCutWatch<'a, S, F> {
+    shutdown: &'a CancellationToken,
+    lease_guard: &'a mut LeaseGuard,
+    page: &'a OpenPage,
+    close_reason: &'a crate::sync::Mutex<Option<AttachCutReason>>,
+    page_ended: Pin<&'a mut F>,
+    ws_inbox: &'a mut WsInbox<S>,
+}
+
+impl<S, F> CommandCutWatch<'_, S, F>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = CallError>,
+{
+    fn work_item_id(&self) -> Option<&str> {
+        self.lease_guard.work_item_id.as_deref()
+    }
+
+    async fn wait_for_interrupt(&mut self, watch_lifecycle: bool) -> CommandInterrupt {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled(), if watch_lifecycle => {
+                classify_cut_for_interrupt(resolve_cut_reason(
+                    self.lease_guard,
+                    self.page,
+                    self.close_reason,
+                    AttachCutReason::Closed,
+                ))
+            }
+            reason = self.lease_guard.ended() => CommandInterrupt::Lease(reason),
+            () = self.page.owner.cancelled(), if watch_lifecycle => {
+                classify_cut_for_interrupt(resolve_cut_reason(
+                    self.lease_guard,
+                    self.page,
+                    self.close_reason,
+                    owner_cancel_cut_reason(self.page),
+                ))
+            }
+            ended = self.page_ended.as_mut(), if watch_lifecycle => {
+                let default = page_end_cut_reason(self.page, &ended);
+                classify_cut_for_interrupt(resolve_cut_reason(
+                    self.lease_guard,
+                    self.page,
+                    self.close_reason,
+                    default,
+                ))
+            }
+            () = self.ws_inbox.wait_for_close() => CommandInterrupt::ClientDisconnected,
+        }
+    }
 }
 
 /// An event forwarded from an attached target session back to the WS loop.
@@ -755,7 +926,8 @@ async fn serve_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (mut ws_tx, ws_rx) = ws.split();
+    let mut ws_inbox = WsInbox::new(ws_rx);
     let driver = &page.driver;
     // Scope per-target correlation for this Lent page so only tabs the library
     // creates via Target.createTarget are taken under the Session's Fetch
@@ -776,6 +948,8 @@ where
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
     let mut pending_close_reply: Option<(Value, Option<String>)> = None;
+    let mut pending_attach_ended_error: Option<Box<PendingAttachEndedError>> = None;
+    let mut pending_close_frame: Option<AttachEndReason> = None;
 
     let mut browser_events = driver.subscribe_raw_cdp(RawCdpTarget::Browser);
     let (event_tx, mut event_rx) = mpsc::channel::<SessionEventMsg>(256);
@@ -788,34 +962,25 @@ where
             biased;
             () = shutdown.cancelled() => {
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
-                if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
-                }
-                break reason;
+                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
             }
             reason = lease_guard.ended() => {
                 let _ = send_ws_close(&mut ws_tx, &reason).await;
                 break AttachCutReason::from(reason);
             }
             () = page.owner.cancelled() => {
-                let default = if page.run.identity.owner().is_cancelled() {
-                    AttachCutReason::RunEnded
-                } else {
-                    AttachCutReason::PageClosed
-                };
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, default);
-                if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
-                }
-                break reason;
+                let reason = resolve_cut_reason(
+                    lease_guard,
+                    page,
+                    &close_reason,
+                    owner_cancel_cut_reason(page),
+                );
+                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
             }
             ended = &mut page_ended => {
                 let default = page_end_cut_reason(page, &ended);
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, default);
-                if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
-                }
-                break reason;
+                break finish_idle_cut(&mut ws_tx, &mut pending_close_frame, reason).await;
             }
             Some(msg) = event_rx.recv() => {
                 if !client_sessions.contains_key(&msg.session_id) {
@@ -875,8 +1040,8 @@ where
                     break AttachCutReason::ClientDisconnected;
                 }
             }
-            incoming = ws_rx.next() => {
-                let Some(Ok(message)) = incoming else {
+            incoming = ws_inbox.next_message() => {
+                let Some(message) = incoming else {
                     break AttachCutReason::ClientDisconnected;
                 };
                 match message {
@@ -977,10 +1142,18 @@ where
                                 {
                                     obj.insert("browserContextId".to_owned(), Value::String(ctx_id.clone()));
                                 }
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
                                 if let Err(cut) = forward_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut cut_watch,
                                     &id,
                                     session_id,
                                     method,
@@ -988,10 +1161,15 @@ where
                                 )
                                 .await
                                 {
-                                    break cut;
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    break cut.reason;
                                 }
                             }
                             CommandDecision::HandleTargets => {
+                                let closing_lent_target = method == "Target.closeTarget"
+                                    && params.get("targetId").and_then(Value::as_str)
+                                        == Some(lent_target_id.as_str());
                                 let mut state = TargetHandlerState {
                                     ctx_id: &ctx_id,
                                     lent_target_id: &lent_target_id,
@@ -1010,9 +1188,19 @@ where
                                     on_target_detached: &on_target_detached,
                                     on_lent_target_closed: &on_lent_target_closed,
                                 };
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
                                 let outcome = tokio::select! {
                                     biased;
-                                    reason = lease_guard.ended() => Err(reason),
+                                    interrupt = cut_watch.wait_for_interrupt(!closing_lent_target) => {
+                                        Err(interrupt)
+                                    }
                                     res = handle_target_command(
                                         driver,
                                         page,
@@ -1026,15 +1214,18 @@ where
                                     ) => Ok(res),
                                 };
                                 match outcome {
-                                    Err(reason) => {
-                                        break cut_ws_on_lease_end(
+                                    Err(interrupt) => {
+                                        let cut = finish_command_interrupt(
                                             &mut ws_tx,
                                             &id,
                                             session_id,
-                                            reason,
-                                            lease_guard.work_item_id.as_deref(),
+                                            cut_watch.work_item_id(),
+                                            interrupt,
                                         )
                                         .await;
+                                        pending_attach_ended_error = cut.pending_error;
+                                        pending_close_frame = cut.pending_close_frame;
+                                        break cut.reason;
                                     }
                                     Ok(Err(())) => break AttachCutReason::ClientDisconnected,
                                     Ok(Ok(())) => {}
@@ -1044,11 +1235,19 @@ where
                                 let call = Call::Action {
                                     operation: "page.lend",
                                 };
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
                                 let history_check = match session_id {
                                     Some(sid) => {
                                         let outcome = tokio::select! {
                                             biased;
-                                            reason = lease_guard.ended() => Err(reason),
+                                            interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
                                             res = check_shared_host_history(
                                                 driver,
                                                 RawCdpTarget::Session(sid),
@@ -1058,15 +1257,18 @@ where
                                             ) => Ok(res),
                                         };
                                         match outcome {
-                                            Err(reason) => {
-                                                break cut_ws_on_lease_end(
+                                            Err(interrupt) => {
+                                                let cut = finish_command_interrupt(
                                                     &mut ws_tx,
                                                     &id,
                                                     session_id,
-                                                    reason,
-                                                    lease_guard.work_item_id.as_deref(),
+                                                    cut_watch.work_item_id(),
+                                                    interrupt,
                                                 )
                                                 .await;
+                                                pending_attach_ended_error = cut.pending_error;
+                                                pending_close_frame = cut.pending_close_frame;
+                                                break cut.reason;
                                             }
                                             Ok(res) => res,
                                         }
@@ -1093,7 +1295,7 @@ where
                                 if let Err(cut) = forward_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut cut_watch,
                                     &id,
                                     session_id,
                                     method,
@@ -1101,7 +1303,9 @@ where
                                 )
                                 .await
                                 {
-                                    break cut;
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    break cut.reason;
                                 }
                             }
                             CommandDecision::Pass => {
@@ -1112,10 +1316,18 @@ where
                                         runtime_enabled.remove(sid);
                                     }
                                 }
+                                let mut cut_watch = CommandCutWatch {
+                                    shutdown: &shutdown,
+                                    lease_guard,
+                                    page,
+                                    close_reason: &close_reason,
+                                    page_ended: page_ended.as_mut(),
+                                    ws_inbox: &mut ws_inbox,
+                                };
                                 if let Err(cut) = forward_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
-                                    lease_guard,
+                                    &mut cut_watch,
                                     &id,
                                     session_id,
                                     method,
@@ -1123,7 +1335,9 @@ where
                                 )
                                 .await
                                 {
-                                    break cut;
+                                    pending_attach_ended_error = cut.pending_error;
+                                    pending_close_frame = cut.pending_close_frame;
+                                    break cut.reason;
                                 }
                             }
                         }
@@ -1187,8 +1401,10 @@ where
     ConnectionEnded {
         reason: end_reason,
         pending_close_reply,
+        pending_attach_ended_error,
+        pending_close_frame,
         ws_tx,
-        _ws_rx: ws_rx,
+        _ws_rx: ws_inbox.into_stream(),
         teardown_guard: Some(teardown_guard),
     }
 }
@@ -2557,6 +2773,84 @@ fn spawn_session_forwarder(
     });
 }
 
+fn classify_cut_for_interrupt(reason: AttachCutReason) -> CommandInterrupt {
+    match reason {
+        AttachCutReason::LeaseLost => CommandInterrupt::Lease(AttachEndReason::LeaseLost),
+        AttachCutReason::LeaseReleased => CommandInterrupt::Lease(AttachEndReason::LeaseReleased),
+        AttachCutReason::Unconfirmed => CommandInterrupt::Lease(AttachEndReason::Unconfirmed),
+        AttachCutReason::Closed => CommandInterrupt::Deferred {
+            cut: AttachCutReason::Closed,
+            close: AttachEndReason::Closed,
+        },
+        AttachCutReason::PageClosed => CommandInterrupt::Deferred {
+            cut: AttachCutReason::PageClosed,
+            close: AttachEndReason::PageClosed,
+        },
+        AttachCutReason::RunEnded => CommandInterrupt::Deferred {
+            cut: AttachCutReason::RunEnded,
+            close: AttachEndReason::RunEnded,
+        },
+        AttachCutReason::BrowserClose | AttachCutReason::ClientDisconnected => {
+            CommandInterrupt::ClientDisconnected
+        }
+    }
+}
+
+async fn finish_idle_cut<S>(
+    ws_tx: &mut S,
+    pending_close_frame: &mut Option<AttachEndReason>,
+    reason: AttachCutReason,
+) -> AttachCutReason
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match classify_cut_for_interrupt(reason) {
+        CommandInterrupt::Lease(attach_reason) => {
+            let _ = send_ws_close(ws_tx, &attach_reason).await;
+            reason
+        }
+        CommandInterrupt::Deferred { cut, close } => {
+            *pending_close_frame = Some(close);
+            cut
+        }
+        CommandInterrupt::ClientDisconnected => reason,
+    }
+}
+
+async fn finish_command_interrupt<S>(
+    ws_tx: &mut S,
+    id: &Value,
+    session_id: Option<&str>,
+    work_item_id: Option<&str>,
+    interrupt: CommandInterrupt,
+) -> InterruptedCommand
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match interrupt {
+        CommandInterrupt::Lease(reason) => InterruptedCommand {
+            reason: cut_ws_on_lease_end(ws_tx, id, session_id, reason, work_item_id).await,
+            pending_error: None,
+            pending_close_frame: None,
+        },
+        CommandInterrupt::Deferred { cut, close } => InterruptedCommand {
+            reason: cut,
+            pending_error: Some(Box::new(PendingAttachEndedError {
+                id: id.clone(),
+                session_id: session_id.map(str::to_owned),
+                reason: close.clone(),
+                work_item_id: work_item_id.map(str::to_owned),
+            })),
+            pending_close_frame: Some(close),
+        },
+        CommandInterrupt::ClientDisconnected => InterruptedCommand {
+            reason: AttachCutReason::ClientDisconnected,
+            pending_error: None,
+            pending_close_frame: None,
+        },
+    }
+}
+
 async fn cut_ws_on_lease_end<S>(
     ws_tx: &mut S,
     id: &Value,
@@ -2572,33 +2866,40 @@ where
     AttachCutReason::from(reason)
 }
 
-async fn forward_raw_while_leased<S>(
+async fn forward_raw_while_leased<S, IO, F>(
     driver: &PageDriver,
     ws_tx: &mut S,
-    lease_guard: &mut LeaseGuard,
+    cut_watch: &mut CommandCutWatch<'_, IO, F>,
     id: &Value,
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<(), AttachCutReason>
+) -> Result<(), InterruptedCommand>
 where
     S: futures_util::Sink<Message> + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = CallError>,
 {
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        reason = lease_guard.ended() => {
-            Err(cut_ws_on_lease_end(
-                ws_tx,
-                id,
-                session_id,
-                reason,
-                lease_guard.work_item_id.as_deref(),
-            )
-            .await)
-        }
-        res = forward_raw(driver, ws_tx, id, session_id, method, params) => {
-            res.map_err(|()| AttachCutReason::ClientDisconnected)
-        }
+        interrupt = cut_watch.wait_for_interrupt(true) => Err(interrupt),
+        res = forward_raw(driver, ws_tx, id, session_id, method, params) => Ok(res),
+    };
+    match outcome {
+        Err(interrupt) => Err(finish_command_interrupt(
+            ws_tx,
+            id,
+            session_id,
+            cut_watch.work_item_id(),
+            interrupt,
+        )
+        .await),
+        Ok(Err(())) => Err(InterruptedCommand {
+            reason: AttachCutReason::ClientDisconnected,
+            pending_error: None,
+            pending_close_frame: None,
+        }),
+        Ok(Ok(())) => Ok(()),
     }
 }
 
@@ -2697,6 +2998,14 @@ where
     send_ws_json(ws_tx, &Value::Object(obj)).await
 }
 
+fn owner_cancel_cut_reason(page: &OpenPage) -> AttachCutReason {
+    if page.run.identity.owner().is_cancelled() {
+        AttachCutReason::RunEnded
+    } else {
+        AttachCutReason::PageClosed
+    }
+}
+
 /// Classifies why a page ended while lent (`run_ended` when the Run itself
 /// stopped or was cancelled, otherwise `page_closed`; ADR 0089).
 fn page_end_cut_reason(page: &OpenPage, ended: &CallError) -> AttachCutReason {
@@ -2730,18 +3039,6 @@ fn resolve_cut_reason(
         .map(AttachCutReason::from)
         .or_else(|| *close_reason.lock())
         .unwrap_or(default)
-}
-
-const fn attach_end_reason(reason: AttachCutReason) -> Option<AttachEndReason> {
-    match reason {
-        AttachCutReason::Closed => Some(AttachEndReason::Closed),
-        AttachCutReason::LeaseLost => Some(AttachEndReason::LeaseLost),
-        AttachCutReason::LeaseReleased => Some(AttachEndReason::LeaseReleased),
-        AttachCutReason::PageClosed => Some(AttachEndReason::PageClosed),
-        AttachCutReason::RunEnded => Some(AttachEndReason::RunEnded),
-        AttachCutReason::Unconfirmed => Some(AttachEndReason::Unconfirmed),
-        AttachCutReason::BrowserClose | AttachCutReason::ClientDisconnected => None,
-    }
 }
 
 async fn send_ws_close<S>(ws_tx: &mut S, reason: &AttachEndReason) -> Result<(), ()>

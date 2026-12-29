@@ -2473,3 +2473,450 @@ fn lending_websocket_sends_close_reason_on_close_page_close_and_run_end() {
     });
     fake.shutdown();
 }
+
+/// An in-flight CDP command (such as an unresolved
+/// `Runtime.evaluate("new Promise(() => {})", { awaitPromise: true })`) is
+/// interrupted immediately when the endpoint closes, the client disconnects,
+/// the page closes, or the Run finishes — never hanging for `timeout.close`
+/// (30 s) — and emits both the `attach_ended` JSON-RPC error and Policy (1008)
+/// `CloseFrame` while preserving pipelined commands on healthy connections
+/// (ADR 0089; issue 1323).
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_cuts_in_flight_command_promptly_on_close_page_close_run_end_and_ws_disconnect() {
+    async fn attach_page_session(
+        ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+        id_base: u64,
+    ) -> String {
+        let (targets, _) =
+            ws_send_and_recv(ws, id_base, "Target.getTargets", None, json!({})).await;
+        let tid = targets["result"]["targetInfos"][0]["targetId"]
+            .as_str()
+            .expect("visible lent target")
+            .to_owned();
+        let (attached, _) = ws_send_and_recv(
+            ws,
+            id_base + 1,
+            "Target.attachToTarget",
+            None,
+            json!({ "targetId": tid, "flatten": true }),
+        )
+        .await;
+        attached["result"]["sessionId"]
+            .as_str()
+            .expect("attached sessionId")
+            .to_owned()
+    }
+
+    async fn send_unresolved_eval(
+        ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+        id: u64,
+        session_id: &str,
+    ) {
+        let frame = json!({
+            "id": id,
+            "sessionId": session_id,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "new Promise(() => {})",
+                "awaitPromise": true,
+            },
+        });
+        ws.send(Message::Text(Utf8Bytes::from(frame.to_string())))
+            .await
+            .unwrap();
+    }
+
+    async fn read_attach_ended_and_close(
+        ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+        expected_id: u64,
+        expected_reason: &str,
+    ) {
+        let mut saw_error = false;
+        let close_frame = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = ws.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                        if parsed.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                            assert_eq!(
+                                parsed["error"]["data"]["code"],
+                                json!("attach_ended"),
+                                "expected attach_ended JSON-RPC error: {parsed}"
+                            );
+                            assert_eq!(
+                                parsed["error"]["data"]["reason"],
+                                json!(expected_reason),
+                                "unexpected attach_ended reason: {parsed}"
+                            );
+                            saw_error = true;
+                        }
+                    }
+                    Ok(Message::Close(Some(frame))) => return frame,
+                    Ok(_) => {}
+                    Err(err) => panic!("WebSocket error before close frame: {err}"),
+                }
+            }
+            panic!("WebSocket closed without CloseFrame");
+        })
+        .await
+        .expect("timed out waiting for attach_ended error + CloseFrame");
+        assert!(
+            saw_error,
+            "expected attach_ended JSON-RPC error for in-flight command id={expected_id} before CloseFrame"
+        );
+        assert_eq!(
+            close_frame.code,
+            tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+        );
+        assert_eq!(close_frame.reason.as_str(), expected_reason);
+    }
+
+    let eval_seen = Arc::new(tokio::sync::Notify::new());
+    let hook_seen = Arc::clone(&eval_seen);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params.get("awaitPromise").and_then(Value::as_bool) == Some(true)
+            {
+                hook_seen.notify_one();
+                return CdpPipeAction::Withhold;
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 1. Pipelined commands stay intact; unresolved Runtime.evaluate + cdp_endpoint.close().
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid1 = lent1["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url1 = lent1["result"]["url"].as_str().unwrap().to_owned();
+            let auth1 = lent1["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws1 = ws_connect(&url1, Some(&auth1), None).await.unwrap();
+            let sid1 = attach_page_session(&mut ws1, 10).await;
+
+            // Pipeline two fast commands back-to-back and confirm neither is dropped.
+            ws1.send(Message::Text(Utf8Bytes::from(
+                json!({ "id": 100, "method": "Target.getTargets", "params": {} }).to_string(),
+            )))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(Utf8Bytes::from(
+                json!({ "id": 101, "method": "Target.getBrowserContexts", "params": {} })
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+            let mut got_ids = Vec::new();
+            while got_ids.len() < 2 {
+                if let Some(Ok(Message::Text(text))) = ws1.next().await {
+                    let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if let Some(id) = parsed.get("id").and_then(Value::as_u64) {
+                        assert!(parsed.get("result").is_some(), "pipelined reply: {parsed}");
+                        got_ids.push(id);
+                    }
+                }
+            }
+            assert_eq!(got_ids, vec![100, 101]);
+
+            send_unresolved_eval(&mut ws1, 501, &sid1).await;
+            tokio::time::timeout(Duration::from_secs(5), eval_seen.notified())
+                .await
+                .expect("Runtime.evaluate reached fake browser");
+
+            let closed1 = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid1 })),
+            )
+            .await
+            .expect("cdp_endpoint.close must not hang while Runtime.evaluate is in flight");
+            assert!(closed1.get("result").is_some(), "close 1: {closed1}");
+            read_attach_ended_and_close(&mut ws1, 501, "closed").await;
+            drop(ws1);
+
+            // 2. Unresolved Runtime.evaluate + client WebSocket close/disconnect releases Session.
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(lent2.get("result").is_some(), "re-lend 2: {lent2}");
+            let url2 = lent2["result"]["url"].as_str().unwrap().to_owned();
+            let auth2 = lent2["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws2 = ws_connect(&url2, Some(&auth2), None).await.unwrap();
+            let sid2 = attach_page_session(&mut ws2, 20).await;
+            send_unresolved_eval(&mut ws2, 502, &sid2).await;
+            tokio::time::timeout(Duration::from_secs(5), eval_seen.notified())
+                .await
+                .expect("Runtime.evaluate 2 reached fake browser");
+            let _ = ws2.close(None).await;
+            drop(ws2);
+
+            // Re-lending succeeds promptly (Session returned to Open without waiting for timeout.close).
+            let lent3 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+                    if resp.get("result").is_some() {
+                        return resp;
+                    }
+                    assert_eq!(
+                        resp["error"]["data"]["code"],
+                        json!("session_reserved"),
+                        "unexpected error waiting for WS disconnect teardown: {resp}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Session must return to Open promptly after client WS disconnect");
+
+            // 3. Unresolved Runtime.evaluate + page.close().
+            let url3 = lent3["result"]["url"].as_str().unwrap().to_owned();
+            let auth3 = lent3["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws3 = ws_connect(&url3, Some(&auth3), None).await.unwrap();
+            let sid3 = attach_page_session(&mut ws3, 30).await;
+            send_unresolved_eval(&mut ws3, 503, &sid3).await;
+            tokio::time::timeout(Duration::from_secs(5), eval_seen.notified())
+                .await
+                .expect("Runtime.evaluate 3 reached fake browser");
+
+            let page_closed = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("page.close", json!({ "page_id": p1 })),
+            )
+            .await
+            .expect("page.close must not hang while Runtime.evaluate is in flight");
+            assert!(
+                page_closed.get("result").is_some(),
+                "page.close: {page_closed}"
+            );
+            read_attach_ended_and_close(&mut ws3, 503, "page_closed").await;
+            drop(ws3);
+
+            // 4. Unresolved Runtime.evaluate + run.finish().
+            let p2 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent4 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let url4 = lent4["result"]["url"].as_str().unwrap().to_owned();
+            let auth4 = lent4["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws4 = ws_connect(&url4, Some(&auth4), None).await.unwrap();
+            let sid4 = attach_page_session(&mut ws4, 40).await;
+            send_unresolved_eval(&mut ws4, 504, &sid4).await;
+            tokio::time::timeout(Duration::from_secs(5), eval_seen.notified())
+                .await
+                .expect("Runtime.evaluate 4 reached fake browser");
+
+            let finished = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc.call("run.finish", json!({ "run_id": RUN })),
+            )
+            .await
+            .expect("run.finish must not hang while Runtime.evaluate is in flight");
+            assert!(finished.get("result").is_some(), "run.finish: {finished}");
+            read_attach_ended_and_close(&mut ws4, 504, "run_ended").await;
+            drop(ws4);
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Non-lease attach ends (`Closed`, `PageClosed`, `RunEnded`) defer the
+/// WebSocket `CloseFrame` until step `(d)` — strictly after `(a)` CDP cleanup
+/// (`Runtime.disable`, `Target.detachFromTarget`), `(b)` listener revocation,
+/// and `(c)` `on_detached` (Session state restoration, Provenance recording,
+/// and `Lent -> Open` transition) have finished (ADR 0089; #4748/#921).
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_defers_ws_close_frame_until_after_cleanup_revoke_and_on_detached() {
+    let pause_reset = Arc::new(AtomicBool::new(false));
+    let reset_seen = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hook_pause = Arc::clone(&pause_reset);
+    let hook_seen = Arc::clone(&reset_seen);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Browser.resetPermissions" && hook_pause.load(Ordering::Acquire) {
+                hook_seen.notify_one();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) = ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+            let (rt, _) = ws_send_and_recv(&mut ws, 3, "Runtime.enable", Some(&sid), json!({})).await;
+            assert!(rt.get("result").is_some());
+
+            // Hold teardown inside step (c) (`on_detached` -> `Browser.resetPermissions`).
+            pause_reset.store(true, Ordering::Release);
+            let close_id = rpc
+                .send_request("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid }))
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), reset_seen.notified())
+                .await
+                .expect("timed out waiting for step (c) Browser.resetPermissions");
+
+            // While step (c) is still in flight:
+            // - step (a) cleanup already ran (`Runtime.disable`, `Target.detachFromTarget`),
+            // - step (b) listener is already revoked (reconnect refused),
+            // - step (d) WebSocket CloseFrame MUST NOT have been sent yet.
+            let log = fake.received();
+            assert!(
+                log.iter().any(|cmd| cmd.method == "Runtime.disable"
+                    && cmd.session_id.as_deref() == Some(sid.as_str())),
+                "step (a) Runtime.disable must precede step (c) on_detached"
+            );
+            assert!(
+                log.iter().any(|cmd| cmd.method == "Target.detachFromTarget"
+                    && cmd.params["sessionId"] == json!(sid)),
+                "step (a) Target.detachFromTarget must precede step (c) on_detached"
+            );
+            assert!(
+                ws_connect(&url, Some(&auth), None).await.is_err(),
+                "step (b) listener must already be revoked during step (c)"
+            );
+            let premature = tokio::time::timeout(Duration::from_millis(120), ws.next()).await;
+            assert!(
+                premature.is_err(),
+                "WebSocket CloseFrame must not arrive before step (c) on_detached completes: {premature:?}"
+            );
+
+            // Release step (c) and verify step (d) now emits CloseFrame(Policy, "closed").
+            pause_reset.store(false, Ordering::Release);
+            let _ = release_tx.send(());
+
+            let frame = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(item) = ws.next().await {
+                    match item {
+                        Ok(Message::Close(Some(frame))) => return frame,
+                        Ok(_) => {}
+                        Err(err) => panic!("WebSocket error waiting for CloseFrame: {err}"),
+                    }
+                }
+                panic!("WebSocket closed without CloseFrame");
+            })
+            .await
+            .expect("timed out waiting for deferred CloseFrame");
+            assert_eq!(
+                frame.code,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+            );
+            assert_eq!(frame.reason.as_str(), "closed");
+
+            // Immediately upon observing CloseFrame, Provenance already recorded
+            // `lent_page_ended` and the Session is back to Open.
+            let prov = read_provenance_entries(&home);
+            assert!(
+                prov.iter().any(|e| e["action"] == json!("lent_page_ended")),
+                "Provenance must already contain lent_page_ended when CloseFrame arrives: {prov:?}"
+            );
+
+            let close_resp = rpc.read_next_response().await;
+            assert_eq!(close_resp["id"].as_u64(), Some(close_id));
+            assert!(close_resp.get("result").is_some(), "close_resp: {close_resp}");
+            drop(ws);
+
+            let re_lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(
+                re_lent.get("result").is_some(),
+                "Session must be Open immediately after CloseFrame: {re_lent}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

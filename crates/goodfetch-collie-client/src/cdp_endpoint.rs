@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use goodfetch_protocol::page::lend::{
     CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointId, CdpEndpointOpened,
@@ -31,13 +32,16 @@ use crate::markers::warn_operation;
 #[derive(Clone)]
 pub struct CdpEndpoint {
     host: Host<CdpEndpointId>,
-    opened: CdpEndpointOpened,
+    opened: Arc<CdpEndpointOpened>,
 }
 
 impl CdpEndpoint {
     /// Wraps the engine's `page.lend` answer under the page's child host.
     pub(crate) fn new(host: Host<CdpEndpointId>, opened: CdpEndpointOpened) -> Self {
-        Self { host, opened }
+        Self {
+            host,
+            opened: Arc::new(opened),
+        }
     }
 
     /// The narrow runtime handle blocking twins use to wait on futures.

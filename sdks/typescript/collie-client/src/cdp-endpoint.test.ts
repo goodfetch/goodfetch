@@ -81,77 +81,73 @@ const ALL_EDGE_RUNTIMES: readonly EdgeRuntime[] = [
 ];
 
 describe("CDPEndpoint", () => {
-  test(
-    "exposes url() and defensive headers(), redacts the token from string/inspect output, and closes idempotently and via await using",
-    { tags: ["story:11-141", "story:11-142", "story:11-146"] },
-    async () => {
-      const url = "ws://127.0.0.1:49152/devtools/browser/page-1.lend-1";
-      const { transport, methods } = scriptedTransport({
-        "run.start": { run_id: "run-lend-1", lifecycle: "running", started_as: "new" },
-        "run.new_page": { page_id: "page-1", session_id: "session-1" },
-        "page.lend": {
-          cdp_endpoint_id: "page-1.lend-1",
-          url,
-          headers: { Authorization: `Bearer ${CANARY_TOKEN}` },
-        },
-        "cdp_endpoint.close": {},
-        "page.close": {},
-        "run.stop": { run_id: "run-lend-1", lifecycle: "stopped" },
-      });
+  test("exposes url() and defensive headers(), redacts the token from string/inspect output, and closes idempotently and via await using", async () => {
+    const url = "ws://127.0.0.1:49152/devtools/browser/page-1.lend-1";
+    const { transport, methods } = scriptedTransport({
+      "run.start": { run_id: "run-lend-1", lifecycle: "running", started_as: "new" },
+      "run.new_page": { page_id: "page-1", session_id: "session-1" },
+      "page.lend": {
+        cdp_endpoint_id: "page-1.lend-1",
+        url,
+        headers: { Authorization: `Bearer ${CANARY_TOKEN}` },
+      },
+      "cdp_endpoint.close": {},
+      "page.close": {},
+      "run.stop": { run_id: "run-lend-1", lifecycle: "stopped" },
+    });
 
-      const connection = await ClientConnection.open({
-        transport,
-        needs: "collie",
-        errorClasses: collieErrorClasses,
-        operationNames: collieOperationNames,
-      });
-      try {
-        const run = await connection.start();
-        const page = await run.newPage();
+    const connection = await ClientConnection.open({
+      transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+    });
+    try {
+      const run = await connection.start();
+      const page = await run.newPage();
 
-        // Explicit idempotent close()
-        const endpoint = await page.lend();
-        expect(endpoint).toBeInstanceOf(CDPEndpoint);
-        expect(endpoint.url()).toBe(url);
-        expect(endpoint.url()).not.toContain(CANARY_TOKEN);
-        expect(endpoint.headers()).toEqual({ Authorization: `Bearer ${CANARY_TOKEN}` });
+      // Explicit idempotent close()
+      const endpoint = await page.lend();
+      expect(endpoint).toBeInstanceOf(CDPEndpoint);
+      expect(endpoint.url()).toBe(url);
+      expect(endpoint.url()).not.toContain(CANARY_TOKEN);
+      expect(endpoint.headers()).toEqual({ Authorization: `Bearer ${CANARY_TOKEN}` });
 
-        // Defensive copy of headers()
-        const leaked: Record<string, string> = { ...endpoint.headers() };
-        leaked["Authorization"] = "mutated";
-        expect(endpoint.headers()["Authorization"]).toBe(`Bearer ${CANARY_TOKEN}`);
+      // Defensive copy of headers()
+      const leaked: Record<string, string> = { ...endpoint.headers() };
+      leaked["Authorization"] = "mutated";
+      expect(endpoint.headers()["Authorization"]).toBe(`Bearer ${CANARY_TOKEN}`);
 
-        // Token never appears in toString() or util.inspect()
-        expect(endpoint.toString()).toContain(url);
-        expect(endpoint.toString()).not.toContain(CANARY_TOKEN);
-        expect(inspect(endpoint)).not.toContain(CANARY_TOKEN);
+      // Token never appears in toString() or util.inspect()
+      expect(endpoint.toString()).toContain(url);
+      expect(endpoint.toString()).not.toContain(CANARY_TOKEN);
+      expect(inspect(endpoint)).not.toContain(CANARY_TOKEN);
 
-        await endpoint.close();
-        await endpoint.close();
-        expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(1);
+      await endpoint.close();
+      await endpoint.close();
+      expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(1);
 
-        // Scoped `await using` closes automatically and idempotently
-        {
-          await using scoped = await page.lend();
-          expect(scoped.url()).toBe(url);
-        }
-        expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(2);
-
-        // Closing the parent page marks a still-open endpoint closed so close() sends nothing
-        const parentOwned = await page.lend();
-        await page.close();
-        await parentOwned.close();
-        expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(2);
-      } finally {
-        await connection.close();
+      // Scoped `await using` closes automatically and idempotently
+      {
+        await using scoped = await page.lend();
+        expect(scoped.url()).toBe(url);
       }
-    },
-  );
+      expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(2);
+
+      // Closing the parent page marks a still-open endpoint closed so close() sends nothing
+      const parentOwned = await page.lend();
+      await page.close();
+      await parentOwned.close();
+      expect(methods.filter((m) => m === "cdp_endpoint.close")).toHaveLength(2);
+    } finally {
+      await connection.close();
+    }
+  });
 
   for (const runtime of ALL_EDGE_RUNTIMES) {
     test(
       `on ${runtime}: page.lend() fails with edge_handlers_unsupported before sending anything`,
-      { tags: ["story:11-7", "story:11-146", "error:edge_handlers_unsupported"] },
+      { tags: ["story:11-7", "error:edge_handlers_unsupported"] },
       async () => {
         const { transport, methods } = scriptedTransport({
           "run.start": { run_id: "run-edge-lend", lifecycle: "running", started_as: "new" },

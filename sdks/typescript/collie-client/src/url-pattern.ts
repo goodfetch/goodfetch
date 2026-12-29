@@ -2,6 +2,7 @@
 // (ADRs 0081, 0117 and 0120; #1300 and #3707).
 import { PatternUnsupportedError } from "./generated/errors.ts";
 import type { PatternConstruct, UrlMatcher } from "./generated/types.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /** What the wire accepts for a crawl's link pattern: a glob string or a tagged `UrlMatcher`. */
 export type WireLinkPattern = string | UrlMatcher;
@@ -30,12 +31,14 @@ function unsupported(
   const pattern = regex.toString();
   const fix =
     "Use a regular expression supported by the engine (no look-around, back-references, or `v` flag), or filter links in code.";
-  return new PatternUnsupportedError(
-    `the URL pattern ${pattern} uses ${description}, which the engine cannot match`,
-    {
-      fix,
-      details: { pattern, construct, fix },
-    },
+  return markLocalValidation(
+    new PatternUnsupportedError(
+      `the URL pattern ${pattern} uses ${description}, which the engine cannot match`,
+      {
+        fix,
+        details: { pattern, construct, fix },
+      },
+    ),
   );
 }
 

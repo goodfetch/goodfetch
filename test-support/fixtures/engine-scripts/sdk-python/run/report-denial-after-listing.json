@@ -1,5 +1,5 @@
 {
-  "description": "A Collie Client lists two Runs. The first report is unavailable. The Connection's token is revoked before the second report.",
+  "description": "A Collie Client lists two Runs with inline reports. The first report is unavailable. The second report is denied after token revocation.",
   "steps": [
     {
       "expect": {
@@ -29,6 +29,7 @@
         "method": "run.list",
         "params": {
           "run_ids": ["offline", "revoked"],
+          "include_report": true,
           "_meta": { "raw": true }
         }
       }
@@ -65,46 +66,34 @@
               "presence": "present",
               "replayed": false
             }
-          ]
-        }
-      }
-    },
-    {
-      "expect": {
-        "method": "run.report",
-        "params": { "run_id": "offline" }
-      }
-    },
-    {
-      "reply": {
-        "error": {
-          "code": -32006,
-          "message": "The state of the Run `offline` is unavailable.",
-          "data": {
-            "code": "run_state_unavailable",
-            "retryable": false,
-            "run_id": "offline",
-            "path": "/home/goodfetch/0.0/runs/offline"
-          }
-        }
-      }
-    },
-    {
-      "expect": {
-        "method": "run.report",
-        "params": { "run_id": "revoked" }
-      }
-    },
-    {
-      "reply": {
-        "error": {
-          "code": -32002,
-          "message": "The Named token was revoked.",
-          "data": {
-            "code": "token_not_authorized",
-            "retryable": false,
-            "reason": "revoked",
-            "operation": "run.report"
+          ],
+          "reports": {
+            "offline": {
+              "status": "unavailable",
+              "error": {
+                "code": -32006,
+                "message": "The state of the Run `offline` is unavailable.",
+                "data": {
+                  "code": "run_state_unavailable",
+                  "retryable": false,
+                  "run_id": "offline",
+                  "path": "/home/goodfetch/0.0/runs/offline"
+                }
+              }
+            },
+            "revoked": {
+              "status": "unavailable",
+              "error": {
+                "code": -32002,
+                "message": "The Named token was revoked.",
+                "data": {
+                  "code": "token_not_authorized",
+                  "retryable": false,
+                  "reason": "revoked",
+                  "operation": "run.report"
+                }
+              }
+            }
           }
         }
       }

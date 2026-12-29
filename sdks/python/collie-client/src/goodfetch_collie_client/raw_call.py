@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from goodfetch_collie_client._internal import handle_id_of, register_handle_id
 from goodfetch_collie_client.generated.errors import ProgramError
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.handle import NotGiven, not_given, whole_milliseconds
 
 if TYPE_CHECKING:
@@ -41,13 +42,15 @@ _META = "_meta"
 
 def _refused(operation: str, reason: str, fix: str) -> ProgramError:
     """The program's error for a raw call refused before it is sent."""
-    return ProgramError(
-        f"{operation}: {reason}",
-        code="invalid_params",
-        group="program",
-        retryable=False,
-        fix=fix,
-        details={"operation": operation},
+    return mark_local_validation(
+        ProgramError(
+            f"{operation}: {reason}",
+            code="invalid_params",
+            group="program",
+            retryable=False,
+            fix=fix,
+            details={"operation": operation},
+        )
     )
 
 

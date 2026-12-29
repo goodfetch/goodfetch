@@ -93,6 +93,7 @@ from goodfetch_collie_client.goodfetch_error import (
     GoodfetchError,
     in_call,
     mark_engine_reply,
+    mark_local_validation,
 )
 
 if TYPE_CHECKING:
@@ -205,8 +206,8 @@ def whole_bound(given: object, *, key: str, fix: str, layer: str | None = None) 
     details: dict[str, object] = {"key": key, "reason": reason}
     if layer is not None:
         details["layer"] = layer
-    raise SettingInvalidError(
-        f"`{key}` is not valid: {reason}", fix=fix, details=details
+    raise mark_local_validation(
+        SettingInvalidError(f"`{key}` is not valid: {reason}", fix=fix, details=details)
     )
 
 
@@ -287,7 +288,13 @@ def _held_deadline(
     value = setting.value
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         return None
-    return _HeldDeadline(limit=setting, value=value, own=False, started_at=started_at)
+    return _HeldDeadline(
+        limit=setting,
+        value=value,
+        own=False,
+        started_at=started_at,
+        rewrite_timeout_param=deadline.rewrite_timeout_param,
+    )
 
 
 def _remaining_ms(deadline: _HeldDeadline) -> float:
@@ -478,6 +485,7 @@ class CallOutcome:
     error: BaseGoodfetchError | None = None
     first_dispatched_timeout_ms: int | None = None
     client_expires_at: float | None = None
+    client_deadline_limit: SettingLimit | None = None
 
 
 @dataclass(frozen=True)
@@ -698,6 +706,34 @@ class Channel:
             on_dispatch=on_dispatch,
         )
 
+    async def stream_outcome(
+        self,
+        method: str,
+        params: object,
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+        deadline: CallDeadline | None = None,
+        resume: Resumable | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> CallOutcome:
+        """Sends `method` as `stream` and returns a typed `CallOutcome`.
+
+        Preserves client-enforced deadline state across single-hop `run_moved`
+        redirects without re-encoding on nominal calls.
+        """
+        return await self._stream_outcome(
+            method,
+            params,
+            notified,
+            sent=sent,
+            deadline=deadline,
+            resume=resume,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
+
     async def stream(
         self,
         method: str,
@@ -876,7 +912,12 @@ class Channel:
             held = waiter.deadline
             client_expires_at = (
                 held.started_at + held.value / 1000
-                if held is not None and held.own and not held.rewrite_timeout_param
+                if held is not None and not held.rewrite_timeout_param
+                else None
+            )
+            client_deadline_limit = (
+                held.limit
+                if held is not None and not held.rewrite_timeout_param
                 else None
             )
             return CallOutcome(
@@ -884,6 +925,7 @@ class Channel:
                 error=raised,
                 first_dispatched_timeout_ms=waiter.first_dispatched_timeout_ms,
                 client_expires_at=client_expires_at,
+                client_deadline_limit=client_deadline_limit,
             )
         return CallOutcome(ok=True, value=outcome.result)
 
@@ -921,11 +963,7 @@ class Channel:
                 told = True
                 sent(message_id)
             deadline = waiter.deadline
-            if (
-                deadline is not None
-                and deadline.own
-                and not deadline.rewrite_timeout_param
-            ):
+            if deadline is not None and not deadline.rewrite_timeout_param:
                 with anyio.CancelScope(
                     deadline=deadline.started_at + deadline.value / 1000
                 ):
@@ -1339,6 +1377,7 @@ class Channel:
                 value=deadline.value,
                 own=False,
                 started_at=now,
+                rewrite_timeout_param=deadline.rewrite_timeout_param,
             )
             waiter.deadline = deadline
         if waiter.resume is not None:

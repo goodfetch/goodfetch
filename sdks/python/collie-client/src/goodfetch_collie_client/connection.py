@@ -70,6 +70,7 @@ from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
 from goodfetch_collie_client.goodfetch_error import (
     BaseGoodfetchError,
     GoodfetchError,
+    mark_local_validation,
     runtime_message,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
@@ -843,6 +844,8 @@ class ClientConnection:
         key: str,
         value: int,
         client_expires_at: float,
+        *,
+        limit: SettingLimit | None = None,
     ) -> DeadlineExceededError:
         from goodfetch_collie_client.generated.models import (
             RunOrigin,
@@ -852,6 +855,16 @@ class ClientConnection:
 
         started_at = client_expires_at - value / 1000
         elapsed = max(0, round((anyio.current_time() - started_at) * 1000))
+        resolved_limit = (
+            limit
+            if limit is not None
+            else SettingLimit(
+                key=key,
+                value=value,
+                layer=SettingsLayer.run,
+                origin=RunOrigin.argument,
+            )
+        )
         return DeadlineExceededError(
             f"the call waited {value} ms after dispatch without an answer",
             code="deadline_exceeded",
@@ -859,12 +872,7 @@ class ClientConnection:
             retryable=True,
             operation=operation,
             fix="Inspect the Run through authorized reads before trying again.",
-            limit=SettingLimit(
-                key=key,
-                value=value,
-                layer=SettingsLayer.run,
-                origin=RunOrigin.argument,
-            ),
+            limit=resolved_limit,
             details={"elapsed": elapsed},
         )
 
@@ -875,6 +883,7 @@ class ClientConnection:
         notified: Callable[[str, object], None] | None,
         *,
         sent: Callable[[int], None] | None = None,
+        deadline: CallDeadline | None = None,
         resume: ResumableStream | None = None,
     ) -> object:
         """Sends `method`, answered once the engine streamed what the Client granted.
@@ -890,7 +899,8 @@ class ClientConnection:
         mid-stream (spec 606, ADR 0055). If another streaming call fails with
         `run_moved` carrying an `advertise_url` before any item arrives, it
         follows the redirect once on a temporary channel and routes credits
-        and cancellation to it until the stream ends (ADR 0055).
+        and cancellation to it until the stream ends (ADR 0055). When
+        `deadline` is given, it bounds the stream and any single-hop redirect.
         It carries its caller's Trace context (ADR 0132).
         """
         self.ensure_owner(method)
@@ -917,25 +927,44 @@ class ClientConnection:
         wrapped_notified = None if notified is None else on_notified
         try:
             if not self._channel.relinks or resume is None:
-                return await self._channel.stream(
-                    method, params, wrapped_notified, sent=on_sent
+                outcome = await self._channel.stream_outcome(
+                    method,
+                    params,
+                    wrapped_notified,
+                    sent=on_sent,
+                    deadline=deadline,
                 )
+            else:
 
-            def resumed_notified(note_method: str, note_params: object) -> None:
-                resume.notified(note_method, note_params)
-                if wrapped_notified is not None:
-                    wrapped_notified(note_method, note_params)
+                def resumed_notified(note_method: str, note_params: object) -> None:
+                    resume.notified(note_method, note_params)
+                    if wrapped_notified is not None:
+                        wrapped_notified(note_method, note_params)
 
-            return await self._channel.stream(
-                method, params, resumed_notified, sent=on_sent, resume=resume
-            )
-        except GoodfetchError as error:
+                outcome = await self._channel.stream_outcome(
+                    method,
+                    params,
+                    resumed_notified,
+                    sent=on_sent,
+                    deadline=deadline,
+                    resume=resume,
+                )
+            if outcome.ok:
+                return outcome.value
+            error = outcome.error
+            if error is None:
+                message = "invariant: failed CallOutcome always carries an error"
+                raise TypeError(message)
             initial_credits = (
                 0 if orig_id is None else self._pending_stream_credits.pop(orig_id, 0)
             )
-            advertise_url = _run_moved_advertise_url(error)
+            advertise_url = (
+                _run_moved_advertise_url(error)
+                if isinstance(error, GoodfetchError)
+                else None
+            )
             if received_any or advertise_url is None or self._hello_params is None:
-                raise
+                raise error
             return await self._follow_stream_run_moved(
                 advertise_url,
                 method,
@@ -943,7 +972,10 @@ class ClientConnection:
                 notified,
                 orig_id=orig_id,
                 initial_credits=initial_credits,
-                original=error,
+                deadline=deadline,
+                client_expires_at=outcome.client_expires_at,
+                client_deadline_limit=outcome.client_deadline_limit,
+                original=cast("GoodfetchError", error),
             )
         finally:
             if orig_id is not None:
@@ -1219,16 +1251,68 @@ class ClientConnection:
         *,
         orig_id: int | None,
         initial_credits: int,
+        deadline: CallDeadline | None = None,
+        client_expires_at: float | None = None,
+        client_deadline_limit: SettingLimit | None = None,
         original: GoodfetchError,
     ) -> object:
         """Follows a `run_moved` redirect once for a streaming call (ADR 0055)."""
         if orig_id is not None:
             self._redirecting_streams[orig_id] = initial_credits
         stream: ByteStream | None = None
+        client_deadline_value = (
+            client_deadline_limit.value
+            if client_deadline_limit is not None
+            and isinstance(client_deadline_limit.value, int)
+            and not isinstance(client_deadline_limit.value, bool)
+            else (deadline.value if deadline is not None else None)
+        )
+        handshake_budget_ms: int | None = None
         try:
+            if (
+                deadline is not None
+                and not deadline.rewrite_timeout_param
+                and client_deadline_value is not None
+                and client_expires_at is not None
+            ):
+                remaining_before = client_expires_at - anyio.current_time()
+                if remaining_before <= 0:
+                    raise self._client_deadline_exceeded(
+                        method,
+                        deadline.key,
+                        client_deadline_value,
+                        client_expires_at,
+                        limit=client_deadline_limit,
+                    )
+                handshake_budget_ms = max(1, math.ceil(remaining_before * 1000))
             stream, channel, _, _ = await self._open_redirect_channel(
-                advertise_url, deadline=None, original=original
+                advertise_url,
+                deadline=deadline,
+                call_budget_ms=handshake_budget_ms,
+                original=original,
             )
+            if (
+                deadline is not None
+                and not deadline.rewrite_timeout_param
+                and client_deadline_value is not None
+                and client_expires_at is not None
+            ):
+                remaining_after = client_expires_at - anyio.current_time()
+                if remaining_after <= 0:
+                    raise self._client_deadline_exceeded(
+                        method,
+                        deadline.key,
+                        client_deadline_value,
+                        client_expires_at,
+                        limit=client_deadline_limit,
+                    )
+                redirect_deadline: CallDeadline | None = CallDeadline(
+                    key=deadline.key,
+                    value=max(1, math.ceil(remaining_after * 1000)),
+                    rewrite_timeout_param=False,
+                )
+            else:
+                redirect_deadline = deadline
             redir_sent = anyio.Event()
             redir_id_holder: list[int] = []
 
@@ -1260,7 +1344,11 @@ class ClientConnection:
                         group.start_soon(grant_initial)
                         try:
                             result = await channel.stream(
-                                method, params, notified, sent=on_redir_sent
+                                method,
+                                params,
+                                notified,
+                                sent=on_redir_sent,
+                                deadline=redirect_deadline,
                             )
                         except (Exception, BaseGoodfetchError) as error:
                             stream_error = error
@@ -2155,19 +2243,21 @@ def prepare_recording_sync(
     if recording.mode == "strict_replay":
         if is_remote:
             if not recording.allow_remote_transfer:
-                raise ReplayNotAllowedError(
-                    "Strict replay refuses transferring a local Response "
-                    "recording to a remote engine unless "
-                    "`allow_remote_transfer=True` is explicitly set.",
-                    details={
-                        "reason": "remote_transfer_not_allowed",
-                        "service": "remote_engine",
-                        "fix": (
-                            "Run strict replay locally, or set "
-                            "`allow_remote_transfer=True` on `recording` to "
-                            "explicitly transfer the archive."
-                        ),
-                    },
+                raise mark_local_validation(
+                    ReplayNotAllowedError(
+                        "Strict replay refuses transferring a local Response "
+                        "recording to a remote engine unless "
+                        "`allow_remote_transfer=True` is explicitly set.",
+                        details={
+                            "reason": "remote_transfer_not_allowed",
+                            "service": "remote_engine",
+                            "fix": (
+                                "Run strict replay locally, or set "
+                                "`allow_remote_transfer=True` on `recording` to "
+                                "explicitly transfer the archive."
+                            ),
+                        },
+                    )
                 )
             return _read_recording_bytes_sync(recording)
         if recording.path and not Path(recording.path).is_absolute():
@@ -2186,10 +2276,12 @@ def _read_recording_bytes_sync(recording: Recording) -> tuple[Recording, str]:
         raw = Path(recording.path).read_bytes()
     except OSError as error:
         reason = str(error)
-        raise RecordingInvalidError(
-            f"Could not read the Response recording `{recording.path}`: {reason}",
-            details={"recording": recording.path, "reason": reason},
-            fix="Record the file again, or name another.",
+        raise mark_local_validation(
+            RecordingInvalidError(
+                f"Could not read the Response recording `{recording.path}`: {reason}",
+                details={"recording": recording.path, "reason": reason},
+                fix="Record the file again, or name another.",
+            )
         ) from error
     return recording, base64.b64encode(raw).decode("ascii")
 

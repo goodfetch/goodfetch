@@ -121,6 +121,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "input_schema_keys": [
         "completeness",
         "ended",
+        "include_report",
         "lifecycle",
         "occurrence",
         "order",
@@ -181,5 +182,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "run.report"
     }
   ],
-  "tools_list_bytes": 16417
+  "tools_list_bytes": 16561
 }

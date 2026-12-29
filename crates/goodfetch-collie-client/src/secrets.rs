@@ -179,7 +179,7 @@ fn failure_of(error: BoxError) -> SecretFailure {
 fn redacted_unavailable(failure: SecretFailure) -> Error {
     let mut details = Map::new();
     details.insert("failure".to_owned(), json!(failure.as_str()));
-    Error::of_protocol_details(
+    Error::redacted_protocol_details(
         &SECRET_UNAVAILABLE,
         "resolveSecret failed".to_owned(),
         details,

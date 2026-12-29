@@ -34,6 +34,7 @@ from goodfetch_collie_client.generated.models import (
     RunParams,
     RunStarted,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.portal import PrivateLoop
 from goodfetch_collie_client.product_connection import open_worker_connection
 
@@ -131,21 +132,28 @@ def prepare_workers(
             function or otherwise not importable at module level.
     """
     if isinstance(workers, bool) or type(workers) is not int or workers < 1:
-        raise SettingInvalidError(
-            f"workers must be a whole number of 1 or more, got {workers!r}",
-            fix="Pass an integer >= 1 for workers.",
-            details={"key": "workers", "reason": "must be a whole number of 1 or more"},
+        raise mark_local_validation(
+            SettingInvalidError(
+                f"workers must be a whole number of 1 or more, got {workers!r}",
+                fix="Pass an integer >= 1 for workers.",
+                details={
+                    "key": "workers",
+                    "reason": "must be a whole number of 1 or more",
+                },
+            )
         )
     if workers == 1:
         return None
     if crawl is None:
-        raise CrawlNotImportableError(
-            "workers > 1 requires a module-level Crawl with handlers",
-            fix=(
-                "Define the Crawl at module level, or omit workers for a "
-                "code-free crawl."
-            ),
-            details={"module": None, "export": None},
+        raise mark_local_validation(
+            CrawlNotImportableError(
+                "workers > 1 requires a module-level Crawl with handlers",
+                fix=(
+                    "Define the Crawl at module level, or omit workers for a "
+                    "code-free crawl."
+                ),
+                details={"module": None, "export": None},
+            )
         )
     module_name, module_file, defined_at_module, handlers = crawl_origin(crawl)
     for handler in handlers:
@@ -271,13 +279,15 @@ def _wait_all_pipes(
 def _not_importable(
     module: str | None, export: str | None, message: str
 ) -> CrawlNotImportableError:
-    return CrawlNotImportableError(
-        message,
-        fix=(
-            "Define the Crawl and its handlers at module level so worker "
-            "processes can import them."
-        ),
-        details={"module": module, "export": export},
+    return mark_local_validation(
+        CrawlNotImportableError(
+            message,
+            fix=(
+                "Define the Crawl and its handlers at module level so worker "
+                "processes can import them."
+            ),
+            details={"module": module, "export": export},
+        )
     )
 
 

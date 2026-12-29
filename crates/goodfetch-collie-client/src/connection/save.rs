@@ -1,7 +1,6 @@
 //! Streaming file and folder saves driven by a [`Core`] connection (ADR 0116).
 
 use std::future::IntoFuture;
-use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::error_code::ErrorCode;
-use goodfetch_protocol::page::{BodyHandle, CHUNK, Chunk};
+use goodfetch_protocol::page::{CHUNK, Chunk};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
@@ -19,13 +18,34 @@ use super::{Core, to_value, typed_params};
 use crate::call::{self, Reply};
 use crate::error::Error;
 use crate::file_saving::{self, FileSaving, FolderSaving};
+use crate::redirect::CloseOnDrop;
 use crate::rpc::{CallFailure, CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender};
 use crate::trace_context;
 
-/// How many `$/chunk` notifications a save takes ahead of those it has
-/// written: the credits it grants when its call is sent, then one more for
-/// each chunk written.
-const CHUNKS_AHEAD: u32 = 16;
+/// How many `$/chunk` notifications a save or remote body read takes ahead of
+/// those it has processed: the credits it grants when its call is sent, then
+/// one more for each chunk handled.
+pub(super) const CHUNKS_AHEAD: u32 = 16;
+
+/// Saved `(method, params)` payload retained for a single-hop `run_moved`
+/// redirect when redirects are enabled on the Connection.
+pub(super) type RedirectSaved = Option<(Arc<str>, Arc<Value>)>;
+
+/// Temporary redirected channel and remaining budget opened for one
+/// streaming `run_moved` hop (`save_file`, `save_folder`, `page.body`).
+pub(super) struct OpenedRedirect {
+    pub(super) guard: CloseOnDrop,
+    pub(super) method: Arc<str>,
+    pub(super) params: OutgoingParams,
+    pub(super) deadline: Option<Deadline>,
+}
+
+/// Result of checking whether a streaming call failure can follow a single-hop
+/// `run_moved` redirect.
+pub(super) enum StreamingRedirect {
+    Open(OpenedRedirect),
+    Original(Error),
+}
 
 impl Core {
     pub(crate) fn save_file<T>(
@@ -104,6 +124,58 @@ impl Core {
         Ok(result)
     }
 
+    pub(super) fn prepare_redirectable_call(
+        &self,
+        method: &Arc<str>,
+        params: Value,
+    ) -> (OutgoingParams, RedirectSaved) {
+        if self.0.redirect.is_enabled() {
+            let shared = Arc::new(params);
+            (
+                OutgoingParams::Shared(Arc::clone(&shared)),
+                Some((Arc::clone(method), shared)),
+            )
+        } else {
+            (OutgoingParams::Owned(params), None)
+        }
+    }
+
+    pub(super) async fn try_open_streaming_redirect(
+        &self,
+        can_redirect: bool,
+        failure: CallFailure,
+        redirect_saved: RedirectSaved,
+        timeout: Option<Duration>,
+    ) -> Result<StreamingRedirect, Error> {
+        if can_redirect
+            && failure.error.code() == ErrorCode::RUN_MOVED
+            && let Some(advertise_url) = failure
+                .error
+                .detail_text("advertise_url")
+                .map(str::to_owned)
+            && let Some((method, shared)) = redirect_saved
+        {
+            let (guard, deadline) = self
+                .0
+                .redirect
+                .open_channel_for_save(
+                    &advertise_url,
+                    failure.client_expires_at,
+                    timeout,
+                    &method,
+                    failure.error,
+                )
+                .await?;
+            return Ok(StreamingRedirect::Open(OpenedRedirect {
+                guard,
+                method,
+                params: OutgoingParams::Shared(shared),
+                deadline,
+            }));
+        }
+        Ok(StreamingRedirect::Original(failure.error))
+    }
+
     async fn saved(
         &self,
         method: String,
@@ -113,15 +185,7 @@ impl Core {
     ) -> Result<Value, Error> {
         let method_arc: Arc<str> = Arc::from(method);
         let deadline = timeout.map(call::kept_by_client);
-        let (call_params, redirect_saved) = if self.0.redirect.is_enabled() {
-            let shared = Arc::new(params);
-            (
-                OutgoingParams::Shared(Arc::clone(&shared)),
-                Some((Arc::clone(&method_arc), shared)),
-            )
-        } else {
-            (OutgoingParams::Owned(params), None)
-        };
+        let (call_params, redirect_saved) = self.prepare_redirectable_call(&method_arc, params);
         let mut _redirect_guard = None;
         let result = match self
             .run_save_call(
@@ -134,41 +198,32 @@ impl Core {
             .await?
         {
             Ok(value) => value,
-            Err(failure)
-                if saving.sink.is_none()
-                    && failure.error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) = failure
-                        .error
-                        .detail_text("advertise_url")
-                        .map(str::to_owned)
-                    && let Some((redir_method, shared)) = redirect_saved =>
+            Err(failure) => match self
+                .try_open_streaming_redirect(
+                    saving.sink.is_none(),
+                    failure,
+                    redirect_saved,
+                    timeout,
+                )
+                .await?
             {
-                let (guard, redirect_deadline) = self
-                    .0
-                    .redirect
-                    .open_channel_for_save(
-                        &advertise_url,
-                        failure.client_expires_at,
-                        timeout,
-                        &redir_method,
-                        failure.error,
-                    )
-                    .await?;
-                saving.sender = guard.sender().clone();
-                let value = self
-                    .run_save_call(
-                        guard.sender(),
-                        redir_method,
-                        OutgoingParams::Shared(shared),
-                        redirect_deadline,
-                        &mut saving,
-                    )
-                    .await?
-                    .map_err(|redirect_failure| redirect_failure.error)?;
-                _redirect_guard = Some(guard);
-                value
-            }
-            Err(failure) => return Err(failure.error),
+                StreamingRedirect::Open(redir) => {
+                    saving.sender = redir.guard.sender().clone();
+                    let value = self
+                        .run_save_call(
+                            redir.guard.sender(),
+                            redir.method,
+                            redir.params,
+                            redir.deadline,
+                            &mut saving,
+                        )
+                        .await?
+                        .map_err(|redirect_failure| redirect_failure.error)?;
+                    _redirect_guard = Some(redir.guard);
+                    value
+                }
+                StreamingRedirect::Original(error) => return Err(error),
+            },
         };
         if result.get("written").and_then(Value::as_bool) != Some(true) {
             self.finish(saving).await?;
@@ -225,30 +280,6 @@ impl Core {
                 None => SavingSink::create_at(kind, &given, path, &call)?,
             };
             sink.finish()
-        })
-        .await
-    }
-
-    pub(crate) async fn read_body(&self, handle: BodyHandle) -> Result<Vec<u8>, Error> {
-        self.run_blocking(move || {
-            let path = PathBuf::from(handle.path);
-            let unreadable = |source| Error::body_unreadable(&path, source);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a blocking task on the Connection's tracker reads the file"
-            )]
-            let bytes = std::fs::read(&path).map_err(unreadable)?;
-            if u64::try_from(bytes.len()).ok() != Some(handle.size) {
-                return Err(unreadable(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "the file holds {} bytes where the body has {}",
-                        bytes.len(),
-                        handle.size
-                    ),
-                )));
-            }
-            Ok(bytes)
         })
         .await
     }

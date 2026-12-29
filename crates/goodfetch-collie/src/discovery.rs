@@ -541,6 +541,7 @@ fn project_refused(error: SettingsError, path: &str) -> Error {
                     fix: fix.clone(),
                 },
             )
+            .mark_local_validation()
         }
         other => unreachable!(
             "invariant: project_settings refuses a file only as invalid or of another format, not {other:?}"

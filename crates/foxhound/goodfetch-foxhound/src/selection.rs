@@ -933,4 +933,75 @@ mod tests {
         drop(connection);
         peer.abort();
     }
+
+    #[test]
+    fn foxhound_pre_send_validation_errors_classify_as_unsent_invalid_input() {
+        use goodfetch_collie_client::{StartFailureKind, classify_start_error};
+        use goodfetch_protocol::foxhound::error_code;
+
+        use crate::Crawl;
+
+        struct FailingPayload;
+        impl serde::Serialize for FailingPayload {
+            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for FailingPayload {
+            fn deserialize<D: serde::Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
+                Ok(Self)
+            }
+        }
+
+        // 1. Unhandled Label (`label_unhandled`) produced before crawl.start is sent.
+        let mut crawl = Crawl::new();
+        let handled = crawl.label::<()>("handled").expect("declare handled label");
+        crawl
+            .handle(&handled, |_| async { Ok(()) })
+            .expect("attach handler");
+        let _unhandled = crawl
+            .label::<()>("unhandled")
+            .expect("declare unhandled label");
+        let unhandled_err =
+            SelectedCrawlSpec::new(&crawl, [Seed::new("https://example.test/", &handled, ())])
+                .unwrap_err();
+        assert_eq!(unhandled_err.code(), error_code::LABEL_UNHANDLED);
+        assert!(matches!(
+            classify_start_error(&unhandled_err, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        // 2. Unknown Label (`label_unknown`) from another crawl.
+        let mut other = Crawl::new();
+        let foreign = other.label::<()>("foreign").expect("declare foreign label");
+        let unknown_err = crawl.handle(&foreign, |_| async { Ok(()) }).unwrap_err();
+        assert_eq!(unknown_err.code(), error_code::LABEL_UNKNOWN);
+        assert!(matches!(
+            classify_start_error(&unknown_err, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+
+        // 3. Local Payload refusal (`payload_invalid`) on pre-send serialization.
+        let mut payload_crawl = Crawl::new();
+        let payload_label = payload_crawl
+            .label::<FailingPayload>("with-payload")
+            .expect("declare payload label");
+        payload_crawl
+            .handle(&payload_label, |_| async { Ok(()) })
+            .expect("attach handler");
+        let payload_err = SelectedCrawlSpec::new(
+            &payload_crawl,
+            [Seed::new(
+                "https://example.test/",
+                &payload_label,
+                FailingPayload,
+            )],
+        )
+        .unwrap_err();
+        assert_eq!(payload_err.code(), error_code::PAYLOAD_INVALID);
+        assert!(matches!(
+            classify_start_error(&payload_err, false),
+            StartFailureKind::Unsent(UnsentReason::InvalidInput)
+        ));
+    }
 }

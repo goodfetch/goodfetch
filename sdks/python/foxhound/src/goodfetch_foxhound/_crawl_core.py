@@ -46,6 +46,7 @@ from goodfetch_collie_client.generated.models import (
     UrlMatcher,
 )
 from goodfetch_collie_client.generated.models import Locator as LocatorId
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.handle import NotGiven, timeout_of
 from goodfetch_collie_client.json_values import non_json
 from goodfetch_collie_client.raw_call import carried_id
@@ -753,14 +754,16 @@ class _Push:
             )
             for record in records
         )
-        return RecordInvalidError(
-            f"the Dataset {self.dataset} did not stage {named}",
-            fix="Push Records its Dataset's schema accepts, made of JSON values "
-            "only, each holding every field of its Dataset's key.",
-            details={
-                "dataset": self.dataset,
-                "records": [record.model_dump(mode="json") for record in records],
-            },
+        return mark_local_validation(
+            RecordInvalidError(
+                f"the Dataset {self.dataset} did not stage {named}",
+                fix="Push Records its Dataset's schema accepts, made of JSON values "
+                "only, each holding every field of its Dataset's key.",
+                details={
+                    "dataset": self.dataset,
+                    "records": [record.model_dump(mode="json") for record in records],
+                },
+            )
         )
 
     def reconcile_engine_error(self, engine: RecordInvalidError) -> NoReturn:
@@ -936,24 +939,28 @@ class _Crawl:
         """The `dataset` handle this crawl's `dataset` returned."""
         declared = self.dataset_handles.get(dataset.name)
         if declared is None or declared is not dataset:
-            raise DatasetUnknownError(
-                f"the Crawl does not declare the Dataset {dataset.name}",
-                fix="Use a Dataset this crawl's `crawl.dataset` returned, or declare "
-                "it on this crawl.",
-                details={
-                    "dataset": dataset.name,
-                    "declared": list(self.dataset_handles),
-                },
+            raise mark_local_validation(
+                DatasetUnknownError(
+                    f"the Crawl does not declare the Dataset {dataset.name}",
+                    fix="Use a Dataset this crawl's `crawl.dataset` returned, "
+                    "or declare it on this crawl.",
+                    details={
+                        "dataset": dataset.name,
+                        "declared": list(self.dataset_handles),
+                    },
+                )
             )
         return declared
 
     def unknown(self, name: str) -> LabelUnknownError:
         """The `label_unknown` of a Label `name` this crawl does not declare."""
-        return LabelUnknownError(
-            f"the Crawl does not declare the Label {name}",
-            fix="Use a Label this crawl's `crawl.label` returned, or declare it "
-            "on this crawl.",
-            details={"label": name, "declared": list(self.labels)},
+        return mark_local_validation(
+            LabelUnknownError(
+                f"the Crawl does not declare the Label {name}",
+                fix="Use a Label this crawl's `crawl.label` returned, or declare it "
+                "on this crawl.",
+                details={"label": name, "declared": list(self.labels)},
+            )
         )
 
 
@@ -1031,11 +1038,13 @@ class CrawlDeclarationBase:
         crawl = _crawls[self]
         if name in crawl.labels:
             message = f"the Crawl already declares the Label {name}"
-            raise LabelDuplicateError(
-                message,
-                fix="Declare each Label once, and use the Label the first "
-                "`crawl.label` returned.",
-                details={"label": name},
+            raise mark_local_validation(
+                LabelDuplicateError(
+                    message,
+                    fix="Declare each Label once, and use the Label the first "
+                    "`crawl.label` returned.",
+                    details={"label": name},
+                )
             )
         label = Label[Any](name)
         if payload is not None:
@@ -1078,11 +1087,13 @@ class CrawlDeclarationBase:
         """
         crawl = _crawls[self]
         if any(declared.name == name for declared in crawl.datasets):
-            raise DatasetDuplicateError(
-                f"the Crawl already declares the Dataset {name}",
-                fix="Declare each Dataset once, and use the Dataset the first "
-                "`crawl.dataset` returned.",
-                details={"dataset": name},
+            raise mark_local_validation(
+                DatasetDuplicateError(
+                    f"the Crawl already declares the Dataset {name}",
+                    fix="Declare each Dataset once, and use the Dataset the first "
+                    "`crawl.dataset` returned.",
+                    details={"dataset": name},
+                )
             )
         codec = None if schema is None else schema_codec(schema)
         if codec is not None and key is not None:
@@ -1119,32 +1130,38 @@ class CrawlDeclarationBase:
         )
         resolved = name if name else (fn_name or f"{stage}#{position}")
         if any(existing.wire.name == resolved for existing in crawl.hooks):
-            raise HookDuplicateError(
-                f"the Crawl already declares a Hook named `{resolved}` "
-                f"(refused at stage `{stage}`)",
-                fix="Give each Hook its own `name`.",
-                details={"hook": resolved, "stage": stage},
+            raise mark_local_validation(
+                HookDuplicateError(
+                    f"the Crawl already declares a Hook named `{resolved}` "
+                    f"(refused at stage `{stage}`)",
+                    fix="Give each Hook its own `name`.",
+                    details={"hook": resolved, "stage": stage},
+                )
             )
         wire_labels: list[str] | None = None
         if labels is not None:
             if len(labels) == 0:
-                raise HookIneffectiveError(
-                    f"the Hook `{resolved}` at stage `{stage}` has an empty `labels` "
-                    "list and can never run",
-                    fix="Scope the Hook to at least one Label it can see, or omit "
-                    "`labels` to run for every Label.",
-                    details={"hook": resolved, "stage": stage},
+                raise mark_local_validation(
+                    HookIneffectiveError(
+                        f"the Hook `{resolved}` at stage `{stage}` has an empty "
+                        "`labels` list and can never run",
+                        fix="Scope the Hook to at least one Label it can see, or omit "
+                        "`labels` to run for every Label.",
+                        details={"hook": resolved, "stage": stage},
+                    )
                 )
             wire_labels = [crawl.declared(label).label.name for label in labels]
         wire_datasets: list[str] | None = None
         if datasets is not None:
             if len(datasets) == 0:
-                raise HookIneffectiveError(
-                    f"the Hook `{resolved}` at stage `{stage}` has an empty `datasets` "
-                    "list and can never run",
-                    fix="Scope the Hook to at least one Dataset it can see, or omit "
-                    "`datasets` to run for every Dataset.",
-                    details={"hook": resolved, "stage": stage},
+                raise mark_local_validation(
+                    HookIneffectiveError(
+                        f"the Hook `{resolved}` at stage `{stage}` has an empty "
+                        "`datasets` list and can never run",
+                        fix="Scope the Hook to at least one Dataset it can see, "
+                        "or omit `datasets` to run for every Dataset.",
+                        details={"hook": resolved, "stage": stage},
+                    )
                 )
             wire_datasets = [
                 crawl.declared_dataset(dataset).name for dataset in datasets
@@ -1163,10 +1180,12 @@ class CrawlDeclarationBase:
         declared = _crawls[self].declared(label)
         if declared.handler is not None:
             message = f"the Label {label.name} already has a handler"
-            raise LabelDuplicateError(
-                message,
-                fix="Attach one handler to each Label.",
-                details={"label": label.name},
+            raise mark_local_validation(
+                LabelDuplicateError(
+                    message,
+                    fix="Attach one handler to each Label.",
+                    details={"label": label.name},
+                )
             )
         declared.handler = handler
 
@@ -1532,12 +1551,14 @@ def _check_key(dataset: str, schema: JSONObject, key: Sequence[str]) -> None:
     missing = next((name for name in key if name not in requires), None)
     if missing is None:
         return
-    raise DatasetKeyInvalidError(
-        f"the Dataset {dataset}'s key names {missing}, which is no top-level field "
-        "its schema requires",
-        fix="Key a Dataset only by fields its schema requires, or require the "
-        "field in its schema.",
-        details={"dataset": dataset, "reason": "not_required", "field": missing},
+    raise mark_local_validation(
+        DatasetKeyInvalidError(
+            f"the Dataset {dataset}'s key names {missing}, which is no top-level "
+            "field its schema requires",
+            fix="Key a Dataset only by fields its schema requires, or require the "
+            "field in its schema.",
+            details={"dataset": dataset, "reason": "not_required", "field": missing},
+        )
     )
 
 
@@ -1546,12 +1567,14 @@ def _payload_refused(label: str, issues: list[dict[str, str]]) -> PayloadInvalid
     named = "; ".join(
         f"{issue['path'] or 'its root'}: {issue['message']}" for issue in issues
     )
-    return PayloadInvalidError(
-        f"the Payload for the Label {label} was not sent: {named}",
-        fix="Send a Payload its Label's schema accepts, made of JSON values only: "
-        "a string, a finite number, a boolean, None, a list or a dict with "
-        "string keys.",
-        details={"label": label, "issues": issues},
+    return mark_local_validation(
+        PayloadInvalidError(
+            f"the Payload for the Label {label} was not sent: {named}",
+            fix="Send a Payload its Label's schema accepts, made of JSON values only: "
+            "a string, a finite number, a boolean, None, a list or a dict with "
+            "string keys.",
+            details={"label": label, "issues": issues},
+        )
     )
 
 
@@ -1608,11 +1631,13 @@ def check_startable(
     for name, label in declared.labels.items():
         if label.handler is None:
             message = f"the Crawl attaches no handler to the Label {name}"
-            raise LabelUnhandledError(
-                message,
-                fix="Attach one with `@crawl.handle(label)`, or stop declaring "
-                "the Label.",
-                details={"label": name},
+            raise mark_local_validation(
+                LabelUnhandledError(
+                    message,
+                    fix="Attach one with `@crawl.handle(label)`, or stop declaring "
+                    "the Label.",
+                    details={"label": name},
+                )
             )
     for seed_item in seeds:
         named = (
@@ -1736,10 +1761,13 @@ def run_handler_declaration(
     state = _crawls[crawl]
     declared = state.declared(label)
     if declared.handler is None:
-        raise LabelUnhandledError(
-            f"the Crawl attaches no handler to the Label {label.name}",
-            fix="Attach one with `@crawl.handle(label)`, or stop declaring the Label.",
-            details={"label": label.name},
+        raise mark_local_validation(
+            LabelUnhandledError(
+                f"the Crawl attaches no handler to the Label {label.name}",
+                fix="Attach one with `@crawl.handle(label)`, or stop declaring "
+                "the Label.",
+                details={"label": label.name},
+            )
         )
     labels, dataset_list = crawl_declaration(crawl)
     datasets = {dataset.name: dataset for dataset in dataset_list}
@@ -1756,12 +1784,14 @@ def encode_handler_payload(
     if codec is None:
         if payload is None:
             return None
-        raise PayloadInvalidError(
-            f"The Label `{label_name}` declares no Payload, so passing a payload "
-            "is invalid.",
-            fix="Omit `payload` when calling `run_handler` for a Label without a "
-            "payload schema.",
-            details={"label": label_name, "issues": []},
+        raise mark_local_validation(
+            PayloadInvalidError(
+                f"The Label `{label_name}` declares no Payload, so passing a payload "
+                "is invalid.",
+                fix="Omit `payload` when calling `run_handler` for a Label without a "
+                "payload schema.",
+                details={"label": label_name, "issues": []},
+            )
         )
     encoded = _payload_field(label, payload)
     return encoded.get("payload")
@@ -1794,10 +1824,12 @@ def dataset_unknown_error(
     dataset: Dataset[Any], declared: Sequence[str]
 ) -> DatasetUnknownError:
     """Builds `DatasetUnknownError` when `dataset` does not belong to the crawl."""
-    return DatasetUnknownError(
-        f"the Crawl does not declare the Dataset {dataset.name}",
-        fix="Use a Dataset declared on the same Crawl passed to `run_handler`.",
-        details={"dataset": dataset.name, "declared": list(declared)},
+    return mark_local_validation(
+        DatasetUnknownError(
+            f"the Crawl does not declare the Dataset {dataset.name}",
+            fix="Use a Dataset declared on the same Crawl passed to `run_handler`.",
+            details={"dataset": dataset.name, "declared": list(declared)},
+        )
     )
 
 
@@ -1833,40 +1865,49 @@ def run_hook_declaration(
                 f"did you mean `{closest}`?"
             )
             fix = f"Pass `{closest}` or name the Hook explicitly with `name=...`."
-        raise HookUnknownError(
-            message,
-            fix=fix,
-            details={"hook": hook_name, "closest": closest},
+        raise mark_local_validation(
+            HookUnknownError(
+                message,
+                fix=fix,
+                details={"hook": hook_name, "closest": closest},
+            )
         )
 
     if label is not None:
         declared_lbl = state.declared(label)
         if target.wire.labels is not None and label.name not in target.wire.labels:
-            raise ValueInvalidError(
-                f"Hook `{hook_name}` is scoped to Labels {target.wire.labels!r}, "
-                f"not `{label.name}`.",
-                fix="Pass a Label that this Hook is scoped to.",
-                details={"field": "label", "hook": hook_name, "label": label.name},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    f"Hook `{hook_name}` is scoped to Labels {target.wire.labels!r}, "
+                    f"not `{label.name}`.",
+                    fix="Pass a Label that this Hook is scoped to.",
+                    details={"field": "label", "hook": hook_name, "label": label.name},
+                )
             )
         resolved_label = declared_lbl.label
     elif target.wire.labels is not None and len(target.wire.labels) == 1:
         only_name = target.wire.labels[0]
         entry = state.labels.get(only_name)
         if entry is None:
-            raise ValueInvalidError(
-                f"`run_hook` for `{hook_name}` requires `label`.",
-                fix="Pass `label=` naming one of the Labels this Hook is scoped to.",
-                details={"field": "label", "hook": hook_name},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    f"`run_hook` for `{hook_name}` requires `label`.",
+                    fix="Pass `label=` naming one of the Labels this Hook is "
+                    "scoped to.",
+                    details={"field": "label", "hook": hook_name},
+                )
             )
         resolved_label = entry.label
     elif len(state.labels) == 1:
         resolved_label = next(iter(state.labels.values())).label
     else:
-        raise ValueInvalidError(
-            f"`run_hook` for `{hook_name}` requires `label` when multiple or "
-            "no Labels match.",
-            fix="Pass `label=` naming one of the Labels this Hook is scoped to.",
-            details={"field": "label", "hook": hook_name},
+        raise mark_local_validation(
+            ValueInvalidError(
+                f"`run_hook` for `{hook_name}` requires `label` when multiple or "
+                "no Labels match.",
+                fix="Pass `label=` naming one of the Labels this Hook is scoped to.",
+                details={"field": "label", "hook": hook_name},
+            )
         )
 
     dataset_name: str | None = None
@@ -1876,15 +1917,17 @@ def run_hook_declaration(
             target.wire.datasets is not None
             and dataset.name not in target.wire.datasets
         ):
-            raise ValueInvalidError(
-                f"Hook `{hook_name}` is scoped to Datasets {target.wire.datasets!r}, "
-                f"not `{dataset.name}`.",
-                fix="Pass a Dataset that this Hook is scoped to.",
-                details={
-                    "field": "dataset",
-                    "hook": hook_name,
-                    "dataset": dataset.name,
-                },
+            raise mark_local_validation(
+                ValueInvalidError(
+                    f"Hook `{hook_name}` is scoped to Datasets "
+                    f"{target.wire.datasets!r}, not `{dataset.name}`.",
+                    fix="Pass a Dataset that this Hook is scoped to.",
+                    details={
+                        "field": "dataset",
+                        "hook": hook_name,
+                        "dataset": dataset.name,
+                    },
+                )
             )
         dataset_name = dataset.name
     elif target.wire.stage == "before_record_commit":

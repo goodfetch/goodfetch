@@ -14,7 +14,7 @@
 //! Size: one concern, the `run.*` handlers over the Run registry, a few
 //! lines each, and the one failure translation they all answer through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 
@@ -47,8 +47,8 @@ use goodfetch_protocol::run::{
     RunStartParams, RunStarted, RunStopParams, RunUsage, StartInput, StartedAs, StopReason,
 };
 use goodfetch_protocol::run::{
-    RUN_INTERRUPTED, RUN_LIST, RUN_PROGRESS_READ, RUN_REPORT, RunInterruptedDetails, RunList,
-    RunListParams, RunProgressParams,
+    RUN_INTERRUPTED, RUN_LIST, RUN_LIST_REPORT_LIMIT, RUN_PROGRESS_READ, RUN_REPORT,
+    RunInterruptedDetails, RunList, RunListParams, RunListReport, RunProgressParams,
 };
 use goodfetch_protocol::run::{
     RUN_STATE_FILESYSTEM_UNSUPPORTED, RUN_STATE_LOCATION, RunStateFilesystemUnsupportedDetails,
@@ -836,10 +836,25 @@ async fn progress(
         .map_err(|error| run_error(error, &context))
 }
 
-async fn list(params: RunListParams, context: CallContext) -> Result<RunList, CallError> {
-    match context.runs().list(params).await {
-        Ok(runs) => Ok(RunList { runs }),
-        Err(ListError::Stopped) => Err(stopped()),
+async fn list(mut params: RunListParams, context: CallContext) -> Result<RunList, CallError> {
+    if params.include_report {
+        context.check_operation_authority(&RUN_REPORT)?;
+        if params.run_ids.is_empty() || params.run_ids.len() > RUN_LIST_REPORT_LIMIT {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "`include_report` requires between 1 and {RUN_LIST_REPORT_LIMIT} `run_ids` (got {}).",
+                    params.run_ids.len()
+                ),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(params.run_ids.len());
+        params.run_ids.retain(|id| seen.insert(id.clone()));
+    }
+    let include_report = params.include_report;
+    let runs = match context.runs().list(params).await {
+        Ok(runs) => runs,
+        Err(ListError::Stopped) => return Err(stopped()),
         Err(ListError::Format {
             format,
             found,
@@ -851,13 +866,42 @@ async fn list(params: RunListParams, context: CallContext) -> Result<RunList, Ca
                 .find(|known| known.name == format)
                 .copied()
                 .unwrap_or(&goodfetch_protocol::formats::RUN_INDEX);
-            Err(match install {
+            return Err(match install {
                 Some(install) => store_refusal(format, &found, &install),
                 None => format_refusal(format, &found, compatibility),
-            })
+            });
         }
-        Err(error @ ListError::Unreadable(_)) => Err(internal(error.to_string())),
+        Err(error @ ListError::Unreadable(_)) => return Err(internal(error.to_string())),
+    };
+    if !include_report {
+        return Ok(RunList {
+            runs,
+            reports: BTreeMap::new(),
+        });
     }
+    let mut reports = BTreeMap::new();
+    for row in &runs {
+        if row.lifecycle == Lifecycle::Running {
+            continue;
+        }
+        match context.runs().ended_report_now(row.run_id.clone()).await {
+            Ok(Some(report)) => {
+                reports.insert(
+                    row.run_id.clone(),
+                    RunListReport::Available {
+                        report: Box::new(report),
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(RunError::Stopped) => return Err(stopped()),
+            Err(error) => {
+                let error = run_error(error, &context).to_error_object_in(context.form());
+                reports.insert(row.run_id.clone(), RunListReport::Unavailable { error });
+            }
+        }
+    }
+    Ok(RunList { runs, reports })
 }
 
 async fn report(params: RunParams, context: CallContext) -> Result<RunReport, CallError> {

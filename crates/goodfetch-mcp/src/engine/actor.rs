@@ -510,6 +510,11 @@ impl Actor {
     }
 
     fn fail_all_remaining(&mut self, message: &str) {
+        // Mark the admission gate closed and invoke its one-shot loss callback
+        // BEFORE failing active/queued calls so callers woken by
+        // `connection_lost` immediately see `link.is_closed() == true` and
+        // active continuations have already transitioned to `lost`.
+        let drained = self.admission.mark_closed_and_drain();
         self.deadlines.clear();
         self.queued_by_id.clear();
         self.subscription_by_id.clear();
@@ -535,7 +540,7 @@ impl Actor {
         for (_, queued) in std::mem::take(&mut self.queued) {
             queued.call.fail(connection_closed_error(message));
         }
-        for call in self.admission.mark_closed_and_drain() {
+        for call in drained {
             call.fail(connection_closed_error(message));
         }
     }
@@ -936,8 +941,8 @@ mod tests {
         let (id, rx) = admission
             .submit(
                 "run.records",
-                Map::new(),
-                TraceContext::default(),
+                &Map::new(),
+                &TraceContext::default(),
                 CallMeta {
                     cancellable: true,
                     timeout_setting: None,
@@ -1140,9 +1145,8 @@ mod tests {
                     "page.goto",
                     json!({"page": "p1", "url": "https://example.com/default"})
                         .as_object()
-                        .cloned()
                         .unwrap(),
-                    TraceContext::default(),
+                    &TraceContext::default(),
                     CallMeta {
                         cancellable: true,
                         timeout_setting: Some("timeout.navigation"),
@@ -1157,9 +1161,8 @@ mod tests {
                     "page.goto",
                     json!({"page": "p1", "url": "https://example.com/explicit", "timeout": 500})
                         .as_object()
-                        .cloned()
                         .unwrap(),
-                    TraceContext::default(),
+                    &TraceContext::default(),
                     CallMeta {
                         cancellable: true,
                         timeout_setting: Some("timeout.navigation"),
@@ -1203,9 +1206,8 @@ mod tests {
                         "page.goto",
                         json!({"page": "p1", "url": "https://example.com/floor", "timeout": 500})
                             .as_object()
-                            .cloned()
                             .unwrap(),
-                        TraceContext::default(),
+                        &TraceContext::default(),
                         CallMeta {
                             cancellable: true,
                             timeout_setting: Some("timeout.navigation"),
@@ -1325,8 +1327,8 @@ mod tests {
             let (blocker_id, blocker_rx) = admission
                 .submit(
                     "engine.info",
-                    Map::new(),
-                    TraceContext::default(),
+                    &Map::new(),
+                    &TraceContext::default(),
                     CallMeta::default(),
                     None,
                     None,

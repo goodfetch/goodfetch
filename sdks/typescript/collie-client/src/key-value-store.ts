@@ -16,6 +16,7 @@ import { Buffer } from "node:buffer";
 import type { Caller } from "./caller.ts";
 import type { Stream } from "./client-connection.ts";
 import { ValueInvalidError } from "./generated/errors.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 import {
   CollieOperations,
   collieOperations,
@@ -219,16 +220,18 @@ export class KeyValueStore {
   async set(key: string, value: unknown, schema?: Schema): Promise<void> {
     this.#ensureOpen("key_value_store.set");
     assertJsonValue(value, (refusal) => {
-      throw new ValueInvalidError(
-        `The Key-value store refused the value of ${JSON.stringify(key)}: ${refusal.found} at ${refusal.path || "its root"} is not JSON.`,
-        {
-          fix: "Encode it as JSON first: a string, a finite number, a boolean, null, an array or a plain object (a `Date` as an ISO string, a `Map` as an object, a `bigint` as a string).",
-          details: { key, refused: "value", reason: "value_not_json", path: refusal.path },
-        },
+      throw markLocalValidation(
+        new ValueInvalidError(
+          `The Key-value store refused the value of ${JSON.stringify(key)}: ${refusal.found} at ${refusal.path || "its root"} is not JSON.`,
+          {
+            fix: "Encode it as JSON first: a string, a finite number, a boolean, null, an array or a plain object (a `Date` as an ISO string, a `Map` as an object, a `bigint` as a string).",
+            details: { key, refused: "value", reason: "value_not_json", path: refusal.path },
+          },
+        ),
       );
     });
     if (schema !== undefined) {
-      const parsed = await parse(schema, value);
+      const parsed = await parse(schema, value, { localValidation: true });
       if ("issues" in parsed) {
         throw schemaRefusal(key, "given", parsed.issues);
       }
@@ -353,7 +356,7 @@ function schemaRefusal(
   issues: readonly SchemaIssue[],
 ): ValueInvalidError {
   const listed = issues.map((issue) => `${issue.path || "its root"}: ${issue.message}`).join("; ");
-  return new ValueInvalidError(
+  const error = new ValueInvalidError(
     `The schema rejected the value ${side} for ${JSON.stringify(key)}: ${listed}.`,
     {
       fix:
@@ -363,4 +366,5 @@ function schemaRefusal(
       details: { key, refused: "value", reason: "value_schema", path: issues[0]?.path ?? "" },
     },
   );
+  return side === "given" ? markLocalValidation(error) : error;
 }

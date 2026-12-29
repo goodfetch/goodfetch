@@ -4,6 +4,7 @@
 // or fragment. `advertise_url` redirects additionally normalize `https://`
 // and loopback `http://` to `wss://` and `ws://`.
 import { SettingInvalidError } from "./generated/index.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /** Validated WebSocket target URL and handshake `Origin` header value. */
 export interface ParsedRemoteAddress {
@@ -104,10 +105,12 @@ export function remoteAddress(url: string, source: string): ParsedRemoteAddress 
     return { wsUrl: result.wsUrl, origin: result.origin };
   }
   const what = result.shown ? `${url} ${result.why}` : result.why;
-  throw new SettingInvalidError(`${source} ${what}`, {
-    fix: `Give ${source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878).`,
-    details: { key: source, reason: what },
-  });
+  throw markLocalValidation(
+    new SettingInvalidError(`${source} ${what}`, {
+      fix: `Give ${source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878).`,
+      details: { key: source, reason: what },
+    }),
+  );
 }
 
 /**

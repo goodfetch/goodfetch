@@ -45,9 +45,11 @@ use tokio_util::task::TaskTracker;
 pub use self::oauth_fetcher::HttpOAuthFetcher;
 use super::TransportError;
 use crate::continuation::{ContinuationStore, HttpCallerAuth};
-use crate::engine::SharedEngineConnector;
+use crate::engine::{EngineLinkHandle, SharedEngineConnector};
 use crate::oauth::OAuthResourceServer;
-use crate::server::{McpServer, ServerOptions, StatelessContinuationState};
+use crate::server::{
+    McpServer, ServerOptions, StatelessContinuationState, make_continuation_loss_callback,
+};
 
 /// The Streamable HTTP endpoint path for MCP requests.
 pub const MCP_HTTP_PATH: &str = "/mcp";
@@ -200,7 +202,7 @@ struct HttpServingState<H: rmcp::ServerHandler + Send + Sync + 'static = McpServ
     refusals: Option<SharedRefusalRecorder>,
     cancellation: CancellationToken,
     mcp_service: StreamableHttpService<H, LocalSessionManager>,
-    stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
+    stateless_link: Option<Arc<EngineLinkHandle>>,
     stateless_continuations: Option<Arc<StatelessContinuationState>>,
 }
 
@@ -216,13 +218,20 @@ impl BoundHttpServer<McpServer> {
         options: ServerOptions,
         connector: SharedEngineConnector,
     ) -> Result<Self, TransportError> {
-        let stateless_link = Arc::new(tokio::sync::OnceCell::new());
         let stateless_continuations = options.continuation.as_ref().map(|cfg| {
             Arc::new(StatelessContinuationState {
                 store: Arc::new(ContinuationStore::new(cfg.clone())),
                 tasks: TaskTracker::new(),
             })
         });
+        let on_stateless_loss = stateless_continuations
+            .as_ref()
+            .map(|state| make_continuation_loss_callback(&state.store));
+        let stateless_link = Arc::new(EngineLinkHandle::reconnectable(
+            connector.clone(),
+            true,
+            on_stateless_loss,
+        ));
         let factory_link = Arc::clone(&stateless_link);
         let factory_continuations = stateless_continuations.clone();
         Self::bind_service_inner(
@@ -261,7 +270,7 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
     async fn bind_service_inner(
         config: HttpServerConfig,
         factory: impl Fn() -> Result<H, std::io::Error> + Send + Sync + 'static,
-        stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
+        stateless_link: Option<Arc<EngineLinkHandle>>,
         stateless_continuations: Option<Arc<StatelessContinuationState>>,
     ) -> Result<Self, TransportError> {
         #[expect(
@@ -373,12 +382,7 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
 
         tasks.close();
         tasks.wait().await;
-        if let Some(link) = self
-            .state
-            .stateless_link
-            .as_deref()
-            .and_then(tokio::sync::OnceCell::get)
-        {
+        if let Some(link) = self.state.stateless_link.as_deref() {
             link.close().await;
         }
         if let Some(cont) = self.state.stateless_continuations.as_deref() {

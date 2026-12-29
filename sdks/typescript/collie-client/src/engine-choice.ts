@@ -27,6 +27,7 @@ import {
   WEBSOCKET_SUBPROTOCOL,
   type DaemonEndpoint,
 } from "./generated/index.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 import type { Transport } from "./rpc.ts";
 import { remoteAddress } from "./remote-address.ts";
 import { openWebSocket } from "./websocket-transport.ts";
@@ -169,15 +170,17 @@ function remoteOfEnvironment(env: Readonly<Record<string, string>>): RemoteDaemo
   remoteAddress(url, URL_VARIABLE);
   const token = variable(env, TOKEN_VARIABLE);
   if (token === undefined) {
-    throw new SettingInvalidError(
-      `${URL_VARIABLE} names a Daemon, and ${TOKEN_VARIABLE} holds no token for it`,
-      {
-        fix: `Set ${TOKEN_VARIABLE} to the token the Daemon ${URL_VARIABLE} names takes, or unset ${URL_VARIABLE} to use this machine's engine.`,
-        details: {
-          key: TOKEN_VARIABLE,
-          reason: `${URL_VARIABLE} names a Daemon, and it holds no token`,
+    throw markLocalValidation(
+      new SettingInvalidError(
+        `${URL_VARIABLE} names a Daemon, and ${TOKEN_VARIABLE} holds no token for it`,
+        {
+          fix: `Set ${TOKEN_VARIABLE} to the token the Daemon ${URL_VARIABLE} names takes, or unset ${URL_VARIABLE} to use this machine's engine.`,
+          details: {
+            key: TOKEN_VARIABLE,
+            reason: `${URL_VARIABLE} names a Daemon, and it holds no token`,
+          },
         },
-      },
+      ),
     );
   }
   return { url, token };

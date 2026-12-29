@@ -5,6 +5,7 @@
 // amount it cannot turn exactly fails the call that carries it. No member
 // raises a Limit: only a person does.
 import { SettingInvalidError, type RunLimit } from "./generated/index.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /**
  * A price: a decimal amount, a string so that no float rounding reaches a
@@ -187,5 +188,7 @@ function millionths(key: string, value: unknown): { currency: string; amount: nu
 }
 
 function invalid(key: string, reason: string, fix: string): SettingInvalidError {
-  return new SettingInvalidError(`${key}: ${reason}`, { fix, details: { key, reason } });
+  return markLocalValidation(
+    new SettingInvalidError(`${key}: ${reason}`, { fix, details: { key, reason } }),
+  );
 }

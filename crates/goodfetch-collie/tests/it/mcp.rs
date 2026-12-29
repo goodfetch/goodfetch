@@ -1522,7 +1522,9 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
             {
                 "expect": {
                     "method": "events.subscribe",
-                    "params": {}
+                    "params": {
+                        "run_id": "run-cancel-progress"
+                    }
                 }
             },
             {
@@ -1607,6 +1609,14 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
                             "retryable": false,
                             "fix": "Retry the operation if you still need its result."
                         }
+                    }
+                }
+            },
+            {
+                "expect": {
+                    "method": "$/cancel",
+                    "params": {
+                        "id": 2
                     }
                 }
             },
@@ -4121,4 +4131,367 @@ fn mcp_follows_local_adr_0098_handover_to_replacement_pick(
     };
     daemon_thread.join().unwrap();
     assert_eq!(run_id, expected_run_id);
+}
+
+fn spawn_initialized_stdio_mcp(
+    env: &TestEnv,
+    args: &[&str],
+) -> (
+    goodfetch_test_support::Process,
+    std::process::ChildStdin,
+    StrictStdout,
+) {
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = StrictStdout::of(&process)
+        .unwrap()
+        .within(Duration::from_secs(30));
+    let mut stdin = process.child().stdin.take().unwrap();
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-reconnect-it", "version": "1.0.0" }
+            }
+        }),
+    );
+    let init = stdout.try_next().unwrap().expect("initialize reply");
+    assert_eq!(init["id"], 1);
+    write_json_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    (process, stdin, stdout)
+}
+
+#[test]
+fn mcp_stdio_reconnects_after_local_daemon_restart_and_auto_never_falls_back_in_process() {
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let env = TestEnv::new();
+    let _stop = crate::daemon::StopsTheDaemon::of(&env, COLLIE);
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+
+    // 1. Start local Daemon 1 and capture its initial runtime file (32-byte token + PID).
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let rt1 = files.running().unwrap().expect("daemon 1 running");
+    assert!(
+        rt1.token.expose().len() >= 32,
+        "expected per-launch 32-byte Daemon token"
+    );
+
+    // 2. Start `goodfetch-collie mcp --daemon` over stdio and run a tool call on Daemon 1.
+    let (proc_daemon, mut stdin_d, mut stdout_d) =
+        spawn_initialized_stdio_mcp(&env, &["mcp", "--daemon"]);
+    write_json_line(
+        &mut stdin_d,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let reply1 = stdout_d.try_next().unwrap().expect("run_start 1");
+    assert_eq!(reply1["id"], 2);
+    assert_ne!(reply1["result"]["isError"], Value::Bool(true), "{reply1}");
+
+    // 3. Restart the local Daemon: fresh 32-byte token and new PID in daemon.json.
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "restart", "--json"]);
+    let rt2 = files.running().unwrap().expect("daemon 2 running");
+    assert_ne!(rt2.pid, rt1.pid);
+    assert_ne!(rt2.token.expose(), rt1.token.expose());
+
+    // 4. WITHOUT restarting `goodfetch-collie mcp`, the next stdio call rediscovers daemon.json and succeeds.
+    write_json_line(
+        &mut stdin_d,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let reply2 = stdout_d.try_next().unwrap().expect("run_start 2");
+    assert_eq!(reply2["id"], 3);
+    assert_ne!(reply2["result"]["isError"], Value::Bool(true), "{reply2}");
+
+    // 5. Stop the local Daemon completely: `--daemon` automatically starts Daemon 3 on the next call.
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "stop", "--json"]);
+    assert!(files.running().unwrap().is_none());
+    write_json_line(
+        &mut stdin_d,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let reply3 = stdout_d.try_next().unwrap().expect("run_start 3");
+    assert_eq!(reply3["id"], 4);
+    assert_ne!(reply3["result"]["isError"], Value::Bool(true), "{reply3}");
+    let rt3 = files
+        .running()
+        .unwrap()
+        .expect("daemon 3 started by --daemon");
+    assert_ne!(rt3.pid, rt2.pid);
+    assert_ne!(rt3.token.expose(), rt2.token.expose());
+
+    drop(stdin_d);
+    let _ = stdout_d.try_next().unwrap();
+    let stderr_d = stdout_d.stderr_to_end();
+    assert!(
+        proc_daemon.child().wait().unwrap().success(),
+        "mcp --daemon exited cleanly:\n{stderr_d}"
+    );
+
+    // 6. Start `goodfetch-collie mcp` (`Choice::Auto`) while Daemon 3 is running:
+    //    stopping the Daemon fails closed with typed `connection_lost` (NEVER falls back to Attached),
+    //    and starting Daemon 4 lets the SAME stdio process reconnect seamlessly.
+    let (proc_auto, mut stdin_a, mut stdout_a) = spawn_initialized_stdio_mcp(&env, &["mcp"]);
+    write_json_line(
+        &mut stdin_a,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let auto1 = stdout_a.try_next().unwrap().expect("auto run_start 1");
+    assert_ne!(auto1["result"]["isError"], Value::Bool(true), "{auto1}");
+
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "stop", "--json"]);
+    assert!(files.running().unwrap().is_none());
+    write_json_line(
+        &mut stdin_a,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let auto_stopped = stdout_a
+        .try_next()
+        .unwrap()
+        .expect("auto stopped connection_lost");
+    assert_eq!(auto_stopped["id"], 3);
+    assert_eq!(auto_stopped["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        auto_stopped["result"]["structuredContent"]["code"],
+        "connection_lost"
+    );
+    assert_eq!(
+        auto_stopped["result"]["structuredContent"]["retryable"],
+        Value::Bool(true)
+    );
+    assert!(
+        files.running().unwrap().is_none(),
+        "Choice::Auto must not start a Daemon or switch to in-process Attached mid-session"
+    );
+
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    write_json_line(
+        &mut stdin_a,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "run_start", "arguments": {} }
+        }),
+    );
+    let auto_reconn = stdout_a
+        .try_next()
+        .unwrap()
+        .expect("auto reconnected run_start");
+    assert_eq!(auto_reconn["id"], 4);
+    assert_ne!(
+        auto_reconn["result"]["isError"],
+        Value::Bool(true),
+        "{auto_reconn}"
+    );
+
+    drop(stdin_a);
+    let _ = stdout_a.try_next().unwrap();
+    let stderr_a = stdout_a.stderr_to_end();
+    assert!(
+        proc_auto.child().wait().unwrap().success(),
+        "mcp auto exited cleanly:\n{stderr_a}"
+    );
+}
+
+#[test]
+fn mcp_http_stateful_and_stateless_reconnect_after_local_daemon_restart_with_fresh_token() {
+    use std::io::Read as _;
+
+    use goodfetch_engine::daemon::files::DaemonFiles;
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::connection::ProductVersion;
+    use rmcp::model::ProtocolVersion;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let env = TestEnv::new();
+    let _stop = crate::daemon::StopsTheDaemon::of(&env, COLLIE);
+    let home = Home::new(env.home().to_owned());
+    let files = DaemonFiles::of(&home, &version);
+
+    crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let rt1 = files.running().unwrap().expect("daemon 1 running");
+
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .args(["mcp", "--http", "127.0.0.1:0", "--daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = BufReader::new(process.child().stdout.take().unwrap());
+    let stderr = process.child().stderr.take().unwrap();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+    let mut line = String::new();
+    assert!(stdout.read_line(&mut line).unwrap() > 0);
+    let startup: Value = serde_json::from_str(line.trim()).unwrap();
+    let url = startup["address"].as_str().unwrap().to_owned();
+    let token = startup["token"].as_str().unwrap().to_owned();
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let http = reqwest_client(&[]);
+        let post_stateless = |http: &reqwest::Client, url: &str, token: &str| {
+            let http = http.clone();
+            let url = url.to_owned();
+            let token = token.to_owned();
+            async move {
+                let resp = http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json, text/event-stream")
+                    .header(
+                        "MCP-Protocol-Version",
+                        ProtocolVersion::V_2026_07_28.as_str(),
+                    )
+                    .header("Mcp-Method", "tools/call")
+                    .header("Mcp-Name", "run_start")
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_start",
+                            "arguments": {},
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": ProtocolVersion::V_2026_07_28.as_str(),
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                                "io.modelcontextprotocol/clientInfo": { "name": "http-it-stateless", "version": "1.0.0" }
+                            }
+                        }
+                    }))
+                    .send()
+                    .await
+                    .expect("stateless POST");
+                assert_eq!(resp.status(), 200);
+                let text = resp.text().await.unwrap();
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                    text.lines()
+                        .find_map(|l| {
+                            l.strip_prefix("data:")
+                                .and_then(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                        })
+                        .expect("JSON or SSE response")
+                })
+            }
+        };
+
+        let client = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                http.clone(),
+                StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .auth_header(token.clone()),
+            ))
+            .await
+            .expect("rmcp stateful HTTP initialized");
+
+        let before_stateful = client
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("stateful call 1");
+        assert_ne!(before_stateful.is_error, Some(true), "{before_stateful:?}");
+
+        let before_stateless = post_stateless(&http, &url, &token).await;
+        assert_ne!(
+            before_stateless["result"]["isError"],
+            Value::Bool(true),
+            "{before_stateless}"
+        );
+
+        // Restart the local Daemon (new PID + fresh 32-byte token in daemon.json).
+        crate::daemon::json_of(COLLIE.as_ref(), &env, &["daemon", "restart", "--json"]);
+        let rt2 = files.running().unwrap().expect("daemon 2 running");
+        assert_ne!(rt2.pid, rt1.pid);
+        assert_ne!(rt2.token.expose(), rt1.token.expose());
+
+        // WITHOUT restarting `mcp --http` or recreating the stateful session,
+        // both stateful and stateless HTTP calls reconnect cleanly!
+        let after_stateful = client
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("stateful call 2 after Daemon restart");
+        assert_ne!(after_stateful.is_error, Some(true), "{after_stateful:?}");
+
+        let after_stateless = post_stateless(&http, &url, &token).await;
+        assert_ne!(
+            after_stateless["result"]["isError"],
+            Value::Bool(true),
+            "{after_stateless}"
+        );
+
+        let _ = client.cancel().await;
+    });
+
+    #[cfg(unix)]
+    process.terminate().expect("signal mcp --http with SIGTERM");
+    #[cfg(windows)]
+    process
+        .interrupt()
+        .expect("signal mcp --http with CTRL_BREAK_EVENT");
+    let status = process
+        .wait_within(Duration::from_secs(15))
+        .expect("wait for mcp --http shutdown")
+        .expect("mcp --http exited within 15s");
+    let stderr_text = stderr_thread.join().unwrap_or_default();
+    assert!(
+        status.success(),
+        "mcp --http exited cleanly: {status}\n{stderr_text}"
+    );
 }

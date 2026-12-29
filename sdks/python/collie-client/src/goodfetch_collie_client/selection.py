@@ -1,7 +1,7 @@
 """Multi-Run planning, review, start, inspect, stop, and Needs you (ADR 0081).
 
 Composes existing catalog operations (`run.start`, `recipe.start`,
-`catalog_run.start`, `run.list`, `run.report`, `run.stop`) without automatic
+`catalog_run.start`, `run.list`, `run.stop`) without automatic
 transport retries on selected starts/stops or leaking inaccessible Run results.
 """
 
@@ -36,6 +36,8 @@ from goodfetch_collie_client.generated.errors import (
 from goodfetch_collie_client.goodfetch_error import (
     GoodfetchError,
     is_engine_reply_error,
+    is_local_validation_error,
+    mark_local_validation,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.portal import LoopStopped, closed_error
@@ -51,11 +53,14 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from pydantic import JsonValue
+
     from goodfetch_collie_client.connection_type import Connection
     from goodfetch_collie_client.generated.models import (
         NeedsYouItem,
         Recording,
         RunIndexRow,
+        RunListReport,
         RunReport,
     )
     from goodfetch_collie_client.generated.settings import RunSettings
@@ -100,6 +105,8 @@ _AUTHORIZATION_CODES = frozenset(
     {"token_not_authorized", "unauthorized", "permission_denied"}
 )
 _REFUSAL_CODES = frozenset({"run_conflict", "run_not_found"}) | _AUTHORIZATION_CODES
+_RUN_LIST_REPORT_LIMIT = 256
+"""Maximum number of deduplicated Run IDs per `run.list` batch (ADR 0102)."""
 
 _TItem = TypeVar("_TItem", bound="NeedsYouItem")
 
@@ -260,23 +267,36 @@ def _list_failure(
     ]
 
 
-def _before_report(
+def _dedup_run_ids(run_ids: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(run_ids))
+
+
+def _resolve_batch_entry(
     run_id: str,
     rows_by_id: Mapping[str, RunIndexRow],
+    reports: Mapping[str, RunListReport] | None,
     *,
     include_report: bool,
-    cancelled: bool,
-) -> InspectRunOutcome | RunIndexRow:
+) -> InspectRunOutcome:
+    from goodfetch_collie_client._rpc import error_of_reply
+    from goodfetch_collie_client.generated.errors import ERROR_CLASSES
     from goodfetch_collie_client.generated.models import Lifecycle
 
-    if cancelled:
-        return InspectRunOutcome(kind="cancelled", run_id=run_id)
     row = rows_by_id.get(run_id)
     if row is None:
         return InspectRunOutcome(kind="not_found", run_id=run_id)
     if not include_report or row.lifecycle == Lifecycle.running:
         return InspectRunOutcome(kind="inspected", run_id=run_id, row=row)
-    return row
+    entry = None if reports is None else reports.get(run_id)
+    if entry is None:
+        return InspectRunOutcome(kind="inspected", run_id=run_id, row=row)
+    inner = entry.root
+    if inner.status == "available":
+        return InspectRunOutcome(
+            kind="inspected", run_id=run_id, row=row, report=inner.report
+        )
+    decoded = error_of_reply(inner.error.model_dump(mode="json"), ERROR_CLASSES)
+    return _inspection_failure(run_id, decoded, cancelled=False, row=row)
 
 
 def _stop_failure(run_id: str, error: BaseException) -> StopRunOutcome:
@@ -307,86 +327,74 @@ async def async_inspect_runs(
     cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[InspectRunOutcome]:
-    """Inspects each Run ID via an authorized `run.list` (`run_ids`) lookup.
+    """Inspects each Run ID via bounded, authorized `run.list` batches (ADR 0102).
 
-    Preserves `missing` and `erased` rows and reports `lifecycle`, `verdict`,
-    and `completeness` separately with zero Run starts. Empty input sends
-    zero wire calls.
+    Chunks deduplicated Run IDs at `<= 256` per `run.list` call, requesting
+    stored ended-Run reports inline when `include_report=True` (zero
+    `run.report` calls). Preserves caller order, duplicates, `missing` and
+    `erased` rows, and reports `lifecycle`, `verdict`, and `completeness`
+    separately with zero Run starts. Empty input sends zero wire calls.
     """
     if not run_ids:
         return []
     handle = _resolve_cancel(cancel, cancelled)
-    if _is_cancelled(handle, cancelled):
-        return [
-            InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
-        ]
+    unique = _dedup_run_ids(run_ids)
 
     from goodfetch_collie_client.generated.models import RunList
 
-    rows_by_id: dict[str, RunIndexRow] | None = None
-    list_error: Exception | None = None
-    with _bind_cancel_scope(handle) as list_scope:
-        try:
-            raw = await connection.call("run.list", {"run_ids": list(run_ids)})
-            listed = result_of(RunList, raw)
-            rows_by_id = {row.run_id.root: row for row in listed.runs}
-        except Exception as error:
-            list_error = error
-    if rows_by_id is None:
-        if list_scope.cancelled_caught:
-            return _list_failure(
-                run_ids,
-                _client_cancelled_error("run.list was cancelled before completion"),
-                cancelled=True,
-            )
-        assert list_error is not None
-        return _list_failure(
-            run_ids, list_error, cancelled=_is_cancelled(handle, cancelled)
-        )
+    resolved: dict[str, InspectRunOutcome] = {}
+    for offset in range(0, len(unique), _RUN_LIST_REPORT_LIMIT):
+        remaining = unique[offset:]
+        if _is_cancelled(handle, cancelled):
+            for run_id in remaining:
+                resolved[run_id] = InspectRunOutcome(kind="cancelled", run_id=run_id)
+            break
+        chunk = unique[offset : offset + _RUN_LIST_REPORT_LIMIT]
+        run_ids_param: list[JsonValue] = list(chunk)
+        params: dict[str, JsonValue] = {"run_ids": run_ids_param}
+        if include_report:
+            params["include_report"] = True
 
-    outcomes: list[InspectRunOutcome] = []
-    for run_id in run_ids:
-        row = _before_report(
-            run_id,
-            rows_by_id,
-            include_report=include_report,
-            cancelled=_is_cancelled(handle, cancelled),
-        )
-        if isinstance(row, InspectRunOutcome):
-            outcomes.append(row)
-            continue
-        view = await connection.open_run(run_id)
-        try:
-            with _bind_cancel_scope(handle) as report_scope:
-                try:
-                    report = await view.report()
-                    outcomes.append(
-                        InspectRunOutcome(
-                            kind="inspected", run_id=run_id, row=row, report=report
-                        )
-                    )
-                except Exception as report_error:
-                    outcomes.append(
-                        _inspection_failure(
-                            run_id,
-                            report_error,
-                            cancelled=_is_cancelled(handle, cancelled),
-                            row=row,
-                        )
-                    )
-            if report_scope.cancelled_caught:
-                outcomes.append(
-                    _inspection_failure(
-                        run_id,
-                        _client_cancelled_error(
-                            "run.report was cancelled before completion"
-                        ),
-                        cancelled=True,
-                    )
+        listed: RunList | None = None
+        list_error: Exception | None = None
+        with _bind_cancel_scope(handle) as list_scope:
+            try:
+                raw = await connection.call("run.list", params)
+                listed = result_of(RunList, raw)
+            except Exception as error:
+                list_error = error
+        if listed is None:
+            if list_scope.cancelled_caught:
+                cancel_error = _client_cancelled_error(
+                    "run.list was cancelled before completion"
                 )
-        finally:
-            await view.close()
-    return outcomes
+                for run_id in chunk:
+                    resolved[run_id] = _inspection_failure(
+                        run_id, cancel_error, cancelled=True
+                    )
+                for run_id in remaining[len(chunk) :]:
+                    resolved[run_id] = InspectRunOutcome(
+                        kind="cancelled", run_id=run_id
+                    )
+            else:
+                assert list_error is not None
+                was_cancelled = _is_cancelled(handle, cancelled)
+                for run_id in remaining:
+                    resolved[run_id] = _inspection_failure(
+                        run_id, list_error, cancelled=was_cancelled
+                    )
+            break
+
+        rows_by_id = {row.run_id.root: row for row in listed.runs}
+        for run_id in chunk:
+            resolved[run_id] = _resolve_batch_entry(
+                run_id, rows_by_id, listed.reports, include_report=include_report
+            )
+
+    return [
+        resolved.get(run_id) or InspectRunOutcome(kind="cancelled", run_id=run_id)
+        for run_id in run_ids
+    ]
 
 
 def inspect_runs(
@@ -574,13 +582,15 @@ def new_planned_run_id() -> str:
 
 def invalid_selection_params(operation: str, message: str, fix: str) -> ProgramError:
     """Builds a client-side `invalid_params` `ProgramError` for selection checks."""
-    return ProgramError(
-        message,
-        code="invalid_params",
-        group="program",
-        retryable=False,
-        operation=operation,
-        fix=fix,
+    return mark_local_validation(
+        ProgramError(
+            message,
+            code="invalid_params",
+            group="program",
+            retryable=False,
+            operation=operation,
+            fix=fix,
+        )
     )
 
 
@@ -691,28 +701,13 @@ class DispatchDecision:
         return cls.deny(UnsentReason.effect_approval_revoked(effect, reason))
 
 
-_LOCAL_INVALID_INPUT_CODES = frozenset(
-    {
-        "setting_invalid",
-        "setting_not_applicable",
-        "recording_invalid",
-        "invalid_params",
-        "label_unhandled",
-        "label_unknown",
-        "payload_invalid",
-        "crawl_not_importable",
-        "edge_handlers_unsupported",
-    }
-)
-
-
 def classify_start_error(
     error: BaseException,
     *,
     dispatched: bool,
     cancelled: bool,
 ) -> tuple[Literal["unsent", "refused", "uncertain"], UnsentReason | None]:
-    """Classifies a failed start call by error code, `waited_for`, and dispatch."""
+    """Classifies a failed start call by origin marker (ADR 0095) and dispatch."""
     if isinstance(error, GoodfetchError):
         if error.code == "connection_overloaded":
             return ("unsent", UnsentReason.overloaded())
@@ -721,11 +716,7 @@ def classify_start_error(
             if waited_for in {"calls_in_flight", "hello"}:
                 return ("unsent", UnsentReason.queue_expired(str(waited_for)))
         from_engine = is_engine_reply_error(error)
-        if (
-            not from_engine
-            and not dispatched
-            and error.code in _LOCAL_INVALID_INPUT_CODES
-        ):
+        if not from_engine and not dispatched and is_local_validation_error(error):
             return ("unsent", UnsentReason.invalid_input())
         if not from_engine and not dispatched and error.code == "call_cancelled":
             return ("unsent", UnsentReason.cancelled())

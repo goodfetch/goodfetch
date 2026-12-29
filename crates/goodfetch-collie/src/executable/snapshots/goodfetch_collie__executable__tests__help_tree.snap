@@ -1,5 +1,6 @@
 ---
 source: crates/goodfetch-collie/src/executable/tests.rs
+assertion_line: 97
 expression: tree
 ---
 $ goodfetch-collie --help
@@ -1401,11 +1402,12 @@ Usage: goodfetch-collie run list [OPTIONS]
 Options:
       --completeness <COMPLETENESS>  Their Completeness: only Runs that ended have one
       --ended <ENDED>                When they ended: only Runs that ended match
+      --include-report               Include each ended Run's stored report in `reports` (ADR 0102); requires 1..=256 `run_ids`
       --lifecycle <LIFECYCLE>        Their Lifecycle
       --occurrence <OCCURRENCE>      The occurrence that started the Runs, by its ID
       --order <ORDER>                Which way, descending by default
-      --product <PRODUCT>            The Product the Runs need (ADR 0098)
       --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --product <PRODUCT>            The Product the Runs need (ADR 0098)
       --recipe <RECIPE>              The Recipe the Runs ran, by its name, as their reserved `goodfetch.recipe` tag names it
       --run-ids <RUN_IDS>            Exact Run IDs to look up, keeping `missing` and `erased` rows
       --schedule <SCHEDULE>          The Schedule that started the Runs, by its ID

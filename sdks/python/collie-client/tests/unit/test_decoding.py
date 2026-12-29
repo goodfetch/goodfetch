@@ -121,11 +121,24 @@ def _page_response(
     )
 
 
+class _LocalEngineStub:
+    """Minimal local `EngineInfo` stand-in for single-RPC decoding tests."""
+
+    kind = "attached"
+
+
+class _LocalConnectionStub:
+    """Minimal local `ClientConnection` stand-in for single-RPC decoding tests."""
+
+    engine = _LocalEngineStub()
+
+
 class _AsyncBodyHost:
     """Local `AsyncHandleHost` stand-in recording `response.body` calls."""
 
     def __init__(self, reply: dict[str, object]) -> None:
         self.id = models.PageId("page-1")
+        self.connection = _LocalConnectionStub()
         self._reply = reply
         self.calls: list[tuple[str, BaseModel, str | None]] = []
 
@@ -141,6 +154,7 @@ class _SyncBodyHost:
 
     def __init__(self, reply: dict[str, object]) -> None:
         self.id = models.PageId("page-1")
+        self.connection = _LocalConnectionStub()
         self._reply = reply
         self.calls: list[tuple[str, BaseModel, str | None]] = []
 

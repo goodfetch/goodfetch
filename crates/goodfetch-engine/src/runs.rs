@@ -142,8 +142,8 @@ use self::checkpoint::{CheckpointTo, Taking};
 use self::closing::{Closing, Recording, run_panicked_error};
 use self::ended::{EndedHere, EndedRuns};
 use self::folder::{
-    ChangeableSettings, ChangedSetting, Compared, FixedSettings, Found, RunRow, canonical_inputs,
-    input_differences, masked_tags, read_report, text,
+    ChangeableSettings, ChangedSetting, Compared, FixedSettings, Found, RunRow, StoredReportRead,
+    canonical_inputs, input_differences, masked_tags, read_report, read_stored_report_now, text,
 };
 use self::keys::KeysParts;
 use self::lifecycle::{InvalidRunTransition, Next, RunEvent};
@@ -1808,6 +1808,7 @@ enum Command {
     Reader(RunId, oneshot::Sender<Result<RunReader, RunError>>),
     Progress(RunId, oneshot::Sender<Result<Followed, RunError>>),
     ReportSnapshot(RunId, oneshot::Sender<Result<ReportSnapshot, RunError>>),
+    EndedReportNow(RunId, oneshot::Sender<Result<Option<RunReport>, RunError>>),
     Locate(RunId, oneshot::Sender<Result<Option<Located>, RunError>>),
     Index(oneshot::Sender<RunIndex>),
     Discard(RunId, oneshot::Sender<Result<(), RunError>>),
@@ -1953,6 +1954,7 @@ impl Command {
             | Self::Reader(run_id, _)
             | Self::Progress(run_id, _)
             | Self::ReportSnapshot(run_id, _)
+            | Self::EndedReportNow(run_id, _)
             | Self::Locate(run_id, _)
             | Self::Discard(run_id, _)
             | Self::Edit(run_id, _)
@@ -3967,6 +3969,30 @@ impl Runs {
         }
     }
 
+    /// Reads an ended Run's stored report without waiting for live Runs
+    /// (ADR 0102): answers `Ok(None)` when `run_id` is still running (locally
+    /// or with a live writer elsewhere), `Ok(Some(report))` when it has an
+    /// ended report, and a per-Run [`RunError`] when reading its report fails.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` when the registry has stopped, `NotFound` when no run file
+    /// exists, `Interrupted` when no live writer and no end exist,
+    /// `Discarding` while being discarded, `ResourcesExhausted` for an
+    /// unrecorded stop, or `Unavailable` when its state cannot be read.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future only stops waiting.
+    pub async fn ended_report_now(&self, run_id: RunId) -> Result<Option<RunReport>, RunError> {
+        let (answer, answered) = oneshot::channel();
+        self.commands
+            .send(Command::EndedReportNow(run_id, answer))
+            .await
+            .map_err(|_| RunError::Stopped)?;
+        answered.await.map_err(|_| RunError::Stopped)?
+    }
+
     /// Assembles a snapshot of the Run's report from its committed state while
     /// it runs, without ending it or taking its writer lock, or returns its
     /// stored report if it already ended (ADR 0139).
@@ -5534,6 +5560,10 @@ impl Registry {
             Command::ReportSnapshot(run_id, answer) => {
                 _ = answer.send(Ok(self.report_snapshot(&run_id)));
             }
+            Command::EndedReportNow(run_id, answer) => {
+                let reply = self.ended_report_now(&run_id);
+                self.reply(&run_id, reply, answer);
+            }
             Command::Locate(run_id, answer) => _ = answer.send(Ok(self.locate(&run_id))),
             Command::Index(answer) => _ = answer.send(self.setup.engine.run_index().clone()),
             Command::Discard(run_id, answer) => self.discard(run_id, answer),
@@ -6431,6 +6461,7 @@ impl Registry {
             | Command::Reader(run_id, _)
             | Command::Progress(run_id, _)
             | Command::ReportSnapshot(run_id, _)
+            | Command::EndedReportNow(run_id, _)
             | Command::Locate(run_id, _)
             | Command::Edit(run_id, _) => Some(run_id),
             _ => None,
@@ -6465,6 +6496,7 @@ impl Registry {
             Command::Reader(_, answer) => _ = answer.send(Err(refused())),
             Command::Progress(_, answer) => _ = answer.send(Err(refused())),
             Command::ReportSnapshot(_, answer) => _ = answer.send(Err(refused())),
+            Command::EndedReportNow(_, answer) => _ = answer.send(Err(refused())),
             Command::Locate(_, answer) => _ = answer.send(Err(refused())),
             Command::Edit(_, answer) => _ = answer.send(Err(refused())),
             other => return Some(other),
@@ -7319,6 +7351,75 @@ impl Registry {
                 });
             }
             Ok(watch::Sender::new(report).subscribe())
+        })
+    }
+
+    /// Reads an ended Run's stored report non-blockingly for `run.list` with
+    /// `include_report: true` (ADR 0102): returns `Ok(None)` without waiting
+    /// when the Run is still live locally or held by another engine's writer,
+    /// `Ok(Some(report))` for an ended Run, and a per-Run [`RunError`] when
+    /// reading the ended Run's stored report fails.
+    fn ended_report_now(&self, run_id: &RunId) -> Reply<Result<Option<RunReport>, RunError>> {
+        let found_ended = self.found_ended.contains(run_id);
+        let apply_found_ended = move |mut report: RunReport| -> RunReport {
+            if found_ended {
+                report.nothing_done = Some(NothingDone::AlreadyEnded {
+                    ended_at: report.ended_at,
+                });
+            }
+            report
+        };
+        if let Some(live) = self.live.get(run_id) {
+            return Reply::Now(match live.report.borrow().clone() {
+                None => Ok(None),
+                Some(Ended::Report(report) | Ended::Unwritten(report)) => {
+                    Ok(Some(apply_found_ended(*report)))
+                }
+                Some(Ended::Unrecorded(exhausted, _)) => {
+                    Err(RunError::ResourcesExhausted(exhausted))
+                }
+                Some(Ended::Interrupted(id)) => Err(RunError::Interrupted(id)),
+            });
+        }
+        let checkpoint = match self.ended.get(run_id) {
+            Some(EndedHere::Unwritten(report)) => {
+                return Reply::Now(Ok(Some(apply_found_ended((**report).clone()))));
+            }
+            Some(EndedHere::Checkpointed(checkpoint)) => Some(checkpoint.clone()),
+            None => None,
+        };
+        if let Some(exhausted) = self.unrecorded.get(run_id) {
+            return Reply::Now(Err(RunError::ResourcesExhausted(exhausted.clone())));
+        }
+        let folder = self.folder(run_id);
+        let file = folder.join(RUN_FILE);
+        let vfs = self.setup.run_state.vfs.clone();
+        let (disk, run_id) = (Arc::clone(&self.disk), run_id.clone());
+        Reply::later(async move {
+            disk.blocking(
+                move || match read_stored_report_now(&file, vfs.as_deref()) {
+                    Ok(StoredReportRead::Report(mut report)) => {
+                        if checkpoint.is_some() {
+                            report.checkpoint = checkpoint;
+                        }
+                        Ok(Some(apply_found_ended(*report)))
+                    }
+                    Ok(StoredReportRead::Missing) => Err(RunError::NotFound(run_id)),
+                    Ok(StoredReportRead::NotEnded) => {
+                        if matches!(test_writer(&folder), Ok(Writer::Live)) {
+                            Ok(None)
+                        } else {
+                            Err(RunError::Interrupted(run_id))
+                        }
+                    }
+                    Err(error) => Err(RunError::Unavailable {
+                        run_id,
+                        folder,
+                        error: error.to_string(),
+                    }),
+                },
+            )
+            .await
         })
     }
 

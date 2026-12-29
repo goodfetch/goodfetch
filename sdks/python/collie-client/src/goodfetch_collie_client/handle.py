@@ -27,6 +27,7 @@ from typing import (
 )
 
 from .generated.errors import SettingInvalidError
+from .goodfetch_error import mark_local_validation
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -224,16 +225,18 @@ def timeout_of(timeout: object, setting: str) -> int | None:
         )
     from .generated.models import RunOrigin, SettingLimit, SettingsLayer
 
-    raise SettingInvalidError(
-        f"The call's `timeout`, its `{setting}`: {reason}; {_TIMEOUT_FIX}.",
-        fix=_TIMEOUT_FIX,
-        limit=SettingLimit(
-            key=setting,
-            value=value,
-            layer=SettingsLayer.run,
-            origin=RunOrigin.argument,
-        ),
-        details={"key": setting, "layer": "run", "reason": reason},
+    raise mark_local_validation(
+        SettingInvalidError(
+            f"The call's `timeout`, its `{setting}`: {reason}; {_TIMEOUT_FIX}.",
+            fix=_TIMEOUT_FIX,
+            limit=SettingLimit(
+                key=setting,
+                value=value,
+                layer=SettingsLayer.run,
+                origin=RunOrigin.argument,
+            ),
+            details={"key": setting, "layer": "run", "reason": reason},
+        )
     )
 
 

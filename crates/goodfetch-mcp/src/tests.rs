@@ -5488,3 +5488,314 @@ fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() 
         tasks.wait().await;
     });
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies stateful and stateless 2026-07-28 Streamable HTTP reconnect with zero replay and shared-link isolation"
+)]
+fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
+    use std::collections::VecDeque;
+
+    use rmcp::model::ProtocolVersion;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use secrecy::SecretString;
+    use tokio_util::sync::CancellationToken;
+
+    enum HttpConnMode {
+        DropAfterOne {
+            drop_signal: CancellationToken,
+            dropped: Arc<tokio::sync::Notify>,
+        },
+        Serve {
+            generation: &'static str,
+        },
+    }
+
+    struct ReconnectHttpConnector {
+        tasks: TaskTracker,
+        modes: crate::sync::Mutex<VecDeque<HttpConnMode>>,
+        connects: Arc<crate::sync::AtomicUsize>,
+        methods_seen: Arc<crate::sync::Mutex<Vec<Vec<String>>>>,
+        opened_links: Arc<crate::sync::Mutex<Vec<crate::engine::EngineLink>>>,
+    }
+
+    impl crate::engine::EngineConnector for ReconnectHttpConnector {
+        fn connect(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<crate::engine::EngineLink, crate::engine::EngineLinkError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let tasks = self.tasks.clone();
+            let mode = self.modes.lock().pop_front().expect("http mode");
+            let connects = Arc::clone(&self.connects);
+            let methods_seen = Arc::clone(&self.methods_seen);
+            let opened_links = Arc::clone(&self.opened_links);
+            Box::pin(async move {
+                let idx = connects.fetch_add(1, crate::sync::Ordering::SeqCst);
+                let slot = {
+                    let mut seen = methods_seen.lock();
+                    let slot = seen.len();
+                    seen.push(Vec::new());
+                    slot
+                };
+                let (mcp_io, eng_io) = tokio::io::duplex(64 * 1024);
+                tasks.spawn(async move {
+                    let (r, mut w) = tokio::io::split(eng_io);
+                    let mut lines = BufReader::new(r).lines();
+                    let Message::Request(hello) = read_message(&mut lines).await else {
+                        panic!("expected hello");
+                    };
+                    write_line(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": hello.id,
+                            "result": {
+                                "protocol_version": "0.1",
+                                "product": "collie",
+                                "product_version": "0.1.0",
+                                "engine_instance": format!("01httpreconn{idx:012}")
+                            }
+                        }),
+                    )
+                    .await;
+                    match mode {
+                        HttpConnMode::DropAfterOne {
+                            drop_signal,
+                            dropped,
+                        } => {
+                            let req1 = read_tool_request(&mut lines).await;
+                            methods_seen.lock()[slot].push(req1.method.clone());
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req1.id,
+                                    "result": { "run_id": format!("gen1-{idx}") }
+                                }),
+                            )
+                            .await;
+                            // Wait for second call (held in flight) or signal, then drop socket without replying.
+                            tokio::select! {
+                                () = drop_signal.cancelled() => {}
+                                maybe_line = lines.next_line() => {
+                                    if let Ok(Some(text)) = maybe_line
+                                        && let Ok(Message::Request(req2)) = serde_json::from_str(&text)
+                                    {
+                                        methods_seen.lock()[slot].push(req2.method);
+                                    }
+                                }
+                            }
+                            drop(w);
+                            drop(lines);
+                            dropped.notify_waiters();
+                        }
+                        HttpConnMode::Serve { generation } => {
+                            while let Some(line) = lines.next_line().await.ok().flatten() {
+                                let Ok(Message::Request(req)) = serde_json::from_str(&line) else {
+                                    continue;
+                                };
+                                if req.method == "events.subscribe" {
+                                    continue;
+                                }
+                                methods_seen.lock()[slot].push(req.method.clone());
+                                write_line(
+                                    &mut w,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req.id,
+                                        "result": { "run_id": generation }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+                let config = EngineLinkConfig {
+                    product: Product::Collie,
+                    product_version: ProductVersion::parse("0.1.0").unwrap(),
+                    token: None,
+                    live_view_base_url: None,
+                    redirect_dialer: None,
+                    connect_timeout: None,
+                };
+                let (link, _) = crate::engine::EngineLink::connect(mcp_io, config).await?;
+                opened_links.lock().push(link.clone());
+                Ok(link)
+            })
+        }
+    }
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let token = transports::new_launch_token().expect("token");
+        let cancellation = CancellationToken::new();
+        let stateful_drop = CancellationToken::new();
+        let stateful_dropped = Arc::new(tokio::sync::Notify::new());
+        let stateless_drop = CancellationToken::new();
+        let stateless_dropped = Arc::new(tokio::sync::Notify::new());
+        let connects = Arc::new(crate::sync::AtomicUsize::new(0));
+        let methods_seen = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let opened_links = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let connector = crate::engine::SharedEngineConnector::new(ReconnectHttpConnector {
+            tasks: tasks.clone(),
+            modes: crate::sync::Mutex::new(VecDeque::from([
+                HttpConnMode::DropAfterOne {
+                    drop_signal: stateful_drop.clone(),
+                    dropped: Arc::clone(&stateful_dropped),
+                },
+                HttpConnMode::Serve {
+                    generation: "stateful-reconnected",
+                },
+                HttpConnMode::DropAfterOne {
+                    drop_signal: stateless_drop.clone(),
+                    dropped: Arc::clone(&stateless_dropped),
+                },
+                HttpConnMode::Serve {
+                    generation: "stateless-reconnected",
+                },
+            ])),
+            connects: Arc::clone(&connects),
+            methods_seen: Arc::clone(&methods_seen),
+            opened_links: Arc::clone(&opened_links),
+        });
+        let bound = transports::BoundHttpServer::bind(
+            transports::HttpServerConfig {
+                bind: transports::DEFAULT_HTTP_BIND.parse().unwrap(),
+                auth: transports::HttpAuth::LaunchToken(SecretString::from(token.clone())),
+                tls: transports::HttpTls::Plain,
+                refusals: None,
+                cancellation: cancellation.clone(),
+            },
+            ServerOptions {
+                product: Product::Collie,
+                version: "0.1.0".to_owned(),
+                profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+                resources: crate::resources::ResourceStore::default(),
+                continuation: None,
+            },
+            connector,
+        )
+        .await
+        .expect("bind HTTP");
+        let url = bound.url().to_owned();
+        tasks.spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        // 1. Stateful session: call 1 succeeds, call 2 drops in flight -> connection_lost,
+        //    call 3 on SAME session reconnects cleanly without replaying call 2.
+        let client = ()
+            .serve(StreamableHttpClientTransport::with_client(
+                test_http_client(&[]),
+                StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .auth_header(token.clone()),
+            ))
+            .await
+            .expect("stateful client init");
+
+        let ok1 = client
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("stateful call 1");
+        assert_eq!(ok1.structured_content.unwrap()["run_id"], "gen1-0");
+
+        let dropped = client
+            .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+            .await
+            .expect("stateful call 2 returns typed error");
+        assert_eq!(dropped.is_error, Some(true));
+        assert_eq!(dropped.structured_content.unwrap()["code"], "connection_lost");
+
+        let ok2 = client
+            .call_tool(CallToolRequestParams::new("run_report").with_arguments(Map::new()))
+            .await
+            .expect("stateful call 3 reconnects");
+        assert_ne!(ok2.is_error, Some(true));
+        assert_eq!(
+            ok2.structured_content.unwrap()["run_id"],
+            "stateful-reconnected"
+        );
+        assert_eq!(methods_seen.lock()[1], vec!["run.report".to_owned()]);
+
+        // 2. Stateless 2026-07-28 HTTP: POST 1 succeeds, link drops, POST 2 reconnects shared link.
+        let http = test_http_client(&[]);
+        let post_stateless = |method_tool: &'static str| {
+            let http = http.clone();
+            let url = url.clone();
+            let token = token.clone();
+            async move {
+                let resp = http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json, text/event-stream")
+                    .header(
+                        "MCP-Protocol-Version",
+                        ProtocolVersion::V_2026_07_28.as_str(),
+                    )
+                    .header("Mcp-Method", "tools/call")
+                    .header("Mcp-Name", method_tool)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": method_tool,
+                            "arguments": {},
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": ProtocolVersion::V_2026_07_28.as_str(),
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                                "io.modelcontextprotocol/clientInfo": { "name": "stateless-reconn", "version": "1.0.0" }
+                            }
+                        }
+                    }))
+                    .send()
+                    .await
+                    .expect("stateless HTTP POST");
+                assert_eq!(resp.status(), 200);
+                let text = resp.text().await.unwrap();
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                    text.lines()
+                        .find_map(|line| {
+                            line.strip_prefix("data:")
+                                .and_then(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                        })
+                        .expect("JSON or SSE payload")
+                })
+            }
+        };
+
+        let s1 = post_stateless("run_start").await;
+        assert_eq!(s1["result"]["structuredContent"]["run_id"], "gen1-2");
+        let stateless_link = opened_links.lock()[2].clone();
+        let dropped_wait = stateless_dropped.notified();
+        stateless_drop.cancel();
+        dropped_wait.await;
+        while !stateless_link.is_closed() {
+            tokio::task::yield_now().await;
+        }
+
+        let s2 = post_stateless("run_report").await;
+        assert_ne!(s2["result"]["isError"], json!(true), "{s2}");
+        assert_eq!(
+            s2["result"]["structuredContent"]["run_id"],
+            "stateless-reconnected"
+        );
+        assert_eq!(connects.load(crate::sync::Ordering::SeqCst), 4);
+        assert_eq!(methods_seen.lock()[3], vec!["run.report".to_owned()]);
+
+        let _ = client.cancel().await;
+        cancellation.cancel();
+        tasks.close();
+        tasks.wait().await;
+    });
+}

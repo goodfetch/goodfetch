@@ -225,7 +225,8 @@ impl<I> DatasetDeclaration<I> {
                         field: field.to_owned(),
                     },
                 },
-            ));
+            )
+            .mark_local_validation());
         }
         Ok((WireDataset { name, schema, key }, encoder))
     }

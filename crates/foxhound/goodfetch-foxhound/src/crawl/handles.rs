@@ -55,7 +55,8 @@ impl<P: Serialize + DeserializeOwned> Label<P> {
             Some(schema) => schema
                 .encode(payload)
                 .map_err(|error| payload_refused(&self.name, &error)),
-            None => serde_json::to_value(payload).map_err(payload_invalid),
+            None => serde_json::to_value(payload)
+                .map_err(|error| payload_invalid(error).mark_local_validation()),
         }
     }
 }
@@ -452,6 +453,7 @@ fn payload_refused(label: &str, error: &SchemaError) -> Error {
             max_size: None,
         },
     )
+    .mark_local_validation()
 }
 
 /// The `record_invalid` of the one Record a push into `dataset` gives,
@@ -471,6 +473,7 @@ fn record_refused(dataset: &str, error: &SchemaError) -> Error {
         "Push a Record that is JSON and that its type's `Deserialize` reads back as it was given.",
         &one_invalid_record(dataset, path, error.to_string(), None),
     )
+    .mark_local_validation()
 }
 
 /// The details of a `record_invalid` that names one Record of `dataset`,

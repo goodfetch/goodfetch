@@ -23,6 +23,7 @@ from goodfetch_collie_client.generated.errors import (
     SettingInvalidError,
     SettingUnknownError,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -49,10 +50,12 @@ def check_deployment_variables(env: Mapping[str, str]) -> None:
             raise _unknown_variable(name)
         reason = _invalid_reason(name, env[name])
         if reason is not None:
-            raise SettingInvalidError(
-                f"`{name}` is not valid in the environment: {reason}",
-                fix=f"Set {name} to {_taken_value(name)}, or unset it.",
-                details={"key": name, "reason": reason},
+            raise mark_local_validation(
+                SettingInvalidError(
+                    f"`{name}` is not valid in the environment: {reason}",
+                    fix=f"Set {name} to {_taken_value(name)}, or unset it.",
+                    details={"key": name, "reason": reason},
+                )
             )
 
 
@@ -142,19 +145,23 @@ def _taken_value(name: str) -> str:
 def _unknown_variable(name: str) -> SettingUnknownError:
     closest = _nearest(name)
     if closest is None:
-        return SettingUnknownError(
-            f"`{name}` in the environment is no deployment variable.",
-            fix=(
-                f"Unset {name}: the {DEPLOYMENT_PREFIX} prefix is reserved for the "
-                f"deployment variables, {', '.join(DEPLOYMENT_VARIABLES)}."
-            ),
-            details={"key": name},
+        return mark_local_validation(
+            SettingUnknownError(
+                f"`{name}` in the environment is no deployment variable.",
+                fix=(
+                    f"Unset {name}: the {DEPLOYMENT_PREFIX} prefix is reserved for the "
+                    f"deployment variables, {', '.join(DEPLOYMENT_VARIABLES)}."
+                ),
+                details={"key": name},
+            )
         )
-    return SettingUnknownError(
-        f"`{name}` in the environment is no deployment variable; "
-        f"did you mean `{closest}`?",
-        fix=f"Rename {name} to {closest}, or unset it.",
-        details={"key": name, "closest": closest},
+    return mark_local_validation(
+        SettingUnknownError(
+            f"`{name}` in the environment is no deployment variable; "
+            f"did you mean `{closest}`?",
+            fix=f"Rename {name} to {closest}, or unset it.",
+            details={"key": name, "closest": closest},
+        )
     )
 
 

@@ -44,6 +44,7 @@ from goodfetch_collie_client.generated.errors import (
     EngineNotFoundError,
     SettingInvalidError,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -202,13 +203,18 @@ async def reach_engine(
         return AttachedReach(home) if daemon is None else daemon
     # A caller without a type checker may pass anything.
     unknown: object = choice
-    raise SettingInvalidError(
-        "engine names no engine choice",
-        fix=("Give engine `auto`, `attached`, `daemon` or a RemoteDaemon(url, token)."),
-        details={
-            "key": "engine",
-            "reason": f"{type(unknown).__name__} is no engine choice",
-        },
+    raise mark_local_validation(
+        SettingInvalidError(
+            "engine names no engine choice",
+            fix=(
+                "Give engine `auto`, `attached`, `daemon` or a "
+                "RemoteDaemon(url, token)."
+            ),
+            details={
+                "key": "engine",
+                "reason": f"{type(unknown).__name__} is no engine choice",
+            },
+        )
     )
 
 
@@ -223,17 +229,20 @@ def _remote_of_environment(env: Mapping[str, str]) -> RemoteDaemon | None:
     parse_remote_address(url, URL_VARIABLE)
     token = _variable(env, TOKEN_VARIABLE)
     if token is None:
-        raise SettingInvalidError(
-            f"{URL_VARIABLE} names a Daemon, "
-            f"and {TOKEN_VARIABLE} holds no token for it",
-            fix=(
-                f"Set {TOKEN_VARIABLE} to the token the Daemon {URL_VARIABLE} names "
-                f"takes, or unset {URL_VARIABLE} to use this machine's engine."
-            ),
-            details={
-                "key": TOKEN_VARIABLE,
-                "reason": f"{URL_VARIABLE} names a Daemon, and it holds no token",
-            },
+        raise mark_local_validation(
+            SettingInvalidError(
+                f"{URL_VARIABLE} names a Daemon, "
+                f"and {TOKEN_VARIABLE} holds no token for it",
+                fix=(
+                    f"Set {TOKEN_VARIABLE} to the token the Daemon {URL_VARIABLE} "
+                    f"names takes, or unset {URL_VARIABLE} to use this machine's "
+                    "engine."
+                ),
+                details={
+                    "key": TOKEN_VARIABLE,
+                    "reason": (f"{URL_VARIABLE} names a Daemon, and it holds no token"),
+                },
+            )
         )
     return RemoteDaemon(url, token)
 

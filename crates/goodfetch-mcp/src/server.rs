@@ -26,12 +26,13 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::task::TaskTracker;
 
 use crate::continuation::{ContinuationConfig, ContinuationStore};
 use crate::engine::{
-    CallMeta, EngineLink, ProgressUpdate, SharedEngineConnector, invalid_params_error,
+    CallMeta, EngineLink, EngineLinkHandle, HandleCallError, LinkLossCallback, ProgressUpdate,
+    SharedEngineConnector, invalid_params_error,
 };
 use crate::profiles::{
     CODE_MODE_OPERATION, CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME,
@@ -136,6 +137,18 @@ impl ServerOptions {
     }
 }
 
+/// Builds the link-loss callback wiring an [`EngineLinkHandle`] to a
+/// [`ContinuationStore`] so running continuations transition to `lost` on link
+/// loss or eviction without restarting work or extending deadlines.
+pub(crate) fn make_continuation_loss_callback(store: &Arc<ContinuationStore>) -> LinkLossCallback {
+    let store = Arc::clone(store);
+    Arc::new(move || {
+        store.mark_all_running_lost(
+            "The engine connection closed before confirming the continued call's outcome.",
+        );
+    })
+}
+
 /// Server-scoped continuation store and supervisor task tracker shared across
 /// stateless `2026-07-28` OAuth HTTP POSTs (spec #4770 D2, issue 4834).
 pub(crate) struct StatelessContinuationState {
@@ -143,20 +156,12 @@ pub(crate) struct StatelessContinuationState {
     pub(crate) tasks: TaskTracker,
 }
 
-enum SessionEngine {
-    Connected(EngineLink),
-    Lazy {
-        connector: SharedEngineConnector,
-        link: OnceCell<EngineLink>,
-        /// Shared persistent link used by stateless `2026-07-28` HTTP requests
-        /// (which construct and drop a fresh `McpServer` per HTTP POST), so
-        /// Runs stay alive across tool calls until the HTTP server stops.
-        stateless_link: Option<Arc<OnceCell<EngineLink>>>,
-    },
-}
-
 struct SessionState {
-    engine: SessionEngine,
+    engine: EngineLinkHandle,
+    /// Shared reconnectable link used by stateless `2026-07-28` HTTP requests
+    /// (which construct and drop a fresh `McpServer` per HTTP POST), so Runs
+    /// stay alive across tool calls until the HTTP server stops.
+    stateless_engine: Option<Arc<EngineLinkHandle>>,
     tasks: TaskTracker,
     exports: Mutex<ExportRegistry>,
     continuations: Option<Arc<ContinuationStore>>,
@@ -170,19 +175,12 @@ impl Drop for SessionState {
                 "The MCP session disconnected before confirming the continued call's outcome.",
             );
         }
-        match &self.engine {
-            SessionEngine::Connected(link) => link.close_now(),
-            SessionEngine::Lazy { link, .. } => {
-                if let Some(connected) = link.get() {
-                    connected.close_now();
-                }
-            }
-        }
+        self.engine.close_now();
         self.tasks.close();
     }
 }
 
-/// The Goodfetch MCP server handler, backed by one [`EngineLink`] per session.
+/// The Goodfetch MCP server handler, backed by one [`EngineLinkHandle`] per session.
 #[derive(Clone)]
 pub struct McpServer {
     options: Arc<ServerOptions>,
@@ -190,17 +188,19 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Creates an MCP server bound to an open [`EngineLink`].
+    /// Creates an MCP server bound to a single-use pre-connected [`EngineLink`].
     #[must_use]
     pub fn new(options: ServerOptions, engine: EngineLink) -> Self {
         let continuations = options
             .continuation
             .as_ref()
             .map(|cfg| Arc::new(ContinuationStore::new(cfg.clone())));
+        let on_link_lost = continuations.as_ref().map(make_continuation_loss_callback);
         Self {
             options: Arc::new(options),
             session: Arc::new(SessionState {
-                engine: SessionEngine::Connected(engine),
+                engine: EngineLinkHandle::connected(engine, on_link_lost),
+                stateless_engine: None,
                 tasks: TaskTracker::new(),
                 exports: Mutex::new(ExportRegistry::default()),
                 continuations,
@@ -210,37 +210,35 @@ impl McpServer {
     }
 
     /// Creates a fresh MCP server session that opens its own dedicated
-    /// [`EngineLink`] lazily via `connector` on its first tool call, keeping
-    /// per-session Limits and cancellation isolated across concurrent
-    /// Streamable HTTP sessions (ADRs 0041, 0070).
+    /// reconnectable [`EngineLink`] lazily via `connector` on its first tool
+    /// call, keeping per-session Limits and cancellation isolated across
+    /// concurrent Streamable HTTP sessions (ADRs 0038, 0041, 0070).
     #[must_use]
     pub fn with_connector(options: ServerOptions, connector: SharedEngineConnector) -> Self {
         Self::with_connector_and_stateless_state(options, connector, None, None)
     }
 
     /// Like [`Self::with_connector`], also supplying server-scoped shared
-    /// [`EngineLink`] and continuation state for stateless `2026-07-28` HTTP
-    /// requests so Runs and OAuth-isolated continuations outlive a single HTTP
-    /// POST while stateful sessions remain isolated.
+    /// [`EngineLinkHandle`] and continuation state for stateless `2026-07-28`
+    /// HTTP requests so Runs and OAuth-isolated continuations outlive a single
+    /// HTTP POST while stateful sessions remain isolated.
     #[must_use]
     pub(crate) fn with_connector_and_stateless_state(
         options: ServerOptions,
         connector: SharedEngineConnector,
-        stateless_link: Option<Arc<OnceCell<EngineLink>>>,
+        stateless_engine: Option<Arc<EngineLinkHandle>>,
         stateless_continuations: Option<Arc<StatelessContinuationState>>,
     ) -> Self {
         let continuations = options
             .continuation
             .as_ref()
             .map(|cfg| Arc::new(ContinuationStore::new(cfg.clone())));
+        let on_link_lost = continuations.as_ref().map(make_continuation_loss_callback);
         Self {
             options: Arc::new(options),
             session: Arc::new(SessionState {
-                engine: SessionEngine::Lazy {
-                    connector,
-                    link: OnceCell::new(),
-                    stateless_link,
-                },
+                engine: EngineLinkHandle::reconnectable(connector, false, on_link_lost),
+                stateless_engine,
                 tasks: TaskTracker::new(),
                 exports: Mutex::new(ExportRegistry::default()),
                 continuations,
@@ -265,14 +263,7 @@ impl McpServer {
     ///
     /// Safe to cancel; closing is idempotent.
     pub async fn shutdown(&self) {
-        match &self.session.engine {
-            SessionEngine::Connected(link) => link.close().await,
-            SessionEngine::Lazy { link, .. } => {
-                if let Some(connected) = link.get() {
-                    connected.close().await;
-                }
-            }
-        }
+        self.session.engine.close().await;
         self.session.tasks.close();
         self.session.tasks.wait().await;
         if let Some(store) = &self.session.continuations {
@@ -282,34 +273,11 @@ impl McpServer {
         }
     }
 
-    async fn engine_link(&self, is_stateless: bool) -> Result<&EngineLink, McpError> {
-        match &self.session.engine {
-            SessionEngine::Connected(link) => Ok(link),
-            SessionEngine::Lazy {
-                connector,
-                link,
-                stateless_link,
-            } => {
-                let (target, shared) =
-                    if is_stateless && let Some(shared_cell) = stateless_link.as_deref() {
-                        (shared_cell, true)
-                    } else {
-                        (link, false)
-                    };
-                target
-                    .get_or_try_init(|| async move {
-                        let connected = connector.connect().await?;
-                        if shared {
-                            connected.mark_shared_across_callers();
-                        }
-                        Ok(connected)
-                    })
-                    .await
-                    .map_err(|err: crate::engine::EngineLinkError| {
-                        McpError::internal_error(err.to_string(), None)
-                    })
-            }
+    pub(super) fn engine_handle(&self, is_stateless: bool) -> &EngineLinkHandle {
+        if is_stateless && let Some(stateless) = self.session.stateless_engine.as_deref() {
+            return stateless;
         }
+        &self.session.engine
     }
 
     fn continuation_owner(
@@ -545,21 +513,21 @@ impl ServerHandler for McpServer {
             );
         }
 
-        let engine = self.engine_link(is_stateless).await?;
+        let engine = self.engine_handle(is_stateless);
         let meta = CallMeta {
             cancellable: projected.cancellable,
             timeout_setting: projected.timeout_setting,
         };
         let outcome = if projected.operation == "run.records" {
             engine
-                .call_records(arguments, trace, progress_tx, meta, context.ct.clone())
+                .call_records(&arguments, &trace, progress_tx, meta, context.ct.clone())
                 .await
         } else {
             engine
                 .call(
                     projected.operation,
-                    arguments,
-                    trace,
+                    &arguments,
+                    &trace,
                     progress_tx,
                     meta,
                     context.ct.clone(),
@@ -574,7 +542,10 @@ impl ServerHandler for McpServer {
         let tool_result = match outcome {
             Ok(value) if projected.operation == "run.export" => self.export_tool_result(value),
             Ok(value) => success_tool_result(value),
-            Err(error) => error_tool_result(&error, Some(projected.operation)),
+            Err(error) => {
+                let error_object = error.into_error_object();
+                error_tool_result(&error_object, Some(projected.operation))
+            }
         };
         Ok(CallToolResponse::from(tool_result))
     }
@@ -612,16 +583,24 @@ impl McpServer {
             .meta
             .protocol_version()
             .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
-        let engine = self.engine_link(is_stateless).await?;
-        let bytes = engine
+        let engine = self.engine_handle(is_stateless);
+        let bytes = match engine
             .stream_export(
                 &export.export_id,
                 EXPORT_RESOURCE_MAX_BYTES,
-                trace,
+                &trace,
                 context.ct.clone(),
             )
             .await
-            .map_err(|err| McpError::internal_error(err.message, None))?;
+        {
+            Ok(bytes) => bytes,
+            Err(HandleCallError::Connect(err)) => {
+                return Err(McpError::internal_error(err.to_string(), None));
+            }
+            Err(HandleCallError::Call(err)) => {
+                return Err(McpError::internal_error(err.message, None));
+            }
+        };
 
         let contents = if export.is_text {
             match String::from_utf8(bytes) {

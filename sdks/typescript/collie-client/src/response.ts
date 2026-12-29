@@ -5,19 +5,42 @@
 // the same machine reads (ADR 0118). It keeps Playwright's methods; Rust's
 // `Response` and Python's are its twins.
 
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { decode, jsonOf } from "./decoding.ts";
+import { isRecord } from "./framing.ts";
 import { BodyUnavailableError, ResponseNotJSONError } from "./generated/errors.ts";
 import type { CollieOperationTypes } from "./generated/operations.ts";
 import type * as types from "./generated/types.ts";
-import type { HandleHost } from "./handle.ts";
+import { isGoodfetchError } from "./goodfetch-error.ts";
+import type { HandleHost, HandleStream, RunCopyConnection } from "./handle.ts";
 import type { JSONValue } from "./json.ts";
 import { warnExperimental } from "./markers.ts";
 
 const BODY = "response.body";
+const PAGE_BODY = "page.body";
+/** How many `$/chunk` notifications remote `page.body` lets the engine send ahead. */
+const BODY_CHUNK_CREDITS = 16;
+
+/**
+ * Strict canonical RFC 4648 Base64 pattern (4-char groups, valid padding, zero
+ * trailing unused bits). Node's `Buffer.from(..., "base64")` silently ignores
+ * invalid characters and non-zero trailing bits, so chunks are checked first.
+ */
+const STRICT_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
+
+/** Decoded byte length of a string already validated by `STRICT_BASE64`. */
+function base64DecodedLength(data: string): number {
+  if (data.length === 0) {
+    return 0;
+  }
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return (data.length / 4) * 3 - pad;
+}
 
 /** The bytes of the body `handle` names, from the file the engine keeps it in. */
-async function read(handle: types.BodyHandle): Promise<Uint8Array> {
+async function readLocal(handle: types.BodyHandle): Promise<Uint8Array> {
   let body: Uint8Array;
   try {
     body = await readFile(handle.path);
@@ -31,6 +54,160 @@ async function read(handle: types.BodyHandle): Promise<Uint8Array> {
     );
   }
   return body;
+}
+
+function remoteUnreadable(
+  handle: types.BodyHandle,
+  why: string,
+  cause?: unknown,
+): BodyUnavailableError {
+  return new BodyUnavailableError(
+    `could not stream the response's body \`${handle.body}\` for Run \`${handle.runId}\`: ${why}`,
+    cause === undefined ? {} : { cause },
+  );
+}
+
+/**
+ * Streams the bytes of `handle` from an Exposed Daemon through `page.body` under
+ * `$/credit` and `timeout.wait`, validating every chunk incrementally before
+ * buffering and verifying final length, `PageBodyRead.size`, and SHA-256
+ * digest (ADR 0024).
+ */
+async function readRemote(
+  connection: RunCopyConnection,
+  handle: types.BodyHandle,
+): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(handle.size) || handle.size < 0) {
+    throw remoteUnreadable(
+      handle,
+      `the handle declared an invalid byte size (${String(handle.size)})`,
+    );
+  }
+
+  const chunks: Uint8Array[] = [];
+  const hash = createHash("sha256");
+  const stop = new AbortController();
+  let receivedBytes = 0;
+  let violation: BodyUnavailableError | undefined;
+  let stream: HandleStream | undefined;
+  let pendingGrants = 0;
+
+  const failChunk = (why: string): void => {
+    if (violation !== undefined) {
+      return;
+    }
+    violation = remoteUnreadable(handle, why);
+    stop.abort(violation);
+  };
+
+  stream = connection.stream(
+    PAGE_BODY,
+    { run_id: handle.runId, body: handle.body },
+    {
+      signal: stop.signal,
+      deadline: { key: "timeout.wait", value: undefined, rewriteTimeoutParam: false },
+      notified: (notification, params) => {
+        if (notification !== "$/chunk" || violation !== undefined) {
+          return;
+        }
+        if (!isRecord(params)) {
+          failChunk("received a malformed $/chunk notification");
+          return;
+        }
+        const offset = params["offset"];
+        const data = params["data"];
+        if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+          failChunk("received a $/chunk without a valid non-negative integer offset");
+          return;
+        }
+        if (typeof data !== "string") {
+          failChunk("received a $/chunk without string Base64 data");
+          return;
+        }
+        if (offset !== receivedBytes) {
+          failChunk(`expected chunk at offset ${receivedBytes}, got ${offset}`);
+          return;
+        }
+        if (data.length % 4 !== 0 || !STRICT_BASE64.test(data)) {
+          failChunk("received a $/chunk with invalid Base64 data");
+          return;
+        }
+        const chunkLength = base64DecodedLength(data);
+        if (receivedBytes + chunkLength > handle.size) {
+          failChunk(
+            `stream exceeded declared body size ${handle.size} (${receivedBytes + chunkLength} bytes)`,
+          );
+          return;
+        }
+        if (chunkLength > 0) {
+          const bytes = Buffer.from(data, "base64");
+          chunks.push(bytes);
+          hash.update(bytes);
+          receivedBytes += bytes.byteLength;
+        }
+        if (stream === undefined) {
+          pendingGrants += 1;
+        } else {
+          stream.grant(1);
+        }
+      },
+    },
+  );
+  if (violation === undefined) {
+    stream.grant(BODY_CHUNK_CREDITS + pendingGrants);
+  }
+
+  let result: unknown;
+  try {
+    result = await stream.result;
+  } catch (error) {
+    if (violation !== undefined) {
+      throw violation;
+    }
+    if (isGoodfetchError(error) && error.code === "body_not_found") {
+      throw new BodyUnavailableError(error.message, {
+        operation: error.operation,
+        callId: error.callId,
+        runId: error.runId,
+        fix: error.fix,
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
+  if (violation !== undefined) {
+    throw violation;
+  }
+  const reportedSize =
+    isRecord(result) && typeof result["size"] === "number" ? result["size"] : undefined;
+  if (reportedSize !== handle.size) {
+    throw remoteUnreadable(
+      handle,
+      `page.body reported ${String(reportedSize)} bytes where the body has ${handle.size}`,
+    );
+  }
+  if (receivedBytes !== handle.size) {
+    throw remoteUnreadable(
+      handle,
+      `the stream ended after ${receivedBytes} bytes where the body has ${handle.size}`,
+    );
+  }
+  const actualDigest = hash.digest("hex");
+  if (actualDigest !== handle.body) {
+    throw remoteUnreadable(
+      handle,
+      `SHA-256 digest mismatch (expected ${handle.body}, got ${actualDigest})`,
+    );
+  }
+
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (chunks.length === 1) {
+    return chunks[0] ?? new Uint8Array(0);
+  }
+  return Buffer.concat(chunks, receivedBytes);
 }
 
 function unreadable(handle: types.BodyHandle, why: string, cause?: unknown): BodyUnavailableError {
@@ -108,11 +285,19 @@ export class Response {
       { pageId: this.#host.id, requestId: this.#response.requestId },
       { deadline: { key: "timeout.wait", value: undefined } },
     );
-    return { bytes: await read(handle), encoding: handle.encoding };
+    const bytes =
+      this.#host.connection.engine().kind === "remote"
+        ? await readRemote(this.#host.connection, handle)
+        : await readLocal(handle);
+    return { bytes, encoding: handle.encoding };
   }
 
   /**
    * Reads the body of the response a page's request got, once the request finished, as a page body's handle: kept already for a response `page.wait_for_request_finished` answered, and otherwise read from the browser, on the session of the frame that loaded it. A body the browser no longer holds, or a redirect's, which has none, raises `body_unavailable`, whose fix names `page.wait_for_request_finished`; one that broke off raises `response_truncated`, never returned as whole. Past its `timeout`, `timeout.wait` when the call gives none, a request that has not ended fails it with `deadline_exceeded`; a page that ends under it raises what ended it, as a call on the page does.
+   *
+   * Reads a page body by its handle, for a Client that cannot read the
+   * handle's file: sends the body in `$/chunk` notifications of at most 64
+   * KiB, one per credit granted with `$/credit`, then answers its size.
    *
    * It answers its body's bytes, as the server sent them once their
    * content coding is undone, read through that handle. A file the engine

@@ -20,6 +20,7 @@ from goodfetch_collie_client.generated.errors import (
     PageValueInvalidError,
     SecretUnavailableError,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.listeners import spawner
 
 if TYPE_CHECKING:
@@ -86,20 +87,22 @@ def reject_secret_placeholder(value: object) -> NoReturn:
     ADR 0092.
     """
     if isinstance(value, SecretPlaceholder):
-        raise PageValueInvalidError(
-            f'SecretPlaceholder "{value.name}" cannot be serialized as JSON; '
-            "pass it only to actions that accept a secret",
-            details={
-                "direction": "argument",
-                "path": "$",
-                "kind": "object",
-                "constructor": "SecretPlaceholder",
-                "fix": (
-                    "Pass `secret(...)` only to `locator.fill`, "
-                    "`locator.press_sequentially`, or another secret-accepting "
-                    "position (ADR 0092)."
-                ),
-            },
+        raise mark_local_validation(
+            PageValueInvalidError(
+                f'SecretPlaceholder "{value.name}" cannot be serialized as JSON; '
+                "pass it only to actions that accept a secret",
+                details={
+                    "direction": "argument",
+                    "path": "$",
+                    "kind": "object",
+                    "constructor": "SecretPlaceholder",
+                    "fix": (
+                        "Pass `secret(...)` only to `locator.fill`, "
+                        "`locator.press_sequentially`, or another secret-accepting "
+                        "position (ADR 0092)."
+                    ),
+                },
+            )
         )
     msg = f"Unable to serialize unknown type: {type(value)!r}"
     raise TypeError(msg)

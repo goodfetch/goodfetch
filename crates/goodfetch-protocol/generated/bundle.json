@@ -13913,10 +13913,12 @@
       "description": "What a failure's `data` holds: its Error code, whether the same call may\nsucceed when made again, and the code's own details.",
       "properties": {
         "code": {
+          "arrived_in": "0.1",
           "description": "The Error code, or the name of the protocol failure.",
           "type": "string"
         },
         "retryable": {
+          "arrived_in": "0.1",
           "description": "Whether the same call may succeed when made again.",
           "type": "boolean"
         }
@@ -13972,15 +13974,18 @@
       "description": "A failure on the wire (ADR 0038).",
       "properties": {
         "code": {
+          "arrived_in": "0.1",
           "description": "One of JSON-RPC's predefined codes for a protocol failure; otherwise\nthe numeric class of the Error code's group, from −32000 to −32099.",
           "format": "int32",
           "type": "integer"
         },
         "data": {
           "$ref": "#/$defs/ErrorData",
+          "arrived_in": "0.1",
           "description": "The Error code and its details."
         },
         "message": {
+          "arrived_in": "0.1",
           "description": "What went wrong, for people; never matched on.",
           "type": "string"
         }
@@ -38217,6 +38222,14 @@
     "RunList": {
       "description": "What `run.list` answers: the rows of its filter, in its order.",
       "properties": {
+        "reports": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RunListReport"
+          },
+          "arrived_in": "0.1",
+          "description": "Stored reports for ended Runs when `include_report` is true (ADR 0102).",
+          "type": "object"
+        },
         "runs": {
           "arrived_in": "0.1",
           "description": "The rows, every presence kept: a Run whose state is gone is listed\n`missing`, one discarded on purpose `erased` (ADR 0031).",
@@ -38262,6 +38275,11 @@
           ],
           "arrived_in": "0.1",
           "description": "When they ended: only Runs that ended match."
+        },
+        "include_report": {
+          "arrived_in": "0.1",
+          "description": "Include each ended Run's stored report in `reports` (ADR 0102);\nrequires 1..=256 `run_ids`.",
+          "type": "boolean"
         },
         "lifecycle": {
           "anyOf": [
@@ -38402,6 +38420,49 @@
         }
       },
       "type": "object"
+    },
+    "RunListReport": {
+      "description": "One ended Run's report outcome inside [`RunList::reports`] (ADR 0102).",
+      "oneOf": [
+        {
+          "description": "The ended Run's stored report was read cleanly.",
+          "properties": {
+            "report": {
+              "$ref": "#/$defs/RunReport",
+              "arrived_in": "0.1",
+              "description": "The ended Run's stored report."
+            },
+            "status": {
+              "const": "available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "report"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reading the ended Run's stored report failed; isolated to this Run.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorObject",
+              "arrived_in": "0.1",
+              "description": "The engine error describing why the report could not be read."
+            },
+            "status": {
+              "const": "unavailable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "error"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RunMigrateParams": {
       "additionalProperties": false,

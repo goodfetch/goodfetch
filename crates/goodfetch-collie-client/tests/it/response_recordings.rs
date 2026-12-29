@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use goodfetch_collie_client::blocking;
 use goodfetch_collie_client::transport::{Endpoint, Network};
-use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
+use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode, StartDispatch};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::connection::{DeadlineExceededDetails, HelloParams, WaitedFor};
 use goodfetch_protocol::daemon::DaemonEndpoint;
-use goodfetch_protocol::run::Recording;
+use goodfetch_protocol::run::{Lifecycle, RUN_START, Recording, RunStartParams, RunStarted};
 use goodfetch_test_support::{
     RuntimeFile, TestEnv, Tool, case_logs, engine_script, real_time_runtime, reported_address,
     tools,
@@ -32,30 +32,17 @@ const RAW_FINISH_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-finish.jso
 const RAW_STOP_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-stop.json";
 const RAW_ABORT_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-abort.json";
 const REPORT_SETTLEMENT_SCRIPT: &str = "sdk-rust/run/response-recordings-report-settlement.json";
-const RAW_FAILURE_PRECEDENCE_SCRIPT: &str =
-    "sdk-rust/run/response-recordings-raw-failure-precedence.json";
 
 #[expect(
     clippy::disallowed_methods,
     reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
 )]
-fn scripted_daemon_with_replacements(
+fn spawn_scripted_daemon_json(
     env: &TestEnv,
-    script: &str,
-    hello: &HelloParams,
-    replacements: &[(&str, &Path)],
+    played: &Value,
 ) -> (goodfetch_test_support::Process, DaemonEndpoint) {
-    let mut text = std::fs::read_to_string(engine_script(script)).unwrap();
-    for (placeholder, path) in replacements {
-        text = text.replace(
-            &serde_json::to_string(placeholder).unwrap(),
-            &serde_json::to_string(&path.to_string_lossy()).unwrap(),
-        );
-    }
-    let mut played: Value = serde_json::from_str(&text).unwrap();
-    played["steps"][0]["expect"]["params"] = serde_json::to_value(hello).unwrap();
     let path = env.folder().join("script.json");
-    std::fs::write(&path, serde_json::to_vec(&played).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(played).unwrap()).unwrap();
     let scripted = tools()
         .unwrap()
         .path(Tool::ScriptedEngine)
@@ -73,6 +60,190 @@ fn scripted_daemon_with_replacements(
     let found = RuntimeFile::read(runtime_file.as_ref()).unwrap();
     let endpoint = serde_json::from_value(serde_json::to_value(found.endpoint).unwrap()).unwrap();
     (process, endpoint)
+}
+
+fn scripted_daemon_from_steps(
+    env: &TestEnv,
+    hello: &HelloParams,
+    extra_steps: Vec<Value>,
+) -> (goodfetch_test_support::Process, DaemonEndpoint) {
+    let mut steps = vec![
+        json!({
+            "expect": {
+                "method": "hello",
+                "params": serde_json::to_value(hello).unwrap(),
+            }
+        }),
+        json!({
+            "reply": {
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef"
+                }
+            }
+        }),
+    ];
+    steps.extend(extra_steps);
+    spawn_scripted_daemon_json(
+        env,
+        &json!({
+            "description": "inline scripted daemon for response recording lifecycle tests",
+            "steps": steps,
+        }),
+    )
+}
+
+fn run_start_steps(run_id: &str, record_path: &Path) -> [Value; 2] {
+    [
+        json!({
+            "expect": {
+                "method": "run.start",
+                "params": {
+                    "recording": { "mode": "record", "path": record_path.to_string_lossy() }
+                }
+            }
+        }),
+        json!({
+            "reply": {
+                "result": {
+                    "run_id": run_id,
+                    "lifecycle": "running",
+                    "needs": "collie",
+                    "started_as": "new"
+                }
+            }
+        }),
+    ]
+}
+
+fn run_report_value(run_id: &str, lifecycle: &str) -> Value {
+    let (verdict, completeness) = if lifecycle == "finished" {
+        ("verified", "complete")
+    } else {
+        ("needs_review", "incomplete")
+    };
+    json!({
+        "run_id": run_id,
+        "kind": "collie",
+        "lifecycle": lifecycle,
+        "verdict": verdict,
+        "completeness": completeness,
+        "started_at": "2026-10-22T06:00:00Z",
+        "ended_at": "2026-10-22T06:00:01Z",
+        "usage": {
+            "model": {
+                "calls": 0,
+                "tokens": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+        }
+    })
+}
+
+fn save_recording_steps(req_id: u64, run_id: &str, filename: &str) -> [Value; 5] {
+    [
+        json!({
+            "expect": {
+                "method": "recording.save_as",
+                "params": {
+                    "run_id": run_id,
+                    "filename": filename
+                }
+            }
+        }),
+        json!({ "expect": { "method": "$/credit", "params": { "id": req_id, "credits": 16 } } }),
+        json!({
+            "send": {
+                "notification": {
+                    "method": "$/chunk",
+                    "params": { "id": req_id, "offset": 0, "data": "V0FSQy8xLjENCg==" }
+                }
+            }
+        }),
+        json!({ "expect": { "method": "$/credit", "params": { "id": req_id, "credits": 1 } } }),
+        json!({
+            "reply": {
+                "result": {
+                    "size": 10,
+                    "digest": "0000000000000000000000000000000000000000000000000000000000000010",
+                    "written": false
+                }
+            }
+        }),
+    ]
+}
+
+fn deadline_exceeded_reply(operation: &str, key: &str) -> Value {
+    json!({
+        "reply": {
+            "error": {
+                "code": -32005,
+                "message": format!("The call's deadline passed before `{operation}` ended."),
+                "data": {
+                    "code": "deadline_exceeded",
+                    "retryable": true,
+                    "operation": operation,
+                    "limit": {
+                        "key": key,
+                        "value": 5000,
+                        "layer": "run",
+                        "origin": "argument"
+                    },
+                    "elapsed": 5000,
+                    "waited_for": "Run's end"
+                }
+            }
+        }
+    })
+}
+
+fn progress_reply(run_id: &str, position: u64, lifecycle: &str, last: bool) -> Value {
+    json!({
+        "reply": {
+            "result": {
+                "run_id": run_id,
+                "position": position,
+                "at": "2026-10-22T06:00:00Z",
+                "lifecycle": lifecycle,
+                "writer": if lifecycle == "running" { "live" } else { "none" },
+                "epoch": 1,
+                "pauses": [],
+                "last": last
+            }
+        }
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test reads the Scripted engine's script before any async worker runs"
+)]
+fn scripted_daemon_with_replacements(
+    env: &TestEnv,
+    script: &str,
+    hello: &HelloParams,
+    replacements: &[(&str, &Path)],
+) -> (goodfetch_test_support::Process, DaemonEndpoint) {
+    let mut text = std::fs::read_to_string(engine_script(script)).unwrap();
+    for (placeholder, path) in replacements {
+        text = text.replace(
+            &serde_json::to_string(placeholder).unwrap(),
+            &serde_json::to_string(&path.to_string_lossy()).unwrap(),
+        );
+    }
+    let mut played: Value = serde_json::from_str(&text).unwrap();
+    played["steps"][0]["expect"]["params"] = serde_json::to_value(hello).unwrap();
+    spawn_scripted_daemon_json(env, &played)
 }
 
 fn scripted_daemon_with_paths(
@@ -379,20 +550,209 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
     let work = tempfile::tempdir().unwrap();
     let hello = daemon_hello();
 
-    let failed_save_ok_path = work.path().join("failed-save-ok.warc");
-    let failed_save_err_path = work.path().join("failed-save-err.warc");
+    let wait_finish_path = work.path().join("wait-finish.warc");
+    let wait_abort_path = work.path().join("wait-abort.warc");
+    let terminal_resources_path = work.path().join("terminal-resources.warc");
+    let terminal_internal_path = work.path().join("terminal-internal.warc");
     let presend_path = work.path().join("presend.warc");
 
-    let (process, endpoint) = scripted_daemon_with_replacements(
-        &env,
-        RAW_FAILURE_PRECEDENCE_SCRIPT,
-        &hello,
-        &[
-            ("/work/out/failed-save-ok.warc", &failed_save_ok_path),
-            ("/work/out/failed-save-err.warc", &failed_save_err_path),
-            ("/work/out/presend.warc", &presend_path),
-        ],
+    let mut steps = Vec::new();
+    // Run 1 (ids 2..=5): wait-only deadline_exceeded on run.finish writes nothing and keeps
+    // publication armed until the subsequent run.finish confirms `finished`.
+    steps.extend(run_start_steps("run-wait-finish", &wait_finish_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.finish",
+            "params": { "_meta": { "raw": true }, "run_id": "run-wait-finish" }
+        }
+    }));
+    steps.push(deadline_exceeded_reply("run.finish", "timeout.run"));
+    steps.push(json!({
+        "expect": {
+            "method": "run.finish",
+            "params": { "_meta": { "raw": true }, "run_id": "run-wait-finish" }
+        }
+    }));
+    steps.push(json!({ "reply": { "result": run_report_value("run-wait-finish", "finished") } }));
+    steps.extend(save_recording_steps(
+        5,
+        "run-wait-finish",
+        "wait-finish.warc",
+    ));
+
+    // Run 2 (ids 6..=9): wait-only deadline_exceeded on raw run.abort writes nothing and keeps
+    // publication armed until run.close()'s run.abort confirms `stopped`.
+    steps.extend(run_start_steps("run-wait-abort", &wait_abort_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "_meta": { "raw": true }, "run_id": "run-wait-abort" }
+        }
+    }));
+    steps.push(deadline_exceeded_reply("run.abort", "timeout.close"));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-wait-abort" }
+        }
+    }));
+    steps.push(json!({ "reply": { "result": run_report_value("run-wait-abort", "stopped") } }));
+    steps.extend(save_recording_steps(9, "run-wait-abort", "wait-abort.warc"));
+
+    // Run 3 (ids 10..=14): genuine terminal engine failure (`resources_exhausted`) triggers
+    // best-effort publication; when the write fails (`file_write_failed`), a RunWarning is
+    // reported and the Run's own `resources_exhausted` error keeps precedence.
+    let resources_path_str = terminal_resources_path.to_string_lossy().into_owned();
+    steps.extend(run_start_steps(
+        "run-terminal-resources",
+        &terminal_resources_path,
+    ));
+    steps.push(json!({
+        "expect": {
+            "method": "run.finish",
+            "params": { "_meta": { "raw": true }, "run_id": "run-terminal-resources" }
+        }
+    }));
+    steps.push(json!({
+        "reply": {
+            "error": {
+                "code": -32004,
+                "message": "The Run ran out of storage.",
+                "data": {
+                    "code": "resources_exhausted",
+                    "retryable": false,
+                    "operation": "run.finish",
+                    "resource": "storage"
+                }
+            }
+        }
+    }));
+    steps.push(json!({
+        "expect": {
+            "method": "recording.save_as",
+            "params": {
+                "run_id": "run-terminal-resources",
+                "filename": "terminal-resources.warc"
+            }
+        }
+    }));
+    steps
+        .push(json!({ "expect": { "method": "$/credit", "params": { "id": 12, "credits": 16 } } }));
+    steps.push(json!({
+        "reply": {
+            "error": {
+                "code": -32004,
+                "message": "storage full",
+                "data": {
+                    "code": "file_write_failed",
+                    "retryable": false,
+                    "side": "engine",
+                    "reason": "no_space",
+                    "path": resources_path_str
+                }
+            }
+        }
+    }));
+    steps.push(json!({
+        "expect": {
+            "method": "recording.report_write_failure",
+            "params": {
+                "run_id": "run-terminal-resources",
+                "code": "file_write_failed",
+                "message": "storage full",
+                "path": resources_path_str,
+                "details": {
+                    "side": "engine",
+                    "reason": "no_space",
+                    "path": resources_path_str
+                }
+            }
+        }
+    }));
+    steps.push(json!({ "reply": { "result": { "run_id": "run-terminal-resources" } } }));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-terminal-resources" }
+        }
+    }));
+    steps.push(
+        json!({ "reply": { "result": run_report_value("run-terminal-resources", "failed") } }),
     );
+
+    // Run 4 (ids 15..=18): genuine terminal `internal` failure on raw run.abort attempts
+    // publication once, preserves `internal` over `recording_invalid`, and never re-runs on close.
+    steps.extend(run_start_steps(
+        "run-terminal-internal",
+        &terminal_internal_path,
+    ));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "_meta": { "raw": true }, "run_id": "run-terminal-internal" }
+        }
+    }));
+    steps.push(json!({
+        "reply": {
+            "error": {
+                "code": -32007,
+                "message": "internal engine failure",
+                "data": {
+                    "code": "internal",
+                    "retryable": false,
+                    "operation": "run.abort"
+                }
+            }
+        }
+    }));
+    steps.push(json!({
+        "expect": {
+            "method": "recording.save_as",
+            "params": {
+                "run_id": "run-terminal-internal",
+                "filename": "terminal-internal.warc"
+            }
+        }
+    }));
+    steps
+        .push(json!({ "expect": { "method": "$/credit", "params": { "id": 17, "credits": 16 } } }));
+    steps.push(json!({
+        "reply": {
+            "error": {
+                "code": -32001,
+                "message": "The Response recording could not be read.",
+                "data": {
+                    "code": "recording_invalid",
+                    "retryable": false,
+                    "operation": "recording.save_as",
+                    "recording": "terminal-internal.warc",
+                    "reason": "the recording file could not be read"
+                }
+            }
+        }
+    }));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-terminal-internal" }
+        }
+    }));
+    steps.push(
+        json!({ "reply": { "result": run_report_value("run-terminal-internal", "failed") } }),
+    );
+
+    // Run 5 (ids 19..=21): pre-send raw validation refusals keep recording armed until finish.
+    steps.extend(run_start_steps("run-presend", &presend_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.finish",
+            "params": { "_meta": { "raw": true }, "run_id": "run-presend" }
+        }
+    }));
+    steps.push(json!({ "reply": { "result": run_report_value("run-presend", "finished") } }));
+    steps.extend(save_recording_steps(21, "run-presend", "presend.warc"));
+
+    let (process, endpoint) = scripted_daemon_from_steps(&env, &hello, steps);
     runtime.block_on(async {
         let (connection, _) = ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -403,10 +763,10 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
         .await
         .unwrap();
 
-        // Run 1: failed raw ending saves recording best-effort while returning Run's error.
+        // Run 1: wait-only deadline_exceeded on run.finish writes nothing and stays armed.
         let run1 = connection
             .start()
-            .recording(Recording::record(failed_save_ok_path.to_string_lossy()))
+            .recording(Recording::record(wait_finish_path.to_string_lossy()))
             .await
             .unwrap();
         let err1 = run1.call("run.finish").await.unwrap_err();
@@ -417,13 +777,18 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
         assert_eq!(details1.waited_for, WaitedFor::RUN_END);
         assert_eq!(details1.elapsed, 5000);
         assert_eq!(details1.limit.key, "timeout.run");
-        assert_eq!(std::fs::read(&failed_save_ok_path).unwrap(), SAMPLE_WARC);
+        assert!(
+            !wait_finish_path.exists(),
+            "wait-only deadline_exceeded on run.finish must write nothing"
+        );
+        run1.call("run.finish").await.unwrap();
+        assert_eq!(std::fs::read(&wait_finish_path).unwrap(), SAMPLE_WARC);
         run1.close().await.unwrap();
 
-        // Run 2: failed raw ending where best-effort save also fails keeps Run's error precedence.
+        // Run 2: wait-only deadline_exceeded on raw run.abort writes nothing and stays armed.
         let run2 = connection
             .start()
-            .recording(Recording::record(failed_save_err_path.to_string_lossy()))
+            .recording(Recording::record(wait_abort_path.to_string_lossy()))
             .await
             .unwrap();
         let err2 = run2.call("run.abort").await.unwrap_err();
@@ -434,33 +799,59 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
         assert_eq!(details2.waited_for, WaitedFor::RUN_END);
         assert_eq!(details2.elapsed, 5000);
         assert_eq!(details2.limit.key, "timeout.close");
-        assert!(!failed_save_err_path.exists());
+        assert!(
+            !wait_abort_path.exists(),
+            "wait-only deadline_exceeded on run.abort must write nothing"
+        );
         run2.close().await.unwrap();
+        assert_eq!(std::fs::read(&wait_abort_path).unwrap(), SAMPLE_WARC);
 
-        // Run 3: pre-send raw validation refusals must leave recording settlement armed.
-        let invalid_params = ErrorCode::new("invalid_params").unwrap();
+        // Run 3: terminal resources_exhausted keeps error precedence over write failure + RunWarning.
         let run3 = connection
+            .start()
+            .recording(Recording::record(terminal_resources_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let err3 = run3.call("run.finish").await.unwrap_err();
+        assert_eq!(err3.code(), ErrorCode::RESOURCES_EXHAUSTED);
+        assert!(!terminal_resources_path.exists());
+        run3.close().await.unwrap();
+
+        // Run 4: terminal internal keeps error precedence over recording_invalid and disarms.
+        let run4 = connection
+            .start()
+            .recording(Recording::record(terminal_internal_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let err4 = run4.call("run.abort").await.unwrap_err();
+        assert_eq!(err4.code(), ErrorCode::INTERNAL);
+        assert!(!terminal_internal_path.exists());
+        run4.close().await.unwrap();
+
+        // Run 5: pre-send raw validation refusals must leave recording settlement armed.
+        let invalid_params = ErrorCode::new("invalid_params").unwrap();
+        let run5 = connection
             .start()
             .recording(Recording::record(presend_path.to_string_lossy()))
             .await
             .unwrap();
-        let non_obj = run3.call("run.finish").params(json!(42)).await.unwrap_err();
+        let non_obj = run5.call("run.finish").params(json!(42)).await.unwrap_err();
         assert_eq!(non_obj.code(), invalid_params);
-        let wrong_ns = run3.call("page.reload").await.unwrap_err();
+        let wrong_ns = run5.call("page.reload").await.unwrap_err();
         assert_eq!(wrong_ns.code(), invalid_params);
-        let own_param = run3
+        let own_param = run5
             .call("run.finish")
             .params(json!({ "run_id": "other" }))
             .await
             .unwrap_err();
         assert_eq!(own_param.code(), invalid_params);
-        let own_meta = run3
+        let own_meta = run5
             .call("run.finish")
             .params(json!({ "_meta": {} }))
             .await
             .unwrap_err();
         assert_eq!(own_meta.code(), invalid_params);
-        let timeout_conflict = run3
+        let timeout_conflict = run5
             .call("run.finish")
             .params(json!({ "timeout": 500 }))
             .timeout(Duration::from_millis(500))
@@ -469,13 +860,371 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
         assert_eq!(timeout_conflict.code(), invalid_params);
         assert!(!presend_path.exists());
 
-        run3.call("run.finish").await.unwrap();
+        run5.call("run.finish").await.unwrap();
         assert_eq!(std::fs::read(&presend_path).unwrap(), SAMPLE_WARC);
-        run3.close().await.unwrap();
+        run5.close().await.unwrap();
 
         connection.close().await.unwrap();
     });
 
     let status = process.child().wait().unwrap();
     assert!(status.success(), "scripted daemon exited with {status}");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file assertions in an integration test"
+)]
+#[test]
+fn terminal_progress_then_close_publishes_non_detached_once_and_skips_detached() {
+    let runtime = real_time_runtime();
+    let env = TestEnv::new();
+    let work = tempfile::tempdir().unwrap();
+    let hello = daemon_hello();
+
+    let non_detached_path = work.path().join("progress-close.warc");
+    let detached_path = work.path().join("progress-detached.warc");
+
+    let mut steps = Vec::new();
+    // Run 1 (ids 2..=5): non-detached Run observes terminal run.progress, then close() publishes
+    // once without sending run.abort.
+    steps.extend(run_start_steps("run-progress-close", &non_detached_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-progress-close" }
+        }
+    }));
+    steps.push(progress_reply("run-progress-close", 1, "running", false));
+    steps.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-progress-close", "after": 1 }
+        }
+    }));
+    steps.push(progress_reply("run-progress-close", 2, "finished", true));
+    steps.extend(save_recording_steps(
+        5,
+        "run-progress-close",
+        "progress-close.warc",
+    ));
+
+    // Run 2 (ids 6..=7): detached Run observes terminal run.progress, then close() writes nothing
+    // and sends neither run.abort nor recording.save_as.
+    steps.extend(run_start_steps("run-progress-detached", &detached_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-progress-detached" }
+        }
+    }));
+    steps.push(progress_reply("run-progress-detached", 1, "finished", true));
+
+    let (process, endpoint) = scripted_daemon_from_steps(&env, &hello, steps);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint),
+            hello,
+        )
+        .await
+        .unwrap();
+
+        let run = connection
+            .start()
+            .recording(Recording::record(non_detached_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let mut progress = run.progress();
+        let first = progress.next().await.unwrap().unwrap();
+        assert_eq!(first.lifecycle, Lifecycle::Running);
+        assert!(!non_detached_path.exists());
+        let last = progress.next().await.unwrap().unwrap();
+        assert_eq!(last.lifecycle, Lifecycle::Finished);
+        assert!(last.last);
+        assert!(
+            !non_detached_path.exists(),
+            "run.progress itself does not publish; close() publishes once"
+        );
+        drop(progress);
+
+        run.close().await.unwrap();
+        assert_eq!(std::fs::read(&non_detached_path).unwrap(), SAMPLE_WARC);
+        run.close().await.unwrap();
+
+        let (detached, ()) = connection
+            .start_held_with_recording(
+                RUN_START.name,
+                Some(Recording::record(detached_path.to_string_lossy())),
+                true,
+                StartDispatch::default(),
+                |recording, recording_bytes| RunStartParams {
+                    recording,
+                    recording_bytes,
+                    ..RunStartParams::default()
+                },
+                |started: RunStarted| (started, ()),
+            )
+            .await
+            .unwrap();
+        let mut detached_progress = detached.progress();
+        let detached_last = detached_progress.next().await.unwrap().unwrap();
+        assert_eq!(detached_last.lifecycle, Lifecycle::Finished);
+        drop(detached_progress);
+
+        detached.close().await.unwrap();
+        assert!(
+            !detached_path.exists(),
+            "detached Run close() must not publish automatic recording"
+        );
+
+        connection.close().await.unwrap();
+    });
+
+    let status = process.child().wait().unwrap();
+    assert!(status.success(), "scripted daemon exited with {status}");
+}
+
+#[test]
+fn close_writes_nothing_on_non_terminal_abort_failure_and_transport_loss() {
+    let runtime = real_time_runtime();
+    let env = TestEnv::new();
+    let work = tempfile::tempdir().unwrap();
+    let hello = daemon_hello();
+
+    let deadline_path = work.path().join("close-deadline.warc");
+    let in_use_path = work.path().join("close-in-use.warc");
+    let lost_path = work.path().join("close-lost.warc");
+
+    let mut steps = Vec::new();
+    // Run 1 (ids 2..=3): close()'s run.abort fails with wait-only deadline_exceeded -> 0 write.
+    steps.extend(run_start_steps("run-close-deadline", &deadline_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-close-deadline" }
+        }
+    }));
+    steps.push(deadline_exceeded_reply("run.abort", "timeout.close"));
+
+    // Run 2 (ids 4..=5): close()'s run.abort fails with non-terminal run_in_use -> 0 write.
+    steps.extend(run_start_steps("run-close-in-use", &in_use_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-close-in-use" }
+        }
+    }));
+    steps.push(json!({
+        "reply": {
+            "error": {
+                "code": -32002,
+                "message": "Another engine holds the Run's writer lock.",
+                "data": {
+                    "code": "run_in_use",
+                    "retryable": true,
+                    "operation": "run.abort"
+                }
+            }
+        }
+    }));
+
+    // Run 3 (ids 6..=7): close()'s run.abort loses the transport before any reply -> 0 write.
+    steps.extend(run_start_steps("run-close-lost", &lost_path));
+    steps.push(json!({
+        "expect": {
+            "method": "run.abort",
+            "params": { "run_id": "run-close-lost" }
+        }
+    }));
+    steps.push(json!({ "close": {} }));
+
+    let (process, endpoint) = scripted_daemon_from_steps(&env, &hello, steps);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint),
+            hello,
+        )
+        .await
+        .unwrap();
+
+        let run1 = connection
+            .start()
+            .recording(Recording::record(deadline_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let err1 = run1.close().await.unwrap_err();
+        assert_eq!(err1.code(), ErrorCode::DEADLINE_EXCEEDED);
+        assert!(
+            !deadline_path.exists(),
+            "non-terminal deadline_exceeded on close()'s run.abort must write nothing"
+        );
+
+        let run2 = connection
+            .start()
+            .recording(Recording::record(in_use_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let err2 = run2.close().await.unwrap_err();
+        assert_eq!(err2.code(), ErrorCode::RUN_IN_USE);
+        assert!(
+            !in_use_path.exists(),
+            "non-terminal run_in_use on close()'s run.abort must write nothing"
+        );
+
+        let run3 = connection
+            .start()
+            .recording(Recording::record(lost_path.to_string_lossy()))
+            .await
+            .unwrap();
+        run3.close().await.unwrap();
+        assert!(
+            !lost_path.exists(),
+            "transport loss on close()'s run.abort must write nothing"
+        );
+
+        connection.close().await.unwrap();
+    });
+
+    let status = process.child().wait().unwrap();
+    assert!(status.success(), "scripted daemon exited with {status}");
+}
+
+#[test]
+fn close_after_terminal_progress_succeeds_without_writing_when_connection_closed() {
+    let runtime = real_time_runtime();
+    let env = TestEnv::new();
+    let work = tempfile::tempdir().unwrap();
+    let hello = daemon_hello();
+
+    // Case 1: peer closes transport after terminal `run.progress` (so `connection.is_closed()`
+    // or `is_ended_by_close()` holds before `run.close()` runs) -> `run.close()` returns `Ok(())`
+    // without writing anything.
+    let closed_before_path = work.path().join("ended-closed-before.warc");
+    let mut steps1 = Vec::new();
+    steps1.extend(run_start_steps(
+        "run-ended-closed-before",
+        &closed_before_path,
+    ));
+    steps1.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-ended-closed-before" }
+        }
+    }));
+    steps1.push(progress_reply(
+        "run-ended-closed-before",
+        1,
+        "finished",
+        true,
+    ));
+    steps1.push(json!({ "close": {} }));
+
+    let (process1, endpoint1) = scripted_daemon_from_steps(&env, &hello, steps1);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint1),
+            hello.clone(),
+        )
+        .await
+        .unwrap();
+
+        let run = connection
+            .start()
+            .recording(Recording::record(closed_before_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let mut progress = run.progress();
+        let last = progress.next().await.unwrap().unwrap();
+        assert_eq!(last.lifecycle, Lifecycle::Finished);
+        assert!(last.last);
+        drop(progress);
+
+        // Wait until the peer close settles on the client connection so `run.close()` observes
+        // a closed/lost connection on `State::Ended`.
+        let probe = run.call("run.progress").await.unwrap_err();
+        assert!(
+            matches!(
+                probe.code(),
+                ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST | ErrorCode::ENGINE_EXITED
+            ),
+            "expected connection loss after peer close, got {probe:?}"
+        );
+
+        run.close()
+            .await
+            .expect("close on State::Ended must succeed when connection is already closed");
+        assert!(
+            !closed_before_path.exists(),
+            "close on closed connection must write nothing"
+        );
+        connection.close().await.unwrap();
+    });
+    let status1 = process1.child().wait().unwrap();
+    assert!(status1.success(), "scripted daemon 1 exited with {status1}");
+
+    // Case 2: peer accepts `recording.save_as` during `run.close()` on `State::Ended` and drops
+    // the connection mid-stream (`error.is_ended_by_close()`) -> `run.close()` returns `Ok(())`
+    // without writing anything.
+    let closed_mid_path = work.path().join("ended-closed-mid.warc");
+    let mut steps2 = Vec::new();
+    steps2.extend(run_start_steps("run-ended-closed-mid", &closed_mid_path));
+    steps2.push(json!({
+        "expect": {
+            "method": "run.progress",
+            "params": { "run_id": "run-ended-closed-mid" }
+        }
+    }));
+    steps2.push(progress_reply("run-ended-closed-mid", 1, "finished", true));
+    steps2.push(json!({
+        "expect": {
+            "method": "recording.save_as",
+            "params": {
+                "run_id": "run-ended-closed-mid",
+                "filename": "ended-closed-mid.warc"
+            }
+        }
+    }));
+    steps2
+        .push(json!({ "expect": { "method": "$/credit", "params": { "id": 4, "credits": 16 } } }));
+    steps2.push(json!({ "close": {} }));
+
+    let (process2, endpoint2) = scripted_daemon_from_steps(&env, &hello, steps2);
+    runtime.block_on(async {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &Endpoint::Daemon(endpoint2),
+            hello,
+        )
+        .await
+        .unwrap();
+
+        let run = connection
+            .start()
+            .recording(Recording::record(closed_mid_path.to_string_lossy()))
+            .await
+            .unwrap();
+        let mut progress = run.progress();
+        let last = progress.next().await.unwrap().unwrap();
+        assert_eq!(last.lifecycle, Lifecycle::Finished);
+        assert!(last.last);
+        drop(progress);
+
+        run.close()
+            .await
+            .expect("close on State::Ended must suppress is_ended_by_close()");
+        assert!(
+            !closed_mid_path.exists(),
+            "connection drop during recording.save_as must write nothing"
+        );
+        connection.close().await.unwrap();
+    });
+    let status2 = process2.child().wait().unwrap();
+    assert!(status2.success(), "scripted daemon 2 exited with {status2}");
 }

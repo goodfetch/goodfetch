@@ -3479,6 +3479,29 @@ export type StopReason =
       [k: string]: unknown;
     };
 /**
+ * One ended Run's report outcome inside [`RunList::reports`] (ADR 0102).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunListReport".
+ */
+export type RunListReport =
+  | {
+      /**
+       * The ended Run's stored report.
+       */
+      report: RunReport;
+      status: "available";
+    }
+  | {
+      /**
+       * The engine error describing why the report could not be read.
+       */
+      error: ErrorObject;
+      status: "unavailable";
+    };
+/**
  * Which way `run.list` sorts.
  *
  * @experimental
@@ -8460,6 +8483,29 @@ export interface ErrorData {
    */
   retryable: boolean;
   [k: string]: unknown;
+}
+/**
+ * A failure on the wire (ADR 0038).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ErrorObject".
+ */
+export interface ErrorObject {
+  /**
+   * One of JSON-RPC's predefined codes for a protocol failure; otherwise
+   * the numeric class of the Error code's group, from −32000 to −32099.
+   */
+  code: number;
+  /**
+   * The Error code and its details.
+   */
+  data: ErrorData;
+  /**
+   * What went wrong, for people; never matched on.
+   */
+  message: string;
 }
 /**
  * What `page.evaluate` takes: the page, the function's source, its
@@ -17067,10 +17113,293 @@ export interface RunKeyMismatchDetails {
  */
 export interface RunList {
   /**
+   * Stored reports for ended Runs when `include_report` is true (ADR 0102).
+   */
+  reports?: {
+    [k: string]: RunListReport;
+  };
+  /**
    * The rows, every presence kept: a Run whose state is gone is listed
    * `missing`, one discarded on purpose `erased` (ADR 0031).
    */
   runs: RunIndexRow[];
+}
+/**
+ * What a Run states about itself when it ends (ADR 0102). A part no area
+ * supplied is absent, never zero.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunReport".
+ */
+export interface RunReport {
+  /**
+   * Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
+   * absent otherwise.
+   */
+  cacheMode?: string | null;
+  /**
+   * The last Checkpoint written of it in this engine, when one was.
+   */
+  checkpoint?: Checkpoint | null;
+  /**
+   * The Clean-up rules version and publication date the Run held to, and
+   * any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+   * 0139).
+   */
+  cleanUpRules?: CleanUpRulesReport | null;
+  /**
+   * Whether its results cover its scope.
+   */
+  completeness: Completeness;
+  /**
+   * Why it is not `complete`, when it is not.
+   */
+  completenessReasons?: AxisReason[];
+  /**
+   * When it ended.
+   */
+  endedAt: PointInTime;
+  /**
+   * The error the call that ends it raises: the one that failed a
+   * `failed` Run, or a write at its end that failed, such as its Plan
+   * file's (ADR 0116).
+   */
+  error?: EndingError | null;
+  /**
+   * Where it ended.
+   */
+  lifecycle: Lifecycle;
+  /**
+   * Why the call that answered it did nothing, when it did nothing.
+   */
+  nothingDone?: NothingDone | null;
+  /**
+   * What it did with its Plan file (ADR 0091).
+   */
+  plan?: PlanReport | null;
+  /**
+   * Each Plugin that ran (ADRs 0016 and 0033).
+   */
+  plugins?: PluginRun[] | null;
+  /**
+   * The version of the Operator policy it ran under, when one applied
+   * (ADR 0031).
+   */
+  policyVersion?: string | null;
+  /**
+   * What it did with the Response recording its start named (ADR 0105).
+   */
+  recording?: RecordingReport | null;
+  /**
+   * How much work a resumed Run redid after its prior epoch stopped with
+   * uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+   * and 0142). Absent when nothing was redone.
+   */
+  redone?: RedoneReport | null;
+  /**
+   * The Run's ID.
+   */
+  runId: RunId;
+  /**
+   * Each effective value it ran with, the layer that set it and the one
+   * that locked it, as `config.explain` gives them (ADR 0028).
+   */
+  settings?: ExplainedSetting[] | null;
+  /**
+   * When it started.
+   */
+  startedAt: PointInTime;
+  /**
+   * Why it stopped, when it did.
+   */
+  stopReason?: StopReason | null;
+  /**
+   * Each Effect it left uncertain, until a person reconciles it (ADR
+   * 0106).
+   */
+  uncertainEffects?: UncertainEffect[] | null;
+  /**
+   * What it used, as the Usage ledger charged it, with the Limits that
+   * apply to it (ADR 0101).
+   */
+  usage: RunUsage;
+  /**
+   * Whether its own checks prove what it committed.
+   */
+  verdict: Verdict;
+  /**
+   * Why it is not `verified`, when it is not.
+   */
+  verdictReasons?: AxisReason[];
+  /**
+   * What the areas warn of, each with a code and a message.
+   */
+  warnings?: RunWarning[];
+  /**
+   * Every setting that weakened a safeguard for it (ADR 0028).
+   */
+  weakened?: WeakenedSetting[];
+  [k: string]: unknown;
+}
+/**
+ * What a Run used, as the Usage ledger charged it, and the Limits that
+ * apply to it (ADRs 0041 and 0101): what `run.usage` answers and the
+ * report carries.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunUsage".
+ */
+export interface RunUsage {
+  /**
+   * How long it held a browser.
+   */
+  browserTime: Milliseconds;
+  /**
+   * The requests answered from the Response cache, counted apart from
+   * `requests` (ADR 0046).
+   */
+  cacheHits?: number;
+  /**
+   * Each Limit that applies to it, with what is left of it.
+   */
+  limits?: AppliedLimit[];
+  /**
+   * Its model calls.
+   */
+  model: ModelUsage;
+  /**
+   * Its Model allowance, one entry per kind set (ADR 0107): not a Limit,
+   * so apart from `limits`; empty when none is set.
+   */
+  modelAllowance?: ModelAllowance[];
+  /**
+   * What it used of a Usage kind this engine does not name, kept as the
+   * ledger holds it.
+   */
+  other?: KindUsage[];
+  /**
+   * Its Paid fetches, by currency (ADR 0045).
+   */
+  paidFetches?: UsageAmount[];
+  /**
+   * Its paid solves, by currency (ADR 0035).
+   */
+  paidSolves?: UsageAmount[];
+  /**
+   * Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
+   * destination (`host:port`), in destination order (ADR 0033).
+   */
+  pluginStreams?: PluginStreamUsage[];
+  /**
+   * Its Plugins' reported raw spend units, by Plugin and unit, with each
+   * unit's price when priced (ADR 0033), in Plugin then unit order.
+   */
+  pluginUnits?: PluginUnitUsage[];
+  /**
+   * Its calls into Plugin kinds' implementations, of every form, and the
+   * time they took, by implementation (ADR 0033), in name order.
+   */
+  plugins?: PluginUsage[];
+  /**
+   * The bytes it sent and received through a proxy.
+   */
+  proxyBytes: number;
+  /**
+   * The bytes it sent and received through a Proxy provider's proxies,
+   * by proxy kind (ADR 0021), cheapest kind first.
+   */
+  proxyBytesByKind?: ProxyKindBytes[];
+  /**
+   * The price of those bytes, by currency, at each provider's configured
+   * price (ADR 0101).
+   */
+  proxyPrice?: UsageAmount[];
+  /**
+   * The requests it sent.
+   */
+  requests: number;
+  /**
+   * Whether it spent, or reserved, money in a currency no Limit holding
+   * it caps (ADR 0041): *uncapped*.
+   */
+  uncapped?: boolean;
+}
+/**
+ * What a Run warns of (ADR 0102): a code of the warning table, or of a
+ * newer engine's, kept as it is, with its message and what it concerns.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunWarning".
+ */
+export interface RunWarning {
+  /**
+   * Its code.
+   */
+  code: string;
+  /**
+   * Structured details of the warning, such as a file write failure's `reason`,
+   * `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
+   */
+  details?: {
+    [k: string]: unknown;
+  } | null;
+  /**
+   * The folder it concerns.
+   */
+  folder?: string | null;
+  /**
+   * What it says, for people.
+   */
+  message: string;
+  /**
+   * The file path it concerns, such as a Saved file whose publication failed (ADR 0116).
+   */
+  path?: string | null;
+  /**
+   * The Sessions it concerns.
+   */
+  sessions?: string[];
+}
+/**
+ * A setting that weakened a safeguard for a Run (ADR 0028): its key, its
+ * value, the layer that set it and, for the run layer, where the value came
+ * from.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WeakenedSetting".
+ */
+export interface WeakenedSetting {
+  /**
+   * The setting's key.
+   */
+  key: string;
+  /**
+   * The layer that set it.
+   */
+  layer: SettingsLayer;
+  /**
+   * For the run layer, where the value came from.
+   */
+  origin?: RunOrigin | null;
+  /**
+   * When a level's preset gave the value, at `layer`, that level, such
+   * as `run_state.durability: off` (ADR 0142).
+   */
+  preset?: SettingPreset | null;
+  /**
+   * Its value.
+   */
+  value: {
+    [k: string]: unknown;
+  };
 }
 /**
  * What `run.list` takes: which rows of the Run index it answers, each
@@ -17090,6 +17419,11 @@ export interface RunListParams {
    * When they ended: only Runs that ended match.
    */
   ended?: TimeRange | null;
+  /**
+   * Include each ended Run's stored report in `reports` (ADR 0102);
+   * requires 1..=256 `run_ids`.
+   */
+  includeReport?: boolean;
   /**
    * Their Lifecycle.
    */
@@ -17323,44 +17657,6 @@ export interface RunStorage {
   level: StorageLevel;
 }
 /**
- * What a Run warns of (ADR 0102): a code of the warning table, or of a
- * newer engine's, kept as it is, with its message and what it concerns.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunWarning".
- */
-export interface RunWarning {
-  /**
-   * Its code.
-   */
-  code: string;
-  /**
-   * Structured details of the warning, such as a file write failure's `reason`,
-   * `os_code`, `side`, `replaced`, and `durability` (ADR 0116).
-   */
-  details?: {
-    [k: string]: unknown;
-  } | null;
-  /**
-   * The folder it concerns.
-   */
-  folder?: string | null;
-  /**
-   * What it says, for people.
-   */
-  message: string;
-  /**
-   * The file path it concerns, such as a Saved file whose publication failed (ADR 0116).
-   */
-  path?: string | null;
-  /**
-   * The Sessions it concerns.
-   */
-  sessions?: string[];
-}
-/**
  * What `run.progress` takes.
  *
  * @experimental
@@ -17379,245 +17675,6 @@ export interface RunProgressParams {
    * The Run's ID.
    */
   runId: RunId;
-}
-/**
- * What a Run states about itself when it ends (ADR 0102). A part no area
- * supplied is absent, never zero.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunReport".
- */
-export interface RunReport {
-  /**
-   * Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
-   * absent otherwise.
-   */
-  cacheMode?: string | null;
-  /**
-   * The last Checkpoint written of it in this engine, when one was.
-   */
-  checkpoint?: Checkpoint | null;
-  /**
-   * The Clean-up rules version and publication date the Run held to, and
-   * any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
-   * 0139).
-   */
-  cleanUpRules?: CleanUpRulesReport | null;
-  /**
-   * Whether its results cover its scope.
-   */
-  completeness: Completeness;
-  /**
-   * Why it is not `complete`, when it is not.
-   */
-  completenessReasons?: AxisReason[];
-  /**
-   * When it ended.
-   */
-  endedAt: PointInTime;
-  /**
-   * The error the call that ends it raises: the one that failed a
-   * `failed` Run, or a write at its end that failed, such as its Plan
-   * file's (ADR 0116).
-   */
-  error?: EndingError | null;
-  /**
-   * Where it ended.
-   */
-  lifecycle: Lifecycle;
-  /**
-   * Why the call that answered it did nothing, when it did nothing.
-   */
-  nothingDone?: NothingDone | null;
-  /**
-   * What it did with its Plan file (ADR 0091).
-   */
-  plan?: PlanReport | null;
-  /**
-   * Each Plugin that ran (ADRs 0016 and 0033).
-   */
-  plugins?: PluginRun[] | null;
-  /**
-   * The version of the Operator policy it ran under, when one applied
-   * (ADR 0031).
-   */
-  policyVersion?: string | null;
-  /**
-   * What it did with the Response recording its start named (ADR 0105).
-   */
-  recording?: RecordingReport | null;
-  /**
-   * How much work a resumed Run redid after its prior epoch stopped with
-   * uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
-   * and 0142). Absent when nothing was redone.
-   */
-  redone?: RedoneReport | null;
-  /**
-   * The Run's ID.
-   */
-  runId: RunId;
-  /**
-   * Each effective value it ran with, the layer that set it and the one
-   * that locked it, as `config.explain` gives them (ADR 0028).
-   */
-  settings?: ExplainedSetting[] | null;
-  /**
-   * When it started.
-   */
-  startedAt: PointInTime;
-  /**
-   * Why it stopped, when it did.
-   */
-  stopReason?: StopReason | null;
-  /**
-   * Each Effect it left uncertain, until a person reconciles it (ADR
-   * 0106).
-   */
-  uncertainEffects?: UncertainEffect[] | null;
-  /**
-   * What it used, as the Usage ledger charged it, with the Limits that
-   * apply to it (ADR 0101).
-   */
-  usage: RunUsage;
-  /**
-   * Whether its own checks prove what it committed.
-   */
-  verdict: Verdict;
-  /**
-   * Why it is not `verified`, when it is not.
-   */
-  verdictReasons?: AxisReason[];
-  /**
-   * What the areas warn of, each with a code and a message.
-   */
-  warnings?: RunWarning[];
-  /**
-   * Every setting that weakened a safeguard for it (ADR 0028).
-   */
-  weakened?: WeakenedSetting[];
-  [k: string]: unknown;
-}
-/**
- * What a Run used, as the Usage ledger charged it, and the Limits that
- * apply to it (ADRs 0041 and 0101): what `run.usage` answers and the
- * report carries.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunUsage".
- */
-export interface RunUsage {
-  /**
-   * How long it held a browser.
-   */
-  browserTime: Milliseconds;
-  /**
-   * The requests answered from the Response cache, counted apart from
-   * `requests` (ADR 0046).
-   */
-  cacheHits?: number;
-  /**
-   * Each Limit that applies to it, with what is left of it.
-   */
-  limits?: AppliedLimit[];
-  /**
-   * Its model calls.
-   */
-  model: ModelUsage;
-  /**
-   * Its Model allowance, one entry per kind set (ADR 0107): not a Limit,
-   * so apart from `limits`; empty when none is set.
-   */
-  modelAllowance?: ModelAllowance[];
-  /**
-   * What it used of a Usage kind this engine does not name, kept as the
-   * ledger holds it.
-   */
-  other?: KindUsage[];
-  /**
-   * Its Paid fetches, by currency (ADR 0045).
-   */
-  paidFetches?: UsageAmount[];
-  /**
-   * Its paid solves, by currency (ADR 0035).
-   */
-  paidSolves?: UsageAmount[];
-  /**
-   * Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
-   * destination (`host:port`), in destination order (ADR 0033).
-   */
-  pluginStreams?: PluginStreamUsage[];
-  /**
-   * Its Plugins' reported raw spend units, by Plugin and unit, with each
-   * unit's price when priced (ADR 0033), in Plugin then unit order.
-   */
-  pluginUnits?: PluginUnitUsage[];
-  /**
-   * Its calls into Plugin kinds' implementations, of every form, and the
-   * time they took, by implementation (ADR 0033), in name order.
-   */
-  plugins?: PluginUsage[];
-  /**
-   * The bytes it sent and received through a proxy.
-   */
-  proxyBytes: number;
-  /**
-   * The bytes it sent and received through a Proxy provider's proxies,
-   * by proxy kind (ADR 0021), cheapest kind first.
-   */
-  proxyBytesByKind?: ProxyKindBytes[];
-  /**
-   * The price of those bytes, by currency, at each provider's configured
-   * price (ADR 0101).
-   */
-  proxyPrice?: UsageAmount[];
-  /**
-   * The requests it sent.
-   */
-  requests: number;
-  /**
-   * Whether it spent, or reserved, money in a currency no Limit holding
-   * it caps (ADR 0041): *uncapped*.
-   */
-  uncapped?: boolean;
-}
-/**
- * A setting that weakened a safeguard for a Run (ADR 0028): its key, its
- * value, the layer that set it and, for the run layer, where the value came
- * from.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "WeakenedSetting".
- */
-export interface WeakenedSetting {
-  /**
-   * The setting's key.
-   */
-  key: string;
-  /**
-   * The layer that set it.
-   */
-  layer: SettingsLayer;
-  /**
-   * For the run layer, where the value came from.
-   */
-  origin?: RunOrigin | null;
-  /**
-   * When a level's preset gave the value, at `layer`, that level, such
-   * as `run_state.durability: off` (ADR 0142).
-   */
-  preset?: SettingPreset | null;
-  /**
-   * Its value.
-   */
-  value: {
-    [k: string]: unknown;
-  };
 }
 /**
  * What `run.resume` takes.

@@ -444,11 +444,9 @@ fn code_free_record_redacts_cookie_header_in_declaration_table() {
     record(&connection, Some(&declared)).unwrap();
 
     let raw: String = connection
-        .query_row(
-            "SELECT declaration FROM code_free_declaration WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT declaration FROM code_free_declaration WHERE id = 1")
+        .unwrap()
+        .query_row([], |row| row.get(0))
         .unwrap();
     assert!(
         !raw.contains(secret),

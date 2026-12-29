@@ -11,6 +11,11 @@
 //! [`WatchedTabs`] notifications and handle drops (`Arc<Session>`, `OpenPage`,
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
+//!
+//! Size: one concern — the single synchronous membership lock (`Index` /
+//! `Entries`) and per-Session `HeldPages` table that enforce atomic
+//! Run/Session/Page lifecycle, pool retirement, and lock-free teardown
+//! ordering under ADR 0146 and ADR 0148.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

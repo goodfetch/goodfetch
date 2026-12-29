@@ -3,7 +3,7 @@
 attempt_outcome = ["batch_ledger", "labels", "lease", "tier_choice", "warc", "work_items"]
 batch = ["batch_ledger", "redeclare", "retry", "run_state", "serving", "work_items"]
 batch_ledger = ["invariants", "work_items"]
-code_free = ["enqueue", "feed_staging", "push", "serving", "sync", "work_items"]
+code_free = ["enqueue", "feed_staging", "labels", "push", "serving", "sync", "work_items"]
 completeness = ["report", "work_items"]
 dataset_list = ["report"]
 crawl_run = ["warc"]

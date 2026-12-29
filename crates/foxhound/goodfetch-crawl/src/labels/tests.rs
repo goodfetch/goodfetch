@@ -175,19 +175,29 @@ fn record_redacts_cookie_header_and_cdp_url_in_plaintext_labels_table() {
     record(&connection, &declared).unwrap();
 
     let stored: Vec<String> = connection
-        .prepare("SELECT declaration FROM labels ORDER BY name")
+        .prepare_cached("SELECT declaration FROM labels ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
         .map(Result::unwrap)
         .collect();
     let joined = stored.join("\n");
-    for secret in [secret_nested, secret_dotted, secret_pool, secret_cdp] {
-        assert!(
-            !joined.contains(secret),
-            "labels.declaration leaked raw secret `{secret}`: {joined}"
-        );
-    }
+    assert!(
+        !joined.contains(secret_nested),
+        "labels.declaration leaked nested cookie_header secret: {joined}"
+    );
+    assert!(
+        !joined.contains(secret_dotted),
+        "labels.declaration leaked dotted cookie_header secret: {joined}"
+    );
+    assert!(
+        !joined.contains(secret_pool),
+        "labels.declaration leaked pool cookie_header secret: {joined}"
+    );
+    assert!(
+        !joined.contains(secret_cdp),
+        "labels.declaration leaked cdp_url secret: {joined}"
+    );
     // Redacted rows still parse as valid LabelDeclarations for sync reopen_check.
     let parsed = read(&connection).unwrap();
     assert_eq!(parsed.len(), 4);

@@ -8300,10 +8300,8 @@ async fn pool_session_retire_cleans_all_paths(
         {
             let sessions1 = make_sessions(fake1.url());
             sessions1.reach(&browser, &context).await?;
-            for (idx, pool) in [&pre_before, &pre_after, &crashed, &panicked, &raced]
-                .into_iter()
-                .enumerate()
-            {
+            let seed_pools = vec![&pre_before, &pre_after, &crashed, &panicked, &raced];
+            for (idx, pool) in seed_pools.into_iter().enumerate() {
                 let sid = sessions1
                     .pool_session(&run_id, pool, super::PageOpening::own(None), &context)
                     .await?;

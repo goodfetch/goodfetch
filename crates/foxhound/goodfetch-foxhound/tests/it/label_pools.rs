@@ -2679,11 +2679,11 @@ fn label_cookie_header_survives_resume_replacement_sessions_and_never_leaks_on_d
     {
         let conn = crate::run_file(&env, run_id);
         let (decl, sealed): (String, Option<Vec<u8>>) = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT declaration, sealed_declaration FROM labels WHERE name = 'header'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
             )
+            .unwrap()
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
         assert!(
             !decl.contains(&header_canary) && decl.contains("[REDACTED]"),

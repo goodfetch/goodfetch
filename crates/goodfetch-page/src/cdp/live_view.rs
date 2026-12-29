@@ -40,6 +40,7 @@ use goodfetch_protocol::run::RunId;
 use tokio::sync::watch;
 
 use super::driver::PageDriver;
+use super::trace_capture::LatestFrame;
 
 /// The JPEG quality a screencast's frames are asked at: the one Chromium's
 /// developer tools ask.
@@ -462,7 +463,7 @@ impl LiveViewInputDispatcher for SessionInputAdapter {
         input: LiveViewInput,
     ) -> Watching<'a, Result<(), CallError>> {
         Box::pin(async move {
-            let Some(target) = self.tabs.page(&self.session, page) else {
+            let Some((target, _)) = self.tabs.page(&self.session, page) else {
                 return Ok(());
             };
             target.dispatch_input(input).await.map_err(|failure| {
@@ -487,8 +488,9 @@ struct Tabs {
     shown: watch::Sender<Vec<PageId>>,
     /// The Human pause currently waiting on this Session, if any.
     pause: watch::Sender<Option<WatchedPause>>,
-    /// The page of each.
-    pages: BTreeMap<PageId, Arc<dyn ScreencastPage>>,
+    /// The page of each, alongside its latest screencast frame slot shared
+    /// with Timeline capture so watched tabs avoid duplicate screenshots.
+    pages: BTreeMap<PageId, (Arc<dyn ScreencastPage>, LatestFrame)>,
     /// Its Run ID, if known.
     run_id: Option<RunId>,
     /// Its Session/Run-resolved Live view control lock timings, if known.
@@ -537,9 +539,10 @@ impl WatchedTabs {
         session: &SessionId,
         page: &PageId,
         screencast: Arc<dyn ScreencastPage>,
+        latest: LatestFrame,
     ) {
         if let Some(tabs) = lock(&self.sessions).get_mut(session) {
-            tabs.pages.insert(page.clone(), screencast);
+            tabs.pages.insert(page.clone(), (screencast, latest));
             tabs.shown.send_modify(|shown| shown.push(page.clone()));
         }
     }
@@ -547,8 +550,9 @@ impl WatchedTabs {
     /// The tab `page` of the Session `session` closed, or crashed.
     pub(crate) fn page_closed(&self, session: &SessionId, page: &PageId) {
         if let Some(tabs) = lock(&self.sessions).get_mut(session)
-            && tabs.pages.remove(page).is_some()
+            && let Some((_, latest)) = tabs.pages.remove(page)
         {
+            latest.clear();
             tabs.shown
                 .send_modify(|shown| shown.retain(|open| open != page));
         }
@@ -576,7 +580,11 @@ impl WatchedTabs {
     }
 
     /// The tab `page`, while the Session `session` holds it open.
-    fn page(&self, session: &SessionId, page: &PageId) -> Option<Arc<dyn ScreencastPage>> {
+    fn page(
+        &self,
+        session: &SessionId,
+        page: &PageId,
+    ) -> Option<(Arc<dyn ScreencastPage>, LatestFrame)> {
         lock(&self.sessions)
             .get(session)
             .and_then(|tabs| tabs.pages.get(page))
@@ -639,12 +647,20 @@ struct Screencast {
 /// The tab a [`Screencast`] captures.
 struct Capturing {
     page: Arc<dyn ScreencastPage>,
+    /// Shared slot fed with each screencast JPEG so Timeline capture reuses it.
+    latest: LatestFrame,
     /// The tab's events, taken before its screencast starts so that no
     /// frame comes before them.
     events: Subscription,
     /// The frame taken and not yet acknowledged, kept so that a `next`
     /// dropped while it acknowledges loses no frame.
     taken: Option<ScreencastFrameEvent>,
+}
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        self.latest.clear();
+    }
 }
 
 impl FrameSource for Screencast {
@@ -658,13 +674,14 @@ impl FrameSource for Screencast {
         size: FrameSize,
     ) -> Watching<'a, Result<(), WatchFailure>> {
         Box::pin(async move {
-            let page = self
+            let (page, latest) = self
                 .tabs
                 .page(&self.session, page)
                 .ok_or(WatchFailure::PageGone)?;
             let capturing = self.capturing.insert(Capturing {
                 events: page.events(),
                 page,
+                latest,
                 taken: None,
             });
             capturing
@@ -700,6 +717,9 @@ impl FrameSource for Screencast {
                 .taken
                 .take()
                 .expect("invariant: the frame acknowledged is still taken");
+            if capturing.latest.is_active() {
+                capturing.latest.record(Arc::from(frame.data.as_str()));
+            }
             Ok(SourceFrame {
                 width: frame.metadata.device_width,
                 height: frame.metadata.device_height,
@@ -710,11 +730,12 @@ impl FrameSource for Screencast {
 
     fn stop(&mut self) -> Watching<'_, ()> {
         Box::pin(async move {
-            if let Some(capturing) = self.capturing.take()
+            if let Some(capturing) = self.capturing.take() {
+                capturing.latest.clear();
                 // A tab already gone stopped its screencast with it.
-                && let Err(failure) = capturing.page.send(ScreencastCommand::Stop).await
-            {
-                tracing::debug!(%failure, "a screencast did not stop");
+                if let Err(failure) = capturing.page.send(ScreencastCommand::Stop).await {
+                    tracing::debug!(%failure, "a screencast did not stop");
+                }
             }
         })
     }

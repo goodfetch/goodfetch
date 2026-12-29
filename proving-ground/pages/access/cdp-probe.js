@@ -75,6 +75,26 @@
   test("patched_console", () =>
     !/\[native code\]/.test(Function.prototype.toString.call(console["debug"])));
   test("webdriver", () => navigator.webdriver);
+  test("injected_scripts", () => Array.from(document.scripts).some((node) => node !== script));
+  test("injected_dom", () =>
+    Array.from(document.querySelectorAll("*")).some(
+      (el) =>
+        ![
+          "HTML",
+          "HEAD",
+          "META",
+          "TITLE",
+          "BODY",
+          "MAIN",
+          "ARTICLE",
+          "P",
+          "SPAN",
+          "SCRIPT",
+        ].includes(el.tagName) ||
+        Array.from(el.attributes).some((attr) =>
+          /goodfetch|collie|foxhound/i.test(`${attr.name}=${attr.value}`),
+        ),
+    ));
 
   const run = async () => {
     // A preview is built after the message is logged.

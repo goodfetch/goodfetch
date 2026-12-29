@@ -66,8 +66,7 @@ use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{GroupRouting, Product, Reach, SettingScope};
 use goodfetch_protocol::connection::{
     CANCEL, CancelParams, Form, HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT,
-    PERSON_REQUIRED, PanicEnded, PersonRequiredDetails, PrivateEndpoint, Surface, TIMEOUT_HELLO,
-    TOO_MANY_CALLS, TooManyCallsDetails,
+    PanicEnded, PrivateEndpoint, Surface, TIMEOUT_HELLO, TOO_MANY_CALLS, TooManyCallsDetails,
 };
 use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
@@ -99,7 +98,7 @@ use crate::composition::params::{Arrived, Preamble};
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
     ConnectionContext, DaemonDispatch, DaemonSide, Driver, GuardAnswer, Handler, Handlers,
-    InputSender, RunOfCall, TokenAcceptance,
+    InputSender, RunOfCall, TokenAcceptance, person_required,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -1872,6 +1871,8 @@ impl<'owner> Session<'owner> {
                 run: None,
                 project: None,
                 recipe: None,
+                connection_settings: Map::new(),
+                connection_acting_for_model: false,
                 settings: own.clone(),
                 origin: Some(run_origin(surface)),
                 registered: registered.clone(),
@@ -2232,16 +2233,17 @@ impl<'owner> Session<'owner> {
         let operation = handler.operation();
         let handler = handler.clone();
         let params_raw = params.map(str::to_owned);
+        let surface = self
+            .connection
+            .surface
+            .get()
+            .copied()
+            .unwrap_or(Surface::Rust);
         let forwarded = ForwardedCall {
             id: id.clone(),
             method: operation.name.to_owned(),
             params_raw: params_raw.clone(),
-            surface: self
-                .connection
-                .surface
-                .get()
-                .copied()
-                .unwrap_or(Surface::Rust),
+            surface,
             form: self.form(),
             behind_gateway: self
                 .connection
@@ -2250,6 +2252,7 @@ impl<'owner> Session<'owner> {
                 .copied()
                 .unwrap_or(false),
             answers_as_a_person: self.connection.answers_as_a_person(),
+            acting_for_model: surface.acts_for_model(),
         };
         self.in_flight.insert(
             id.clone(),
@@ -2467,25 +2470,6 @@ fn read_params<P: serde::de::DeserializeOwned>(notification: &Call) -> Option<P>
     serde_json::from_str(notification.params()?).ok()
 }
 
-/// `person_required`: `method` is a person's answer, which only the Kennel
-/// and the CLI's interactive prompt ask for, at the engine's machine (ADRs
-/// 0011, 0041, 0141 and 0149); its `fix` names the terminal command that
-/// takes a person through what waits for them.
-fn person_required(method: &str, product: Product) -> CallError {
-    let executable = product.executable_name();
-    CallError::new(
-        &PERSON_REQUIRED,
-        format!(
-            "`{method}` is a person's answer: give it in the Kennel, or in the CLI's interactive prompt"
-        ),
-        &PersonRequiredDetails {
-            fix: format!(
-                "Give it as a person, at the engine's machine: in a terminal, `{executable} needs-you answer` takes you through what waits for you, and the Operation's own command prompts where it has one; or in the Kennel there."
-            ),
-        },
-    )
-}
-
 /// `too_many_calls`: the Connection holds [`MAX_IN_FLIGHT`] calls in flight,
 /// so one more is refused, the Connection still reading everything else.
 fn too_many_calls() -> CallError {
@@ -2516,6 +2500,7 @@ pub(super) enum CallOrigin<'a> {
     },
     Forwarded {
         connection: Arc<ConnectionContext>,
+        acting_for_model: bool,
     },
     HttpRecords {
         connection: Arc<ConnectionContext>,
@@ -2534,7 +2519,9 @@ enum DispatchPolicy<'a> {
     GroupLocal {
         fallback_trace: Option<&'a TraceContext>,
     },
-    Forwarded,
+    Forwarded {
+        acting_for_model: bool,
+    },
     HttpRecords {
         fallback_trace: Option<&'a TraceContext>,
     },
@@ -2571,7 +2558,14 @@ impl<'a> CallOrigin<'a> {
                 None,
                 DispatchPolicy::GroupLocal { fallback_trace },
             ),
-            Self::Forwarded { connection } => (connection, None, DispatchPolicy::Forwarded),
+            Self::Forwarded {
+                connection,
+                acting_for_model,
+            } => (
+                connection,
+                None,
+                DispatchPolicy::Forwarded { acting_for_model },
+            ),
             Self::HttpRecords {
                 connection,
                 stream,
@@ -2617,7 +2611,16 @@ impl Dispatch {
         let prepared = handler.prepare().await;
         let (connection, channels, policy) = origin.split();
         let operation = handler.operation();
-        let context = CallContext::new(connection, operation, id.clone(), token.clone(), channels);
+        let forwarded_for_model = match policy {
+            DispatchPolicy::Forwarded { acting_for_model } => acting_for_model,
+            _ => false,
+        };
+        let connection_for_model = connection
+            .surface
+            .get()
+            .is_some_and(|surface| surface.acts_for_model());
+        let context = CallContext::new(connection, operation, id.clone(), token.clone(), channels)
+            .with_call_meta(forwarded_for_model, None);
         let arrived = Arrived::new(params, self.work());
         let started = prepared.call(arrived.params(), context)?;
         // The Records query is constructed here, with no wire metadata.
@@ -2626,8 +2629,10 @@ impl Dispatch {
             DispatchPolicy::HttpRecords { .. } => Preamble::default(),
             DispatchPolicy::Client { .. }
             | DispatchPolicy::GroupLocal { .. }
-            | DispatchPolicy::Forwarded => arrived.preamble()?,
+            | DispatchPolicy::Forwarded { .. } => arrived.preamble()?,
         };
+        let acting_for_model =
+            connection_for_model || forwarded_for_model || preamble.acting_for_model;
         let meta = preamble.meta.as_ref();
         let (trace, form, cancellable) = match policy {
             DispatchPolicy::Client { fallback_trace, .. } => (
@@ -2635,10 +2640,12 @@ impl Dispatch {
                 preamble.form,
                 operation.cancellable && !preamble.raw,
             ),
-            DispatchPolicy::GroupLocal { fallback_trace } => {
-                (trace_for(meta, fallback_trace), None, operation.cancellable)
-            }
-            DispatchPolicy::Forwarded => (meta, None, false),
+            DispatchPolicy::GroupLocal { fallback_trace } => (
+                trace_for(meta, fallback_trace),
+                preamble.form,
+                operation.cancellable,
+            ),
+            DispatchPolicy::Forwarded { .. } => (meta, preamble.form, false),
             DispatchPolicy::HttpRecords { fallback_trace } => (fallback_trace, None, false),
         };
         let span = trace::server_span(operation.name, id, &preamble.ids, trace);
@@ -2670,6 +2677,11 @@ impl Dispatch {
             .recorded(started.answer)
         } else {
             started.answer
+        };
+        let answer = if acting_for_model {
+            Box::pin(trace::model_call(answer))
+        } else {
+            answer
         };
         Ok(Dispatched {
             answer: CallWatch {
@@ -2770,7 +2782,8 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 return failure_line(Some(call.id), &error, call.form);
             };
             let operation = handler.operation();
-            if operation.reach == Reach::PersonOnly && !call.answers_as_a_person {
+            let answers_as_a_person = call.answers_as_a_person && !call.acting_for_model;
+            if operation.reach == Reach::PersonOnly && !answers_as_a_person {
                 let error = person_required(&call.method, dispatch.identity.product);
                 return failure_line(Some(call.id), &error, call.form);
             }
@@ -2783,7 +2796,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 identity: Arc::clone(&dispatch.identity),
                 client,
                 surface: OnceLock::from(call.surface),
-                principal: OnceLock::from(Principal::of(if call.answers_as_a_person {
+                principal: OnceLock::from(Principal::of(if answers_as_a_person {
                     Carriage::Local
                 } else {
                     Carriage::Remote
@@ -2805,7 +2818,10 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 log: ConnectionLog::none(),
             });
             let token = CancellationToken::new();
-            let origin = CallOrigin::Forwarded { connection };
+            let origin = CallOrigin::Forwarded {
+                connection,
+                acting_for_model: call.acting_for_model,
+            };
             match dispatch
                 .start_call(
                     &handler,
@@ -2817,8 +2833,9 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 .await
             {
                 Ok(started) => {
+                    let effective_form = started.form.unwrap_or(call.form);
                     started
-                        .into_line(operation.name, &call.id, &token, None, call.form)
+                        .into_line(operation.name, &call.id, &token, None, effective_form)
                         .await
                 }
                 Err(error) => {
@@ -3026,6 +3043,10 @@ struct RawTraceContext {
     traceparent: Option<String>,
     #[serde(default)]
     tracestate: Option<String>,
+    #[serde(default)]
+    form: Option<Form>,
+    #[serde(default)]
+    acting_for_model: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -3038,8 +3059,26 @@ fn inject_trace_meta(params_raw: Option<&str>, context: &TraceContext) -> String
     let mut obj = params_raw
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
         .unwrap_or_default();
-    if let Ok(meta_val) = serde_json::to_value(context) {
-        obj.insert("_meta".to_owned(), meta_val);
+    let meta = obj
+        .entry(goodfetch_protocol::jsonrpc::META.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(meta_obj) = meta {
+        match &context.traceparent {
+            Some(tp) => {
+                meta_obj.insert("traceparent".to_owned(), Value::String(tp.clone()));
+            }
+            None => {
+                meta_obj.remove("traceparent");
+            }
+        }
+        match &context.tracestate {
+            Some(ts) => {
+                meta_obj.insert("tracestate".to_owned(), Value::String(ts.clone()));
+            }
+            None => {
+                meta_obj.remove("tracestate");
+            }
+        }
     }
     serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -3168,13 +3207,24 @@ async fn route_or_run_locally(
             .map(|r| std::borrow::Cow::Borrowed(r.as_str())),
         None,
     ];
-    let incoming_meta = params_raw
+    let raw_meta = params_raw
         .and_then(|raw| serde_json::from_str::<RawMetaOnly>(raw).ok())
-        .and_then(|m| m.meta)
-        .map(|m| TraceContext {
-            traceparent: m.traceparent,
-            tracestate: m.tracestate,
-        });
+        .and_then(|m| m.meta);
+    let mut effective_form = form;
+    if let Some(ref meta) = raw_meta {
+        if meta.acting_for_model {
+            forwarded.acting_for_model = true;
+            forwarded.answers_as_a_person = false;
+        }
+        if let Some(override_form) = meta.form {
+            forwarded.form = override_form;
+            effective_form = override_form;
+        }
+    }
+    let incoming_meta = raw_meta.map(|m| TraceContext {
+        traceparent: m.traceparent,
+        tracestate: m.tracestate,
+    });
     let effective_meta = trace_for(incoming_meta.as_ref(), fallback_trace);
     let server_span = trace::server_span(operation.name, id, &ids, effective_meta);
     let client_span = server_span.in_scope(|| trace::client_span(operation.name));
@@ -3207,19 +3257,22 @@ async fn route_or_run_locally(
                 .start_call(handler, id, token, params_raw, origin)
                 .await
             {
-                Ok(started) => started
-                    .into_line(operation.name, id, token, closing, form)
-                    .await
-                    .into(),
+                Ok(started) => {
+                    let local_form = started.form.unwrap_or(effective_form);
+                    started
+                        .into_line(operation.name, id, token, closing, local_form)
+                        .await
+                        .into()
+                }
                 Err(error) => {
                     record(operation.name, Some(error.code()));
-                    failure_line(Some(id.clone()), &error, form).into()
+                    failure_line(Some(id.clone()), &error, effective_form).into()
                 }
             }
         }
         Err(error) => {
             record(operation.name, Some(error.code()));
-            failure_line(Some(id.clone()), &error, form).into()
+            failure_line(Some(id.clone()), &error, effective_form).into()
         }
     }
 }
@@ -3712,6 +3765,7 @@ mod tests {
             form: Form::Cli,
             behind_gateway: false,
             answers_as_a_person: true,
+            acting_for_model: false,
         }
     }
 
@@ -4507,5 +4561,30 @@ mod tests {
         };
         assert_rejected(rpc_answer);
         assert_rejected(records_answer);
+    }
+
+    #[test]
+    fn inject_trace_meta_leaves_malformed_non_object_meta_intact() {
+        let context = goodfetch_protocol::jsonrpc::TraceContext {
+            traceparent: Some("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01".to_owned()),
+            tracestate: None,
+        };
+        let forwarded =
+            super::inject_trace_meta(Some(r#"{"_meta":"bad","run_id":"r1"}"#), &context);
+        let parsed: Value = serde_json::from_str(&forwarded).unwrap();
+        assert_eq!(parsed["_meta"], json!("bad"));
+        assert_eq!(parsed["run_id"], json!("r1"));
+
+        let valid = super::inject_trace_meta(
+            Some(r#"{"_meta":{"form":"tool","acting_for_model":true},"run_id":"r1"}"#),
+            &context,
+        );
+        let valid_parsed: Value = serde_json::from_str(&valid).unwrap();
+        assert_eq!(valid_parsed["_meta"]["form"], json!("tool"));
+        assert_eq!(valid_parsed["_meta"]["acting_for_model"], json!(true));
+        assert_eq!(
+            valid_parsed["_meta"]["traceparent"],
+            json!("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
+        );
     }
 }

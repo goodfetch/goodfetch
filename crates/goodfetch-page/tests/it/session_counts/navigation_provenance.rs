@@ -2296,13 +2296,8 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
                                     .settings()
                                     .open(Opening {
                                         run: Some(Product::Foxhound),
-                                        project: None,
-                                        recipe: None,
                                         settings: settings_map,
-                                        origin: None,
-                                        registered: Map::new(),
-                                        acting_for_model: false,
-                                        exposed: false,
+                                        ..Opening::default()
                                     })
                                     .await
                                     .expect("invariant: test Foxhound settings resolve");

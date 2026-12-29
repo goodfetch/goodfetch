@@ -60,12 +60,18 @@ pub(crate) struct Executables {
 }
 
 /// What a relayed Connection keeps of its Client's `hello`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Relayed {
     /// The Client's surface, which the engine holds the Connection to.
     pub(crate) surface: Surface,
     pub(crate) form: Option<Form>,
     pub(crate) log_level: Option<LogLevel>,
+    /// The Client's Connection-scope `settings`, forwarded so trusted
+    /// Connection settings are inherited beneath per-call model restrictions
+    /// (ADRs 0083 and 0092).
+    pub(crate) settings: serde_json::Map<String, Value>,
+    /// The Client's declared SDK handlers, by Plugin kind (ADR 0104).
+    pub(crate) handlers: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// The `hello` the gateway sends an engine of `product`: as the gateway,
@@ -74,7 +80,7 @@ pub(crate) struct Relayed {
 pub(crate) fn hello(
     product: Product,
     token: Option<String>,
-    relayed: Option<Relayed>,
+    relayed: Option<&Relayed>,
 ) -> HelloParams {
     HelloParams {
         form: relayed.and_then(|relayed| relayed.form),
@@ -82,6 +88,12 @@ pub(crate) fn hello(
         needs: Some(product),
         log_level: relayed.and_then(|relayed| relayed.log_level),
         client_surface: relayed.map(|relayed| relayed.surface),
+        settings: relayed
+            .map(|relayed| relayed.settings.clone())
+            .unwrap_or_default(),
+        handlers: relayed
+            .map(|relayed| relayed.handlers.clone())
+            .unwrap_or_default(),
         ..HelloParams::new(Surface::Cloud, version())
     }
 }
@@ -149,16 +161,12 @@ impl Engines {
     }
 
     /// A new Attached engine of `product`, once it answered the gateway's
-    /// `hello`, which names the Client the gateway starts it for.
+    /// `hello`.
     ///
     /// # Errors
     ///
     /// When it cannot start, or refuses or leaves unanswered the `hello`.
-    pub(crate) async fn start(
-        &self,
-        product: Product,
-        relayed: Option<Relayed>,
-    ) -> io::Result<Arc<Engine>> {
+    pub(crate) async fn start(&self, product: Product) -> io::Result<Arc<Engine>> {
         let number = {
             let mut started = self.started.lock().await;
             *started += 1;
@@ -204,7 +212,7 @@ impl Engines {
             }
             let _ = exited.send(());
         });
-        let params = serde_json::to_value(hello(product, None, relayed))?;
+        let params = serde_json::to_value(hello(product, None, None))?;
         let answered = own.call_within(HELLO, params, HELLO_DEADLINE).await?;
         let result: HelloResult = serde_json::from_value(answered["result"].clone())
             .map_err(|_| io::Error::other(format!("the engine refused the hello: {answered}")))?;
@@ -260,7 +268,7 @@ impl Engine {
     /// leaves unanswered the `hello`.
     pub(crate) async fn link(
         &self,
-        relayed: Relayed,
+        relayed: &Relayed,
         client: mpsc::Sender<String>,
     ) -> io::Result<Line> {
         let Some(private) = &self.private else {

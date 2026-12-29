@@ -8,6 +8,7 @@ import type { CollieOperationTypes } from "./operations.ts";
 export type CollieWireType =
   | "AddCookiesParams"
   | "AddInitScriptParams"
+  | "AmbiguityReason"
   | "AppliedLimit"
   | "Approvals"
   | "ArtifactDownloadFailedDetails"
@@ -97,6 +98,8 @@ export type CollieWireType =
   | "EvaluateParams"
   | "EventsSubscribeParams"
   | "EveryTrigger"
+  | "ExampleLocator"
+  | "ExampleTarget"
   | "ExplainedSetting"
   | "ExportedAuditEntry"
   | "Exposure"
@@ -104,6 +107,7 @@ export type CollieWireType =
   | "ExtractHandlerFailedDetails"
   | "ExtractionIdentity"
   | "FieldTransform"
+  | "FileChooserSetFilesParams"
   | "FileWriteFailedDetails"
   | "FillParams"
   | "ForceLocatorParams"
@@ -157,6 +161,9 @@ export type CollieWireType =
   | "LimitUsage"
   | "ListField"
   | "LiveViewGrant"
+  | "LocateTextLimits"
+  | "LocateTextParams"
+  | "LocateTextResult"
   | "Locator"
   | "LocatorActionParams"
   | "LocatorAriaSnapshotParams"
@@ -172,6 +179,7 @@ export type CollieWireType =
   | "LoggedOutDetails"
   | "MarkdownFormat"
   | "MarkdownOptions"
+  | "MatchSelector"
   | "MemoryReading"
   | "Metadata"
   | "MissingBrowser"
@@ -195,6 +203,7 @@ export type CollieWireType =
   | "NewPageParams"
   | "NewSessionPageParams"
   | "NewSessionParams"
+  | "NoTraceMark"
   | "NotInProductDetails"
   | "NotUnderstoodLimit"
   | "NotVerifiedDetails"
@@ -213,6 +222,7 @@ export type CollieWireType =
   | "PageDownload"
   | "PageExchange"
   | "PageField"
+  | "PageFileChooser"
   | "PageFired"
   | "PageFormats"
   | "PageLendParams"
@@ -281,6 +291,8 @@ export type CollieWireType =
   | "RecordingSaveAsParams"
   | "RecordingWriteFailureReported"
   | "RedoneReport"
+  | "RelatedNode"
+  | "RelatedSuggestion"
   | "RequestFailure"
   | "RequestSeed"
   | "ResolvedPassage"
@@ -326,8 +338,11 @@ export type CollieWireType =
   | "RunStopParams"
   | "RunStopping"
   | "RunStorage"
+  | "RunTimelineParams"
+  | "RunTimelineResult"
   | "RunTrace"
   | "RunTraceResult"
+  | "RunUploadFileParams"
   | "RunUsage"
   | "SaveIdentityParams"
   | "SavedIdentityInfo"
@@ -377,17 +392,40 @@ export type CollieWireType =
   | "StatedPermission"
   | "StopReason"
   | "StructuredTriggerDescription"
+  | "SuggestRelatedLimits"
+  | "SuggestRelatedParams"
+  | "SuggestRelatedResult"
+  | "SuggestionAmbiguity"
+  | "SuggestionExampleInvalidDetails"
   | "SystemInfo"
   | "Table"
+  | "TableAnomaly"
+  | "TableGrid"
+  | "TableGridOutcome"
+  | "TableGridRefusal"
+  | "TableGridSlot"
+  | "TableHeaderRef"
+  | "TableSection"
+  | "TableSourceCell"
+  | "TableTruncation"
+  | "TablesFormat"
+  | "TablesOptions"
+  | "TextLocationMatch"
+  | "TextQuery"
   | "ThinNotification"
   | "TierProvenance"
   | "TimeRange"
+  | "TimelineArtifact"
+  | "TimelineStep"
   | "TouchscreenTapParams"
   | "TraceSaveAsParams"
+  | "TraceStepArtifact"
+  | "TraceStepArtifactParams"
   | "TraceStreamParams"
   | "TransformProvenance"
   | "TriggerDescription"
   | "UncertainEffect"
+  | "UploadedFile"
   | "UsageListResult"
   | "UsageRaiseParams"
   | "UsageSetParams"
@@ -409,6 +447,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
   types: {
     "AddCookiesParams": f(["cookies", i(t("NewCookie"))], "session_id"),
     "AddInitScriptParams": f("page_id"),
+    "AmbiguityReason": f("container_signatures", "distinct_group_count"),
     "AppliedLimit": f(["period", t("Period")], ["resets_at", "time"], "set_by", "usage_kind"),
     "Approvals": f("bridge_sinks", "page_script", "remote_fetch_vendor", "secret_values", "session_credentials", "target_connections"),
     "ArtifactDownloadFailedDetails": f("pinned_by"),
@@ -498,6 +537,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "EvaluateParams": f("page_id"),
     "EventsSubscribeParams": f(["after", t("LastRead")], "run_id", "system_info"),
     "EveryTrigger": f(["anchor", "time"]),
+    "ExampleLocator": f("element_index"),
+    "ExampleTarget": f(["locator", t("ExampleLocator")]),
     "ExplainedSetting": f("fixed_for_run", "locked_by", "user_settable", "yields_to"),
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
     "Exposure": f("one_of"),
@@ -505,11 +546,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
     "ExtractionIdentity": f("clean_up_version", "extractor_version", "main_content_source", "rules_version"),
     "FieldTransform": f("time_zone"),
+    "FileChooserSetFilesParams": f("file_chooser_id", ["files", i(t("InputFile"))]),
     "FileWriteFailedDetails": f("os_code"),
     "FillParams": f(["locator", t("Locator")]),
     "ForceLocatorParams": f(["locator", t("Locator")]),
     "FormatsParams": f(["formats", t("FormatsRequest")], "page_id", ["resolve", t("PassageRef")], ["selection", t("PassageSelection")]),
-    "FormatsRequest": f(["markdown", t("MarkdownFormat")], "per_page_markdown"),
+    "FormatsRequest": f(["markdown", t("MarkdownFormat")], "per_page_markdown", ["tables", t("TablesFormat")]),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
     "GroupFormed": f("authority_key", "lead_epoch", "peer_address"),
@@ -532,7 +574,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "IdentityList": f(["identities", i(t("SavedIdentityInfo"))]),
     "IdentityStorageStateExported": f("cookie_count", "origin_count", "storage_state"),
     "IndexEntry": f(["conformance", i(t("ConformanceResult"))]),
-    "InputFile": f("content_base64", "mime_type"),
+    "InputFile": f("content_base64", "mime_type", "upload_id"),
     "InstalledPluginApprovals": f(["approved", t("Approvals")]),
     "InstalledPluginInfo": f(["approvals", t("InstalledPluginApprovals")], "available_in_product", ["conformance", i(t("ConformanceResult"))], "network_level", "settings_schema", "unsupported_kinds"),
     "JoinTokenMinted": f("authority_key", ["expires_at", "time"]),
@@ -558,6 +600,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitUsage": f(["limit", t("Limit")], "managed_major", ["period_started_at", "time"], ["resets_at", "time"]),
     "ListField": f(["list", t("ValueField")]),
     "LiveViewGrant": f(["expires_at", "time"], "session_id"),
+    "LocateTextLimits": f("allow_positional_selectors", "max_depth", "max_matches", "max_node_text_bytes", "max_nodes_visited", "max_selector_candidates", "max_selector_depth"),
+    "LocateTextParams": f("allow_positional_selectors", "expected_revision", "max_depth", "max_matches", "max_node_text_bytes", "max_nodes_visited", "max_selector_candidates", "max_selector_depth", "page_id", ["query", t("TextQuery")]),
+    "LocateTextResult": f(["limits", t("LocateTextLimits")], ["matches", i(t("TextLocationMatch"))], "nodes_visited"),
     "Locator": f(["by", t("LocatorBy")], ["frames", i(t("LocatorFrame"))], "page_id", ["steps", i(t("LocatorStep"))]),
     "LocatorActionParams": f(["locator", t("Locator")]),
     "LocatorAriaSnapshotParams": f(["locator", t("Locator")]),
@@ -573,6 +618,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LoggedOutDetails": f("judged_by", "login_error"),
     "MarkdownFormat": t("MarkdownOptions"),
     "MarkdownOptions": f("numbered_links"),
+    "MatchSelector": f("candidates_tried", "smallest_match_count"),
     "MemoryReading": f("allowance_source"),
     "Metadata": f("json_ld", "open_graph"),
     "MissingBrowser": f("looked_in", "pinned_by"),
@@ -596,6 +642,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NewPageParams": f(["attempt", t("PageAttempt")], "run_id"),
     "NewSessionPageParams": f(["attempt", t("PageAttempt")], "session_id"),
     "NewSessionParams": f("run_id", ["source", t("SessionSource")]),
+    "NoTraceMark": f("stopped_at"),
     "NotInProductDetails": f("product_version"),
     "NotUnderstoodLimit": f(["period", t("Period")], "usage_kind"),
     "NotVerifiedDetails": f(["reasons", i(t("AxisReason"))]),
@@ -614,6 +661,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageDownload": f("page_id", "suggested_filename"),
     "PageExchange": f(["request", t("PageRequest")], ["response", t("PageResponse")]),
     "PageField": f(["fields", v(t("ValueField"))], ["list", t("ValueField")], ["transform", t("FieldTransform")]),
+    "PageFileChooser": f("file_chooser_id", "is_multiple", "page_id"),
     "PageFired": f("page_id"),
     "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["pages", i(t("DocumentPage"))], ["passages", t("Passages")], ["resolved", t("ResolvedPassage")], ["tables", i(t("Table"))], "text_status"),
     "PageLendParams": f("page_id"),
@@ -682,6 +730,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RecordingSaveAsParams": f("run_id"),
     "RecordingWriteFailureReported": f("run_id"),
     "RedoneReport": f("batch_writes"),
+    "RelatedNode": f("element_index", "is_example"),
+    "RelatedSuggestion": f("container_signatures", "heterogeneous_parents", ["members", i(t("RelatedNode"))], "members_truncated", "total_matched"),
     "RequestFailure": f("error_text"),
     "RequestSeed": f("secret_headers"),
     "ResolvedPassage": f(["extraction", t("ExtractionIdentity")], "heading_path", "source_sha256"),
@@ -727,8 +777,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStopParams": f("expected_instance", "run_id"),
     "RunStopping": f(["cause", t("StopReason")], "run_id"),
     "RunStorage": f("free_bytes"),
+    "RunTimelineParams": f("run_id"),
+    "RunTimelineResult": f("next_after", ["no_trace", t("NoTraceMark")], ["steps", i(t("TimelineStep"))]),
     "RunTrace": f("run_id"),
     "RunTraceResult": f(["trace", t("RunTrace")]),
+    "RunUploadFileParams": f("mime_type", "run_id"),
     "RunUsage": f("browser_time", "cache_hits", ["limits", i(t("AppliedLimit"))], ["model", t("ModelUsage")], ["model_allowance", i(t("ModelAllowance"))], ["other", i(t("KindUsage"))], "paid_fetches", "paid_solves", "plugin_streams", ["plugin_units", i(t("PluginUnitUsage"))], "proxy_bytes", "proxy_bytes_by_kind", "proxy_price"),
     "SaveIdentityParams": f("session_id"),
     "SavedIdentityInfo": f("access_mode", "browser_family", "cookie_count", ["created_at", "time"], ["domain_expiries", i(t("DomainCookieExpiry"))], ["expires_at", "time"], ["last_used_at", "time"], "machine_bound", "origin_count", "proxy_bound", "source_kind", "timezone_id", ["updated_at", "time"], "was_lent"),
@@ -778,17 +831,40 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "StatedPermission": f("cannot_check"),
     "StopReason": { union: { tag: "kind", known: ["abort", "pause", "migrate", "timeout", "drain", "limit", "limit_not_understood", "lead_unreachable", "engine_lost", "engine_panicked", "resources"], path: f(["period", t("Period")], ["resets_at", "time"], "usage_kind") } },
     "StructuredTriggerDescription": f(["anchor", "time"], "day_of_month", "day_of_week", "fixed_time"),
+    "SuggestRelatedLimits": f("include_singleton", "max_ancestor_depth", "max_candidates_evaluated", "max_members_per_suggestion", "max_node_text_bytes", "max_nodes_visited", "max_suggestions"),
+    "SuggestRelatedParams": f(["example", t("ExampleTarget")], "include_singleton", "max_ancestor_depth", "max_candidates_evaluated", "max_members_per_suggestion", "max_node_text_bytes", "max_nodes_visited", "max_suggestions", "page_id", "subtree_scope"),
+    "SuggestRelatedResult": f(["ambiguity", t("SuggestionAmbiguity")], "candidates_evaluated", ["example", t("RelatedNode")], ["limits", t("SuggestRelatedLimits")], "omitted_unreproducible", ["suggestions", i(t("RelatedSuggestion"))]),
+    "SuggestionAmbiguity": f("distinct_group_count", "is_ambiguous", ["reasons", i(t("AmbiguityReason"))]),
+    "SuggestionExampleInvalidDetails": f("match_count"),
     "SystemInfo": f(["concurrency", t("Concurrency")], ["cpu", t("CpuReading")], "last_resort", ["memory", t("MemoryReading")], "pressure_source"),
-    "Table": f("body_rows", "header_rows"),
+    "Table": f("body_rows", ["grid", t("TableGridOutcome")], "header_rows", "parent_table_index", "table_index"),
+    "TableAnomaly": f("cell_id", "existing_cell", "overlapping_cell", "raw_value", ["truncation", t("TableTruncation")]),
+    "TableGrid": f(["anomalies", i(t("TableAnomaly"))], ["cells", i(t("TableSourceCell"))], "col_count", "row_count", ["rows", i(i(t("TableGridSlot")))], ["sections", i(t("TableSection"))], ["truncated", t("TableTruncation")]),
+    "TableGridOutcome": f(["grid", t("TableGrid")], ["refusal", t("TableGridRefusal")]),
+    "TableGridRefusal": f("cell_id", "max_area", "max_cols", "max_header_refs", "max_overlaps", "max_rows", "raw_value", "required_area", "required_cols", "required_header_refs", "required_rows"),
+    "TableGridSlot": f("cell_id", "col_offset", ["column_headers", i(t("TableHeaderRef"))], ["explicit_headers", i(t("TableHeaderRef"))], ["headers", i(t("TableHeaderRef"))], "is_origin", "overlapping_cells", ["row_headers", i(t("TableHeaderRef"))], "row_offset"),
+    "TableHeaderRef": f("cell_id"),
+    "TableSection": f("row_count", "start_row"),
+    "TableSourceCell": f("headers_attr", "html_id", "nested_table_indices", "section_row_index", "source_cell_index", "source_row_index"),
+    "TableTruncation": f("kept_cols", "kept_rows", "max_area", "max_cols", "max_rows", "observed_cols", "observed_rows"),
+    "TablesFormat": t("TablesOptions"),
+    "TablesOptions": f("expand_grid", "max_area", "max_cols", "max_header_refs", "max_overlaps", "max_rows", "overflow_policy"),
+    "TextLocationMatch": f("element_index", "matched_text", ["selector", t("MatchSelector")]),
+    "TextQuery": f("case_sensitive"),
     "ThinNotification": f("event_id", "run_id", "schedule_id"),
     "TierProvenance": f("calls_sent_on", "forced_by"),
     "TimeRange": f(["from", "time"], ["until", "time"]),
+    "TimelineArtifact": f("content_type", "handle_id"),
+    "TimelineStep": f(["dom_snapshot", t("TimelineArtifact")], "duration_ms", ["frame", t("TimelineArtifact")], "page_id", "step_id"),
     "TouchscreenTapParams": f("page_id"),
     "TraceSaveAsParams": f("run_id"),
+    "TraceStepArtifact": f("content_type"),
+    "TraceStepArtifactParams": f("handle_id", "run_id"),
     "TraceStreamParams": f("run_id"),
     "TransformProvenance": f(["anchor", "time"], "time_zone"),
     "TriggerDescription": f(["structured", t("StructuredTriggerDescription")]),
     "UncertainEffect": f("first_command", ["since", "time"]),
+    "UploadedFile": f("upload_id"),
     "UsageListResult": f(["limits", i(t("LimitUsage"))]),
     "UsageRaiseParams": f(["period", t("Period")], "scope_id", "usage_kind"),
     "UsageSetParams": f(["period", t("Period")], "scope_id", "usage_kind"),
@@ -823,6 +899,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "effect.close": t("EffectCloseParams"),
     "effect.open": t("EffectOpenParams"),
     "events.subscribe": t("EventsSubscribeParams"),
+    "file_chooser.set_files": t("FileChooserSetFilesParams"),
     "group.init": t("GroupInitParams"),
     "group.join": t("GroupJoinParams"),
     "identity.export": t("IdentityExportParams"),
@@ -877,6 +954,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.keyboard.up": t("KeyboardKeyParams"),
     "page.lend": t("PageLendParams"),
     "page.local_storage": t("PageStorageParams"),
+    "page.locate_text": t("LocateTextParams"),
     "page.mouse.click": t("MouseClickParams"),
     "page.mouse.dblclick": t("MouseDblclickParams"),
     "page.mouse.down": t("MouseButtonParams"),
@@ -892,6 +970,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.request": t("PageRequestParams"),
     "page.route": t("PageRouteParams"),
     "page.session_storage": t("PageStorageParams"),
+    "page.suggest_related": t("SuggestRelatedParams"),
     "page.touchscreen.tap": t("TouchscreenTapParams"),
     "page.wait_for_function": t("WaitForFunctionParams"),
     "page.wait_for_load_state": t("WaitForLoadStateParams"),
@@ -925,7 +1004,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.start": t("RunStartParams"),
     "run.started_as": t("RunParams"),
     "run.stop": t("RunStopParams"),
+    "run.timeline": t("RunTimelineParams"),
     "run.trace": t("RunParams"),
+    "run.upload_file": t("RunUploadFileParams"),
     "run.usage": t("RunParams"),
     "schedule.create": t("ScheduleCreateParams"),
     "schedule.delete": t("ScheduleParams"),
@@ -947,6 +1028,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "signing_key.create": t("SigningKeyCreateParams"),
     "signing_key.directory": t("SigningKeyDirectoryParams"),
     "trace.save_as": t("TraceSaveAsParams"),
+    "trace.step_artifact": t("TraceStepArtifactParams"),
     "trace.stream": t("TraceStreamParams"),
     "usage.set": t("UsageSetParams"),
   },
@@ -983,11 +1065,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.go_forward": t("Navigated"),
     "page.goto": t("Navigated"),
     "page.lend": t("CdpEndpointOpened"),
+    "page.locate_text": t("LocateTextResult"),
     "page.new_cdp_session": t("CdpSessionOpened"),
     "page.pause": t("HumanPauseResult"),
     "page.read": t("PageRead"),
     "page.reload": t("Navigated"),
     "page.request": t("PageResponse"),
+    "page.suggest_related": t("SuggestRelatedResult"),
     "page.wait_for_request": t("PageRequest"),
     "page.wait_for_request_finished": t("PageExchange"),
     "page.wait_for_response": t("PageExchange"),
@@ -1013,7 +1097,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.start": t("RunStarted"),
     "run.started_as": t("RunStartedAs"),
     "run.stop": t("RunReport"),
+    "run.timeline": t("RunTimelineResult"),
     "run.trace": t("RunTraceResult"),
+    "run.upload_file": t("UploadedFile"),
     "run.usage": t("RunUsage"),
     "schedule.create": t("ScheduleCreated"),
     "schedule.get": t("ScheduleInfo"),
@@ -1026,6 +1112,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.new_page": t("PageOpened"),
     "signing_key.create": t("SigningKeyCreated"),
     "signing_key.directory": t("SigningKeyDirectory"),
+    "trace.step_artifact": t("TraceStepArtifact"),
     "usage.list": t("UsageListResult"),
     "usage.set": t("LimitUsage"),
   },
@@ -1042,6 +1129,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.crash": t("PageFired"),
     "page.dom_content_loaded": t("PageFired"),
     "page.download": t("PageDownload"),
+    "page.file_chooser": t("PageFileChooser"),
     "page.load": t("PageFired"),
     "page.page_error": t("WebError"),
     "page.popup": t("PagePopup"),

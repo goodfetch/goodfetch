@@ -60,6 +60,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
         None,
         None,
         None,
+        None,
         goodfetch_engine::sync::StateOwner::new(|| {}),
     );
     let local = source(2);
@@ -84,6 +85,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
     let sessions = SessionTransports::owned(
         config(),
+        None,
         None,
         None,
         None,
@@ -330,6 +332,45 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
     assert_eq!(final_refresh.body, None);
 }
 
+/// Sends one JSON-RPC request line on `writer`, skips any notifications, and
+/// returns the decoded JSON reply.
+async fn send_rpc_raw(
+    writer: &mut goodfetch_engine::transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+    >,
+    msg: &serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut bytes = serde_json::to_vec(msg).unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+    loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if reply.get("id").is_none() {
+            continue;
+        }
+        return reply;
+    }
+}
+
+/// Sends one JSON-RPC request line on `writer`, skips any notifications, and
+/// returns the `result` payload on `lines`.
+async fn call_rpc_result(
+    writer: &mut goodfetch_engine::transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+    >,
+    msg: &serde_json::Value,
+) -> serde_json::Value {
+    let reply = send_rpc_raw(writer, lines, msg).await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    reply["result"].clone()
+}
+
 /// Sends one JSON-RPC request line on `writer` and asserts a `result` reply on `lines`.
 async fn send_rpc(
     writer: &mut goodfetch_engine::transport::ConnectionWriter,
@@ -338,15 +379,7 @@ async fn send_rpc(
     >,
     msg: &serde_json::Value,
 ) {
-    use tokio::io::AsyncWriteExt as _;
-
-    let mut bytes = serde_json::to_vec(msg).unwrap();
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await.unwrap();
-    writer.flush().await.unwrap();
-    let line = lines.next_line().await.unwrap().unwrap();
-    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert!(reply.get("result").is_some(), "{reply}");
+    let _ = call_rpc_result(writer, lines, msg).await;
 }
 
 /// A live in-memory engine Run whose [`RunParts`] can be passed to public
@@ -361,6 +394,7 @@ pub(in crate::tiers) struct LiveRun {
     env: goodfetch_test_support::TestEnv,
     writer: goodfetch_engine::transport::ConnectionWriter,
     lines: tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
+    next_id: u64,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -399,7 +433,23 @@ type CapturedRunSlot = Arc<
     >,
 >;
 
-fn build_live_engine(slot: CapturedRunSlot) -> goodfetch_engine::Engine {
+struct TestNoBlocks;
+
+impl goodfetch_page::blocks::BlockClassifier for TestNoBlocks {
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _party: goodfetch_page::blocks::Party,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+}
+
+fn build_live_engine(
+    slot: CapturedRunSlot,
+    tiers: Option<super::FetchTiers>,
+) -> goodfetch_engine::Engine {
     use goodfetch_engine::{
         CallContext, CallError, Channel, Composition, Contribution, Engine, Handler, Identity,
     };
@@ -420,16 +470,23 @@ fn build_live_engine(slot: CapturedRunSlot) -> goodfetch_engine::Engine {
             }
         },
     ));
+    let mut composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution());
+    if let Some(tiers) = tiers {
+        composition = composition.with(goodfetch_page::contribution_with(
+            (Vec::new(), goodfetch_page::Launcher::Executable),
+            tiers,
+            Arc::new(TestNoBlocks),
+        ));
+    }
     Engine::new(
         Identity {
             product: Product::Foxhound,
             product_version: ProductVersion::parse("1.4.0").unwrap(),
             channel: Channel::CratesIo,
         },
-        &Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(goodfetch_frontier::contribution())
-            .with(capture),
+        &composition.with(capture),
     )
     .unwrap()
 }
@@ -457,7 +514,18 @@ fn test_live_dependencies(
 
 impl LiveRun {
     async fn start() -> Self {
-        Self::start_with_options(None, None, std::collections::BTreeMap::new(), None).await
+        Self::start_with_options(None, None, std::collections::BTreeMap::new(), None, None).await
+    }
+
+    async fn start_with_tiers(tiers: super::FetchTiers) -> Self {
+        Self::start_with_options(
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            Some(tiers),
+        )
+        .await
     }
 
     pub(in crate::tiers) async fn start_with(crawl_settings: Option<serde_json::Value>) -> Self {
@@ -465,6 +533,7 @@ impl LiveRun {
             crawl_settings,
             None,
             std::collections::BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -475,7 +544,7 @@ impl LiveRun {
         environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         operator_policy: Option<&str>,
     ) -> Self {
-        Self::start_with_options(crawl_settings, None, environment, operator_policy).await
+        Self::start_with_options(crawl_settings, None, environment, operator_policy, None).await
     }
 
     async fn start_with_recording(recording: serde_json::Value) -> Self {
@@ -484,6 +553,23 @@ impl LiveRun {
             Some(recording),
             std::collections::BTreeMap::new(),
             None,
+            None,
+        )
+        .await
+    }
+
+    async fn call_rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        call_rpc_result(
+            &mut self.writer,
+            &mut self.lines,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
         )
         .await
     }
@@ -501,6 +587,7 @@ impl LiveRun {
         recording: Option<serde_json::Value>,
         environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         operator_policy: Option<&str>,
+        tiers: Option<super::FetchTiers>,
     ) -> Self {
         use goodfetch_engine::transport::{self, Network};
         use serde_json::json;
@@ -517,7 +604,7 @@ impl LiveRun {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
-        let engine = build_live_engine(slot);
+        let engine = build_live_engine(slot, tiers);
         let dependencies = test_live_dependencies(&env, environment);
         let (network, dialer) = transport::in_memory();
         let server = tokio::spawn(async move {
@@ -577,6 +664,7 @@ impl LiveRun {
             env,
             writer,
             lines,
+            next_id: 10,
             server,
         }
     }
@@ -2037,6 +2125,75 @@ mod replayed_tests {
 
         live.finish().await;
     }
+
+    struct ShiftJisJsonTransport;
+
+    impl Transport for ShiftJisJsonTransport {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                let mut headers = Headers::new();
+                headers.push("content-type", "application/json; charset=sjis");
+                Ok(Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(WholeBody(Some(Bytes::from_static(br#"{"items":["x"]}"#)))),
+                    reused: false,
+                    decoded: true,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+
+    /// `discovered_api` replayed responses (`deliver_replayed`) preserve their
+    /// `Content-Type` header for `BodyHandle.encoding` resolution (ADR 0119).
+    /// Covers: `story:11-85`
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives async discovered_api replay encoding test"
+    )]
+    #[tokio::test]
+    async fn replayed_body_handle_resolves_content_type_charset() {
+        let live = LiveRun::start().await;
+        let transport: Arc<dyn Transport> = Arc::new(ShiftJisJsonTransport);
+        let doc = Url::parse("http://127.0.0.1/feed").unwrap();
+        let plan = infer(
+            &doc,
+            &[ApiCall {
+                url: Url::parse("http://127.0.0.1/api/sjis").unwrap(),
+                json: json!({ "items": ["x"] }),
+            }],
+        )
+        .expect("once plan");
+        let kept_config =
+            KeptResponsesConfig::compile(&[KeptResponseUrl::Glob("**/api/sjis*".to_owned())], 1024)
+                .unwrap();
+        let (tiers, page_id) = open_discovered_api_page(&live, transport, plan, kept_config);
+
+        let pattern = UrlPattern::glob("**/api/sjis*").unwrap();
+        let response = tiers
+            .replayed_kept_response(&page_id, &pattern)
+            .await
+            .expect("replayed response arrives");
+        let page = tiers.served_page(&page_id).expect("served page open");
+        let raw_handle = calls::body(
+            &tiers.served,
+            &page_id,
+            page,
+            RESPONSE_BODY.name,
+            &response.request_id,
+        )
+        .await
+        .expect("replayed response.body succeeds");
+        let handle: goodfetch_protocol::page::BodyHandle =
+            serde_json::from_str(raw_handle.get()).expect("BodyHandle JSON");
+        assert_eq!(handle.encoding, "Shift_JIS");
+
+        live.finish().await;
+    }
 }
 
 /// Proof for F2 + F3: browser document `record_own_document` entries in
@@ -2616,7 +2773,16 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         let doc_page = PageId("doc-page".to_owned());
         let html = b"<html><body>replaced</body></html>";
         tiers
-            .replace_body(&live.browser, &doc_page, Some("req-doc"), html.to_vec())
+            .replace_body(
+                &live.browser,
+                &doc_page,
+                Some("req-doc"),
+                html.to_vec(),
+                goodfetch_engine::run_files::BodyEncodingHint::new(
+                    Some("sjis"),
+                    Some("text/html; charset=utf-8"),
+                ),
+            )
             .await;
         assert_eq!(reads.lock().len(), 1);
         assert_eq!(
@@ -2631,9 +2797,14 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             .replaced_body
             .expect("replaced_body recorded for live browser document page");
         assert!(replaced.matches_request("req-doc"));
-        let (_, req_id, stored_bytes) = replaced.into_store_parts();
-        assert_eq!(req_id, "req-doc");
-        assert_eq!(stored_bytes.as_ref(), html);
+        let store = replaced.into_store_parts();
+        assert_eq!(store.request_id, "req-doc");
+        assert_eq!(store.body.as_ref(), html);
+        assert_eq!(store.document_encoding.as_deref(), Some("sjis"));
+        assert_eq!(
+            store.content_type.as_deref(),
+            Some("text/html; charset=utf-8")
+        );
 
         let (of_run, second_copies) = test_run_hand_over(&live);
         let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
@@ -2647,6 +2818,7 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             &bin_page,
             super::served::NotDocument::new(
                 "application/octet-stream".to_owned(),
+                Some("application/octet-stream; charset=windows-1252".to_owned()),
                 "req-bin".to_owned(),
                 bytes::Bytes::from_static(b"orig"),
                 None,
@@ -2661,6 +2833,7 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
                 &bin_page,
                 Some("req-bin"),
                 replacement.clone(),
+                goodfetch_engine::run_files::BodyEncodingHint::default(),
             )
             .await;
         assert_eq!(
@@ -2676,9 +2849,13 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             .not_document
             .expect("not_document state preserved");
         assert!(not_doc.matches_request("req-bin"));
-        let (_, bin_req_id, bin_bytes) = not_doc.into_store_parts();
-        assert_eq!(bin_req_id, "req-bin");
-        assert_eq!(bin_bytes.as_ref(), replacement.as_slice());
+        let bin_store = not_doc.into_store_parts();
+        assert_eq!(bin_store.request_id, "req-bin");
+        assert_eq!(bin_store.body.as_ref(), replacement.as_slice());
+        assert_eq!(
+            bin_store.content_type_header.as_deref(),
+            Some("application/octet-stream; charset=windows-1252")
+        );
 
         live.finish().await;
     });
@@ -5614,11 +5791,12 @@ fn minimal_one_page_pdf(text: &str) -> bytes::Bytes {
     bytes::Bytes::from(out.into_bytes())
 }
 
-/// `SelectedPdf::formats_with_options` offloads the cold parse + projection in
-/// one `owner().analysis` handoff (`F1.analysis_handoffs = 1`,
+/// `SelectedBuiltinDoc::formats_with_options` offloads the cold parse +
+/// projection in one `owner().analysis` handoff (`F1.analysis_handoffs = 1`,
 /// `F1.document_parses = 1`), keeps plain warm-cache reads zero-handoff without
-/// cloning `ParsedPdf`, and offloads warm-cache CPU-heavy reads (`passages`,
-/// `resolve`, `numbered_links`) onto `owner().handler_analysis` (`#4865`).
+/// cloning `ParsedDocument`, and offloads warm-cache CPU-heavy reads
+/// (`passages`, `resolve`, `numbered_links`) onto `owner().handler_analysis`
+/// (`#4865`, `#5152`).
 #[test]
 fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_handoff() {
     use goodfetch_counted_work::Row;
@@ -5630,8 +5808,11 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         let live = LiveRun::start().await;
         let pdf_bytes =
             minimal_one_page_pdf("Audit summary [ref](https://example.test/ref) holds.");
-        let selected = super::selected_doc::SelectedPdf::new(
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "application/pdf".to_owned(),
             "https://docs.test/audit.pdf".to_owned(),
+            None,
+            None,
             pdf_bytes,
             Arc::clone(&live.browser),
         );
@@ -5657,7 +5838,7 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
         assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
 
-        // 2. Warm-cache plain read: borrows cached Arc<ParsedPdf> with zero extra handoff.
+        // 2. Warm-cache plain read: borrows cached Arc<ParsedDocument> with zero extra handoff.
         let plain = selected
             .clone()
             .formats_with_options(
@@ -5899,6 +6080,2951 @@ fn frame_locators_never_fall_back_to_main_document_in_links_or_http_waits() {
             "HTTP-tier locator.wait_for_count must not match main document for frame locator",
         );
         assert_ne!(count_err.code(), "invalid_params");
+
+        live.finish().await;
+    });
+}
+
+async fn send_rpc_reply(
+    writer: &mut goodfetch_engine::transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+    >,
+    msg: &serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut bytes = serde_json::to_vec(msg).unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Starts a live in-memory Foxhound engine with `goodfetch_page` wired to `tiers`,
+/// so JSON-RPC calls (`page.read`, `page.formats`, `page.locate_text`,
+/// `page.suggest_related`) traverse the real `FetchTiers` guard and `ServedDocument` seam.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture runs an in-memory engine task on the test runtime"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test fixture captures RunParts once across a oneshot channel"
+)]
+async fn start_live_with_pages(tiers: super::FetchTiers) -> LiveRun {
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use serde_json::{Value, json};
+    use tokio::io::AsyncBufReadExt as _;
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slot: CapturedRunSlot = Arc::new(std::sync::Mutex::new(Some(tx)));
+    let capture = Contribution::new("test").with_handler(Handler::new(
+        &CAPTURE_RUN,
+        move |params: Value, context: CallContext| {
+            let slot = Arc::clone(&slot);
+            async move {
+                let captured = capture_run_parts(&context, params.get("settings")).await;
+                if let Some(tx) = slot.lock().unwrap().take() {
+                    let _ = tx.send(captured);
+                }
+                Ok::<Value, CallError>(json!({ "ok": true }))
+            }
+        },
+    ));
+    let engine = Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_page::contribution_with(
+                (Vec::new(), goodfetch_page::Launcher::Executable),
+                tiers,
+                Arc::new(TestNoBlocks),
+            ))
+            .with(capture),
+    )
+    .unwrap();
+
+    let dependencies = test_live_dependencies(&env, std::collections::BTreeMap::new());
+    let (network, dialer) = transport::in_memory();
+    let server = tokio::spawn(async move {
+        engine
+            .run_attached(Network::InMemory(network), dependencies)
+            .await
+            .unwrap();
+    });
+
+    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    send_rpc(
+        &mut writer,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "hello",
+            "params": {
+                "protocol_version": "0.1", "surface": "rust",
+                "needs": "foxhound", "product_version": "1.4.0",
+            },
+        }),
+    )
+    .await;
+    send_rpc(
+        &mut writer,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test.capture_run",
+            "params": {
+                "settings": {
+                    "site_preferences": { "respect_robots_txt": false },
+                    "fetch": { "block_classification": false },
+                }
+            }
+        }),
+    )
+    .await;
+    let (parts, engine_ctx, context, second_copies) = rx.await.unwrap();
+    let browser = goodfetch_page::BrowserRun::of(&parts, &engine_ctx);
+    LiveRun {
+        parts,
+        browser,
+        engine: engine_ctx,
+        context,
+        second_copies,
+        env,
+        writer,
+        lines,
+        next_id: 4,
+        server,
+    }
+}
+
+/// Non-document responses on both the HTTP document tier and a browser-held
+/// `NotDocument` page refuse `page.locate_text`, `page.suggest_related`, and
+/// `page.read` immediately with `response_not_document` and zero escalation
+/// (Spec #4756 / ADR 0119).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers + goodfetch-page RPC check"
+)]
+#[tokio::test]
+async fn not_document_refuses_locate_text_suggest_related_and_read_with_zero_escalation() {
+    use bytes::Bytes;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::PageId;
+    use serde_json::json;
+    use url::Url;
+
+    use crate::choice::TierChoice;
+    use crate::content_types::ContentTypes;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+    let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+        routes: scripted_fetch_routes(),
+        hits,
+    });
+    let tiers = super::FetchTiers::serving(transport);
+    let mut live = start_live_with_pages(tiers.clone()).await;
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier");
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let mut ho = (*test_hand_over(&of_run, &second_copies, "req-json", 1, lease)).clone();
+    let work = of_run.run.identity.metrics().counted_work();
+    ho.untouched = Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work));
+    ho.content_types = ContentTypes::of(&json!(["application/json"])).unwrap();
+    let ho = Arc::new(ho);
+    let guard = tiers.attempt_pages(Arc::clone(&ho));
+
+    // 1. Served non-document page (`application/json`, unforced `auto` tier).
+    let choice_auto = TierChoice {
+        tier: FetchTier::Http,
+        forced: None,
+    };
+    let json_page = tiers
+        .serve_saved(
+            &http,
+            &live.browser,
+            &choice_auto,
+            &ho,
+            Url::parse("http://shop.test/data.json").unwrap(),
+            200,
+            vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            Bytes::from_static(br#"{"price": 19.99}"#),
+            None,
+        )
+        .await
+        .expect("serve_saved json");
+
+    let locate_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": json_page.0,
+                "query": { "kind": "literal", "needle": "19.99" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        locate_err["error"]["data"]["code"], "response_not_document",
+        "{locate_err}"
+    );
+    assert_eq!(
+        locate_err["error"]["data"]["content_type"],
+        "application/json"
+    );
+    assert_eq!(locate_err["error"]["data"]["call"], "page.locate_text");
+
+    let suggest_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": json_page.0,
+                "example": {
+                    "revision": "rev-1",
+                    "locator": { "kind": "selector", "selector": "span.price" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        suggest_err["error"]["data"]["code"], "response_not_document",
+        "{suggest_err}"
+    );
+    assert_eq!(
+        suggest_err["error"]["data"]["content_type"],
+        "application/json"
+    );
+    assert_eq!(suggest_err["error"]["data"]["call"], "page.suggest_related");
+
+    let read_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "page.read",
+            "params": {
+                "page_id": json_page.0,
+                "fields": {
+                    "title": { "locator": { "kind": "css", "selector": "h1" } }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        read_err["error"]["data"]["code"], "response_not_document",
+        "{read_err}"
+    );
+    assert_eq!(read_err["error"]["data"]["call"], "page.read");
+    assert_eq!(
+        tiers
+            .served
+            .served_page(&json_page)
+            .expect("served json page")
+            .escalated(),
+        None,
+        "response_not_document must never escalate"
+    );
+
+    // 2. Browser-held `NotDocument` (`application/octet-stream`) refuses both too.
+    let bin_page = PageId("browser-bin-4756".to_owned());
+    tiers.served.learn_browser_not_document(
+        &ho,
+        &bin_page,
+        super::served::NotDocument::new(
+            "application/octet-stream".to_owned(),
+            None,
+            "req-bin-4756".to_owned(),
+            Bytes::from_static(b"\x00\x01\x02"),
+            None,
+            Arc::clone(&live.browser),
+            None,
+        ),
+    );
+    let bin_locate = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": bin_page.0,
+                "query": { "kind": "literal", "needle": "x" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bin_locate["error"]["data"]["code"], "response_not_document",
+        "{bin_locate}"
+    );
+    assert_eq!(
+        bin_locate["error"]["data"]["content_type"],
+        "application/octet-stream"
+    );
+
+    let bin_suggest = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": bin_page.0,
+                "example": {
+                    "revision": "rev-1",
+                    "locator": { "kind": "element", "element_index": 0 }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bin_suggest["error"]["data"]["code"], "response_not_document",
+        "{bin_suggest}"
+    );
+    assert_eq!(
+        bin_suggest["error"]["data"]["content_type"],
+        "application/octet-stream"
+    );
+
+    drop(guard);
+    live.finish().await;
+}
+
+/// HTTP document-tier matrix (`#2402` + Spec `#4756`): 1-field and 20-field
+/// `page.read` (including repeated cards keeping a partial row intact, XPath,
+/// attributes, regex captures, transforms, fallbacks, and an absent field),
+/// `page.formats` (`tables.expand_grid` on a malformed table with both an
+/// overlap and a hole), `page.locate_text`, and `page.suggest_related` all
+/// execute on the HTTP tier with zero escalation and zero extra parses after
+/// `KeptTree` creation.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers + goodfetch-page RPC matrix"
+)]
+#[tokio::test]
+async fn http_tier_one_and_twenty_field_matrix_with_cards_malformed_table_and_selectors_zero_escalation()
+ {
+    use bytes::Bytes;
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::PageFormats;
+    use goodfetch_protocol::page::read::{PageRead, UnreadReason};
+    use goodfetch_protocol::page::selectors::{
+        LocateTextResult, MatchSelector, SuggestRelatedResult,
+    };
+    use goodfetch_protocol::page::tables::{TableAnomaly, TableGridOutcome, TableGridSlot};
+    use serde_json::json;
+    use url::Url;
+
+    use crate::choice::TierChoice;
+    use crate::content_types::ContentTypes;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    const MATRIX_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+  <title>Catalog Matrix</title>
+  <meta name="description" content="European hardware catalog">
+  <link rel="canonical" href="/hardware/matrix">
+</head>
+<body>
+  <header>
+    <h1 class="page-title">European Hardware Matrix</h1>
+    <span class="sku" data-sku="HW-9000">SKU: HW-9000</span>
+    <span class="brand">NordicNet</span>
+    <span class="category">Networking</span>
+    <data class="unit-price" value="149.50">$149.50</data>
+    <span class="currency">EUR</span>
+    <time class="updated" datetime="2026-11-15">November 15, 2026</time>
+    <span class="stock" data-qty="42">In stock (42)</span>
+    <span class="rating">4.8 / 5</span>
+    <span class="warranty">24 months</span>
+    <span class="origin">Finland</span>
+    <span class="weight">320 g</span>
+    <a class="spec-sheet" href="/docs/hw-9000.pdf">Datasheet</a>
+    <img class="hero" src="/img/hw-9000.png" alt="Hardware hero">
+    <span class="fallback-only">Fallback Value</span>
+    <ul class="tags"><li>fiber</li><li>poe</li><li>rack</li></ul>
+  </header>
+  <main>
+    <section id="catalog">
+      <article class="card" data-sku="sku-1">
+        <h2 class="title">Alpha Router</h2>
+        <span class="price">$19.99</span>
+        <span class="badge">New</span>
+      </article>
+      <article class="card" data-sku="sku-2">
+        <h2 class="title">Beta Switch</h2>
+        <span class="price">$29.50</span>
+      </article>
+      <article class="card" data-sku="sku-3">
+        <h2 class="title">Gamma Hub</h2>
+        <span class="price">$42.00</span>
+        <span class="badge">Sale</span>
+      </article>
+    </section>
+    <table id="malformed">
+      <thead><tr><th colspan="2">Spec</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>A</td><td rowspan="2">B</td><td>C</td></tr>
+        <tr><td colspan="2">D</td></tr>
+        <tr><td>E</td></tr>
+      </tbody>
+    </table>
+  </main>
+  <footer id="site-footer">
+    <span class="price">$0.00 promo</span>
+  </footer>
+</body>
+</html>"#;
+
+    let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+    let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+        routes: scripted_fetch_routes(),
+        hits,
+    });
+    let tiers = super::FetchTiers::serving(transport);
+    let mut live = start_live_with_pages(tiers.clone()).await;
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier");
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let mut ho = (*test_hand_over(&of_run, &second_copies, "req-matrix", 1, lease)).clone();
+    let work = of_run.run.identity.metrics().counted_work().clone();
+    ho.untouched = Arc::new(UntouchedReaders::of(
+        UntouchedDemand {
+            signs: true,
+            keeps: true,
+            ..UntouchedDemand::default()
+        },
+        &work,
+    ));
+    ho.content_types = ContentTypes::default();
+    let ho = Arc::new(ho);
+    let guard = tiers.attempt_pages(Arc::clone(&ho));
+
+    let choice_auto = TierChoice {
+        tier: FetchTier::Http,
+        forced: None,
+    };
+    let page = tiers
+        .serve_saved(
+            &http,
+            &live.browser,
+            &choice_auto,
+            &ho,
+            Url::parse("http://shop.test/hardware/matrix").unwrap(),
+            200,
+            vec![(
+                "Content-Type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            )],
+            Bytes::from_static(MATRIX_HTML.as_bytes()),
+            None,
+        )
+        .await
+        .expect("serve_saved matrix");
+
+    let parses_after_serve = work.read(Row::PageParses);
+
+    // 1. 1-field `page.read`
+    let one_field_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "page.read",
+            "params": {
+                "page_id": page.0,
+                "fields": {
+                    "title": { "locator": { "kind": "css", "selector": "h1.page-title" } }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(one_field_reply.get("result").is_some(), "{one_field_reply}");
+    let one_read: PageRead = serde_json::from_value(one_field_reply["result"].clone()).unwrap();
+    assert_eq!(one_read.values["title"], json!("European Hardware Matrix"));
+    assert_eq!(one_read.unread, []);
+
+    // 2. 20-field `page.read` matrix including repeated cards with intact partial row
+    let twenty_fields = json!({
+        "f01_title": { "locator": { "kind": "css", "selector": "h1.page-title" } },
+        "f02_meta_desc": { "locator": { "kind": "css", "selector": "meta[name='description']" }, "attribute": "content" },
+        "f03_canonical": { "locator": { "kind": "css", "selector": "link[rel='canonical']" }, "attribute": "href" },
+        "f04_sku_attr": { "locator": { "kind": "css", "selector": ".sku" }, "attribute": "data-sku" },
+        "f05_sku_regex": { "locator": { "kind": "css", "selector": ".sku" }, "match": { "pattern": "HW-([0-9]+)", "group": 1 } },
+        "f06_brand_xpath": { "locator": { "kind": "xpath", "selector": "//span[@class='brand']" } },
+        "f07_category": { "locator": { "kind": "css", "selector": ".category" } },
+        "f08_price_num": { "locator": { "kind": "css", "selector": "data.unit-price" }, "transform": { "kind": "number", "locale": "en-US" } },
+        "f09_currency": { "locator": { "kind": "css", "selector": ".currency" } },
+        "f10_updated_date": { "locator": { "kind": "css", "selector": "time.updated" }, "transform": { "kind": "date", "locale": "en-US" } },
+        "f11_stock_qty": { "locator": { "kind": "css", "selector": ".stock" }, "attribute": "data-qty", "transform": { "kind": "number", "locale": "en-US" } },
+        "f12_rating": { "locator": { "kind": "css", "selector": ".rating" }, "match": { "pattern": "([0-9]+\\.[0-9]+)", "group": 1 } },
+        "f13_warranty": { "locator": { "kind": "css", "selector": ".warranty" } },
+        "f14_origin": { "locator": { "kind": "css", "selector": ".origin" } },
+        "f15_weight": { "locator": { "kind": "css", "selector": ".weight" } },
+        "f16_datasheet": { "locator": { "kind": "css", "selector": "a.spec-sheet" }, "attribute": "href" },
+        "f17_hero_img": { "locator": { "kind": "css", "selector": "img.hero" }, "attribute": "src" },
+        "f18_fallback": {
+            "locator": { "kind": "css", "selector": ".does-not-exist" },
+            "fallbacks": [{ "kind": "css", "selector": ".fallback-only" }]
+        },
+        "f19_tags": { "list": { "locator": { "kind": "css", "selector": "ul.tags > li" } } },
+        "f20_cards": {
+            "rows": { "kind": "css", "selector": "#catalog > article.card" },
+            "fields": {
+                "title": { "locator": { "kind": "css", "selector": ".title" } },
+                "price": { "locator": { "kind": "css", "selector": ".price" } },
+                "badge": { "locator": { "kind": "css", "selector": ".badge" } }
+            }
+        }
+    });
+    assert_eq!(twenty_fields.as_object().unwrap().len(), 20);
+
+    let twenty_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "page.read",
+            "params": {
+                "page_id": page.0,
+                "fields": twenty_fields
+            }
+        }),
+    )
+    .await;
+    assert!(twenty_reply.get("result").is_some(), "{twenty_reply}");
+    let twenty_read: PageRead = serde_json::from_value(twenty_reply["result"].clone()).unwrap();
+    assert_eq!(twenty_read.values.len(), 20);
+    assert_eq!(
+        twenty_read.values["f01_title"],
+        json!("European Hardware Matrix")
+    );
+    assert_eq!(
+        twenty_read.values["f02_meta_desc"],
+        json!("European hardware catalog")
+    );
+    assert_eq!(
+        twenty_read.values["f03_canonical"],
+        json!("http://shop.test/hardware/matrix")
+    );
+    assert_eq!(twenty_read.values["f04_sku_attr"], json!("HW-9000"));
+    assert_eq!(twenty_read.values["f05_sku_regex"], json!("9000"));
+    assert_eq!(twenty_read.values["f06_brand_xpath"], json!("NordicNet"));
+    assert_eq!(twenty_read.values["f08_price_num"], json!(149.5));
+    assert_eq!(twenty_read.values["f10_updated_date"], json!("2026-11-15"));
+    assert_eq!(twenty_read.values["f11_stock_qty"], json!(42));
+    assert_eq!(twenty_read.values["f12_rating"], json!("4.8"));
+    assert_eq!(
+        twenty_read.values["f16_datasheet"],
+        json!("http://shop.test/docs/hw-9000.pdf")
+    );
+    assert_eq!(
+        twenty_read.values["f17_hero_img"],
+        json!("http://shop.test/img/hw-9000.png")
+    );
+    assert_eq!(twenty_read.values["f18_fallback"], json!("Fallback Value"));
+    assert_eq!(
+        twenty_read.values["f19_tags"],
+        json!(["fiber", "poe", "rack"])
+    );
+    // Partial row (card 2 lacking `.badge`) stays intact with its other fields read.
+    assert_eq!(
+        twenty_read.values["f20_cards"],
+        json!([
+            { "title": "Alpha Router", "price": "$19.99", "badge": "New" },
+            { "title": "Beta Switch", "price": "$29.50", "badge": null },
+            { "title": "Gamma Hub", "price": "$42.00", "badge": "Sale" }
+        ])
+    );
+    assert!(
+        twenty_read
+            .unread
+            .iter()
+            .any(|u| u.field.contains("badge") && u.reason == UnreadReason::NoElement),
+        "partial row missing badge must be recorded in unread: {:?}",
+        twenty_read.unread
+    );
+
+    // 3. `page.formats` with `tables.expand_grid` on malformed table (0 escalation).
+    let formats_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "page.formats",
+            "params": {
+                "page_id": page.0,
+                "formats": { "tables": { "expand_grid": true } }
+            }
+        }),
+    )
+    .await;
+    assert!(formats_reply.get("result").is_some(), "{formats_reply}");
+    let formats: PageFormats = serde_json::from_value(formats_reply["result"].clone()).unwrap();
+    let tables = formats.tables.expect("tables present");
+    assert_eq!(tables.len(), 1);
+    let Some(TableGridOutcome::Expanded { grid }) = &tables[0].grid else {
+        panic!("expected expanded malformed table grid");
+    };
+    assert!(
+        grid.anomalies
+            .iter()
+            .any(|a| matches!(a, TableAnomaly::Overlap { .. })),
+        "malformed table must surface overlap anomaly: {:?}",
+        grid.anomalies
+    );
+    assert!(
+        grid.rows.iter().flatten().any(|slot| matches!(
+            slot,
+            TableGridSlot::Occupied { overlapping_cells, .. } if !overlapping_cells.is_empty()
+        )),
+        "malformed table grid slot must record overlapping_cells: {:?}",
+        grid.rows
+    );
+    assert!(
+        grid.anomalies
+            .iter()
+            .any(|a| matches!(a, TableAnomaly::Hole { .. })),
+        "malformed table must surface hole anomaly: {:?}",
+        grid.anomalies
+    );
+
+    // 4. `page.locate_text` + `page.suggest_related` on HTTP tier (0 escalation, 0 extra parses).
+    let locate_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": page.0,
+                "query": { "kind": "literal", "needle": "$19.99" },
+                "scope": "#catalog"
+            }
+        }),
+    )
+    .await;
+    assert!(locate_reply.get("result").is_some(), "{locate_reply}");
+    let located: LocateTextResult = serde_json::from_value(locate_reply["result"].clone()).unwrap();
+    let MatchSelector::Unique { selector } = &located.matches[0].selector else {
+        panic!("expected unique selector");
+    };
+
+    let suggest_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": page.0,
+                "example": {
+                    "revision": located.revision,
+                    "locator": { "kind": "selector", "selector": selector }
+                },
+                "subtree_scope": "#catalog"
+            }
+        }),
+    )
+    .await;
+    assert!(suggest_reply.get("result").is_some(), "{suggest_reply}");
+    let suggested: SuggestRelatedResult =
+        serde_json::from_value(suggest_reply["result"].clone()).unwrap();
+    assert_ne!(suggested.suggestions.len(), 0);
+    let member_texts: Vec<&str> = suggested.suggestions[0]
+        .members
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(member_texts, vec!["$19.99", "$29.50", "$42.00"]);
+
+    // Verify zero escalation and zero extra HTML parses across all 5 HTTP-tier reads!
+    assert_eq!(
+        tiers
+            .served
+            .served_page(&page)
+            .expect("served page")
+            .escalated(),
+        None,
+        "HTTP-tier page.read + expanded grid + locate_text + suggest_related must cause 0 escalation"
+    );
+    assert_eq!(
+        work.read(Row::PageParses),
+        parses_after_serve,
+        "KeptTree must serve all 5 reads with 0 extra HTML parses"
+    );
+
+    drop(guard);
+    live.finish().await;
+}
+
+struct ScriptedLightPages {
+    html: String,
+    next_id: crate::sync::AtomicU64,
+    plain_opens: crate::sync::AtomicU64,
+    before_nav_opens: crate::sync::AtomicU64,
+    click_calls: crate::sync::AtomicU64,
+    closed: crate::sync::Mutex<Vec<goodfetch_protocol::page::PageId>>,
+}
+
+impl ScriptedLightPages {
+    fn new(html: impl Into<String>) -> Self {
+        Self {
+            html: html.into(),
+            next_id: crate::sync::AtomicU64::new(1),
+            plain_opens: crate::sync::AtomicU64::new(0),
+            before_nav_opens: crate::sync::AtomicU64::new(0),
+            click_calls: crate::sync::AtomicU64::new(0),
+            closed: crate::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn navigated(url: &str) -> goodfetch_protocol::page::Navigated {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        );
+        goodfetch_protocol::page::Navigated {
+            response: Some(goodfetch_protocol::page::PageResponse {
+                url: url.to_owned(),
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers,
+                encoding: Some("UTF-8".to_owned()),
+                request_id: "light-doc-1".to_owned(),
+                from_service_worker: false,
+                redirect_chain: Vec::new(),
+            }),
+        }
+    }
+
+    fn next_page_id(&self) -> goodfetch_protocol::page::PageId {
+        let n = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        goodfetch_protocol::page::PageId(format!("scripted-light-{n}"))
+    }
+}
+
+impl goodfetch_page::page_value::BrowserPages for ScriptedLightPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        self.plain_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page_id = self.next_page_id();
+        let navigated = Self::navigated(own.url);
+        Box::pin(std::future::ready(Ok((page_id, navigated))))
+    }
+
+    fn open_with_before_navigation<'a, 'b: 'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        own: goodfetch_page::page_value::OwnFetch<'a>,
+        before_navigate: Option<goodfetch_page::page_value::BeforeNavigate<'b>>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        self.before_nav_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page_id = self.next_page_id();
+        let navigated = Self::navigated(own.url);
+        Box::pin(async move {
+            if let Some(before_navigate) = before_navigate {
+                before_navigate(page_id.clone()).await?;
+            }
+            Ok((page_id, navigated))
+        })
+    }
+
+    fn close<'a>(
+        &'a self,
+        page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        self.closed.lock().push(page_id.clone());
+        Box::pin(std::future::ready(()))
+    }
+
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        let url = request.url.clone();
+        Box::pin(std::future::ready(Ok(
+            goodfetch_page::page_value::EngineFetched {
+                url,
+                status: 200,
+                headers: Vec::new(),
+                body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
+                forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
+            },
+        )))
+    }
+
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        _argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        let answer = if operation == "revisit.signature" {
+            Some(serde_json::json!({
+                "html": self.html,
+                "base": "https://shop.test/light",
+            }))
+        } else {
+            None
+        };
+        Box::pin(std::future::ready(Ok(answer)))
+    }
+
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("not called by open_light test")
+    }
+
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+
+    fn discover_links_by_clicking<'a>(
+        &'a self,
+        _locator: &'a goodfetch_protocol::page::Locator,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::DiscoveredByClicking, goodfetch_engine::CallError>,
+    > {
+        self.click_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(
+            goodfetch_page::page_value::DiscoveredByClicking {
+                base_url: "https://shop.test/light".to_owned(),
+                urls: Vec::new(),
+                aborted: Vec::new(),
+                refused: Vec::new(),
+            },
+        )))
+    }
+}
+
+struct UnusedTransport;
+
+impl crate::driver::Transport for UnusedTransport {
+    fn send<'a>(
+        &'a self,
+        _hop: &'a crate::driver::Hop,
+        _reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        unreachable!("scripted BrowserPages open_light must not use HTTP transport")
+    }
+}
+
+/// Proof for #5167: when `FetchTiers::serves_in_memory` and a scripted
+/// `BrowserPages` adapter is registered via `FetchTiers::open_scripted_browser`,
+/// `FetchTiers::open_light` opens directly on that `BrowserPages` without
+/// launching `lightpanda serve`, forwards `BeforeNavigate` with the opened
+/// `PageId`, registers `LightPage` for `browser_signature` / `light_escalated`
+/// / `light_exception`, and cleans up on `close_light`, `release_light`, and
+/// `AttemptPages` drop.
+#[test]
+fn open_light_over_scripted_browser_pages_forwards_before_navigate_serves_signature_and_cleans_up()
+{
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::{Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let transport: Arc<dyn crate::driver::Transport> = Arc::new(UnusedTransport);
+        let tiers = super::FetchTiers::serving(transport);
+        assert!(tiers.serves_in_memory());
+        assert!(!tiers.light_uses_browser());
+
+        let html = "<!doctype html><html><body><main><h1>Light</h1></main></body></html>";
+        let scripted = Arc::new(ScriptedLightPages::new(html));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        assert!(tiers.light_uses_browser());
+
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let pooled = PooledSession {
+            id: session("pool-1"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-1".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        // 1. BeforeNavigate receives the opened PageId; browser_signature hashes
+        // rendered HTML; light_exception is None; light_escalated records an
+        // unserved call; close_light clears light_pages.
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-1", 1, Arc::clone(&lease));
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let seen_before_nav = crate::sync::Mutex::new(Vec::<PageId>::new());
+        let before_nav_cb = |page_id: PageId| {
+            let slot = &seen_before_nav;
+            Box::pin(async move {
+                slot.lock().push(page_id);
+                Ok(())
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+        let (page_id, navigated) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light with BeforeNavigate succeeds");
+        assert_eq!(
+            navigated.response.as_ref().map(|r| r.url.as_str()),
+            Some("https://shop.test/light")
+        );
+        assert_eq!(
+            seen_before_nav.lock().as_slice(),
+            std::slice::from_ref(&page_id)
+        );
+        assert_eq!(scripted.before_nav_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(scripted.plain_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        assert!(
+            tiers
+                .light_exception(&page_id, "https://shop.test/light")
+                .is_none()
+        );
+        assert!(tiers.light_escalated(&page_id).is_none());
+
+        let sig = tiers
+            .browser_signature(
+                &live.browser.identity,
+                &page_id,
+                "https://shop.test/light",
+                None,
+            )
+            .await
+            .expect("browser_signature succeeds")
+            .expect("scripted read returns signature");
+        let expected_sig = goodfetch_extractor::page_signature(
+            &goodfetch_extractor::Document {
+                html,
+                url: "https://shop.test/light",
+                base_url: "https://shop.test/light",
+                serialization: goodfetch_extractor::Serialization::Served,
+            },
+            super::provenance::chosen_extractor(&live.browser.identity, None).extractor(),
+            live.browser.identity.metrics().counted_work(),
+        );
+        assert_eq!(sig, expected_sig);
+
+        let locator = Locator::new(page_id.clone(), "a.more");
+        let _ = tiers
+            .discover_links_by_clicking(&locator, &live.context)
+            .await
+            .expect_err("clicking links on light_browser under auto escalates");
+        assert!(tiers.light_escalated(&page_id).is_some());
+
+        tiers.close_light(&page_id).await;
+        assert_eq!(tiers.table_counts().light_pages, 0);
+        assert_eq!(tiers.table_counts().own_browser_owners, 0);
+        assert!(scripted.closed.lock().contains(&page_id));
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+
+        // 2. Without BeforeNavigate, open() is called (zero hook overhead), and
+        // release_light clears light_pages.
+        let hand_over_2 = test_hand_over(&of_run, &second_copies, "req-2", 1, Arc::clone(&lease));
+        let attempt_pages_2 = tiers.attempt_pages(Arc::clone(&hand_over_2));
+        let (page_id_2, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over_2,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light without BeforeNavigate succeeds");
+        assert_eq!(scripted.plain_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        tiers.release_light(&page_id_2);
+        assert_eq!(tiers.table_counts().light_pages, 0);
+        drop(attempt_pages_2);
+        assert!(tiers.table_counts().is_empty());
+
+        // 3. Dropping AttemptPages without close_light/release_light leaves zero
+        // table entries.
+        let hand_over_3 = test_hand_over(&of_run, &second_copies, "req-3", 1, Arc::clone(&lease));
+        let attempt_pages_3 = tiers.attempt_pages(Arc::clone(&hand_over_3));
+        let (_page_id_3, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over_3,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light for drop test succeeds");
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        drop(attempt_pages_3);
+        assert!(tiers.table_counts().is_empty());
+
+        live.finish().await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum UnsendableLightRequest {
+    PostMethod,
+    RequestBody,
+    CustomHeader,
+    SecretHeader,
+}
+
+/// Proof for #5167 (`std B-1`): unsendable `light_browser` requests (non-GET
+/// method, request body, custom header, or secret header) fail with
+/// `browser_required` before opening a page.
+#[rstest::rstest]
+#[case::post_method(UnsendableLightRequest::PostMethod)]
+#[case::request_body(UnsendableLightRequest::RequestBody)]
+#[case::custom_header(UnsendableLightRequest::CustomHeader)]
+#[case::secret_header(UnsendableLightRequest::SecretHeader)]
+fn open_light_over_scripted_browser_pages_rejects_unsendable_request_before_opening(
+    #[case] kind: UnsendableLightRequest,
+) {
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpBody, HttpMethod};
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let tiers = super::FetchTiers::serving(Arc::new(UnusedTransport));
+        let scripted = Arc::new(ScriptedLightPages::new("<html></html>"));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let mut hand_over = (*test_hand_over(&of_run, &second_copies, "req-bad", 1, lease)).clone();
+        let pooled = PooledSession {
+            id: session("pool-unsendable"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let forced_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: Some(crate::choice::Forced {
+                label: None,
+                strict_http: false,
+            }),
+        };
+        let mut request = CrawlRequest {
+            id: "req-bad".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+        match kind {
+            UnsendableLightRequest::PostMethod => {
+                request.method = HttpMethod::parse("POST").unwrap();
+            }
+            UnsendableLightRequest::RequestBody => {
+                request.body = Some(HttpBody::new(b"payload".to_vec()));
+            }
+            UnsendableLightRequest::CustomHeader => {
+                request
+                    .headers
+                    .insert("x-custom".to_owned(), "1".to_owned());
+            }
+            UnsendableLightRequest::SecretHeader => {
+                hand_over.secret_headers.insert(
+                    "authorization".to_owned(),
+                    SecretHeader::Value {
+                        placeholder: "token".to_owned(),
+                        prefix: Some("Bearer ".to_owned()),
+                    },
+                );
+            }
+        }
+        let hand_over = Arc::new(hand_over);
+
+        let err = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &forced_choice,
+                &hand_over,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect_err("unsendable light_browser request must fail before opening");
+        assert_eq!(
+            err.code(),
+            goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+            "{err}"
+        );
+        assert_eq!(
+            scripted.plain_opens.load(Ordering::SeqCst)
+                + scripted.before_nav_opens.load(Ordering::SeqCst),
+            0,
+            "unsendable requests must not open a page"
+        );
+        assert!(tiers.table_counts().is_empty());
+
+        live.finish().await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum NonPdfPreParseRefusal {
+    Passages,
+    Resolve,
+    Selection,
+}
+
+/// Non-PDF built-in documents on `SelectedBuiltinDoc` refuse `passages`,
+/// `resolve`, and `selection` before parsing (zero `PageDocumentParses` and
+/// zero `PageAnalysisHandoffs`) (`#5152`, `#5160`).
+#[rstest::rstest]
+#[case::passages(NonPdfPreParseRefusal::Passages)]
+#[case::resolve(NonPdfPreParseRefusal::Resolve)]
+#[case::selection(NonPdfPreParseRefusal::Selection)]
+fn selected_non_pdf_builtin_doc_refuses_passages_resolve_and_selection_pre_parse(
+    #[case] refusal: NonPdfPreParseRefusal,
+) {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, RangeUnit};
+    use goodfetch_protocol::page::{Asked, FormatsRequest};
+
+    let (req, resolve, selection) = match refusal {
+        NonPdfPreParseRefusal::Passages => (
+            FormatsRequest {
+                passages: Some(Asked),
+                ..FormatsRequest::default()
+            },
+            None,
+            None,
+        ),
+        NonPdfPreParseRefusal::Resolve => (
+            FormatsRequest::default(),
+            Some(PassageRef {
+                source_sha256: "0".repeat(64),
+                extraction: "pdf_reader@1|full|full|rules:1|clean:none".to_owned(),
+                start: 0,
+                end: 5,
+                unit: RangeUnit::Utf8Bytes,
+                page: None,
+                excerpt: None,
+            }),
+            None,
+        ),
+        NonPdfPreParseRefusal::Selection => (
+            FormatsRequest::default(),
+            None,
+            Some(PassageSelection {
+                query: Some("guide".to_owned()),
+                rank: None,
+                max_tokens: Some(32),
+                token_count: None,
+                numbered_links: false,
+            }),
+        ),
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let md_bytes = bytes::Bytes::from_static(
+            b"# Notes\n\nRead [Guide](https://example.test/guide) and [API](https://example.test/api).\n",
+        );
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "text/markdown".to_owned(),
+            "https://docs.test/notes.md".to_owned(),
+            Some("utf-8".to_owned()),
+            None,
+            md_bytes,
+            Arc::clone(&live.browser),
+        );
+        let work = live.browser.identity.metrics().counted_work().clone();
+
+        let err = selected
+            .formats_with_options(req, resolve, selection)
+            .await
+            .expect_err("passages/resolve/selection must be refused on non-PDF");
+        assert_eq!(err.code(), "convert_format_unsupported");
+        assert_eq!(
+            err.details()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("incompatible_formats")
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 0);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5170 (`disp B-4`): `HandOver::with_navigation_cancelled`
+/// allocates isolated `BrowserStop` and `BrowserChain` cells so a detached losing
+/// tier-race navigation cannot pollute an escalating parent attempt's stop reason
+/// or redirect chain, while retaining its own isolated chain if it wins.
+#[test]
+fn hand_over_with_navigation_cancelled_isolates_browser_stop_and_browser_chain() {
+    use bytes::Bytes;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::ResponseRedirect;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let parent = test_hand_over(&of_run, &second_copies, "req-race", 1, lease);
+        parent.browser_chain.start(
+            "https://shop.test/parent",
+            &HttpMethod::get(),
+            Some(Bytes::from_static(b"parent-body")),
+        );
+
+        let (nav_ho, cancel) = parent.with_navigation_cancelled();
+
+        nav_ho
+            .browser_stop
+            .record(crate::chain::Stop::RobotsTxtUnreachable {
+                message: "loser navigation stop".to_owned(),
+                on_own_domain: true,
+            });
+        nav_ho.browser_chain.start(
+            "https://shop.test/loser-start",
+            &HttpMethod::parse("POST").unwrap(),
+            Some(Bytes::from_static(b"loser-body")),
+        );
+        nav_ho.browser_chain.record_observed_chain(
+            &[ResponseRedirect {
+                url: "https://shop.test/loser-start".to_owned(),
+                status: 307,
+                refresh: false,
+            }],
+            "https://shop.test/loser-end",
+        );
+
+        assert!(
+            parent.browser_stop.take().is_none(),
+            "parent browser_stop must not be mutated by nav_hand_over"
+        );
+        assert!(
+            parent.browser_chain.redirects().is_empty(),
+            "parent browser_chain redirects must not be mutated by nav_hand_over"
+        );
+        let parent_final = parent
+            .browser_chain
+            .final_hop("req-race", "https://shop.test/parent")
+            .expect("parent final_hop parses");
+        assert_eq!(parent_final.method, HttpMethod::get());
+        assert_eq!(
+            parent_final.body.as_deref(),
+            Some(b"parent-body".as_slice()),
+            "parent browser_chain body must not be clobbered by nav_hand_over"
+        );
+
+        assert!(
+            nav_ho.browser_stop.take().is_some(),
+            "nav_hand_over must keep its own browser_stop"
+        );
+        assert_eq!(
+            nav_ho.browser_chain.redirects().len(),
+            1,
+            "nav_hand_over must keep its own redirect chain for winning races"
+        );
+        let nav_final = nav_ho
+            .browser_chain
+            .final_hop("req-race", "https://shop.test/loser-end")
+            .expect("nav final_hop parses");
+        assert_eq!(nav_final.method, HttpMethod::parse("POST").unwrap());
+        assert_eq!(nav_final.body.as_deref(), Some(b"loser-body".as_slice()));
+
+        cancel.cancel();
+        assert!(nav_ho.is_navigation_cancelled());
+        assert!(!parent.is_navigation_cancelled());
+
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5167 (`disp B-3`): `FetchTiers::open_light` registers
+/// `LightPage` before invoking `BeforeNavigate`, so `discover_links_by_clicking`,
+/// `Layout`/`Gesture` RPC guards (`page.aria_snapshot`), and `page.request` HTTP
+/// routing all hit `light_pages` inside the hook, and bodies recorded during the
+/// hook stay readable via `response.body` after `open_light` returns.
+#[test]
+fn open_light_registers_light_page_before_before_navigate_so_guards_and_page_request_apply() {
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::{BROWSER_REQUIRED, FetchTier};
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::{Locator, PageId};
+    use serde_json::json;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+            routes: scripted_fetch_routes(),
+            hits: Arc::clone(&hits),
+        });
+        let tiers = super::FetchTiers::serving(transport);
+        let scripted = Arc::new(ScriptedLightPages::new(
+            "<!doctype html><html><body><h1>Light</h1></body></html>",
+        ));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let run_map = json!({
+            "site_preferences.respect_robots_txt": false,
+        });
+        let run_layer = goodfetch_engine::settings::Values::read(
+            goodfetch_protocol::settings::SettingsLayer::Run,
+            run_map.as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap();
+        let layers = goodfetch_engine::settings::Layers {
+            run: run_layer,
+            ..goodfetch_engine::settings::Layers::default()
+        };
+        let resolved =
+            goodfetch_engine::settings::resolve(&layers, Product::Foxhound, Product::Foxhound)
+                .unwrap();
+        let http = tiers
+            .built(&live.browser, &live.context, &resolved, None)
+            .await
+            .expect("build HttpTier over RouteTransport");
+        let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-b3-guard", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-b3-1"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let forced_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: Some(crate::choice::Forced {
+                label: None,
+                strict_http: false,
+            }),
+        };
+        let request = CrawlRequest {
+            id: "req-b3-guard".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let rpc = crate::sync::AsyncMutex::new((&mut live.writer, &mut live.lines));
+        let hook_request_id = crate::sync::Mutex::new(Option::<String>::None);
+        let before_nav_cb = |page_id: PageId| {
+            let tiers = &tiers;
+            let scripted = &scripted;
+            let hits = &hits;
+            let context = &live.context;
+            let rpc = &rpc;
+            let hook_request_id = &hook_request_id;
+            Box::pin(async move {
+                assert_eq!(
+                    tiers.table_counts().light_pages,
+                    1,
+                    "LightPage must already be registered when BeforeNavigate runs"
+                );
+                let locator = Locator::new(page_id.clone(), "a.more");
+                let click_err = tiers
+                    .discover_links_by_clicking(&locator, context)
+                    .await
+                    .expect_err("discover_links_by_clicking must be guarded inside BeforeNavigate");
+                assert_eq!(click_err.code(), BROWSER_REQUIRED.name, "{click_err}");
+                assert_eq!(
+                    scripted.click_calls.load(Ordering::SeqCst),
+                    0,
+                    "guarded click must never forward to BrowserPages"
+                );
+
+                let mut guard = rpc.lock().await;
+                let (writer, lines) = &mut *guard;
+                let aria_reply = send_rpc_raw(
+                    writer,
+                    lines,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "page.aria_snapshot",
+                        "params": { "page_id": page_id },
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    aria_reply["error"]["data"]["code"],
+                    json!(BROWSER_REQUIRED.name),
+                    "Layout op page.aria_snapshot must return browser_required inside BeforeNavigate: {aria_reply}"
+                );
+
+                let req_reply = send_rpc_raw(
+                    writer,
+                    lines,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "page.request",
+                        "params": {
+                            "page_id": page_id,
+                            "url": "http://shop.test/ok",
+                        },
+                    }),
+                )
+                .await;
+                assert!(
+                    req_reply.get("result").is_some(),
+                    "page.request inside BeforeNavigate must route over HTTP transport: {req_reply}"
+                );
+                assert_eq!(
+                    hits.lock().len(),
+                    1,
+                    "page.request inside BeforeNavigate must hit the Session HTTP Transport"
+                );
+                let req_id = req_reply["result"]["request_id"]
+                    .as_str()
+                    .expect("page.request returns request_id")
+                    .to_owned();
+                *hook_request_id.lock() = Some(req_id);
+                Ok(())
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+
+        let (page_id, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &forced_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            )
+            .await
+            .expect("open_light with guarded BeforeNavigate succeeds");
+        drop(rpc);
+
+        let recorded_req_id = hook_request_id
+            .lock()
+            .clone()
+            .expect("BeforeNavigate recorded page.request ID");
+        let body_reply = send_rpc_raw(
+            &mut live.writer,
+            &mut live.lines,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "response.body",
+                "params": {
+                    "page_id": page_id,
+                    "request_id": recorded_req_id,
+                },
+            }),
+        )
+        .await;
+        assert!(
+            body_reply.get("result").is_some(),
+            "response.body after open_light must still find body stored during BeforeNavigate: {body_reply}"
+        );
+
+        tiers.close_light(&page_id).await;
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5167 (`disp B-3`): when a `BeforeNavigate` hook on
+/// `light_browser` under `auto` triggers an unserved operation and returns
+/// `Ok(())`, `open_light` preserves the `escalated` mark on `LightPage`.
+#[test]
+fn open_light_preserves_before_navigate_escalation_under_auto() {
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::{Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let tiers = super::FetchTiers::serving(Arc::new(UnusedTransport));
+        let scripted = Arc::new(ScriptedLightPages::new(
+            "<!doctype html><html><body><h1>Auto</h1></body></html>",
+        ));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-b3-auto", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-b3-auto"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-b3-auto".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let before_nav_cb = |page_id: PageId| {
+            let tiers = &tiers;
+            let scripted = &scripted;
+            let context = &live.context;
+            Box::pin(async move {
+                let locator = Locator::new(page_id, "a.more");
+                let err = tiers
+                    .discover_links_by_clicking(&locator, context)
+                    .await
+                    .expect_err(
+                        "unserved Gesture call under auto must escalate inside BeforeNavigate",
+                    );
+                assert_eq!(
+                    err.code(),
+                    goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED.name,
+                    "{err}"
+                );
+                assert_eq!(scripted.click_calls.load(Ordering::SeqCst), 0);
+                Ok(())
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+
+        let (page_id, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            )
+            .await
+            .expect("open_light succeeds when hook absorbs escalation error");
+        assert!(
+            tiers.light_escalated(&page_id).is_some(),
+            "finish_light_page must preserve escalated mark recorded during BeforeNavigate"
+        );
+
+        tiers.close_light(&page_id).await;
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5167 (`disp B-3`): when `BeforeNavigate` returns an
+/// error, `open_light` cleans up the early-registered `LightPage` entry
+/// immediately rather than leaking it in `light_pages`.
+#[test]
+fn open_light_cleans_up_early_light_page_when_before_navigate_fails() {
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let tiers = super::FetchTiers::serving(Arc::new(UnusedTransport));
+        let scripted = Arc::new(ScriptedLightPages::new("<html></html>"));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-b3-fail", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-b3-fail"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-b3-fail".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let before_nav_cb = |_page_id: PageId| {
+            let tiers = &tiers;
+            Box::pin(async move {
+                assert_eq!(tiers.table_counts().light_pages, 1);
+                Err(goodfetch_engine::CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "hook aborted navigation",
+                ))
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+
+        let _ = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            )
+            .await
+            .expect_err("failed BeforeNavigate must fail open_light");
+        assert_eq!(
+            tiers.table_counts().light_pages,
+            0,
+            "failed BeforeNavigate must clean up early LightPage immediately"
+        );
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+        live.finish().await;
+    });
+}
+
+/// Regression proof for #5167 (`disp B-3`): dropping an `open_light` future
+/// while suspended inside `BeforeNavigate` cleans up the early-registered
+/// `LightPage` via drop guard without leaking `light_pages`.
+#[test]
+fn open_light_cleans_up_early_light_page_when_cancelled_during_before_navigate() {
+    use goodfetch_page::page_value::PooledSession;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpMethod};
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let tiers = super::FetchTiers::serving(Arc::new(UnusedTransport));
+        let scripted = Arc::new(ScriptedLightPages::new("<html></html>"));
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-b3-cancel", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let pooled = PooledSession {
+            id: session("pool-b3-cancel"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-b3-cancel".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_slot = crate::sync::Mutex::new(Some(entered_tx));
+        let before_nav_cb = |_page_id: PageId| {
+            let tiers = &tiers;
+            let entered_slot = &entered_slot;
+            Box::pin(async move {
+                assert_eq!(tiers.table_counts().light_pages, 1);
+                if let Some(tx) = entered_slot.lock().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+
+        {
+            let opening = tiers.open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            );
+            tokio::select! {
+                _ = opening => panic!("open_light unexpectedly completed while hook pended"),
+                _ = entered_rx => {}
+            }
+        }
+
+        assert_eq!(
+            tiers.table_counts().light_pages,
+            0,
+            "dropping open_light mid-BeforeNavigate must clean up early LightPage"
+        );
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+        live.finish().await;
+    });
+}
+
+/// Non-PDF built-in documents on `SelectedBuiltinDoc` offload cold parse +
+/// projection in one `owner().analysis` handoff, serve warm plain reads
+/// synchronously with zero extra handoff, and offload warm
+/// `numbered_links: true` reads onto `owner().handler_analysis` (`#5152`,
+/// `#5160`).
+#[test]
+fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::{
+        Asked, FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions,
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let md_bytes = bytes::Bytes::from_static(
+            b"# Notes\n\nRead [Guide](https://example.test/guide) and [API](https://example.test/api).\n",
+        );
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "text/markdown".to_owned(),
+            "https://docs.test/notes.md".to_owned(),
+            Some("utf-8".to_owned()),
+            None,
+            md_bytes,
+            Arc::clone(&live.browser),
+        );
+        let work = live.browser.identity.metrics().counted_work().clone();
+
+        // 1. Cold-cache plain read: single `analysis` handoff parses AND projects unnumbered Markdown.
+        let cold = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("cold plain read succeeds");
+        let cold_md = cold.markdown.as_deref().unwrap_or_default();
+        assert!(cold_md.contains("[Guide](https://example.test/guide)"), "{cold_md}");
+        assert!(!cold_md.contains("[1]: https://example.test/guide"), "{cold_md}");
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 2. Warm-cache plain read stays synchronous with zero extra handoff.
+        let warm_plain = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    text: Some(Asked),
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm plain read succeeds");
+        assert!(warm_plain.text.as_deref().unwrap_or_default().contains("Guide"));
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 3. Warm-cache `numbered_links: true` offloads onto `handler_analysis` without re-parsing.
+        let numbered = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+                        content: MarkdownContent::Full,
+                        numbered_links: true,
+                    })),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm numbered_links succeeds");
+        let numbered_md = numbered.markdown.as_deref().unwrap_or_default();
+        assert!(
+            numbered_md.contains("[1]: https://example.test/guide"),
+            "{numbered_md}"
+        );
+        assert!(
+            numbered_md.contains("[2]: https://example.test/api"),
+            "{numbered_md}"
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 1);
+
+        live.finish().await;
+    });
+}
+
+/// `SelectedPluginDoc` preserves zero `PageDocumentParses` and zero
+/// `PageFileOpens` on the crawl Plugin path: built-in content types with no
+/// configured Plugins skip Plugin resolution completely, and an unmatched
+/// custom content type resolves without parsing or counting page file opens
+/// (`#4860`, `#5160`).
+#[test]
+fn selected_plugin_doc_counts_zero_document_parses_and_zero_file_opens() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let work = live.browser.identity.metrics().counted_work().clone();
+        let body = bytes::Bytes::from_static(b"CUSTOM-BYTES-5160");
+
+        // Built-in document type with no configured Plugins skips SelectedPluginDoc completely.
+        let pdf_types = crate::content_types::ContentTypes::of(&serde_json::json!([
+            "application/pdf",
+            "application/x-custom"
+        ]))
+        .unwrap();
+        assert!(
+            super::plugin_doc::SelectedPluginDoc::maybe_new(
+                "application/pdf",
+                &pdf_types,
+                "https://docs.test/report.pdf",
+                &body,
+                &live.browser,
+            )
+            .is_none(),
+            "built-in content type with no configured Plugins must skip SelectedPluginDoc"
+        );
+
+        // Selected custom type exercises SelectedPluginDoc::try_formats with zero parses & zero F1 file opens.
+        let plugin_doc = super::plugin_doc::SelectedPluginDoc::maybe_new(
+            "application/x-custom",
+            &pdf_types,
+            "https://docs.test/item.custom",
+            &body,
+            &live.browser,
+        )
+        .expect("explicitly selected custom MIME type constructs SelectedPluginDoc");
+        let result = plugin_doc
+            .try_formats(
+                &FormatsRequest {
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("unmatched custom type returns Ok(None)");
+        assert!(result.is_none());
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+        assert_eq!(work.read(Row::PageParses), 0);
+        assert_eq!(work.read(Row::PageFileOpens), 0);
+
+        live.finish().await;
+    });
+}
+
+/// Every Foxhound Fetch tier `BodyHandle` path (`ServedPage` own body,
+/// `BrowserReader` `NotDocument`, and `KeptResponses`) resolves canonical
+/// WHATWG `BodyHandle.encoding` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn fetch_tier_body_handle_encoding_parity() {
+    use goodfetch_page::page_value::{
+        DocumentReader as _, ObservedResponse, ReadDocument, ResponseObserver as _,
+    };
+    use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+    use goodfetch_protocol::foxhound::fetch::KeptResponseUrl;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::events::RESPONSE_BODY;
+    use goodfetch_protocol::page::{BodyHandle, PageId, SessionId};
+
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let tiers = super::FetchTiers::new();
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let mut ho = (*test_hand_over(&of_run, &second_copies, "req-enc", 1, lease)).clone();
+        ho.content_types =
+            crate::content_types::ContentTypes::of(&serde_json::json!(["text/html", "text/plain"]))
+                .unwrap();
+        let hand_over = Arc::new(ho);
+        let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        // 1. BrowserReader::record_not_document preserves raw Content-Type header.
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
+        let not_doc_page = PageId("not-doc-enc-page".to_owned());
+        let not_doc_headers = vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=windows-1252".to_owned(),
+        )];
+        let not_doc_read = ReadDocument {
+            page_id: &not_doc_page,
+            request_id: "net-not-doc-1",
+            own: true,
+            url: "https://shop.test/note.txt",
+            status: 200,
+            headers: &not_doc_headers,
+        };
+        let _ = reader.read(&not_doc_read, Some(b"hello \xe9"));
+        let not_doc = tiers
+            .served
+            .browser_page_state(&not_doc_page)
+            .and_then(|state| state.not_document)
+            .expect("not_document recorded");
+        assert_eq!(not_doc.content_type(), "text/plain");
+        let not_doc_store = not_doc.into_store_parts();
+        assert_eq!(
+            not_doc_store.content_type_header.as_deref(),
+            Some("text/plain; charset=windows-1252")
+        );
+        let not_doc_handle = not_doc_store
+            .run
+            .files
+            .store_body(
+                not_doc_store.body,
+                goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                    not_doc_store.content_type_header.as_deref(),
+                ),
+            )
+            .await
+            .expect("store NotDocument body");
+        assert_eq!(not_doc_handle.encoding, "windows-1252");
+
+        // 2. KeptResponses preserves Content-Type header (case-insensitively) and resolves lazily.
+        let kept_cfg = crate::kept_responses::KeptResponsesConfig::compile(
+            &[KeptResponseUrl::Glob("**/api/*".to_owned())],
+            1024,
+        )
+        .unwrap();
+        let kept = crate::kept_responses::KeptResponses::new("req-enc".to_owned(), kept_cfg, None);
+        let kept_page = PageId("kept-enc-page".to_owned());
+        kept.bind_page(&kept_page);
+        let kept_headers = [(
+            "Content-Type".to_owned(),
+            "text/plain; charset=sjis".to_owned(),
+        )];
+        kept.on_response(
+            &ObservedResponse {
+                page_id: &kept_page,
+                request_id: "r-kept-sjis",
+                url: "https://shop.test/api/label",
+                method: "GET",
+                request_headers: &[],
+                request_body: None,
+                resource_type: "fetch",
+                is_main_frame_document: false,
+                from_the_network: true,
+                body_length: SHIFT_JIS.len(),
+                status: 200,
+                status_text: "OK",
+                headers: &kept_headers,
+                from_service_worker: false,
+            },
+            Some(&SHIFT_JIS),
+        );
+        let kept_handle = kept
+            .body("r-kept-sjis", &live.browser)
+            .expect("kept body future")
+            .await
+            .expect("store kept body");
+        assert_eq!(kept_handle.encoding, "Shift_JIS");
+
+        // 3. ServedPage own body (`calls::body`) resolves from response.encoding / Content-Type.
+        let transport: Arc<dyn crate::driver::Transport> =
+            Arc::new(struct_shift_jis_transport(&SHIFT_JIS));
+        let resolved = goodfetch_engine::settings::resolve(
+            &goodfetch_engine::settings::Layers::default(),
+            goodfetch_protocol::catalog::Product::Foxhound,
+            goodfetch_protocol::catalog::Product::Foxhound,
+        )
+        .unwrap();
+        let (mut http, _) = loopback_browser_run_tier(&resolved);
+        http.with_test_transport(transport);
+        let choice = crate::choice::TierChoice {
+            tier: goodfetch_protocol::foxhound::fetch::FetchTier::Http,
+            forced: Some(crate::choice::Forced {
+                label: Some("default".to_owned()),
+                strict_http: false,
+            }),
+        };
+        let crawl_req = CrawlRequest {
+            id: "req-enc".to_owned(),
+            url: "http://127.0.0.1/sjis".to_owned(),
+            label: "default".to_owned(),
+            method: HttpMethod::parse("GET").unwrap(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+            payload: None,
+            depth: 0,
+        };
+        let session = SessionId("session-enc".to_owned());
+        let requester = crate::redundant::Requester {
+            request_id: "req-enc",
+            session: &session,
+            label: "default",
+            domain_key: "127.0.0.1",
+            second_copies: &second_copies,
+            declares_effect: false,
+            paid: false,
+        };
+        let own_page_id = tiers
+            .serve(
+                &http,
+                &live.browser,
+                super::ServeRequest {
+                    request: &crawl_req,
+                    parsed_url: None,
+                },
+                &requester,
+                &choice,
+                &hand_over,
+            )
+            .await
+            .expect("serve sjis page");
+        let own_page = tiers.served.served_page(&own_page_id).expect("served page");
+        let own_req_id = own_page
+            .own_response()
+            .expect("own response")
+            .request_id
+            .clone();
+        let raw_handle = super::calls::body(
+            &tiers.served,
+            &own_page_id,
+            own_page,
+            RESPONSE_BODY.name,
+            &own_req_id,
+        )
+        .await
+        .expect("calls::body succeeds");
+        let own_handle: BodyHandle =
+            serde_json::from_str(raw_handle.get()).expect("BodyHandle JSON");
+        assert_eq!(own_handle.encoding, "Shift_JIS");
+
+        live.finish().await;
+    });
+}
+
+fn struct_shift_jis_transport(bytes: &[u8]) -> impl crate::driver::Transport {
+    struct ShiftJisTransport(bytes::Bytes);
+    struct OneChunk(Option<bytes::Bytes>);
+    impl crate::driver::Body for OneChunk {
+        fn chunk(&mut self) -> crate::driver::Sending<'_, Option<bytes::Bytes>> {
+            let chunk = self.0.take();
+            Box::pin(async move { Ok(chunk) })
+        }
+    }
+    impl crate::driver::Transport for ShiftJisTransport {
+        fn send<'a>(
+            &'a self,
+            _hop: &'a crate::driver::Hop,
+            _reuse: crate::driver::Reuse,
+        ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+            let body = self.0.clone();
+            Box::pin(async move {
+                let mut headers = crate::headers::Headers::new();
+                headers.push("content-type", "text/html; charset=sjis");
+                Ok(crate::driver::Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(OneChunk(Some(body))),
+                    reused: false,
+                    decoded: true,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+    ShiftJisTransport(bytes::Bytes::copy_from_slice(bytes))
+}
+
+fn scripted_transport(
+    routes: impl IntoIterator<Item = (&'static str, Option<&'static str>, &'static [u8])>,
+) -> Arc<dyn crate::driver::Transport> {
+    Arc::new(RouteTransport {
+        routes: routes
+            .into_iter()
+            .map(|(url, content_type, body)| {
+                let headers = content_type
+                    .map(|ct| vec![("content-type".to_owned(), ct.to_owned())])
+                    .unwrap_or_default();
+                (
+                    url.to_owned(),
+                    ScriptedResponse {
+                        status: 200,
+                        headers,
+                        body: bytes::Bytes::from_static(body),
+                    },
+                )
+            })
+            .collect(),
+        hits: Arc::new(crate::sync::Mutex::new(Vec::new())),
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test reads the body file stored by RunFiles::store_body outside the engine"
+)]
+fn decode_stored_body(handle: &goodfetch_protocol::page::BodyHandle) -> String {
+    let bytes = std::fs::read(&handle.path).expect("stored body file exists");
+    let encoding = encoding_rs::Encoding::for_label(handle.encoding.as_bytes())
+        .unwrap_or_else(|| panic!("non-canonical BodyHandle.encoding `{}`", handle.encoding));
+    encoding.decode(&bytes).0.into_owned()
+}
+
+fn test_http_tier_with_transport(transport: Arc<dyn crate::driver::Transport>) -> super::HttpTier {
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let (mut http, _) = loopback_browser_run_tier(&resolved);
+    http.with_test_transport(transport);
+    http
+}
+
+async fn open_test_served_page(
+    tiers: &super::FetchTiers,
+    live: &LiveRun,
+    http: &super::HttpTier,
+    second_copies: &goodfetch_engine::admission::SecondCopies,
+    hand_over: &Arc<crate::gate::HandOver>,
+    url: &str,
+) -> goodfetch_protocol::page::PageId {
+    use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::SessionId;
+
+    let choice = crate::choice::TierChoice {
+        tier: goodfetch_protocol::foxhound::fetch::FetchTier::Http,
+        forced: Some(crate::choice::Forced {
+            label: Some("default".to_owned()),
+            strict_http: false,
+        }),
+    };
+    let crawl_req = CrawlRequest {
+        id: "req-enc".to_owned(),
+        url: url.to_owned(),
+        label: "default".to_owned(),
+        method: HttpMethod::parse("GET").unwrap(),
+        headers: std::collections::BTreeMap::new(),
+        body: None,
+        payload: None,
+        depth: 0,
+    };
+    let session = SessionId("session-enc".to_owned());
+    let requester = crate::redundant::Requester {
+        request_id: "req-enc",
+        session: &session,
+        label: "default",
+        domain_key: "shop.test",
+        second_copies,
+        declares_effect: false,
+        paid: false,
+    };
+    tiers
+        .serve(
+            http,
+            &live.browser,
+            super::ServeRequest {
+                request: &crawl_req,
+                parsed_url: None,
+            },
+            &requester,
+            &choice,
+            hand_over,
+        )
+        .await
+        .expect("serve initial page")
+}
+
+fn test_run_hand_over_no_preferences(
+    live: &LiveRun,
+) -> (
+    Arc<crate::gate::RunHandOver>,
+    goodfetch_engine::admission::SecondCopies,
+) {
+    let layers = goodfetch_engine::settings::Layers {
+        run: goodfetch_engine::settings::Values::read(
+            goodfetch_protocol::settings::SettingsLayer::Run,
+            serde_json::json!({
+                "site_preferences": {
+                    "respect_robots_txt": false,
+                    "respect_use_signals": false,
+                }
+            })
+            .as_object()
+            .unwrap(),
+            goodfetch_protocol::catalog::Product::Foxhound,
+        )
+        .unwrap(),
+        ..goodfetch_engine::settings::Layers::default()
+    };
+    test_run_hand_over_with(live, &layers)
+}
+
+async fn fetch_response_body_rpc(
+    live: &mut LiveRun,
+    page_id: &goodfetch_protocol::page::PageId,
+    request_id: &str,
+) -> goodfetch_protocol::page::BodyHandle {
+    use goodfetch_protocol::page::events::RESPONSE_BODY;
+
+    let body_json = live
+        .call_rpc(
+            RESPONSE_BODY.name,
+            serde_json::json!({
+                "page_id": page_id.0,
+                "request_id": request_id,
+            }),
+        )
+        .await;
+    serde_json::from_value(body_json).expect("BodyHandle JSON")
+}
+
+/// Served-tier handler navigations (`page.goto`) on untyped/sniffable HTML and
+/// `.xhtml` documents pass `opened.encoding_name()` when storing `BodyHandle`
+/// so `response.body` caches the real WHATWG encoding instead of `"UTF-8"`
+/// (ADR 0119).
+/// Covers: `story:11-85`
+#[rstest::rstest]
+#[case::untyped_html_meta_charset(
+    "http://shop.test/doc",
+    None,
+    b"<!doctype html><html><head><meta charset=\"Shift_JIS\"></head><body><p>\x93\xFA\x96\x7B\x8C\xEA</p></body></html>",
+    "Shift_JIS",
+    "日本語"
+)]
+#[case::sniffable_wildcard_html_meta_charset(
+    "http://shop.test/sniff",
+    Some("*/*"),
+    b"<!doctype html><html><head><meta charset=\"Shift_JIS\"></head><body><p>\x93\xFA\x96\x7B\x8C\xEA</p></body></html>",
+    "Shift_JIS",
+    "日本語"
+)]
+#[case::untyped_xhtml_xml_declaration(
+    "http://shop.test/doc.xhtml",
+    None,
+    b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>hello \xe9</p></body></html>",
+    "windows-1252",
+    "hello é"
+)]
+fn served_handler_navigation_caches_resolved_document_encoding_for_response_body(
+    #[case] target_url: &'static str,
+    #[case] content_type: Option<&'static str>,
+    #[case] target_body: &'static [u8],
+    #[case] expected_encoding: &str,
+    #[case] expected_text: &str,
+) {
+    use goodfetch_protocol::page::{Navigated, PAGE_GOTO};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let tiers = super::FetchTiers::new();
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let (of_run, second_copies) = test_run_hand_over_no_preferences(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-enc", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        let transport = scripted_transport([
+            (
+                "http://shop.test/start",
+                Some("text/html; charset=utf-8"),
+                b"<!doctype html><html><body>start</body></html>" as &[u8],
+            ),
+            (target_url, content_type, target_body),
+        ]);
+        let http = test_http_tier_with_transport(transport);
+        let page_id = open_test_served_page(
+            &tiers,
+            &live,
+            &http,
+            &second_copies,
+            &hand_over,
+            "http://shop.test/start",
+        )
+        .await;
+
+        let nav_json = live
+            .call_rpc(
+                PAGE_GOTO.name,
+                serde_json::json!({
+                    "page_id": page_id.0,
+                    "url": target_url,
+                }),
+            )
+            .await;
+        let navigated: Navigated = serde_json::from_value(nav_json).expect("Navigated JSON");
+        let response = navigated.response.expect("navigation returned response");
+        assert_eq!(response.encoding.as_deref(), Some(expected_encoding));
+
+        let handle = fetch_response_body_rpc(&mut live, &page_id, &response.request_id).await;
+        assert_eq!(handle.encoding, expected_encoding);
+
+        let decoded = decode_stored_body(&handle);
+        assert!(
+            decoded.contains(expected_text),
+            "decoded response.text() `{decoded}` must contain `{expected_text}` without mojibake"
+        );
+        assert!(
+            !decoded.contains('\u{FFFD}'),
+            "decoded response.text() `{decoded}` must contain no replacement characters"
+        );
+
+        drop(attempt_pages);
+        live.finish().await;
+    });
+}
+
+/// Served-page `page.request` (`calls::request::answered`) resolves and caches
+/// canonical WHATWG `BodyHandle.encoding` for `response.body` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn served_page_request_caches_canonical_body_handle_encoding() {
+    use goodfetch_protocol::page::PageResponse;
+    use goodfetch_protocol::page::request::PAGE_REQUEST;
+
+    const SHIFT_JIS: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    goodfetch_test_support::runtime().block_on(async {
+        let tiers = super::FetchTiers::new();
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let (of_run, second_copies) = test_run_hand_over_no_preferences(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-served-pr", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        let transport = scripted_transport([
+            (
+                "http://shop.test/start",
+                Some("text/html; charset=utf-8"),
+                b"<!doctype html><html><body>start</body></html>" as &[u8],
+            ),
+            (
+                "http://shop.test/api/label",
+                Some("text/plain; charset=sjis"),
+                SHIFT_JIS,
+            ),
+        ]);
+        let http = test_http_tier_with_transport(transport);
+        let page_id = open_test_served_page(
+            &tiers,
+            &live,
+            &http,
+            &second_copies,
+            &hand_over,
+            "http://shop.test/start",
+        )
+        .await;
+
+        let resp_json = live
+            .call_rpc(
+                PAGE_REQUEST.name,
+                serde_json::json!({
+                    "page_id": page_id.0,
+                    "url": "http://shop.test/api/label",
+                }),
+            )
+            .await;
+        let response: PageResponse = serde_json::from_value(resp_json).expect("PageResponse JSON");
+        let handle = fetch_response_body_rpc(&mut live, &page_id, &response.request_id).await;
+        assert_eq!(handle.encoding, "Shift_JIS");
+        assert_eq!(decode_stored_body(&handle), "日本語");
+
+        drop(attempt_pages);
+        live.finish().await;
+    });
+}
+
+async fn register_test_light_page(
+    tiers: &super::FetchTiers,
+    live: &LiveRun,
+    page_id: &goodfetch_protocol::page::PageId,
+    http: super::HttpTier,
+    hand_over: &Arc<crate::gate::HandOver>,
+) {
+    let choice = crate::choice::TierChoice {
+        tier: goodfetch_protocol::foxhound::fetch::FetchTier::LightBrowser,
+        forced: Some(crate::choice::Forced {
+            label: Some("default".to_owned()),
+            strict_http: false,
+        }),
+    };
+    let session = crate::light_browser::LightSession::start_noop(
+        &live.browser.identity,
+        http.bridge_upstream(),
+    )
+    .await;
+    let permit = session.acquire_page().await;
+    tiers.served.register_light_page(
+        page_id,
+        &choice,
+        http,
+        hand_over,
+        Some(super::served::LiveLightSession {
+            session,
+            _permit: permit,
+        }),
+    );
+}
+
+/// Live `light_browser` `page.request` (`calls::answer_light`) resolves and
+/// caches canonical WHATWG `BodyHandle.encoding` for `response.body` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn light_browser_page_request_caches_canonical_body_handle_encoding() {
+    use goodfetch_protocol::page::request::PAGE_REQUEST;
+    use goodfetch_protocol::page::{PageId, PageResponse};
+
+    const SHIFT_JIS: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    goodfetch_test_support::runtime().block_on(async {
+        let tiers = super::FetchTiers::new();
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let (of_run, second_copies) = test_run_hand_over_no_preferences(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-light-pr", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        let transport = scripted_transport([(
+            "http://shop.test/api/label",
+            Some("text/plain; charset=sjis"),
+            SHIFT_JIS,
+        )]);
+        let http = test_http_tier_with_transport(transport);
+        let page_id = PageId("light-page-pr".to_owned());
+        register_test_light_page(&tiers, &live, &page_id, http, &hand_over).await;
+
+        let resp_json = live
+            .call_rpc(
+                PAGE_REQUEST.name,
+                serde_json::json!({
+                    "page_id": page_id.0,
+                    "url": "http://shop.test/api/label",
+                }),
+            )
+            .await;
+        let response: PageResponse = serde_json::from_value(resp_json).expect("PageResponse JSON");
+        let handle = fetch_response_body_rpc(&mut live, &page_id, &response.request_id).await;
+        assert_eq!(handle.encoding, "Shift_JIS");
+        assert_eq!(decode_stored_body(&handle), "日本語");
+
+        drop(attempt_pages);
+        live.finish().await;
+    });
+}
+
+/// Live `light_browser` `FetchTiers::replace_body` stores canonical WHATWG
+/// `BodyHandle.encoding` from its `BodyEncodingHint` and serves it via
+/// `response.body` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn light_browser_replace_body_stores_canonical_body_handle_encoding() {
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let reads = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::new();
+        tiers.opened(Arc::new(RecordingReadPages(Arc::clone(&reads))));
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let (of_run, second_copies) = test_run_hand_over_no_preferences(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-light-rb", 1, lease);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        let http = test_http_tier_with_transport(scripted_transport([]));
+        let page_id = PageId("light-page-rb".to_owned());
+        register_test_light_page(&tiers, &live, &page_id, http, &hand_over).await;
+
+        tiers
+            .replace_body(
+                &live.browser,
+                &page_id,
+                Some("req-light-doc"),
+                b"<html><body>hello \xe9</body></html>".to_vec(),
+                goodfetch_engine::run_files::BodyEncodingHint::new(
+                    Some("latin1"),
+                    Some("text/html; charset=utf-8"),
+                ),
+            )
+            .await;
+
+        assert_eq!(reads.lock().len(), 1);
+        let handle = fetch_response_body_rpc(&mut live, &page_id, "req-light-doc").await;
+        assert_eq!(handle.encoding, "windows-1252");
+        assert_eq!(
+            decode_stored_body(&handle),
+            "<html><body>hello é</body></html>"
+        );
+
+        drop(attempt_pages);
+        live.finish().await;
+    });
+}
+
+/// `calls::on_browser` `RESPONSE_BODY` dispatch for `NotDocument` browser
+/// responses resolves canonical WHATWG `BodyHandle.encoding` from the raw
+/// `Content-Type` header (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn browser_not_document_response_body_dispatched_through_on_browser_resolves_encoding() {
+    use goodfetch_page::page_value::{DocumentReader as _, ReadDocument};
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let tiers = super::FetchTiers::new();
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let mut ho =
+            (*test_hand_over(&of_run, &second_copies, "req-not-doc-rpc", 1, lease)).clone();
+        ho.content_types =
+            crate::content_types::ContentTypes::of(&serde_json::json!(["text/html", "text/plain"]))
+                .unwrap();
+        let hand_over = Arc::new(ho);
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
+        let page_id = PageId("not-doc-on-browser-page".to_owned());
+        let headers = vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=windows-1252".to_owned(),
+        )];
+        let doc = ReadDocument {
+            page_id: &page_id,
+            request_id: "net-not-doc-rpc",
+            own: true,
+            url: "https://shop.test/note.txt",
+            status: 200,
+            headers: &headers,
+        };
+        let _ = reader.read(&doc, Some(b"hello \xe9"));
+
+        let handle = fetch_response_body_rpc(&mut live, &page_id, "net-not-doc-rpc").await;
+        assert_eq!(handle.encoding, "windows-1252");
+        assert_eq!(decode_stored_body(&handle), "hello é");
+
+        drop(attempt_pages);
+        live.finish().await;
+    });
+}
+
+/// `calls::on_browser` `RESPONSE_BODY` dispatch for `ReplacedBody` live
+/// browser responses resolves canonical WHATWG `BodyHandle.encoding` from
+/// `BodyEncodingHint` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn browser_replaced_body_dispatched_through_on_browser_resolves_encoding() {
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::page::PageId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let reads = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::new();
+        tiers.opened(Arc::new(RecordingReadPages(Arc::clone(&reads))));
+        let mut live = LiveRun::start_with_tiers(tiers.clone()).await;
+
+        let page_id = PageId("replaced-on-browser-page".to_owned());
+        tiers
+            .replace_body(
+                &live.browser,
+                &page_id,
+                Some("req-replaced-rpc"),
+                b"<html><body>\x93\xFA\x96\x7B\x8C\xEA</body></html>".to_vec(),
+                goodfetch_engine::run_files::BodyEncodingHint::new(
+                    Some("sjis"),
+                    Some("text/html; charset=utf-8"),
+                ),
+            )
+            .await;
+
+        assert_eq!(reads.lock().len(), 1);
+        let handle = fetch_response_body_rpc(&mut live, &page_id, "req-replaced-rpc").await;
+        assert_eq!(handle.encoding, "Shift_JIS");
+        assert_eq!(
+            decode_stored_body(&handle),
+            "<html><body>日本語</body></html>"
+        );
 
         live.finish().await;
     });

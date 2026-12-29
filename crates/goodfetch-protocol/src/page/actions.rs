@@ -13,6 +13,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::files::InputFile;
 use super::input::{MouseButton, input as acted_operation};
 use super::{ARRIVED_IN, Locator};
 use crate::catalog::{Operation, OperationClass, OperationKind, Reach, Stability, schema_of};
@@ -174,23 +175,6 @@ pub struct SelectedOptions {
     /// The selected option values, in document order.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub values: Vec<String>,
-}
-
-/// One in-memory file passed to `locator.set_input_files` (ADR 0085).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct InputFile {
-    /// The file name exposed on `File.name` (e.g. `"report.txt"`).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub name: String,
-    /// The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
-    /// absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub mime_type: Option<String>,
-    /// The file's bytes encoded in standard Base64 (RFC 4648).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub content_base64: String,
 }
 
 /// What `locator.set_input_files` takes: the locator, the files to attach

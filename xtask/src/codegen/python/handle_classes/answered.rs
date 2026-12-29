@@ -45,7 +45,7 @@ pub(super) fn answered(
         .get(&operation.result.0)
         .map(|result| &result["properties"][&unwrapped.property])
         .with_context(|| format!("operation `{}` has no result type", operation.name))?;
-    let Some(spelled) = annotation(property, imports) else {
+    let Some(spelled) = annotation(property, &layer.definitions, imports) else {
         bail!(
             "operation `{}`: no Python annotation for its result's `{}`, which it answers in place of the result",
             operation.name,

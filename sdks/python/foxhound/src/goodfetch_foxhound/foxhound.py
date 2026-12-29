@@ -19,6 +19,10 @@ import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack, overload
 
+from goodfetch_collie_client._internal import (
+    register_async_model_crawl_run_opener,
+    register_sync_model_crawl_run_opener,
+)
 from goodfetch_collie_client._lifecycle import Opening, open_sync
 from goodfetch_collie_client._sdk_handlers import (
     declared_handlers,
@@ -35,7 +39,7 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE
-from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
+from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
 from goodfetch_collie_client.product_connection import (
     ProductPackage,
@@ -60,6 +64,7 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound._internal import FoxhoundInternals, register_foxhound
+from goodfetch_foxhound._run_inputs import capture_caller_site
 from goodfetch_foxhound.batch import (
     AsyncBatchRun,
     AsyncBatchView,
@@ -88,9 +93,6 @@ from goodfetch_foxhound.generated.operations import (
     OPERATION_CLASSES as FOXHOUND_OPERATION_CLASSES,
 )
 from goodfetch_foxhound.generated.operations import AsyncFoxhoundOperations
-from goodfetch_foxhound.generated.settings import (
-    DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
-)
 from goodfetch_foxhound.map import async_map as _async_map
 from goodfetch_foxhound.read import async_read as _async_read
 
@@ -203,6 +205,13 @@ class AsyncFoxhound(AsyncConnection):
         register_foxhound(
             self, FoxhoundInternals(connection=connection, crawls=self._crawls)
         )
+
+        async def _open_model_crawl_run(run_id: str) -> AsyncCrawlRunView:
+            connection.ensure_owner("open_crawl_run")
+            connection.ensure_open("open_crawl_run")
+            return AsyncCrawlRunView(connection, run_id, acting_for_model=True)
+
+        register_async_model_crawl_run_opener(self, _open_model_crawl_run)
 
     @staticmethod
     def connect(
@@ -395,7 +404,6 @@ class AsyncFoxhound(AsyncConnection):
             FOXHOUND_EXPERIMENTAL_OPERATIONS,
             FOXHOUND_DEPRECATED_OPERATIONS,
         )
-        warn_deprecated_settings(settings, FOXHOUND_DEPRECATED_SETTINGS)
         return await self._crawls.start(
             crawl,
             seeds=seeds,
@@ -624,6 +632,19 @@ class Foxhound(Connection):
             self,
             FoxhoundInternals(connection=connection, crawls=self._crawls, loop=loop),
         )
+
+        def _open_model_crawl_run(run_id: str) -> CrawlRunView:
+            async def opening() -> AsyncCrawlRunView:
+                connection.ensure_open("open_crawl_run")
+                return AsyncCrawlRunView(connection, run_id, acting_for_model=True)
+
+            try:
+                view = loop.call(opening)
+            except LoopStopped:
+                raise closed_error("open_crawl_run") from None
+            return CrawlRunView(loop, view)
+
+        register_sync_model_crawl_run_opener(self, _open_model_crawl_run)
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
 
@@ -793,7 +814,6 @@ class Foxhound(Connection):
             FOXHOUND_EXPERIMENTAL_OPERATIONS,
             FOXHOUND_DEPRECATED_OPERATIONS,
         )
-        warn_deprecated_settings(settings, FOXHOUND_DEPRECATED_SETTINGS)
         starting = functools.partial(
             self._crawls.start_threaded,
             self._loop,
@@ -811,6 +831,7 @@ class Foxhound(Connection):
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             return self._loop.call(starting)
@@ -853,6 +874,7 @@ class Foxhound(Connection):
             timeout=timeout,
             settings=settings,
             recording=recording,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             return self._loop.call(reading)
@@ -949,6 +971,7 @@ class Foxhound(Connection):
             settings=settings,
             recording=recording,
             detached=detached,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             run = self._loop.call(starting)

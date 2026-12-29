@@ -21,6 +21,7 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.handle import Subscription
 
 
@@ -49,8 +50,9 @@ class _Engine:
         notified: Callable[[str, object], None] | None,
         *,
         sent: Callable[[int], None] | None = None,
+        resume: ResumableStream | None = None,
     ) -> object:
-        del params
+        del params, resume
         self._call_id += 1
         call_id = self._call_id
         self.sent.append((method, call_id))

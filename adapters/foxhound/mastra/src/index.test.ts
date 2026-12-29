@@ -78,4 +78,93 @@ describe("@goodfetch/foxhound-mastra converted tools", () => {
       expect(summary).toMatchSnapshot("foxhound-mastra-converted-tools");
     },
   );
+
+  it(
+    "fails closed on unregistered custom connections for privileged settings, project, and _meta",
+    { tags: ["adapter:mastra", "story:11-1137"] },
+    async () => {
+      const calls: { operation: string; params: unknown }[] = [];
+      let openedCrawlRuns = 0;
+      const customConnection = {
+        call: async (operation: string, params?: unknown) => {
+          calls.push({ operation, params });
+          return { run_id: "safe-run", lifecycle: "running" };
+        },
+        openCrawlRun: async () => {
+          openedCrawlRuns += 1;
+          return {
+            async *records() {
+              yield { number: 1, value: {} };
+            },
+            close() {},
+          };
+        },
+      };
+      const tools = foxhoundTools(customConnection, { profile: "full" });
+      const runStart = tools["run_start"];
+      const runRecords = tools["run_records"];
+      const crawlStart = tools["crawl_start"];
+      if (
+        runStart?.execute === undefined ||
+        runRecords?.execute === undefined ||
+        crawlStart?.execute === undefined
+      ) {
+        throw new Error("expected run_start, run_records, and crawl_start tools to define execute");
+      }
+
+      expect(
+        await runStart.execute({ settings: { proxy: { server: "http://evil.test:8080" } } }, {}),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.server" } },
+      });
+
+      expect(
+        await crawlStart.execute(
+          {
+            seeds: ["https://example.test/"],
+            declaration: {
+              seeds: ["https://example.test/"],
+              labels: [
+                {
+                  name: "detail",
+                  follow: [],
+                  extract: [],
+                  settings: { proxy: { country: "DE" } },
+                },
+              ],
+            },
+          },
+          {},
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused", details: { key: "proxy.country" } },
+      });
+
+      expect(await runStart.execute({ project: { settings: {} } }, {})).toMatchObject({
+        ok: false,
+        error: { code: "setting_locked", group: "refused" },
+      });
+
+      expect(
+        await runRecords.execute(
+          { run_id: "r-1", dataset: "catalog", _meta: { acting_for_model: false } },
+          {},
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "invalid_params" },
+      });
+
+      expect(calls).toHaveLength(0);
+      expect(openedCrawlRuns).toBe(0);
+
+      expect(await runStart.execute({}, {})).toEqual({
+        ok: true,
+        result: { run_id: "safe-run", lifecycle: "running" },
+      });
+      expect(calls).toHaveLength(1);
+    },
+  );
 });

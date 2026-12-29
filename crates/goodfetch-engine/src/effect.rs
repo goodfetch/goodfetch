@@ -864,8 +864,9 @@ impl Effects {
             .as_ref()
             .map_or("", |request| request.id.as_str())
             .to_owned();
+        let key_for_trace = key.clone();
         let declaring = (identity, &run.state);
-        match declared(declaring, request.as_ref(), &key, repeatable, context).await {
+        let answer = match declared(declaring, request.as_ref(), &key, repeatable, context).await {
             Ok(Declared::Perform { entry, secret }) => {
                 run_shelf
                     .commit_perform(
@@ -906,7 +907,16 @@ impl Effects {
                 drop(guard);
                 Err(error)
             }
+        };
+        if let Ok(ref opened) = answer {
+            let outcome = match opened {
+                EffectOpened::Perform { .. } => "perform",
+                EffectOpened::Journal { .. } => "journal",
+                EffectOpened::Reconciled { .. } => "reconciled",
+            };
+            record_effect_timeline(&run, "effect.open", &key_for_trace, outcome, context).await;
         }
+        answer
     }
 
     /// `effect.close`: judges how the body of `entry` ended by whether
@@ -993,6 +1003,14 @@ impl Effects {
             body.owner.end_effect();
         }
         run_shelf.judged.notify_waiters();
+        if let Ok(ref closed) = judged {
+            let outcome = match closed {
+                EffectClosed::Done { .. } => "done",
+                EffectClosed::Dropped { .. } => "dropped",
+                EffectClosed::Uncertain { .. } => "uncertain",
+            };
+            record_effect_timeline(&run, "effect.close", &snapshot.key, outcome, context).await;
+        }
         judged
     }
 
@@ -1722,6 +1740,56 @@ fn record_settled_observed(book: &mut Book, body: &Body, sent: bool) {
             output: None,
             reason: None,
         });
+    }
+}
+
+/// Captures the active browser page's visual frame and DOM snapshot (when a
+/// [`crate::engine_context::TracePageCapturer`] is registered and Timeline
+/// recording is active) and appends a `TimelineKind::Effect` step to `run`'s
+/// Run trace (ADR 0031, ADR 0145).
+async fn record_effect_timeline(
+    run: &RunParts,
+    operation: &str,
+    key: &str,
+    outcome: &str,
+    context: &CallContext,
+) {
+    if !run.trace.is_timeline_active() {
+        return;
+    }
+    let captured = context
+        .engine()
+        .capture_trace_page(run.identity.id().clone())
+        .await;
+    let (page_id, url, frame, dom_snapshot) = match captured {
+        Some(page) => (
+            page.page_id,
+            page.url,
+            page.frame_jpeg_base64
+                .and_then(|b64| crate::run_trace::StoredArtifact::from_base64("image/jpeg", b64)),
+            page.dom_snapshot_json.map(|bytes| {
+                crate::run_trace::StoredArtifact::from_bytes("application/json", &bytes)
+            }),
+        ),
+        None => (None, None, None, None),
+    };
+    if let Err(error) = run
+        .trace
+        .timeline_append(crate::run_trace::TimelineRecord {
+            page_id,
+            name: Some(operation.to_owned()),
+            url,
+            outcome: Some(outcome.to_owned()),
+            message: Some(key.to_owned()),
+            frame,
+            dom_snapshot,
+            ..crate::run_trace::TimelineRecord::new(
+                goodfetch_protocol::run_trace::TimelineKind::Effect,
+            )
+        })
+        .await
+    {
+        tracing::warn!(%error, operation, "effect Timeline record was not written");
     }
 }
 

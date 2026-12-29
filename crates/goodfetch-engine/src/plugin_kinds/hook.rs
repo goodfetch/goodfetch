@@ -89,7 +89,7 @@ impl ProcessHook {
         stage: HookStageName,
         logged_in: bool,
         current_url: &url::Url,
-    ) -> Result<Option<Box<dyn crate::plugin_gate::PluginEffectEntry>>, CallError> {
+    ) -> Result<Option<crate::plugin_gate::PluginEffectEntry>, CallError> {
         let Some(gate) = &self.effects else {
             return Err(CallError::new(
                 &goodfetch_protocol::plugin::net::PLUGIN_CALL_BACK_REFUSED,
@@ -571,8 +571,7 @@ mod tests {
         let err = hook
             .authorize_page_call("page.evaluate", HookStageName::PAGE_READY, false, &url)
             .await
-            .err()
-            .expect("missing EffectsGate must fail closed");
+            .expect_err("missing EffectsGate must fail closed");
         assert_eq!(err.code(), PLUGIN_CALL_BACK_REFUSED.name);
         owner.stop().await;
     }

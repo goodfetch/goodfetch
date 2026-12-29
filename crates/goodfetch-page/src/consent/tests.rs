@@ -29,7 +29,6 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started as started_events;
 use crate::page_owner::PageOwner;
-use crate::page_owner::tests::parts as page_parts;
 use crate::recovery::{self, Checking, ConsentCheck, DetectionPlan, Judging, LoginState};
 use crate::sync::AsyncMutex as Mutex;
 use crate::wall_state::RefetchEligibility;
@@ -137,13 +136,15 @@ impl Harness {
         let (driver, mut played, mut connection) = played_page();
         let cell = Arc::new(watch::Sender::new(page_id.clone()));
         let (order, pointer) = GestureOrder::new();
-        let parts = page_parts(
+        let walls = Walls::default();
+        let parts = crate::page_owner::tests::parts_with_walls(
             (&cell, &driver, &live),
             &Dialogs::default(),
             (
                 started_events(cell.subscribe(), &driver, &live),
                 hold_serving(&cell.subscribe(), &session_side()),
             ),
+            walls.clone(),
         );
         let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
         let closed = CallError::new(
@@ -158,7 +159,6 @@ impl Harness {
             closed,
             &Metrics::default(),
         );
-        let walls = owner.consent_walls().clone();
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
         let source_persisted = Arc::new(crate::sync::Mutex::new(0));
@@ -2526,7 +2526,7 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
         assert!(h.live.run.navigation_provenance.claim_ordinary(&old_nav).is_some());
 
         // Release page into Spare pool (`SparePageMode::Live` keeps `consent::listen` running).
-        h.walls.new_document();
+        h.owner.clear_for_release();
         let drained = h
             .live
             .run
@@ -2549,8 +2549,7 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
         // Reuse Spare page for a fresh PageId (`page-reused-2`) and send one
         // more stale message from ctx 231 before navigating to `loader-reused-2`.
         let next_page_id = PageId("page-reused-2".to_owned());
-        h.owner.request_part().replace_request(next_page_id.clone());
-        h.walls.resume_from_spare();
+        let _ = h.owner.activate_for_request(next_page_id.clone(), None);
         h.played
             .send(&[stale_outcome, frame_navigated("loader-reused-2", WALL_URL)])
             .await;

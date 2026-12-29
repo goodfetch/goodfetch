@@ -4272,6 +4272,14 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
     let worker_a_per_major = root.join(WORKER_A).join("0.1");
     let lead_per_major = root.join(LEAD).join("0.1");
 
+    let trigger_drain = Arc::new(Notify::new());
+    let done_drain = Arc::new(Notify::new());
+    let release_lead = Arc::new(Notify::new());
+    let release_lead_gate = Arc::clone(&release_lead);
+    let trigger_shutdown = Arc::new(Notify::new());
+    let pre_drain_records = Arc::new(Mutex::new(0usize));
+    let post_drain_records = Arc::new(Mutex::new(0usize));
+
     let cluster = SimCluster::new(
         LEAD,
         &[LEAD, WORKER_A],
@@ -4286,13 +4294,15 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
                 record: json!({ "url": url, "member": member }),
             }
         }),
-    );
-
-    let trigger_drain = Arc::new(Notify::new());
-    let done_drain = Arc::new(Notify::new());
-    let trigger_shutdown = Arc::new(Notify::new());
-    let pre_drain_records = Arc::new(Mutex::new(0usize));
-    let post_drain_records = Arc::new(Mutex::new(0usize));
+    )
+    .with_handle_gate(Arc::new(move |member, req_params| {
+        // Keep Lead live on its second seed until Worker A's removal drain
+        // completes, regardless of simulated turmoil network latency.
+        let url = req_params["crawl_request"]["url"]
+            .as_str()
+            .unwrap_or_default();
+        (member == LEAD && url.ends_with("/2")).then(|| Arc::clone(&release_lead_gate))
+    }));
 
     let mut sim = Simulation::new(env.seed(), env.start_time());
 
@@ -4384,6 +4394,7 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
         let worker_a_runs = worker_a_custom_runs.clone();
         let trigger_drain = Arc::clone(&trigger_drain);
         let done_drain = Arc::clone(&done_drain);
+        let release_lead = Arc::clone(&release_lead);
         let trigger_shutdown = Arc::clone(&trigger_shutdown);
         let pre_drain_records = Arc::clone(&pre_drain_records);
         let post_drain_records = Arc::clone(&post_drain_records);
@@ -4395,6 +4406,7 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
             let worker_a_runs = worker_a_runs.clone();
             let trigger_drain = Arc::clone(&trigger_drain);
             let done_drain = Arc::clone(&done_drain);
+            let release_lead = Arc::clone(&release_lead);
             let trigger_shutdown = Arc::clone(&trigger_shutdown);
             let pre_drain_records = Arc::clone(&pre_drain_records);
             let post_drain_records = Arc::clone(&post_drain_records);
@@ -4488,6 +4500,7 @@ fn custom_run_state_location_and_per_install_support_ended_handoff_and_records()
                 // Trigger ended-source `on_removal_drain` on Worker A.
                 trigger_drain.notify_one();
                 done_drain.notified().await;
+                release_lead.notify_one();
 
                 // Wait for the Partitioned crawl to finish on Lead.
                 let report = unary_member_rpc(
@@ -8131,6 +8144,8 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
 
     let worker_a_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_a_ended_cb = Arc::clone(&worker_a_ended);
+    let worker_a_ended_notify = Arc::new(Notify::new());
+    let worker_a_ended_gate = Arc::clone(&worker_a_ended_notify);
     let lead_seen = Arc::new(Mutex::new(0_u32));
     let lead_seen_cb = Arc::clone(&lead_seen);
 
@@ -8176,12 +8191,20 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
                 };
             }
             HandlePlan {
-                delay: Duration::from_millis(150),
+                delay: Duration::from_millis(10),
                 enqueue: Vec::new(),
                 record: json!({ "url": url, "member": member }),
             }
         }),
-    );
+    )
+    .with_handle_gate(Arc::new(move |member, req_params| {
+        // Hold LEAD on its first page until WORKER_A is observed finished so
+        // LEAD's final local page always runs after WORKER_A has ended.
+        let url = req_params["crawl_request"]["url"]
+            .as_str()
+            .unwrap_or_default();
+        (member == LEAD && url.ends_with("/page-1")).then(|| Arc::clone(&worker_a_ended_gate))
+    }));
 
     let stop = Arc::new(Notify::new());
     let mut sim = Simulation::new(env.seed(), start);
@@ -8212,11 +8235,13 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
         let ended_domain = ended_domain.clone();
         let stop_driver = Arc::clone(&stop);
         let worker_a_ended_driver = Arc::clone(&worker_a_ended);
+        let worker_a_ended_notify_driver = Arc::clone(&worker_a_ended_notify);
         sim.client("driver", move |host: Host| {
             let lead_domain = lead_domain.clone();
             let ended_domain = ended_domain.clone();
             let stop_driver = Arc::clone(&stop_driver);
             let worker_a_ended_driver = Arc::clone(&worker_a_ended_driver);
+            let worker_a_ended_notify_driver = Arc::clone(&worker_a_ended_notify_driver);
             let report_driver = Arc::clone(&report_driver);
             async move {
                 host.clock().sleep(Duration::from_millis(25)).await;
@@ -8245,6 +8270,7 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
                 )
                 .await?;
                 worker_a_ended_driver.store(true, std::sync::atomic::Ordering::SeqCst);
+                worker_a_ended_notify_driver.notify_one();
 
                 let report = unary_member_rpc(
                     host.owner(),

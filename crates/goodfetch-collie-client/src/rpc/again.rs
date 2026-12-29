@@ -10,15 +10,15 @@ use std::pin::pin;
 use goodfetch_protocol::connection::{EngineInstance, HELLO, HelloResult};
 use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, Version};
 use goodfetch_protocol::log::LOG;
+use goodfetch_rpc_client::in_flight::InFlightCap;
+use goodfetch_rpc_client::wire::{credit_notification, encode_line};
+use goodfetch_rpc_client::write_queue::{self, WriteQueue, run_writer};
 use serde_json::Value;
 
-use super::notification::{credited, encoded};
-use super::{Admission, Calls, Ended, Held, InFlight, Inbox, Input, Pending, write};
+use super::{Admission, Calls, Ended, Held, Inbox, Input, Pending, encode_notification};
 use crate::error::Error;
-use crate::line;
 use crate::logging;
 use crate::relink::{self, Relinking};
-use crate::write_queue::{self, WriteQueue};
 
 /// What a call is sent again with on a new link, once its link dropped.
 pub(super) struct Again {
@@ -118,14 +118,14 @@ impl Again {
         if let (Some(params), Some(last)) = (&mut request.params, resumed.last) {
             resumed.stream.resume(params, last, instance);
         }
-        let line = line::encode(&request).ok()?;
+        let line = encode_line(&request).ok()?;
         let credits = resumed.granted.saturating_sub(resumed.received);
         resumed.granted = credits;
         resumed.received = 0;
         let notes = u32::try_from(credits)
             .ok()
             .filter(|credits| *credits > 0)
-            .and_then(|credits| encoded(&credited(id, credits)))
+            .and_then(|credits| encode_notification(&credit_notification(id, credits)))
             .into_iter()
             .collect();
         Some(Retry {
@@ -147,7 +147,7 @@ impl Calls {
     /// fails as closed.
     pub(super) fn hold(&mut self) {
         // An unanswered call holds no place on the next link.
-        self.in_flight = InFlight::Holding;
+        self.in_flight = InFlightCap::Holding;
         let (closed, _unwritten) = write_queue::write_queue();
         let mut retries = Vec::new();
         let mut lost = Vec::new();
@@ -169,7 +169,7 @@ impl Calls {
             if waiting.deadline.is_none()
                 && let Some(kept) = engine_keeps
             {
-                waiting.deadline = Some(self.deadlines.rearm_for_hold(ticket, kept, held_at));
+                waiting.deadline = self.deadlines.rearm_for_hold(ticket, kept, held_at);
             }
             retries.push(retry);
             self.queued.insert(
@@ -310,7 +310,7 @@ async fn greet(relinking: &Relinking, admission: Admission) -> Result<Greeted, A
     let (engine_output, engine_input, _exit) = link.split();
     let (writes, unwritten) = write_queue::write_queue();
     admission.writer(&writes, Vec::new());
-    let writing = relinking.spawn(write(engine_input, unwritten));
+    let writing = relinking.spawn(run_writer(unwritten, engine_input, None));
     let mut input = Input::new(engine_output, writing);
     let hello = Request {
         jsonrpc: Version,
@@ -318,10 +318,10 @@ async fn greet(relinking: &Relinking, admission: Admission) -> Result<Greeted, A
         method: HELLO.to_owned(),
         params: Some(serde_json::to_value(relinking.greeting()).map_err(|error| failed(&error))?),
     };
-    let greeting = line::encode(&hello).map_err(|error| failed(&error))?;
+    let greeting = encode_line(&hello).map_err(|error| failed(&error))?;
     writes
-        .send(greeting)
-        .map_err(|()| failed(&"the new link's output closed"))?;
+        .send_control(greeting)
+        .map_err(|_frame| failed(&"the new link's output closed"))?;
     loop {
         let read = tokio::select! {
             () = writes.closed() => return Err(failed(&"the new link's output closed")),

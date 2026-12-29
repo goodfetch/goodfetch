@@ -17,17 +17,14 @@ use std::fmt::Write as _;
 
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertResult, DocumentOmission, DocumentOmissionReason, DocumentTextStatus,
-};
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
+use goodfetch_protocol::convert::{DocumentOmission, DocumentOmissionReason, DocumentTextStatus};
+use goodfetch_protocol::page::{Metadata, Table};
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
-    DispatchedContainer, FamilyFormatPolicy, NestedDispatchOutcome, any_nested_text,
-    append_nested_omissions, collect_nested_tables, project_dispatched_convert,
-    project_dispatched_page, validate_family_convert_formats, validate_family_page_formats,
+    DispatchedContainer, FamilyFormatPolicy, MAIL_FORMAT_POLICY, NestedDispatchOutcome,
+    any_nested_text, append_nested_omissions, collect_nested_tables,
 };
 
 /// Canonical MIME essence for RFC 5322 email messages (`.eml`).
@@ -479,13 +476,6 @@ fn write_message_markdown(out: &mut String, msg: &ParsedMessage) {
     }
 }
 
-const MAIL_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "Email",
-    tables: true,
-    per_page_markdown: false,
-    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
-};
-
 impl DispatchedMailbox<NestedDispatchOutcome> {
     fn attachment_pairs(&self) -> impl Iterator<Item = (&MailAttachment, &NestedDispatchOutcome)> {
         self.mailbox
@@ -611,45 +601,6 @@ impl DispatchedContainer for DispatchedMailbox<NestedDispatchOutcome> {
             DocumentTextStatus::InsufficientText
         }
     }
-}
-
-/// Validates `document.convert` format compatibility for an email container
-/// BEFORE parsing.
-pub(crate) fn validate_mail_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &MAIL_FORMAT_POLICY)
-}
-
-/// Projects a [`DispatchedMailbox`] into a protocol [`ConvertResult`].
-pub(crate) fn mail_convert_result(
-    parsed: &DispatchedMailbox<NestedDispatchOutcome>,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    project_dispatched_convert(parsed, formats, fields, base_url, raw_bytes_length)
-}
-
-/// Validates `page.formats` compatibility for an email container BEFORE
-/// parsing.
-pub(crate) fn validate_mail_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &MAIL_FORMAT_POLICY)
-}
-
-/// Projects a [`DispatchedMailbox`] into a protocol [`PageFormats`] answer.
-pub(crate) fn mail_page_formats(
-    parsed: &DispatchedMailbox<NestedDispatchOutcome>,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    project_dispatched_page(parsed, request, url)
 }
 
 #[cfg(test)]

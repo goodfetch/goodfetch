@@ -36,8 +36,9 @@ pub const FILTER_VENDOR_FLAGGED: &str = "filter_vendor_flagged";
 pub const CPU_THROTTLED: &str = "cpu_throttled";
 /// The Run met the `low` storage level (ADR 0122).
 pub const STORAGE_LOW: &str = "storage_low";
-/// The Run trace stopped at `critical` storage or on a failed write, carrying
-/// ADR 0031's "no trace" mark (ADRs 0031 and 0122).
+/// The Run kept no trace (`trace.keep: never`), or stopped tracing at
+/// `critical` storage or on a failed write, carrying ADR 0031's "no trace"
+/// mark (ADRs 0031 and 0122).
 pub const NO_TRACE: &str = "no_trace";
 /// The Politeness store was degraded (ADR 0053).
 pub const POLITENESS_STORE_DEGRADED: &str = "politeness_store_degraded";

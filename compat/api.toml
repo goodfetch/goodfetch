@@ -651,3 +651,27 @@ reason = "`proxy.providers.<name>.endpoint` and `list` `servers[].server` accept
 [[announced]]
 entry = "foxhound settings proxy.providers"
 reason = "`proxy.providers.<name>.endpoint` and `list` `servers[].server` accept `https://` alongside `http://`, `socks5://` and `socks5h://` (issue 4625), and `proxy.providers.<name>.sticky_ip_lock` exposes opt-in hard IP-lock for `oxylabs` (`-sessid_oneip-`, issue 4626)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated PageEventName"
+reason = "`PageEventName` gains `\"file_chooser\"` for file chooser interception via `page.on` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types PageEventName"
+reason = "`PageEventName` gains `\"file_chooser\"` for file chooser interception via `page.on` (ADR 0085, issue 3287)."

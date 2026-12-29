@@ -67,12 +67,7 @@ async fn subscribe(
                 peer_address,
             } => {
                 let mut rx = router
-                    .forward_events(
-                        owner,
-                        peer_address,
-                        params,
-                        context.surface().acts_for_model(),
-                    )
+                    .forward_events(owner, peer_address, params, context.acts_for_model())
                     .await?;
                 let mut pending = std::collections::VecDeque::new();
                 loop {
@@ -113,7 +108,7 @@ async fn subscribe(
             params.after,
             params.run_id,
             params.system_info,
-            context.surface().acts_for_model(),
+            context.acts_for_model(),
         )
         .await
     else {

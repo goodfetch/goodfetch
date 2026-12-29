@@ -46,8 +46,8 @@ use crate::plugin_host::settings::{InvalidSettings, PluginSettings};
 use crate::plugin_store::PluginStore;
 use crate::run::{run_error, run_id};
 use crate::settings::{
-    Opening, Policy, SettingsError, Values, WidenedSourceDomains, beneath_connection,
-    operator_policy, policy_version, widened_source_domains,
+    Opening, Policy, SettingsError, Values, WidenedSourceDomains, operator_policy, policy_version,
+    widened_source_domains,
 };
 use crate::settings_editor::{
     self, PolicyPublicationStatus, SettingsEditor, TrackedChange, TrackedRefused,
@@ -101,13 +101,8 @@ async fn explain(
 ) -> Result<SettingsExplanation, CallError> {
     check_explain_params(&params)?;
     let settings = context.engine().settings();
-    // The run values given, over the Connection's own (ADR 0083).
-    let given = beneath_connection(
-        context.connection_settings(),
-        &params.settings,
-        context.identity().product,
-    )
-    .map_err(|error| settings_error(&error, &context))?;
+    // The run values given, over the Connection's own (ADR 0083), keeping
+    // trusted Connection settings beneath per-call model restrictions (ADR 0092).
     // Under every default the host gives, `run_state.key_reference`'s
     // included, which asks the OS keychain (issue 2204).
     let (run, machine) = settings
@@ -115,14 +110,16 @@ async fn explain(
             run: None,
             project: params.project.clone(),
             recipe: None,
-            settings: given,
+            connection_settings: context.connection_settings().clone(),
+            connection_acting_for_model: context.connection_acts_for_model(),
+            settings: params.settings.clone(),
             origin: Some(
                 params
                     .origin
                     .unwrap_or_else(|| run_origin(context.surface())),
             ),
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
         })
         .await

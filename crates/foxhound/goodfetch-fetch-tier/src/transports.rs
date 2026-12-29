@@ -118,6 +118,41 @@ use crate::driver::{
 use crate::headers::Headers;
 use crate::sync::StaticAtomicU64;
 
+macro_rules! impl_resend_accounting_builders {
+    ($transport:ty) => {
+        impl $transport {
+            /// Attaches a Run trace [`RequestLog`] to record transport-level
+            /// resends (`fetch.transport_resend`, ADR 0118).
+            #[must_use]
+            pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
+                self.resend.set_trace(log);
+                self
+            }
+
+            /// Attaches the Run's [`goodfetch_engine::run_trace::RunTrace`] to
+            /// record non-browser fetch-tier Timeline entries (ADRs 0031 and
+            /// 0093).
+            #[must_use]
+            pub fn with_run_trace(mut self, trace: goodfetch_engine::run_trace::RunTrace) -> Self {
+                self.resend.set_run_trace(trace);
+                self
+            }
+
+            /// Attaches Run Usage [`RunCharging`] to charge transport-level
+            /// resend wire bytes (`PROXY_BYTES`, ADR 0118).
+            #[must_use]
+            pub fn with_resend_charging(
+                mut self,
+                charging: RunCharging,
+                proxy_kind: Option<String>,
+            ) -> Self {
+                self.resend.set_charging(charging, proxy_kind);
+                self
+            }
+        }
+    };
+}
+
 mod connect;
 mod hyper_client;
 mod impersonated;
@@ -285,6 +320,7 @@ pub enum TransportIdentity {
 #[derive(Clone, Default)]
 pub(super) struct ResendAccounting {
     trace: Option<RequestLog>,
+    run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
     charging: Option<(RunCharging, Option<String>)>,
 }
 
@@ -293,12 +329,20 @@ impl ResendAccounting {
         self.trace = Some(log);
     }
 
+    pub(super) fn set_run_trace(&mut self, trace: goodfetch_engine::run_trace::RunTrace) {
+        self.run_trace = Some(trace);
+    }
+
     pub(super) fn set_charging(&mut self, charging: RunCharging, proxy_kind: Option<String>) {
         self.charging = Some((charging, proxy_kind));
     }
 
     pub(super) fn trace(&self) -> Option<&RequestLog> {
         self.trace.as_ref()
+    }
+
+    pub(super) fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.run_trace.as_ref()
     }
 
     pub(super) fn charging(&self) -> Option<(&RunCharging, Option<&str>)> {
@@ -313,6 +357,7 @@ impl fmt::Debug for ResendAccounting {
         formatter
             .debug_struct("ResendAccounting")
             .field("has_trace", &self.trace.is_some())
+            .field("has_run_trace", &self.run_trace.is_some())
             .field("has_charging", &self.charging.is_some())
             .finish()
     }
@@ -343,6 +388,8 @@ pub struct Reqwest {
     /// Optional Run trace + Usage accounting for transport-level resends (ADR 0118).
     resend: ResendAccounting,
 }
+
+impl_resend_accounting_builders!(Reqwest);
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
 /// HTTP/1.1, and those offering HTTP/1.1 alone, for the origins that asked.
@@ -426,26 +473,6 @@ impl Reqwest {
             .scopes()
             .insert(Scope::Unscoped, Arc::new(unscoped));
         Ok(transport)
-    }
-
-    /// Attaches a Run trace [`RequestLog`] to record transport-level resends
-    /// (`fetch.transport_resend`, ADR 0118).
-    #[must_use]
-    pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
-        self.resend.set_trace(log);
-        self
-    }
-
-    /// Attaches Run Usage [`RunCharging`] to charge transport-level resend wire
-    /// bytes (`PROXY_BYTES`, ADR 0118).
-    #[must_use]
-    pub fn with_resend_charging(
-        mut self,
-        charging: RunCharging,
-        proxy_kind: Option<String>,
-    ) -> Self {
-        self.resend.set_charging(charging, proxy_kind);
-        self
     }
 
     /// The transport presenting `identity` on every hop (ADR 0021): a
@@ -854,6 +881,10 @@ impl Transport for Reqwest {
 
     fn resend_trace(&self) -> Option<&RequestLog> {
         self.resend.trace()
+    }
+
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.resend.run_trace()
     }
 
     fn resend_charging(&self, _url: &Url) -> Option<(&RunCharging, Option<&str>)> {

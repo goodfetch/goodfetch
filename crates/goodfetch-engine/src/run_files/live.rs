@@ -16,6 +16,45 @@ use crate::mask::{Masks, Scope};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 
+/// Hints [`RunFiles::store_body`] uses to resolve a stored response body's
+/// canonical WHATWG Encoding name (ADR 0119).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BodyEncodingHint<'a> {
+    /// The navigation document's encoding (`document.characterSet` or
+    /// Fetch-tier encoding), when known.
+    pub document_encoding: Option<&'a str>,
+    /// The response's raw `Content-Type` header value, when present.
+    pub content_type: Option<&'a str>,
+}
+
+impl<'a> BodyEncodingHint<'a> {
+    /// A hint with an optional navigation document encoding and an optional
+    /// raw `Content-Type` header value.
+    #[must_use]
+    pub const fn new(document_encoding: Option<&'a str>, content_type: Option<&'a str>) -> Self {
+        Self {
+            document_encoding,
+            content_type,
+        }
+    }
+
+    /// A hint carrying only an optional raw `Content-Type` header value.
+    #[must_use]
+    pub const fn content_type(content_type: Option<&'a str>) -> Self {
+        Self {
+            document_encoding: None,
+            content_type,
+        }
+    }
+}
+
+/// Resolves `label` to its canonical WHATWG Encoding name (one of
+/// `encoding_rs`'s 39 canonical names), if recognized (ADR 0119).
+#[must_use]
+pub fn canonical_encoding(label: &str) -> Option<&'static str> {
+    goodfetch_encoding::canonical_label(label)
+}
+
 /// A live Run's files: its folder and its blocking work, from its
 /// identity, the governor (for fresh critical-storage checks and its last
 /// storage sample), and its run file's writer, which records what it keeps.
@@ -58,8 +97,10 @@ impl RunFiles {
     }
 
     /// Stores `bytes` as one of the Run's page bodies, a file in its folder
-    /// named by their digest, and answers its handle, which a Client on the
-    /// same machine reads directly and any other through `page.body`.
+    /// named by their digest, resolves its canonical WHATWG Encoding name on
+    /// the post-masking bytes from `hint` (ADR 0119), and answers its handle,
+    /// which a Client on the same machine reads directly and any other through
+    /// `page.body`.
     ///
     /// # Errors
     ///
@@ -70,7 +111,11 @@ impl RunFiles {
     ///
     /// Dropping the future may leave a temporary file beside the bodies,
     /// never a partial body.
-    pub async fn store_body(&self, bytes: bytes::Bytes) -> std::io::Result<BodyHandle> {
+    pub async fn store_body(
+        &self,
+        bytes: bytes::Bytes,
+        hint: BodyEncodingHint<'_>,
+    ) -> std::io::Result<BodyHandle> {
         let bytes = match self.masks.apply_bytes_if_live(&bytes, Scope::Returned) {
             Some(Cow::Borrowed(_)) => bytes,
             Some(Cow::Owned(masked)) => bytes::Bytes::from(masked),
@@ -80,6 +125,13 @@ impl RunFiles {
                 ));
             }
         };
+        let encoding = goodfetch_encoding::response_encoding(
+            &bytes,
+            hint.document_encoding,
+            hint.content_type,
+        )
+        .name()
+        .to_owned();
         let folder = self.identity.folder().to_owned();
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let (body, file) = self
@@ -92,6 +144,7 @@ impl RunFiles {
             body,
             path: file.display().to_string(),
             size,
+            encoding,
         })
     }
 

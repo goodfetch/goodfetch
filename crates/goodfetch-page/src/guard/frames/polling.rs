@@ -423,11 +423,7 @@ pub(in crate::guard) async fn wait(
         matches: Vec::new(),
     };
     let cdp = CdpPage::of(page);
-    let checking = wait
-        .owner
-        .reads(cdp.clone())
-        .await?
-        .counting(Row::ActionCheckCommands);
+    let checking = wait.owner.reads().await?.counting(Row::ActionCheckCommands);
     let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
     let strict = step != Step::Count;
     let mut shadow_probed = false;

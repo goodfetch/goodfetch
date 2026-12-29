@@ -121,6 +121,33 @@ export type IpFamily = "ipv4" | "ipv6";
  */
 export type AllowanceSource = "cgroup" | "job_object" | "setting" | "physical";
 /**
+ * Evidence explaining ambiguity among or within returned suggestions.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AmbiguityReason".
+ */
+export type AmbiguityReason =
+  | {
+      /**
+       * Number of distinct reproducible member sets found.
+       */
+      distinctGroupCount: number;
+      kind: "multiple_candidate_groups";
+    }
+  | {
+      /**
+       * Distinct parent container signatures present in the matched group.
+       */
+      containerSignatures: string[];
+      kind: "mixed_containers_in_candidate";
+      /**
+       * Verified selector exhibiting mixed containers.
+       */
+      selector: string;
+    };
+/**
  * How long a period Limit counts before it starts again (ADR 0041).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1097,6 +1124,292 @@ export type LayoutBlockKind = "heading" | "paragraph";
  */
 export type DocumentPageStatus = "text" | "blank" | "scanned" | "unreadable";
 /**
+ * Result of optional 2D grid expansion for one table.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableGridOutcome".
+ */
+export type TableGridOutcome =
+  | {
+      /**
+       * Expanded 2D table grid.
+       */
+      grid: TableGrid;
+      status: "expanded";
+    }
+  | {
+      /**
+       * Pre-allocation refusal details.
+       */
+      refusal: TableGridRefusal;
+      status: "refused";
+    };
+/**
+ * Structural or malformed-input anomaly detected while building a [`TableGrid`].
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableAnomaly".
+ */
+export type TableAnomaly =
+  | {
+      /**
+       * Grid column coordinate.
+       */
+      col: number;
+      /**
+       * First source cell occupying the slot.
+       */
+      existingCell: number;
+      kind: "overlap";
+      /**
+       * Later source cell overlapping the slot.
+       */
+      overlappingCell: number;
+      /**
+       * Grid row coordinate.
+       */
+      row: number;
+    }
+  | {
+      /**
+       * Grid column coordinate.
+       */
+      col: number;
+      kind: "hole";
+      /**
+       * Grid row coordinate.
+       */
+      row: number;
+    }
+  | {
+      /**
+       * Which attribute was malformed.
+       */
+      attribute: TableSpanAttribute;
+      /**
+       * Source cell carrying the malformed attribute.
+       */
+      cellId: number;
+      /**
+       * Fallback span used (`1`).
+       */
+      fallback: number;
+      kind: "malformed_span";
+      /**
+       * Raw attribute string.
+       */
+      rawValue: string;
+    }
+  | {
+      /**
+       * Which attribute overflowed.
+       */
+      attribute: TableSpanAttribute;
+      /**
+       * Source cell carrying the overflowing attribute.
+       */
+      cellId: number;
+      kind: "span_overflow";
+      /**
+       * Raw attribute string.
+       */
+      rawValue: string;
+    }
+  | {
+      kind: "truncated";
+      /**
+       * Truncation details.
+       */
+      truncation: TableTruncation;
+    }
+  | {
+      kind: "header_refs_truncated";
+      /**
+       * Configured `max_header_refs` limit.
+       */
+      limit: number;
+      /**
+       * Total header-reference associations observed before capping, omitted on overflow.
+       */
+      observed?: number;
+    }
+  | {
+      kind: "overlaps_truncated";
+      /**
+       * Configured `max_overlaps` limit.
+       */
+      limit: number;
+    };
+/**
+ * Span attribute that carried a malformed or overflowing value.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableSpanAttribute".
+ */
+export type TableSpanAttribute = "colspan" | "rowspan";
+/**
+ * Which bound triggered explicit truncation of an expanded table grid.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableTruncationReason".
+ */
+export type TableTruncationReason = "max_rows" | "max_cols" | "max_area";
+/**
+ * Whether an original cell is a header (`<th>`) or data (`<td>`) cell.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableCellKind".
+ */
+export type TableCellKind = "header" | "data";
+/**
+ * Explicit HTML `scope` attribute on a `<th>` cell.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableCellScope".
+ */
+export type TableCellScope = "row" | "col" | "row_group" | "col_group";
+/**
+ * Structural section of an HTML `<table>`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableSectionKind".
+ */
+export type TableSectionKind = "head" | "body" | "foot";
+/**
+ * One position in an expanded 2D table grid: occupied by a source cell or an absent hole.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableGridSlot".
+ */
+export type TableGridSlot =
+  | {
+      /**
+       * Identity of the original cell occupying this slot.
+       */
+      cellId: number;
+      /**
+       * Column offset from the cell's origin (`0` at origin).
+       */
+      colOffset: number;
+      /**
+       * Ordered parent-to-child column headers for this slot.
+       */
+      columnHeaders?: TableHeaderRef[];
+      /**
+       * Ordered headers explicitly named via HTML `headers="..."`.
+       */
+      explicitHeaders?: TableHeaderRef[];
+      /**
+       * Canonical ordered headers (`explicit_headers` when non-empty, else `column_headers` + deduplicated `row_headers`).
+       */
+      headers?: TableHeaderRef[];
+      /**
+       * `true` only at the cell's top-left origin position.
+       */
+      isOrigin: boolean;
+      kind: "occupied";
+      /**
+       * Additional original cell IDs that malformedly overlapped this slot.
+       */
+      overlappingCells?: number[];
+      /**
+       * Ordered left-to-right row headers for this slot.
+       */
+      rowHeaders?: TableHeaderRef[];
+      /**
+       * Row offset from the cell's origin (`0` at origin).
+       */
+      rowOffset: number;
+    }
+  | {
+      kind: "hole";
+    };
+/**
+ * Why expanded grid generation was refused before allocation.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableGridRefusal".
+ */
+export type TableGridRefusal =
+  | {
+      kind: "excessive_area";
+      /**
+       * Configured `max_area`.
+       */
+      maxArea: number;
+      /**
+       * Configured `max_cols`.
+       */
+      maxCols: number;
+      /**
+       * Configured `max_rows`.
+       */
+      maxRows: number;
+      /**
+       * Checked product `required_rows * required_cols`, omitted on overflow.
+       */
+      requiredArea?: number;
+      /**
+       * Required expanded column count.
+       */
+      requiredCols: number;
+      /**
+       * Required expanded row count.
+       */
+      requiredRows: number;
+    }
+  | {
+      /**
+       * Which attribute overflowed.
+       */
+      attribute: TableSpanAttribute;
+      /**
+       * Source cell carrying the overflowing attribute.
+       */
+      cellId: number;
+      kind: "span_arithmetic_overflow";
+      /**
+       * Raw attribute string.
+       */
+      rawValue: string;
+    }
+  | {
+      kind: "excessive_header_refs";
+      /**
+       * Configured `max_header_refs`.
+       */
+      maxHeaderRefs: number;
+      /**
+       * Total header-reference associations required, omitted on overflow.
+       */
+      requiredHeaderRefs?: number;
+    }
+  | {
+      kind: "excessive_overlaps";
+      /**
+       * Configured `max_overlaps`.
+       */
+      maxOverlaps: number;
+    };
+/**
  * Overall selectable-text status of a non-HTML document such as a PDF.
  *
  * @experimental
@@ -1541,6 +1854,29 @@ export type World = "main" | "isolated";
  */
 export type Position = number;
 /**
+ * Example node locator.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ExampleLocator".
+ */
+export type ExampleLocator =
+  | {
+      kind: "selector";
+      /**
+       * CSS selector string.
+       */
+      selector: string;
+    }
+  | {
+      /**
+       * 0-based element index.
+       */
+      elementIndex: number;
+      kind: "element";
+    };
+/**
  * How much of the page a Markdown format holds.
  *
  * @experimental
@@ -1629,6 +1965,26 @@ export type FieldTransform =
       timeZone?: string | null;
     };
 /**
+ * A file chooser opened by a page and reported by `page.file_chooser`:
+ * `<page_id>.file-chooser-<position>`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "FileChooserId".
+ */
+export type FileChooserId = string;
+/**
+ * A file staged in a Run's directory by `run.upload_file`:
+ * `<run_id>.upload-<position>`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UploadId".
+ */
+export type UploadId = string;
+/**
  * Whether an installed replacement's power-cut survival was confirmed
  * (ADR 0116).
  *
@@ -1669,6 +2025,24 @@ export type HtmlFormat = Asked | HtmlOptions;
  * via the `definition` "MarkdownFormat".
  */
 export type MarkdownFormat = Asked | MarkdownOptions;
+/**
+ * The `tables` format: `true`, or its options.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TablesFormat".
+ */
+export type TablesFormat = Asked | TablesOptions;
+/**
+ * Overflow policy when expanded grid dimensions exceed bounds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GridOverflowPolicy".
+ */
+export type GridOverflowPolicy = "refuse" | "truncate";
 /**
  * Local passage ranking method (`#4866`).
  *
@@ -2227,6 +2601,104 @@ export type LoadState = "domcontentloaded" | "load" | "networkidle";
 export type LocalAddressFailure =
   "not_held" | "unknown_interface" | "interface_without_address" | "prefix_unusable" | "not_launched_here";
 /**
+ * Literal or regex query.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TextQuery".
+ */
+export type TextQuery =
+  | {
+      /**
+       * Case-sensitive match.
+       */
+      caseSensitive?: boolean;
+      kind: "literal";
+      /**
+       * Non-empty literal text.
+       */
+      needle: string;
+    }
+  | {
+      kind: "regex";
+      /**
+       * Non-empty regex pattern.
+       */
+      pattern: string;
+    };
+/**
+ * Outcome of same-snapshot unique CSS selector synthesis for one match.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MatchSelector".
+ */
+export type MatchSelector =
+  | {
+      kind: "unique";
+      /**
+       * Independently round-trip verified CSS selector.
+       */
+      selector: string;
+    }
+  | {
+      /**
+       * Number of candidate selectors verified against the snapshot.
+       */
+      candidatesTried: number;
+      kind: "not_unique";
+      /**
+       * Structured failure reason.
+       */
+      reason: UniqueSelectorFailureReason;
+      /**
+       * Smallest match count (> 1) observed among valid candidates, if any.
+       */
+      smallestMatchCount?: number;
+    };
+/**
+ * Why no unique CSS selector could be verified for a matched element.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UniqueSelectorFailureReason".
+ */
+export type UniqueSelectorFailureReason =
+  "ambiguous_within_bounds" | "candidate_budget_exhausted" | "unselectable_node";
+/**
+ * Which bound stopped `page.locate_text` early.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchTruncation".
+ */
+export type SearchTruncation =
+  | {
+      kind: "max_nodes_visited";
+      /**
+       * Configured `max_nodes_visited` limit.
+       */
+      limit: number;
+    }
+  | {
+      kind: "max_matches";
+      /**
+       * Configured `max_matches` limit.
+       */
+      limit: number;
+    }
+  | {
+      kind: "max_depth";
+      /**
+       * Configured `max_depth` limit.
+       */
+      limit: number;
+    };
+/**
  * How one step of the lost-login recovery ladder ended.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -2389,7 +2861,8 @@ export type PageEventName =
   | "dom_content_loaded"
   | "crash"
   | "close"
-  | "popup";
+  | "popup"
+  | "file_chooser";
 /**
  * One named field (ADR 0147): a value field, a list or rows.
  *
@@ -3117,6 +3590,23 @@ export type StartedAs = "new" | "resumed" | "ended";
  */
 export type RunStateFilesystem = "nfs" | "smb" | "fuse_object_storage";
 /**
+ * Kind of step recorded on a Run's Timeline.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `action`: Browser action step.
+ * - `effect`: Declared Effect step.
+ * - `frame`: Periodic visual frame.
+ * - `network`: Network request or response.
+ * - `console`: Browser console message.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineKind".
+ */
+export type TimelineKind = "action" | "effect" | "frame" | "network" | "console" | (string & {});
+/**
  * Which Operator policy cap a Schedule exceeded (`schedule_cap_exceeded`).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -3302,6 +3792,51 @@ export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_
  * via the `definition` "SitePreference".
  */
 export type SitePreference = "robots_txt" | "crawl_delay" | "use_signals";
+/**
+ * Which bound stopped `page.suggest_related` early.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestTruncation".
+ */
+export type SuggestTruncation =
+  | {
+      kind: "max_nodes_visited";
+      /**
+       * Configured `max_nodes_visited` limit.
+       */
+      limit: number;
+    }
+  | {
+      kind: "max_candidates_evaluated";
+      /**
+       * Configured `max_candidates_evaluated` limit.
+       */
+      limit: number;
+    }
+  | {
+      kind: "max_suggestions";
+      /**
+       * Configured `max_suggestions` limit.
+       */
+      limit: number;
+    }
+  | {
+      kind: "max_members_per_suggestion";
+      /**
+       * Configured `max_members_per_suggestion` limit.
+       */
+      limit: number;
+    };
+/**
+ * Why an example or subtree scope was rejected by `page.suggest_related`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestionExampleInvalidReason".
+ */
+export type SuggestionExampleInvalidReason =
+  "example_not_found" | "ambiguous_example" | "scope_not_found" | "example_outside_subtree";
 /**
  * Why a Named token was refused authority for an operation.
  *
@@ -3861,7 +4396,8 @@ export interface BlockedDetails {
   status?: number | null;
 }
 /**
- * A page body as a handle: its ID, the file that holds it and its size.
+ * A page body as a handle: its ID, the file that holds it, its size and its
+ * canonical WHATWG Encoding name.
  *
  * @experimental
  *
@@ -3873,6 +4409,12 @@ export interface BodyHandle {
    * Its ID, the lowercase hex SHA-256 of its bytes.
    */
   body: string;
+  /**
+   * The canonical WHATWG Encoding name resolved by the Engine for this body
+   * (one of `encoding_rs`'s 39 canonical names, such as `"UTF-8"`,
+   * `"Shift_JIS"`, or `"windows-1252"`, ADR 0119).
+   */
+  encoding: string;
   /**
    * The file that holds it, which a Client on the same machine reads.
    */
@@ -6434,7 +6976,8 @@ export interface LayoutBlock {
 /**
  * A table of the page, in document order, a table inside another listed
  * on its own: each row its cells' text, white space collapsed, a row's
- * header kept as its first cell.
+ * header kept as its first cell. Optional grid fields appear only when
+ * `tables.expand_grid` is enabled (`#4861`).
  *
  * @experimental
  *
@@ -6451,10 +6994,227 @@ export interface Table {
    */
   caption?: string | null;
   /**
+   * Expanded 2D grid or pre-allocation refusal when `expand_grid` is enabled.
+   */
+  grid?: TableGridOutcome;
+  /**
    * Its header rows: its `<thead>`'s, else the rows it begins with whose
    * cells are all `<th>`.
    */
   headerRows: string[][];
+  /**
+   * Enclosing table's index when nested and `expand_grid` is enabled.
+   */
+  parentTableIndex?: number;
+  /**
+   * 0-based document-order table index when `expand_grid` is enabled.
+   */
+  tableIndex?: number;
+}
+/**
+ * Expanded 2D grid linking every position to its original cell and ordered headers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableGrid".
+ */
+export interface TableGrid {
+  /**
+   * Explicit anomalies (overlaps, holes, malformed spans, overflow, truncation).
+   */
+  anomalies?: TableAnomaly[];
+  /**
+   * All original cells in source order.
+   */
+  cells: TableSourceCell[];
+  /**
+   * Number of columns in each row of `rows`.
+   */
+  colCount: number;
+  /**
+   * Number of rows in `rows`.
+   */
+  rowCount: number;
+  /**
+   * Rectangular `row_count x col_count` expanded grid.
+   */
+  rows: TableGridSlot[][];
+  /**
+   * Ordered sections (`head`, `body`, `foot`) and their grid row ranges.
+   */
+  sections: TableSection[];
+  /**
+   * Truncation details when truncated under `overflow_policy: "truncate"`.
+   */
+  truncated?: TableTruncation;
+}
+/**
+ * Details of explicit bounded truncation on an expanded table grid.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableTruncation".
+ */
+export interface TableTruncation {
+  /**
+   * Actual columns kept in the allocated grid.
+   */
+  keptCols: number;
+  /**
+   * Actual rows kept in the allocated grid.
+   */
+  keptRows: number;
+  /**
+   * Configured `max_area`.
+   */
+  maxArea: number;
+  /**
+   * Configured `max_cols`.
+   */
+  maxCols: number;
+  /**
+   * Configured `max_rows`.
+   */
+  maxRows: number;
+  /**
+   * Required columns observed before truncation.
+   */
+  observedCols: number;
+  /**
+   * Required rows observed before truncation.
+   */
+  observedRows: number;
+  /**
+   * Primary bound that triggered truncation.
+   */
+  reason: TableTruncationReason;
+}
+/**
+ * One original `<th>`/`<td>` cell in source order, preserving its identity
+ * across every spanned grid position.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableSourceCell".
+ */
+export interface TableSourceCell {
+  /**
+   * Effective `colspan` (>= 1).
+   */
+  colspan: number;
+  /**
+   * Whitespace-separated HTML `headers` attribute tokens.
+   */
+  headersAttr?: string[];
+  /**
+   * Element `id` attribute when non-empty.
+   */
+  htmlId?: string;
+  /**
+   * 0-based stable cell identity within this table.
+   */
+  id: number;
+  /**
+   * Header (`<th>`) or data (`<td>`).
+   */
+  kind: TableCellKind;
+  /**
+   * Document-order indices of nested tables directly contained in this cell.
+   */
+  nestedTableIndices?: number[];
+  /**
+   * Top-left anchor coordinate in the expanded grid, omitted if truncated before placement.
+   */
+  origin?: GridPosition;
+  /**
+   * Effective `rowspan` (>= 1).
+   */
+  rowspan: number;
+  /**
+   * Explicit HTML `scope` attribute when present and valid.
+   */
+  scope?: TableCellScope;
+  /**
+   * Section containing this cell.
+   */
+  section: TableSectionKind;
+  /**
+   * 0-based row index within its section.
+   */
+  sectionRowIndex: number;
+  /**
+   * 0-based cell index within its `<tr>`.
+   */
+  sourceCellIndex: number;
+  /**
+   * 0-based row index across the table's ordered rows.
+   */
+  sourceRowIndex: number;
+  /**
+   * Collapsed cell text excluding nested tables.
+   */
+  text: string;
+}
+/**
+ * 0-based `(row, col)` coordinate in an expanded table grid.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GridPosition".
+ */
+export interface GridPosition {
+  /**
+   * 0-based expanded grid column index.
+   */
+  col: number;
+  /**
+   * 0-based expanded grid row index.
+   */
+  row: number;
+}
+/**
+ * Reference to an original header cell associated with a grid slot.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableHeaderRef".
+ */
+export interface TableHeaderRef {
+  /**
+   * Original header cell identity.
+   */
+  cellId: number;
+  /**
+   * Collapsed text of the header cell.
+   */
+  text: string;
+}
+/**
+ * One row-group section in an expanded table grid.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TableSection".
+ */
+export interface TableSection {
+  /**
+   * Section kind (`head`, `body`, `foot`).
+   */
+  kind: TableSectionKind;
+  /**
+   * Number of expanded grid rows in this section.
+   */
+  rowCount: number;
+  /**
+   * First expanded grid row index belonging to this section.
+   */
+  startRow: number;
 }
 /**
  * One cookie of a Session, carrying Playwright's fields with an RFC 3339
@@ -7883,6 +8643,24 @@ export interface EveryTrigger {
   every: number;
 }
 /**
+ * Pinned example node.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ExampleTarget".
+ */
+export interface ExampleTarget {
+  /**
+   * Example node locator.
+   */
+  locator: ExampleLocator;
+  /**
+   * Observed snapshot revision.
+   */
+  revision: string;
+}
+/**
  * What `executable_blocked_by_smart_app_control` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8235,6 +9013,70 @@ export interface FieldMatch {
   pattern: string;
 }
 /**
+ * What `file_chooser.set_files` takes: the file chooser from
+ * `page.file_chooser` and the files to attach (empty to clear).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "FileChooserSetFilesParams".
+ */
+export interface FileChooserSetFilesParams {
+  /**
+   * The file chooser handle ID from `page.file_chooser`.
+   */
+  fileChooserId: FileChooserId;
+  /**
+   * The files to set on the file chooser's `<input type="file">`; an empty
+   * list clears the selection. Passing more than one file when
+   * `is_multiple` is false fails at once with `target_unsupported`.
+   */
+  files: InputFile[];
+}
+/**
+ * One file passed to `locator.set_input_files` or `file_chooser.set_files`
+ * (ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into
+ * the Run's directory with `run.upload_file`), `path` (a file on the engine's
+ * machine, refused on a Daemon with accounts), or `name` + `content_base64`
+ * (an in-memory file).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "InputFile".
+ */
+export interface InputFile {
+  /**
+   * The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory
+   * file.
+   */
+  contentBase64?: string | null;
+  /**
+   * Optional MIME type metadata (e.g. `"text/plain"`). Chromium's
+   * `DOM.setFileInputFiles` infers `File.type` from the staged file name's
+   * extension rather than this field.
+   */
+  mimeType?: string | null;
+  /**
+   * The file name exposed on `File.name` (e.g. `"report.txt"`), required
+   * for an in-memory file (`content_base64`) and optional to override the
+   * name of a `path` upload.
+   */
+  name?: string | null;
+  /**
+   * Path to a file on the engine's machine (allowed only on an engine
+   * without accounts; refused on a Daemon with accounts or an Exposed
+   * Daemon, ADR 0056).
+   */
+  path?: string | null;
+  /**
+   * Handle of a file streamed into the Run's directory by `run.upload_file`
+   * (works through any engine: Attached, Daemon, Daemon with accounts or
+   * remote).
+   */
+  uploadId?: UploadId | null;
+}
+/**
  * What `file_write_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8429,9 +9271,9 @@ export interface FormatsRequest {
    */
   perPageMarkdown?: Asked;
   /**
-   * The page's tables, as rows of cells.
+   * Tables (`true` or grid options).
    */
-  tables?: Asked | null;
+  tables?: TablesFormat | null;
   /**
    * The text of the page's main content, a paragraph per block.
    */
@@ -8468,6 +9310,44 @@ export interface MarkdownOptions {
    * Render stable numbered reference links and a reference list.
    */
   numberedLinks?: boolean;
+}
+/**
+ * Options for the `tables` format (`#4861`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TablesOptions".
+ */
+export interface TablesOptions {
+  /**
+   * Expand 2D grid.
+   */
+  expandGrid?: boolean;
+  /**
+   * Max grid area.
+   */
+  maxArea?: number;
+  /**
+   * Max grid columns.
+   */
+  maxCols?: number;
+  /**
+   * Max header refs.
+   */
+  maxHeaderRefs?: number;
+  /**
+   * Max overlap records.
+   */
+  maxOverlaps?: number;
+  /**
+   * Max grid rows.
+   */
+  maxRows?: number;
+  /**
+   * Overflow policy.
+   */
+  overflowPolicy?: GridOverflowPolicy;
 }
 /**
  * Local passage ranking and token budget (`#4866`).
@@ -9547,29 +10427,6 @@ export interface SignerIdentity {
  */
 export interface InitScriptEnded {}
 /**
- * One in-memory file passed to `locator.set_input_files` (ADR 0085).
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "InputFile".
- */
-export interface InputFile {
-  /**
-   * The file's bytes encoded in standard Base64 (RFC 4648).
-   */
-  contentBase64: string;
-  /**
-   * The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
-   * absent.
-   */
-  mimeType?: string | null;
-  /**
-   * The file name exposed on `File.name` (e.g. `"report.txt"`).
-   */
-  name: string;
-}
-/**
  * The Operator policy approval state recorded for an installed Plugin.
  *
  * @experimental
@@ -10359,6 +11216,158 @@ export interface LocalAddressUnavailableDetails {
    * The setting it comes from: `egress.local_addresses`.
    */
   setting: string;
+}
+/**
+ * Applied bounds echoed by `page.locate_text`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocateTextLimits".
+ */
+export interface LocateTextLimits {
+  /**
+   * Whether positional `:nth-of-type(...)` steps were allowed.
+   */
+  allowPositionalSelectors: boolean;
+  /**
+   * Maximum traversal depth below each scope root.
+   */
+  maxDepth: number;
+  /**
+   * Maximum deepest matches returned.
+   */
+  maxMatches: number;
+  /**
+   * Maximum text bytes accumulated per element.
+   */
+  maxNodeTextBytes: number;
+  /**
+   * Maximum elements visited.
+   */
+  maxNodesVisited: number;
+  /**
+   * Maximum candidate selectors verified per match.
+   */
+  maxSelectorCandidates: number;
+  /**
+   * Maximum ancestor hops during selector synthesis.
+   */
+  maxSelectorDepth: number;
+}
+/**
+ * Parameters for `page.locate_text`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocateTextParams".
+ */
+export interface LocateTextParams {
+  /**
+   * Allow positional selectors.
+   */
+  allowPositionalSelectors?: boolean | null;
+  /**
+   * Expected snapshot revision.
+   */
+  expectedRevision?: string;
+  /**
+   * Max traversal depth.
+   */
+  maxDepth?: number;
+  /**
+   * Max matches returned.
+   */
+  maxMatches?: number;
+  /**
+   * Max node text bytes.
+   */
+  maxNodeTextBytes?: number;
+  /**
+   * Max elements visited.
+   */
+  maxNodesVisited?: number;
+  /**
+   * Max selector candidates.
+   */
+  maxSelectorCandidates?: number;
+  /**
+   * Max selector depth.
+   */
+  maxSelectorDepth?: number;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * Text query.
+   */
+  query: TextQuery;
+  /**
+   * Optional CSS scope.
+   */
+  scope?: string;
+}
+/**
+ * Result of `page.locate_text`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocateTextResult".
+ */
+export interface LocateTextResult {
+  /**
+   * Applied traversal, result, and selector limits.
+   */
+  limits: LocateTextLimits;
+  /**
+   * Deepest matches in document order, once each.
+   */
+  matches: TextLocationMatch[];
+  /**
+   * Number of elements visited during traversal.
+   */
+  nodesVisited: number;
+  /**
+   * Revision token of the immutable snapshot searched.
+   */
+  revision: string;
+  /**
+   * Truncation indicator when a bound stopped search or output early.
+   */
+  truncation?: SearchTruncation;
+}
+/**
+ * One deepest matching element in document order.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TextLocationMatch".
+ */
+export interface TextLocationMatch {
+  /**
+   * 0-based document-order element index within this snapshot.
+   */
+  elementIndex: number;
+  /**
+   * Exact matched substring from the element's collapsed text.
+   */
+  matchedText: string;
+  /**
+   * Verified unique CSS selector or explicit failure evidence.
+   */
+  selector: MatchSelector;
+  /**
+   * Lowercase element tag name.
+   */
+  tag: string;
+  /**
+   * Bounded collapsed text of the matched element.
+   */
+  text: string;
 }
 /**
  * What `locator.focus`, `locator.blur` and
@@ -11592,6 +12601,32 @@ export interface NewSessionParams {
   source?: SessionSource | null;
 }
 /**
+ * Mark indicating a Run kept no trace.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NoTraceMark".
+ */
+export interface NoTraceMark {
+  /**
+   * Optional trace folder path.
+   */
+  folder?: string | null;
+  /**
+   * Constant mark (`"no_trace"`).
+   */
+  mark: string;
+  /**
+   * Why no trace was kept.
+   */
+  reason: string;
+  /**
+   * Optional RFC 3339 stop time.
+   */
+  stoppedAt?: string | null;
+}
+/**
  * What `not_a_daemon` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -12301,6 +13336,29 @@ export interface RowsField {
    * What finds each row's element.
    */
   rows: FieldLocator;
+}
+/**
+ * What `page.file_chooser` reports: the page opened a file chooser dialog
+ * intercepted while a `page.on` listener watches `file_chooser` (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageFileChooser".
+ */
+export interface PageFileChooser {
+  /**
+   * The file chooser handle ID, passed to `file_chooser.set_files`.
+   */
+  fileChooserId: FileChooserId;
+  /**
+   * Whether this file chooser accepts multiple files.
+   */
+  isMultiple: boolean;
+  /**
+   * The page that opened the file chooser.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.load`, `page.dom_content_loaded`, `page.crash` and
@@ -15101,6 +16159,66 @@ export interface RefetchDomainRemoved {
   removed: boolean;
 }
 /**
+ * One node belonging to a verified suggested group (or the example itself).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RelatedNode".
+ */
+export interface RelatedNode {
+  /**
+   * 0-based document-order element index within this snapshot.
+   */
+  elementIndex: number;
+  /**
+   * Whether this member is the supplied example element.
+   */
+  isExample: boolean;
+  /**
+   * Lowercase local tag name.
+   */
+  tag: string;
+  /**
+   * Bounded collapsed visible text preview.
+   */
+  text: string;
+}
+/**
+ * One same-snapshot-verified related-node selector suggestion.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RelatedSuggestion".
+ */
+export interface RelatedSuggestion {
+  /**
+   * Sorted deduplicated parent container signatures for the matched group.
+   */
+  containerSignatures: string[];
+  /**
+   * `true` when matched members have more than one distinct parent container signature.
+   */
+  heterogeneousParents: boolean;
+  /**
+   * Matched member nodes in document order (capped by `max_members_per_suggestion`).
+   */
+  members: RelatedNode[];
+  /**
+   * `true` when `total_matched > members.len()`.
+   */
+  membersTruncated: boolean;
+  /**
+   * Verified CSS selector reproducing the exact group on this snapshot.
+   */
+  selector: string;
+  /**
+   * Total number of elements matched by `selector` on the snapshot.
+   */
+  totalMatched: number;
+}
+/**
  * What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -16712,6 +17830,154 @@ export interface RunTarget {
  */
 export interface RunTargetUnbuiltDetails {}
 /**
+ * Parameters for `run.timeline`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunTimelineParams".
+ */
+export interface RunTimelineParams {
+  /**
+   * Start after this step position.
+   */
+  after?: number | null;
+  /**
+   * Optional step kind filter.
+   */
+  kinds?: TimelineKind[] | null;
+  /**
+   * Maximum steps to return.
+   */
+  limit?: number | null;
+  /**
+   * Run ID to read.
+   */
+  runId: RunId;
+}
+/**
+ * Result of `run.timeline`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunTimelineResult".
+ */
+export interface RunTimelineResult {
+  /**
+   * True when no steps remain.
+   */
+  ended: boolean;
+  /**
+   * Cursor for the next page.
+   */
+  nextAfter?: number | null;
+  /**
+   * Present when no trace kept.
+   */
+  noTrace?: NoTraceMark | null;
+  /**
+   * Ordered Timeline steps.
+   */
+  steps: TimelineStep[];
+}
+/**
+ * One step on a Run's Timeline.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineStep".
+ */
+export interface TimelineStep {
+  /**
+   * Optional DOM snapshot artifact handle.
+   */
+  domSnapshot?: TimelineArtifact | null;
+  /**
+   * Optional duration in milliseconds.
+   */
+  durationMs?: number | null;
+  /**
+   * Optional frame artifact handle.
+   */
+  frame?: TimelineArtifact | null;
+  /**
+   * Step kind.
+   */
+  kind: TimelineKind;
+  /**
+   * Optional console level or tier.
+   */
+  level?: string | null;
+  /**
+   * Optional concise text message.
+   */
+  message?: string | null;
+  /**
+   * Optional HTTP method.
+   */
+  method?: string | null;
+  /**
+   * Optional action or event name.
+   */
+  name?: string | null;
+  /**
+   * Optional outcome or error code.
+   */
+  outcome?: string | null;
+  /**
+   * Optional page ID.
+   */
+  pageId?: string | null;
+  /**
+   * Optional HTTP status code.
+   */
+  status?: number | null;
+  /**
+   * Monotonic step position.
+   */
+  stepId: number;
+  /**
+   * RFC 3339 UTC timestamp.
+   */
+  timestamp: string;
+  /**
+   * Optional associated URL.
+   */
+  url?: string | null;
+}
+/**
+ * Content-bound artifact handle on a Timeline step.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineArtifact".
+ */
+export interface TimelineArtifact {
+  /**
+   * MIME content type.
+   */
+  contentType: string;
+  /**
+   * SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Artifact handle ID.
+   */
+  handleId: string;
+  /**
+   * Artifact kind (`"frame"` or `"dom_snapshot"`).
+   */
+  kind: string;
+  /**
+   * Byte length.
+   */
+  size: number;
+}
+/**
  * A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
  *
  * @experimental
@@ -16751,6 +18017,31 @@ export interface RunTraceResult {
    * The Run's trace copy, or null when the Run keeps no trace.
    */
   trace?: RunTrace | null;
+}
+/**
+ * What `run.upload_file` takes: the live Run, the file name exposed to the
+ * page, and optional MIME type.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunUploadFileParams".
+ */
+export interface RunUploadFileParams {
+  /**
+   * Optional MIME type for the file.
+   */
+  mimeType?: string | null;
+  /**
+   * The file name exposed on `File.name` (e.g. `"upload.txt"`): one safe
+   * file name with no path separators or traversal parts (ADR 0067).
+   */
+  name: string;
+  /**
+   * The live Run whose directory holds the uploaded file until the Run is
+   * discarded.
+   */
+  runId: RunId;
 }
 /**
  * What `sample.echo` repeats.
@@ -18479,6 +19770,22 @@ export interface SitePreferencesRefusedDetails {
   reason: SitePreference;
 }
 /**
+ * Typed details for [`SNAPSHOT_STALE`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SnapshotStaleDetails".
+ */
+export interface SnapshotStaleDetails {
+  /**
+   * Current observation revision.
+   */
+  actual: string;
+  /**
+   * Expected observation revision.
+   */
+  expected: string;
+}
+/**
  * Where a Client reconnects to receive a Run's event stream directly from its
  * owning Group member (ADR 0055).
  *
@@ -18513,6 +19820,182 @@ export interface SubscriptionEnded {
    * reachable `daemon.advertise_url` (ADR 0055).
    */
   redirect?: StreamRedirect | null;
+}
+/**
+ * Applied bounds echoed by `page.suggest_related`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestRelatedLimits".
+ */
+export interface SuggestRelatedLimits {
+  /**
+   * Whether single-node suggestions were allowed.
+   */
+  includeSingleton: boolean;
+  /**
+   * Maximum ancestor levels walked from the example.
+   */
+  maxAncestorDepth: number;
+  /**
+   * Maximum candidate selectors evaluated against the snapshot.
+   */
+  maxCandidatesEvaluated: number;
+  /**
+   * Maximum matched member nodes serialized per suggestion.
+   */
+  maxMembersPerSuggestion: number;
+  /**
+   * Maximum text bytes captured per member preview.
+   */
+  maxNodeTextBytes: number;
+  /**
+   * Maximum elements inspected while indexing the declared subtree.
+   */
+  maxNodesVisited: number;
+  /**
+   * Maximum verified suggestions returned.
+   */
+  maxSuggestions: number;
+}
+/**
+ * Parameters for `page.suggest_related`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestRelatedParams".
+ */
+export interface SuggestRelatedParams {
+  /**
+   * Pinned example node.
+   */
+  example: ExampleTarget;
+  /**
+   * Allow singleton groups.
+   */
+  includeSingleton?: boolean | null;
+  /**
+   * Max ancestor depth.
+   */
+  maxAncestorDepth?: number;
+  /**
+   * Max candidates evaluated.
+   */
+  maxCandidatesEvaluated?: number;
+  /**
+   * Max members per suggestion.
+   */
+  maxMembersPerSuggestion?: number;
+  /**
+   * Max node text bytes.
+   */
+  maxNodeTextBytes?: number;
+  /**
+   * Max elements visited.
+   */
+  maxNodesVisited?: number;
+  /**
+   * Max suggestions returned.
+   */
+  maxSuggestions?: number;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * Subtree boundary CSS.
+   */
+  subtreeScope?: string;
+}
+/**
+ * Result of `page.suggest_related`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestRelatedResult".
+ */
+export interface SuggestRelatedResult {
+  /**
+   * Ambiguity evidence across and within returned suggestions.
+   */
+  ambiguity: SuggestionAmbiguity;
+  /**
+   * Number of candidate selectors evaluated against the snapshot.
+   */
+  candidatesEvaluated: number;
+  /**
+   * Resolved example node.
+   */
+  example: RelatedNode;
+  /**
+   * Applied traversal, candidate, and output bounds.
+   */
+  limits: SuggestRelatedLimits;
+  /**
+   * Candidates omitted because they failed exact reproduction or crossed the declared subtree boundary.
+   */
+  omittedUnreproducible: number;
+  /**
+   * Revision token of the immutable snapshot analyzed.
+   */
+  revision: string;
+  /**
+   * Reproducible verified suggestions ordered most specific/coherent first.
+   */
+  suggestions: RelatedSuggestion[];
+  /**
+   * Truncation indicator when any bound stopped traversal, evaluation, or output early.
+   */
+  truncation?: SuggestTruncation;
+}
+/**
+ * Summary of ambiguity detected for a `page.suggest_related` response.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestionAmbiguity".
+ */
+export interface SuggestionAmbiguity {
+  /**
+   * Count of distinct reproducible member sets found before `max_suggestions` truncation.
+   */
+  distinctGroupCount: number;
+  /**
+   * `true` when multiple distinct groups or mixed-container groups exist.
+   */
+  isAmbiguous: boolean;
+  /**
+   * Structured evidence explaining why the result is ambiguous.
+   */
+  reasons?: AmbiguityReason[];
+}
+/**
+ * Typed details for [`SUGGESTION_EXAMPLE_INVALID`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SuggestionExampleInvalidDetails".
+ */
+export interface SuggestionExampleInvalidDetails {
+  /**
+   * Match count for an ambiguous example selector.
+   */
+  matchCount?: number;
+  /**
+   * Structured rejection reason.
+   */
+  reason: SuggestionExampleInvalidReason;
+  /**
+   * Declared subtree scope when applicable.
+   */
+  scope?: string;
+  /**
+   * Rejected example selector when applicable.
+   */
+  selector?: string;
 }
 /**
  * What the governor read and decided at one sample: the payload of
@@ -18606,6 +20089,22 @@ export interface TargetUnsupportedDetails {
    * action follows it), as its opening tag and text start.
    */
   found: string;
+}
+/**
+ * Typed details for [`TEXT_PATTERN_INVALID`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TextPatternInvalidDetails".
+ */
+export interface TextPatternInvalidDetails {
+  /**
+   * Rejected pattern string.
+   */
+  pattern: string;
+  /**
+   * Why the pattern was rejected.
+   */
+  reason: string;
 }
 /**
  * What `token_not_authorized` details.
@@ -18719,6 +20218,50 @@ export interface TraceSaved {
   written: boolean;
 }
 /**
+ * Answer for `trace.step_artifact`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TraceStepArtifact".
+ */
+export interface TraceStepArtifact {
+  /**
+   * MIME content type.
+   */
+  contentType: string;
+  /**
+   * SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Byte length streamed.
+   */
+  size: number;
+}
+/**
+ * Parameters for `trace.step_artifact`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TraceStepArtifactParams".
+ */
+export interface TraceStepArtifactParams {
+  /**
+   * Expected SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Step artifact handle ID.
+   */
+  handleId: string;
+  /**
+   * Run ID owning the artifact.
+   */
+  runId: RunId;
+}
+/**
  * What `trace.stream` takes.
  *
  * @experimental
@@ -18753,6 +20296,35 @@ export interface TraceStreamed {
    * The file's size in bytes.
    */
   size: number;
+}
+/**
+ * What `run.upload_file` answers once every chunk has been written to the
+ * Run's directory.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UploadedFile".
+ */
+export interface UploadedFile {
+  /**
+   * The file name kept for `File.name`.
+   */
+  name: string;
+  /**
+   * The SHA-256 of the uploaded bytes in lowercase hexadecimal.
+   */
+  sha256: string;
+  /**
+   * Total bytes written.
+   */
+  size: number;
+  /**
+   * Handle naming the staged file in the Run's directory, passed in
+   * `InputFile.upload_id` to `locator.set_input_files` or
+   * `file_chooser.set_files`.
+   */
+  uploadId: UploadId;
 }
 /**
  * What `usage.list` takes.

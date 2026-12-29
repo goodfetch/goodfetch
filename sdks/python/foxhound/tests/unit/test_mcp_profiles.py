@@ -108,7 +108,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 65,
+                "count": 67,
                 "tools": [
                     "crawl_map",
                     "crawl_read",
@@ -148,6 +148,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -157,6 +158,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_add_seed",
                     "run_export",
@@ -176,7 +178,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 165972,
+                "wire_bytes": 162195,
             },
             "data": {
                 "count": 11,
@@ -193,10 +195,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_rejected_records",
                     "run_report",
                 ],
-                "wire_bytes": 16842,
+                "wire_bytes": 16816,
             },
             "browser": {
-                "count": 54,
+                "count": 56,
                 "tools": [
                     "identity_list",
                     "locator_aria_snapshot",
@@ -233,6 +235,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -242,6 +245,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_finish",
                     "run_new_session",
@@ -253,10 +257,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 137172,
+                "wire_bytes": 133340,
             },
             "agent": {
-                "count": 54,
+                "count": 56,
                 "tools": [
                     "identity_list",
                     "locator_aria_snapshot",
@@ -293,6 +297,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -302,6 +307,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "run_finish",
                     "run_new_session",
@@ -313,10 +319,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 137172,
+                "wire_bytes": 133340,
             },
             "run": {
-                "count": 22,
+                "count": 23,
                 "tools": [
                     "catalog_run_start",
                     "recipe_start",
@@ -331,6 +337,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_resume",
                     "run_start",
                     "run_stop",
+                    "run_timeline",
                     "run_usage",
                     "schedule_create",
                     "schedule_delete",
@@ -341,11 +348,11 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 33501,
+                "wire_bytes": 33897,
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 135,
+                "count": 138,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -424,6 +431,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_keyboard_press",
                     "page_keyboard_type",
                     "page_keyboard_up",
+                    "page_locate_text",
                     "page_mouse_click",
                     "page_mouse_dblclick",
                     "page_mouse_down",
@@ -433,6 +441,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_pause",
                     "page_read",
                     "page_reload",
+                    "page_suggest_related",
                     "page_touchscreen_tap",
                     "plugin_list",
                     "plugin_search",
@@ -462,6 +471,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_seeds",
                     "run_start",
                     "run_stop",
+                    "run_timeline",
                     "run_usage",
                     "sample_crawl",
                     "sample_echo",
@@ -483,7 +493,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 251169,
+                "wire_bytes": 247806,
             },
         }
     )

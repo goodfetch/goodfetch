@@ -335,11 +335,7 @@ impl SparseGrid {
         };
         let body_rows = rows.split_off(header_count);
 
-        Ok(Some(Table {
-            caption,
-            header_rows: rows,
-            body_rows,
-        }))
+        Ok(Some(Table::ordinary(caption, rows, body_rows)))
     }
 }
 
@@ -420,11 +416,7 @@ pub(super) fn build_dense_table(
 
     let header_count = declared_header_rows.min(rows.len());
     let body_rows = rows.split_off(header_count);
-    Ok(Some(Table {
-        caption,
-        header_rows: rows,
-        body_rows,
-    }))
+    Ok(Some(Table::ordinary(caption, rows, body_rows)))
 }
 
 /// Ordered content items within one slide or sheet section.

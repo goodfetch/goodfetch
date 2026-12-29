@@ -95,6 +95,11 @@ pub struct SinkPluginProbeResult {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub delivered: BTreeMap<String, u64>,
+    /// Set when the destination holds a higher run epoch and refused this copy
+    /// as a zombie (ADR 0003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub superseded_run_epoch: Option<u64>,
 }
 
 /// What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered
@@ -385,11 +390,24 @@ mod tests {
         let probe = SinkPluginProbeResult {
             guarantee_class: GuaranteeClass::Keyed,
             delivered: std::collections::BTreeMap::from([("items".to_owned(), 3)]),
+            superseded_run_epoch: None,
         };
         let probe_wire = serde_json::to_value(&probe).unwrap();
+        assert!(probe_wire.get("superseded_run_epoch").is_none());
         assert_eq!(
             serde_json::from_value::<SinkPluginProbeResult>(probe_wire.clone()).unwrap(),
             probe
+        );
+        let superseded_probe = SinkPluginProbeResult {
+            guarantee_class: GuaranteeClass::Fenced,
+            delivered: std::collections::BTreeMap::new(),
+            superseded_run_epoch: Some(4),
+        };
+        let superseded_wire = serde_json::to_value(&superseded_probe).unwrap();
+        assert_eq!(superseded_wire["superseded_run_epoch"], json!(4));
+        assert_eq!(
+            serde_json::from_value::<SinkPluginProbeResult>(superseded_wire).unwrap(),
+            superseded_probe
         );
         let mut extra_probe = probe_wire;
         extra_probe["unexpected"] = json!(true);

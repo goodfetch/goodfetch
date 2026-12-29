@@ -443,7 +443,7 @@ async fn approve_model_action(
     context: &CallContext,
     action: ApprovalAction,
 ) -> Result<Option<String>, CallError> {
-    if !context.surface().acts_for_model() {
+    if !context.acts_for_model() {
         return Ok(None);
     }
     let person = approvals
@@ -533,7 +533,7 @@ pub(crate) async fn import_identity(
     let resolved = snapshot
         .resolved()
         .map_err(|error| settings_error(error, context))?;
-    let policy = session_source_policy(resolved, context, context.surface().acts_for_model(), true);
+    let policy = session_source_policy(resolved, context, context.acts_for_model(), true);
     check_session_source_policy(&params.source, SettingsLayer::Run, &policy)
         .map_err(|error| settings_error(&error, context))?;
     let source_kind = params.source.kind().to_owned();

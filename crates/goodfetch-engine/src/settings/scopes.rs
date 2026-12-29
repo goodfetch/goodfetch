@@ -163,54 +163,55 @@ fn overlay_values(connection: Values, own: Values) -> Map<String, Value> {
 /// them as unapplied / inactive (ADR 0103).
 pub type InheritedUnapplied = Vec<(&'static str, Value, Product)>;
 
-/// Like [`beneath_connection`], for a Run of `run_product` on an engine of
-/// `engine`: any key set only on `connection` (not `own`) whose Product
+/// Connection settings and call-own settings kept separate so trusted
+/// Connection settings resolve beneath per-call restrictions (ADR 0092).
+pub type SplitSettings = (Map<String, Value>, Map<String, Value>);
+
+/// Connection settings, call-own settings, and Connection-only unapplied keys
+/// for a Run of a given Product (ADRs 0092 and 0103).
+pub(crate) type SplitRunSettings = (Map<String, Value>, Map<String, Value>, InheritedUnapplied);
+
+/// Keeps the Connection's own settings separate from the Run's own `own` so
+/// the resolver can apply trusted Connection settings beneath per-call model
+/// restrictions (ADR 0092), while collecting Connection-only keys that
 /// `run_product` does not honour (such as `sinks` inherited from a Foxhound
-/// Connection into a Collie Run) is returned separately as unapplied rather
-/// than placed in the Run's own layer, so the Run starts and `config.explain`
-/// shows it inactive (ADR 0103).
+/// Connection into a Collie Run) into [`InheritedUnapplied`] (ADR 0103).
 ///
 /// # Errors
 ///
 /// As [`Values::read`], for either.
-pub fn beneath_connection_for_run(
+pub(crate) fn split_connection_for_run(
     connection: &Map<String, Value>,
     own: &Map<String, Value>,
     engine: Product,
     run_product: Product,
-) -> Result<(Map<String, Value>, InheritedUnapplied), SettingsError> {
+) -> Result<SplitRunSettings, SettingsError> {
     if connection.is_empty() {
-        return Ok((own.clone(), Vec::new()));
+        return Ok((Map::new(), own.clone(), Vec::new()));
     }
     let connection = Values::read(SettingsLayer::Run, connection, engine)?;
-    let own = Values::read(SettingsLayer::Run, own, engine)?;
-    let mut layer = Map::new();
+    let own_values = Values::read(SettingsLayer::Run, own, engine)?;
+    let mut kept_connection = Map::new();
     let mut inherited_unapplied = Vec::new();
     for (key, value) in connection.into_applied() {
         let product = setting_product(key);
-        if !run_product.contains(product) && own.get(key).is_none() {
+        if !run_product.contains(product) && own_values.get(key).is_none() {
             inherited_unapplied.push((key, value, product));
         } else {
-            layer.insert(key.to_owned(), value);
+            kept_connection.insert(key.to_owned(), value);
         }
     }
-    for (key, value) in own.into_applied() {
-        let value = match (layer.get(key), setting(key)) {
-            (Some(below), Some(setting)) => over(setting, below, &value),
-            _ => value,
-        };
-        layer.insert(key.to_owned(), value);
-    }
-    Ok((layer, inherited_unapplied))
+    Ok((kept_connection, own.clone(), inherited_unapplied))
 }
 
 /// Preliminary run-layer settings for staging a remote Checkpoint before its
 /// recorded Recipe is read: validates all Collie-honoured keys in `connection`
 /// and `own` (so unknown keys and malformed Collie values fail immediately),
-/// merges `connection` beneath `own`, and retains only download-relevant keys
-/// (`checkpoint.object_storage.*`, `egress.*`, `secrets.*`, `timeout.*`) for
-/// the preliminary [`Opening`](super::Opening) so unrelated authority, lock,
-/// or Foxhound `others_part` checks are left to the full post-staging
+/// keeps `connection` and `own` separate so trusted Connection settings survive
+/// per-call model restrictions (ADR 0092), and retains only download-relevant
+/// keys (`checkpoint.object_storage.*`, `egress.*`, `secrets.*`, `timeout.*`)
+/// for the preliminary [`Opening`](super::Opening) so unrelated authority,
+/// lock, or Foxhound `others_part` checks are left to the full post-staging
 /// resolution (preserving ADR 0096 error parity between local and remote
 /// resume).
 ///
@@ -218,15 +219,23 @@ pub fn beneath_connection_for_run(
 ///
 /// `setting_unknown` or `setting_invalid` for any Collie-honoured key in
 /// `connection` or `own`.
-pub fn beneath_connection_for_staging(
+pub(crate) fn split_connection_for_staging(
     connection: &Map<String, Value>,
     own: &Map<String, Value>,
-) -> Result<Map<String, Value>, SettingsError> {
+) -> Result<SplitSettings, SettingsError> {
     let connection = Values::read_for_product(SettingsLayer::Run, connection, Product::Collie)?;
     let own = Values::read_for_product(SettingsLayer::Run, own, Product::Collie)?;
-    let mut layer = overlay_values(connection, own);
-    layer.retain(|key, _| is_staging_download_key(key));
-    Ok(layer)
+    let kept_connection = connection
+        .into_applied()
+        .filter(|(key, _)| is_staging_download_key(key))
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    let kept_own = own
+        .into_applied()
+        .filter(|(key, _)| is_staging_download_key(key))
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    Ok((kept_connection, kept_own))
 }
 
 /// Whether `key` affects downloading a remote object-storage Checkpoint before

@@ -131,7 +131,7 @@ from goodfetch_foxhound.selection import (
 )
 
 if TYPE_CHECKING:
-    from goodfetch_collie_client.generated.models import AriaRole
+    from goodfetch_collie_client.generated.models import AriaRole, TextLocationMatch
 
     from goodfetch_foxhound.generated.models import (
         AdmissionDecision,
@@ -205,7 +205,7 @@ if TYPE_CHECKING:
         YieldStatus,
     )
 
-_LAZY_COLLIE_MODELS = frozenset({"AriaRole"})
+_LAZY_COLLIE_MODELS = frozenset({"AriaRole", "TextLocationMatch"})
 _LAZY_FOXHOUND_MODELS = frozenset(
     {
         "AdmissionDecision",
@@ -444,6 +444,7 @@ __all__ = [
     "StaticResourceKind",
     "StopRunOutcome",
     "StopRunTarget",
+    "TextLocationMatch",
     "TextMatch",
     "UnsentReason",
     "YieldComparisonInput",

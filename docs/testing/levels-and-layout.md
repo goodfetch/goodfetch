@@ -64,7 +64,7 @@ The gateway cases, with their `covers`:
 
 - `a-collie-client-and-a-foxhound-client-are-each-answered-as-their-product` (`story:14-14`, `story:14-15`): a Collie Client's `hello` is answered as Collie; a Foxhound Client's as Foxhound, or with `not_in_product` by a gateway that runs no Foxhound engine (the Stub gateway given no `--foxhound`).
 - `a-client-of-another-protocol-version-is-refused-at-hello` (`story:14-14`): a Client's `hello` of the next protocol minor answers `protocol_version_unsupported`, the Daemon's version rule (ADR 0066).
-- `a-models-client-is-held-to-a-models-settings-behind-the-gateway` (`story:14-14`): a model's Client meets the rules it meets locally (ADR 0092), the gateway naming its surface to the engine (`client_surface`): `proxy.server` on its run and on its Session answers `setting_locked`.
+- `a-models-client-is-held-to-a-models-settings-behind-the-gateway` (`story:14-14`): a model's Client meets the rules it meets locally (ADR 0092), the gateway naming its surface to the engine (`client_surface`): `proxy.server` on its run and on its Session answers `setting_locked`, and per-call `_meta.acting_for_model: true` on a shared program Connection meets the same restriction without altering interleaved direct program calls.
 - `a-collie-clients-run-lands-on-collies-engine` (`story:14-14`): ADR 0096's row for a Client, needing Collie.
 - `a-foxhound-clients-run-lands-on-foxhounds-engine` (`story:14-15`): the same row, needing Foxhound.
 - `a-start-naming-a-known-run-id-goes-to-that-runs-engine` (`story:14-17`): a start naming a Run ID the gateway's index holds stays on that run's engine, which answers it with `run_conflict` for its other inputs.

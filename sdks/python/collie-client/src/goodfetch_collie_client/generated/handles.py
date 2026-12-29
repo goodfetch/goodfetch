@@ -26,7 +26,7 @@ from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS
 from .settings import DEPRECATED_SETTINGS, PageSettings, SessionSettings, SessionSourceCDPURL, SessionSourceCookieHeader, SessionSourceInstalledBrowser, SessionSourceProfileDirectory, SessionSourceRunningBrowser, SessionSourceSavedIdentity, SessionSourceStateFile
 
 if TYPE_CHECKING:
-    from . import models
+    from . import models, open_values
 else:
     class _LazyModels:
         """Defers importing `.models` until an attribute is accessed at runtime."""
@@ -178,6 +178,21 @@ class AsyncRun(AsyncHandle):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, await self._host.call("run.stop", params, timeout_setting="timeout.close"))
+
+    async def timeline(self, *, after: int | None | NotGiven = not_given, kinds: list[open_values.TimelineKind] | None | NotGiven = not_given, limit: int | None | NotGiven = not_given) -> models.RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        params = models.RunTimelineParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(kinds, NotGiven):
+            params.kinds = kinds
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        return result_of(models.RunTimelineResult, await self._host.call("run.timeline", params))
 
     async def trace(self) -> AsyncRunTrace | None:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
@@ -414,6 +429,7 @@ _PAGE_EVENTS: dict[str, tuple[str, str]] = {
     "crash": ("crash", "PageFired"),
     "close": ("close", "PageFired"),
     "popup": ("popup", "PagePopup"),
+    "filechooser": ("file_chooser", "PageFileChooser"),
 }
 """Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model name of what its listener gets."""
 
@@ -745,6 +761,33 @@ class AsyncPage(AsyncPageLocators):
         warn_experimental("page.local_storage")
         return result_of(models.PageStorageResult, await self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
+    async def locate_text(self, query: models.TextQuery, *, allow_positional_selectors: bool | None | NotGiven = not_given, expected_revision: str | NotGiven = not_given, max_depth: int | NotGiven = not_given, max_matches: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_selector_candidates: int | NotGiven = not_given, max_selector_depth: int | NotGiven = not_given, scope: str | NotGiven = not_given) -> models.LocateTextResult:
+        """Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.locate_text")
+        params = models.LocateTextParams(page_id=self._host.id, query=query)
+        if not isinstance(allow_positional_selectors, NotGiven):
+            params.allow_positional_selectors = allow_positional_selectors
+        if not isinstance(expected_revision, NotGiven):
+            params.expected_revision = expected_revision
+        if not isinstance(max_depth, NotGiven):
+            params.max_depth = max_depth
+        if not isinstance(max_matches, NotGiven):
+            params.max_matches = max_matches
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_selector_candidates, NotGiven):
+            params.max_selector_candidates = max_selector_candidates
+        if not isinstance(max_selector_depth, NotGiven):
+            params.max_selector_depth = max_selector_depth
+        if not isinstance(scope, NotGiven):
+            params.scope = scope
+        return result_of(models.LocateTextResult, await self._host.call("page.locate_text", params))
+
     async def new_cdp_session(self) -> AsyncCDPSession:
         """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
 
@@ -821,6 +864,31 @@ class AsyncPage(AsyncPageLocators):
         """
         warn_experimental("page.session_storage")
         return result_of(models.PageStorageResult, await self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    async def suggest_related(self, example: models.ExampleTarget, *, include_singleton: bool | None | NotGiven = not_given, max_ancestor_depth: int | NotGiven = not_given, max_candidates_evaluated: int | NotGiven = not_given, max_members_per_suggestion: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_suggestions: int | NotGiven = not_given, subtree_scope: str | NotGiven = not_given) -> models.SuggestRelatedResult:
+        """Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.suggest_related")
+        params = models.SuggestRelatedParams(page_id=self._host.id, example=example)
+        if not isinstance(include_singleton, NotGiven):
+            params.include_singleton = include_singleton
+        if not isinstance(max_ancestor_depth, NotGiven):
+            params.max_ancestor_depth = max_ancestor_depth
+        if not isinstance(max_candidates_evaluated, NotGiven):
+            params.max_candidates_evaluated = max_candidates_evaluated
+        if not isinstance(max_members_per_suggestion, NotGiven):
+            params.max_members_per_suggestion = max_members_per_suggestion
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_suggestions, NotGiven):
+            params.max_suggestions = max_suggestions
+        if not isinstance(subtree_scope, NotGiven):
+            params.subtree_scope = subtree_scope
+        return result_of(models.SuggestRelatedResult, await self._host.call("page.suggest_related", params))
 
     async def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -937,6 +1005,9 @@ class AsyncPage(AsyncPageLocators):
     @overload
     def on(self, event: Literal["popup"], listener: AsyncListener[models.PagePopup]) -> Subscription: ...
 
+    @overload
+    def on(self, event: Literal["filechooser"], listener: AsyncListener[models.PageFileChooser]) -> Subscription: ...
+
     def on(self, event: str, listener: AsyncListener[Any]) -> Subscription:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
 
@@ -954,6 +1025,7 @@ class AsyncPage(AsyncPageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1543,6 +1615,21 @@ class Run(Handle):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, self._host.call("run.stop", params, timeout_setting="timeout.close"))
 
+    def timeline(self, *, after: int | None | NotGiven = not_given, kinds: list[open_values.TimelineKind] | None | NotGiven = not_given, limit: int | None | NotGiven = not_given) -> models.RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        params = models.RunTimelineParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(kinds, NotGiven):
+            params.kinds = kinds
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        return result_of(models.RunTimelineResult, self._host.call("run.timeline", params))
+
     def trace(self) -> RunTrace | None:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
 
@@ -2084,6 +2171,33 @@ class Page(PageLocators):
         warn_experimental("page.local_storage")
         return result_of(models.PageStorageResult, self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
+    def locate_text(self, query: models.TextQuery, *, allow_positional_selectors: bool | None | NotGiven = not_given, expected_revision: str | NotGiven = not_given, max_depth: int | NotGiven = not_given, max_matches: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_selector_candidates: int | NotGiven = not_given, max_selector_depth: int | NotGiven = not_given, scope: str | NotGiven = not_given) -> models.LocateTextResult:
+        """Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.locate_text")
+        params = models.LocateTextParams(page_id=self._host.id, query=query)
+        if not isinstance(allow_positional_selectors, NotGiven):
+            params.allow_positional_selectors = allow_positional_selectors
+        if not isinstance(expected_revision, NotGiven):
+            params.expected_revision = expected_revision
+        if not isinstance(max_depth, NotGiven):
+            params.max_depth = max_depth
+        if not isinstance(max_matches, NotGiven):
+            params.max_matches = max_matches
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_selector_candidates, NotGiven):
+            params.max_selector_candidates = max_selector_candidates
+        if not isinstance(max_selector_depth, NotGiven):
+            params.max_selector_depth = max_selector_depth
+        if not isinstance(scope, NotGiven):
+            params.scope = scope
+        return result_of(models.LocateTextResult, self._host.call("page.locate_text", params))
+
     def new_cdp_session(self) -> CDPSession:
         """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
 
@@ -2160,6 +2274,31 @@ class Page(PageLocators):
         """
         warn_experimental("page.session_storage")
         return result_of(models.PageStorageResult, self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    def suggest_related(self, example: models.ExampleTarget, *, include_singleton: bool | None | NotGiven = not_given, max_ancestor_depth: int | NotGiven = not_given, max_candidates_evaluated: int | NotGiven = not_given, max_members_per_suggestion: int | NotGiven = not_given, max_node_text_bytes: int | NotGiven = not_given, max_nodes_visited: int | NotGiven = not_given, max_suggestions: int | NotGiven = not_given, subtree_scope: str | NotGiven = not_given) -> models.SuggestRelatedResult:
+        """Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.suggest_related")
+        params = models.SuggestRelatedParams(page_id=self._host.id, example=example)
+        if not isinstance(include_singleton, NotGiven):
+            params.include_singleton = include_singleton
+        if not isinstance(max_ancestor_depth, NotGiven):
+            params.max_ancestor_depth = max_ancestor_depth
+        if not isinstance(max_candidates_evaluated, NotGiven):
+            params.max_candidates_evaluated = max_candidates_evaluated
+        if not isinstance(max_members_per_suggestion, NotGiven):
+            params.max_members_per_suggestion = max_members_per_suggestion
+        if not isinstance(max_node_text_bytes, NotGiven):
+            params.max_node_text_bytes = max_node_text_bytes
+        if not isinstance(max_nodes_visited, NotGiven):
+            params.max_nodes_visited = max_nodes_visited
+        if not isinstance(max_suggestions, NotGiven):
+            params.max_suggestions = max_suggestions
+        if not isinstance(subtree_scope, NotGiven):
+            params.subtree_scope = subtree_scope
+        return result_of(models.SuggestRelatedResult, self._host.call("page.suggest_related", params))
 
     def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -2276,6 +2415,9 @@ class Page(PageLocators):
     @overload
     def on(self, event: Literal["popup"], listener: Listener[models.PagePopup]) -> Subscription: ...
 
+    @overload
+    def on(self, event: Literal["filechooser"], listener: Listener[models.PageFileChooser]) -> Subscription: ...
+
     def on(self, event: str, listener: Listener[Any]) -> Subscription:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
 
@@ -2293,6 +2435,7 @@ class Page(PageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

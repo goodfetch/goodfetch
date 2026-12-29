@@ -1087,6 +1087,17 @@ impl ErrorCode {
     /// `skill install` found a folder of a skill's name in the skills folder that it did not install, or one it installed that was changed since, and refused to replace it. The message names the folder; no skill is written.
     pub const SKILL_INSTALL_REFUSED: Self = ErrorCode::from_static("skill_install_refused");
 
+    /// `snapshot_stale`, in the `page` group, retryable.
+    ///
+    /// The expected snapshot or example revision no longer matches the page's current document observation.
+    pub const SNAPSHOT_STALE: Self = ErrorCode::from_static("snapshot_stale");
+
+    /// `suggestion_example_invalid`, in the `page` group, not retryable.
+    ///
+    /// The example or declared subtree scope for `page.suggest_related` could not be resolved uniquely (missing example, ambiguous example, missing scope, or example outside subtree).
+    pub const SUGGESTION_EXAMPLE_INVALID: Self =
+        ErrorCode::from_static("suggestion_example_invalid");
+
     /// `target_not_unique`, in the `page` group, not retryable.
     ///
     /// The locator still matched several elements when the action's timeout passed, so the action did nothing. The details list every match, each with a locator that reaches it alone, and `limit` names the timeout's setting; a longer timeout would not fix the locator.
@@ -1096,6 +1107,11 @@ impl ErrorCode {
     ///
     /// The element the locator matched is of the wrong kind for this action, after following a `<label>` to its control where the action follows it (for example, `fill` on a `<div>`, `select_option` on an `<input>`, `set_input_files` on a `<button>`, or `uncheck` on a radio button). Fails at once without waiting; `action`, `accepts` and `found` name what was asked, what the action takes and what matched.
     pub const TARGET_UNSUPPORTED: Self = ErrorCode::from_static("target_unsupported");
+
+    /// `text_pattern_invalid`, in the `program` group, not retryable.
+    ///
+    /// The literal or regular expression pattern passed to `page.locate_text` is empty or failed to compile.
+    pub const TEXT_PATTERN_INVALID: Self = ErrorCode::from_static("text_pattern_invalid");
 
     /// `token_not_authorized`, in the `refused` group, not retryable.
     ///
@@ -1341,8 +1357,11 @@ impl ErrorCode {
         Self::SETUP_REQUIRED,
         Self::SITE_PREFERENCES_REFUSED,
         Self::SKILL_INSTALL_REFUSED,
+        Self::SNAPSHOT_STALE,
+        Self::SUGGESTION_EXAMPLE_INVALID,
         Self::TARGET_NOT_UNIQUE,
         Self::TARGET_UNSUPPORTED,
+        Self::TEXT_PATTERN_INVALID,
         Self::TOKEN_NOT_AUTHORIZED,
         Self::TOO_MANY_CALLS,
         Self::TOO_MANY_REDIRECTS,

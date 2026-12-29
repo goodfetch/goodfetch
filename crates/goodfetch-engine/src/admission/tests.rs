@@ -24,7 +24,7 @@ use goodfetch_protocol::catalog::Product;
 
 use super::{
     Admission, Admitted, BesideShared, Ended, Gate, Held, Journal, Keys, PermitAnswer, Placement,
-    RateCap, Room, SecondCopies, Waiting, rate_cap_of,
+    RateCap, Refill, Room, SecondCopies, Waiting, rate_cap_of,
 };
 
 impl Admission {
@@ -566,7 +566,11 @@ impl Gate for InOrder {
         Some(Admitted {
             id: id.to_owned(),
             key: "shop.test".to_owned(),
-            drained: self.waiting.is_empty(),
+            refill: if self.waiting.is_empty() {
+                Refill::QueueEmpty
+            } else {
+                Refill::None
+            },
             refused_until: None,
         })
     }
@@ -926,7 +930,11 @@ impl Gate for RecordingGate {
         Some(Admitted {
             id: id.to_owned(),
             key: key.to_owned(),
-            drained: self.waiting.is_empty(),
+            refill: if self.waiting.is_empty() {
+                Refill::QueueEmpty
+            } else {
+                Refill::None
+            },
             refused_until: None,
         })
     }
@@ -1230,7 +1238,11 @@ impl Gate for DynamicGate {
         Some(Admitted {
             id: id.to_owned(),
             key: key.to_owned(),
-            drained: self.waiting.is_empty(),
+            refill: if self.waiting.is_empty() {
+                Refill::QueueEmpty
+            } else {
+                Refill::None
+            },
             refused_until: None,
         })
     }
@@ -2039,7 +2051,11 @@ fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
             Some(Admitted {
                 id: id.to_owned(),
                 key: key.to_owned(),
-                drained: self.waiting.is_empty(),
+                refill: if self.waiting.is_empty() {
+                    Refill::QueueEmpty
+                } else {
+                    Refill::None
+                },
                 refused_until: None,
             })
         }
@@ -2139,5 +2155,139 @@ fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
             matches!(room, Room::Until(until) if until > now),
             "expected saturated Room::Until, got {room:?}"
         );
+    });
+}
+
+#[test]
+fn admission_preserves_all_refill_variants_including_refused_and_shared_paths() {
+    struct AlwaysGo;
+
+    impl PermitRule for AlwaysGo {
+        type State = Stateless;
+
+        fn reads(&self, _: Step) {}
+
+        fn admit(&self, _: &Stateless, _: u64, _: SystemTime) -> Verdict {
+            Verdict::Go
+        }
+
+        fn started(&self, _: &mut Stateless, _: SystemTime) {}
+
+        fn ended(
+            &self,
+            _: &mut Stateless,
+            _: u64,
+            _: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            (None, ())
+        }
+    }
+
+    struct RefillGate {
+        items: std::collections::VecDeque<(&'static str, &'static str, Refill)>,
+        rule: SharedRule,
+    }
+
+    impl Gate for RefillGate {
+        fn key(&self, url: &str) -> String {
+            url.to_owned()
+        }
+        fn keys(&self) -> Keys {
+            Keys::new(ToOwned::to_owned)
+        }
+        fn bound(&self) -> usize {
+            4
+        }
+        fn enqueue(&mut self, _: Waiting) -> Placement {
+            Placement::Declined
+        }
+        fn ready_at(&self, now: Instant) -> Option<Instant> {
+            self.items.front().map(|_| now)
+        }
+        fn admit(&mut self, _: Instant) -> Option<Admitted> {
+            let (id, key, refill) = self.items.pop_front()?;
+            Some(Admitted {
+                id: id.to_owned(),
+                key: key.to_owned(),
+                refill,
+                refused_until: None,
+            })
+        }
+        fn next_key(&self, _: Instant) -> Option<String> {
+            self.items.front().map(|(_, key, _)| (*key).to_owned())
+        }
+        fn waiting_under(&self, key: &str) -> usize {
+            self.items.iter().filter(|(_, k, _)| *k == key).count()
+        }
+        fn hold(&mut self, _: &str, _: Instant, _: Held) {}
+        fn wake(&mut self, _: &str) {}
+        fn rule(&self, _: &Resolved) -> Option<SharedRule> {
+            Some(self.rule.clone())
+        }
+        fn ended(&mut self, _: &str, _: Instant, _: Ended) {}
+        fn journal(&mut self, _: SystemTime, _: Instant) -> Option<Journal> {
+            None
+        }
+    }
+
+    on_the_runtime(async |owner| {
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(100);
+        let clock = Clock::paused(wall);
+        let now = clock.now();
+        let holder = Holder {
+            run_id: "run-refill".to_owned(),
+            epoch: 1,
+            run_folder: "run-refill".into(),
+            delegates: false,
+        };
+        let gate = RefillGate {
+            items: std::collections::VecDeque::from([
+                ("a1", "a.test", Refill::None),
+                ("a2", "a.test", Refill::LaneDrained),
+                ("a3", "a.test", Refill::QueueEmpty),
+                ("r1", "refused.test", Refill::LaneDrained),
+            ]),
+            rule: SharedRule::new(AlwaysGo),
+        };
+        let mut admission = Admission::new(Box::new(gate), &settings).sharing(
+            (politeness, None),
+            holder,
+            clock,
+            &settings,
+        );
+        let asked = wall + Duration::from_secs(600);
+        admission.refuse("refused.test", now + Duration::from_secs(60), asked);
+
+        let first = admission.admit(now).await.expect("a1");
+        assert_eq!(first.refill, Refill::None);
+        assert!(!first.refill.needed());
+        assert!(!first.refill.before_next_turn());
+        admission
+            .ended(&first.id, &first.key, None, now, Ended::Done)
+            .await;
+
+        let second = admission.admit(now).await.expect("a2");
+        assert_eq!(second.refill, Refill::LaneDrained);
+        assert!(second.refill.needed());
+        assert!(second.refill.before_next_turn());
+        admission
+            .ended(&second.id, &second.key, None, now, Ended::Done)
+            .await;
+
+        let third = admission.admit(now).await.expect("a3");
+        assert_eq!(third.refill, Refill::QueueEmpty);
+        assert!(third.refill.needed());
+        assert!(!third.refill.before_next_turn());
+        admission
+            .ended(&third.id, &third.key, None, now, Ended::Done)
+            .await;
+
+        let refused = admission.admit(now).await.expect("r1");
+        assert_eq!(refused.refill, Refill::LaneDrained);
+        assert_eq!(refused.refused_until, Some(asked));
+        admission.close().await;
     });
 }

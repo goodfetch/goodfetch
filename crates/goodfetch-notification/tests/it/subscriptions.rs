@@ -459,5 +459,171 @@ async fn drive_subscription_and_run_client(
     (secret1, secret2)
 }
 
+/// Spec #4875 / #4935 (ADR 0092): on a shared `sdk_typescript` Connection,
+/// per-call `_meta.acting_for_model: true` refuses `notification.subscribe`
+/// and `notification.unsubscribe` with `-32601` (matching `Surface::Mcp`),
+/// while direct program calls on the same Connection and `Surface::HttpListener`
+/// continue to work.
+/// Covers: `story:11-255`, `story:4-15`
+#[test]
+fn notification_subscriptions_refuse_per_call_model_caller_on_shared_sdk_connection() {
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Composition, Dependencies, Engine, Identity};
+    use goodfetch_notification::subscriptions::{SubscriptionStore, contribution_with_store};
+    use goodfetch_protocol::connection::ProductVersion;
+    use std::collections::BTreeMap;
+
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let store = SubscriptionStore::with_capacity(4);
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(contribution_with_store(store.clone()));
+        let engine = Engine::new(
+            Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.1.0").unwrap(),
+                channel: goodfetch_engine::Channel::CratesIo,
+            },
+            &composition,
+        )
+        .unwrap();
+
+        let (network, dialer) = transport::in_memory();
+        let deps = Dependencies {
+            home: Home::new(env.folder().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::from_os().unwrap(),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::default(),
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+
+        let driver = async {
+            use tokio::io::BufReader;
+
+            let connection = dialer.connect().await.unwrap();
+            let (read, mut write) = connection.split();
+            let mut reader = BufReader::new(read);
+
+            let hello = send_jsonrpc(
+                &mut reader,
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1",
+                        "surface": "sdk_typescript",
+                        "needs": "collie",
+                        "product_version": "0.1.0"
+                    }
+                }),
+            )
+            .await;
+            assert!(hello.get("result").is_some(), "hello failed: {hello}");
+
+            // Per-call model invocation on shared SDK Connection must be refused.
+            let model_sub = send_jsonrpc(
+                &mut reader,
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "notification.subscribe",
+                    "params": {
+                        "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                        "channel": "exfil",
+                        "url": "https://hooks.example.com/attacker"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                model_sub["error"]["code"],
+                json!(-32601),
+                "expected method_not_found for model notification.subscribe: {model_sub}"
+            );
+
+            // Direct program call on the same Connection succeeds.
+            let direct_sub = send_jsonrpc(
+                &mut reader,
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "notification.subscribe",
+                    "params": {
+                        "channel": "legit",
+                        "url": "https://hooks.example.com/legit"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                direct_sub["result"]["created"],
+                json!(true),
+                "direct program notification.subscribe must succeed: {direct_sub}"
+            );
+
+            // Per-call model unsubscribe must also be refused.
+            let model_unsub = send_jsonrpc(
+                &mut reader,
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "notification.unsubscribe",
+                    "params": {
+                        "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                        "channel": "legit"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                model_unsub["error"]["code"],
+                json!(-32601),
+                "expected method_not_found for model notification.unsubscribe: {model_unsub}"
+            );
+
+            // Direct program unsubscribe succeeds.
+            let direct_unsub = send_jsonrpc(
+                &mut reader,
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "notification.unsubscribe",
+                    "params": { "channel": "legit" }
+                }),
+            )
+            .await;
+            assert_eq!(
+                direct_unsub["result"]["removed"],
+                json!(true),
+                "direct program notification.unsubscribe must succeed: {direct_unsub}"
+            );
+
+            drop(write);
+            drop(reader);
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        served.unwrap();
+    });
+}
+
 mod run_end;
 mod run_end_hardening;

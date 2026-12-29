@@ -148,7 +148,7 @@ pub(crate) async fn open_install_context(
         .open(Opening {
             project,
             registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
+            acting_for_model: context.acts_for_model(),
             exposed: context.exposed(),
             ..Opening::default()
         })

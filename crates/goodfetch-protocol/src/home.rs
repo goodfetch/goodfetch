@@ -164,6 +164,10 @@ pub const RUN_TRACE_PLUGIN_STREAMS: &str = "trace/plugin-streams.jsonl";
 /// 3892), in the run folder.
 pub const RUN_TRACE_NOTIFICATIONS: &str = "trace/notifications.jsonl";
 
+/// Filename prefix for append-only Run trace Timeline segments
+/// (`trace/segment-000001.jsonl`), directly under `trace/` (ADR 0031, ADR 0140).
+pub const RUN_TRACE_SEGMENT_PREFIX: &str = "trace/segment-";
+
 /// The per-major folder of the Product version `version` in the home at
 /// `home`.
 pub fn per_major(home: &Path, version: &ProductVersion) -> PathBuf {

@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel, JsonValue
 
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client._shared_subscription import SharedSubscription
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.models import (
@@ -465,6 +466,8 @@ class _AsyncHost(Generic[_Id]):
         operation: str,
         params: Mapping[str, object],
         item_of: Callable[[str, object], _Item | None],
+        *,
+        resume: ResumableStream | None = None,
     ) -> AsyncSequence[_Item]:
         """Sends the Sequence `operation`, after what came before, as an iterator.
 
@@ -475,7 +478,14 @@ class _AsyncHost(Generic[_Id]):
         """
         self._ensure_callable(operation)
         spawn = spawner()
-        reading = Reading(self._connection, operation, params, item_of, self.run.order)
+        reading = Reading(
+            self._connection,
+            operation,
+            params,
+            item_of,
+            self.run.order,
+            resume=resume,
+        )
         spawn(reading.run)
         return AsyncSequence(reading)
 
@@ -980,6 +990,8 @@ class AsyncRun(AsyncRunMembers):
         operation: str,
         params: Mapping[str, object],
         item_of: Callable[[str, object], _Item | None],
+        *,
+        resume: ResumableStream | None = None,
     ) -> AsyncSequence[_Item]:
         """Sends the Sequence `operation` on the Run, read with `async for`.
 
@@ -990,7 +1002,7 @@ class AsyncRun(AsyncRunMembers):
             ClosedError: The Run is closed; nothing is sent.
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
-        return _held[self][0].read(operation, params, item_of)
+        return _held[self][0].read(operation, params, item_of, resume=resume)
 
     def _open_sequence(
         self,

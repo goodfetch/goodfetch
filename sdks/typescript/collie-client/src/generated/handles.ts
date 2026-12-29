@@ -162,6 +162,16 @@ export class Run extends Handle {
   }
 
   /**
+   * Reads paged Run trace Timeline steps.
+   *
+   * @experimental
+   */
+  async timeline(options: { readonly after?: types.RunTimelineParams["after"] | undefined; readonly kinds?: types.RunTimelineParams["kinds"] | undefined; readonly limit?: types.RunTimelineParams["limit"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.RunTimelineResult> {
+    warnExperimental("run.timeline");
+    return this.#host.call("run.timeline", defined({ runId: this.#host.id, after: options.after, kinds: options.kinds, limit: options.limit }), { signal: options.signal });
+  }
+
+  /**
    * Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
    *
    * @experimental
@@ -681,6 +691,12 @@ export interface PageEvents {
    * @experimental
    */
   readonly popup: types.PagePopup;
+  /**
+   * The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
+   *
+   * @experimental
+   */
+  readonly filechooser: types.PageFileChooser;
 }
 
 /** The value `page.on` names each of `PageEvents` by. */
@@ -697,6 +713,7 @@ const PAGE_EVENTS = {
   crash: "crash",
   close: "close",
   popup: "popup",
+  filechooser: "file_chooser",
 } as const satisfies { readonly [Name in keyof PageEvents]: types.PageOnParams["event"] };
 
 /** The value each of `PageEvents` that opens one builds, and the namespace and ID its own events name it by (ADR 0081). */
@@ -857,6 +874,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   }
 
   /**
+   * Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+   *
+   * @experimental
+   */
+  async locateText(query: types.LocateTextParams["query"], options: { readonly allowPositionalSelectors?: types.LocateTextParams["allowPositionalSelectors"] | undefined; readonly expectedRevision?: types.LocateTextParams["expectedRevision"] | undefined; readonly maxDepth?: types.LocateTextParams["maxDepth"] | undefined; readonly maxMatches?: types.LocateTextParams["maxMatches"] | undefined; readonly maxNodeTextBytes?: types.LocateTextParams["maxNodeTextBytes"] | undefined; readonly maxNodesVisited?: types.LocateTextParams["maxNodesVisited"] | undefined; readonly maxSelectorCandidates?: types.LocateTextParams["maxSelectorCandidates"] | undefined; readonly maxSelectorDepth?: types.LocateTextParams["maxSelectorDepth"] | undefined; readonly scope?: types.LocateTextParams["scope"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocateTextResult> {
+    warnExperimental("page.locate_text");
+    return this.#host.call("page.locate_text", defined({ pageId: this.#host.id, query, allowPositionalSelectors: options.allowPositionalSelectors, expectedRevision: options.expectedRevision, maxDepth: options.maxDepth, maxMatches: options.maxMatches, maxNodeTextBytes: options.maxNodeTextBytes, maxNodesVisited: options.maxNodesVisited, maxSelectorCandidates: options.maxSelectorCandidates, maxSelectorDepth: options.maxSelectorDepth, scope: options.scope }), { signal: options.signal });
+  }
+
+  /**
    * Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
    *
    * @experimental
@@ -916,6 +943,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   async sessionStorage(action: types.PageStorageParams["action"]): Promise<types.PageStorageResult> {
     warnExperimental("page.session_storage");
     return this.#host.call("page.session_storage", { pageId: this.#host.id, action }, {});
+  }
+
+  /**
+   * Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+   *
+   * @experimental
+   */
+  async suggestRelated(example: types.SuggestRelatedParams["example"], options: { readonly includeSingleton?: types.SuggestRelatedParams["includeSingleton"] | undefined; readonly maxAncestorDepth?: types.SuggestRelatedParams["maxAncestorDepth"] | undefined; readonly maxCandidatesEvaluated?: types.SuggestRelatedParams["maxCandidatesEvaluated"] | undefined; readonly maxMembersPerSuggestion?: types.SuggestRelatedParams["maxMembersPerSuggestion"] | undefined; readonly maxNodeTextBytes?: types.SuggestRelatedParams["maxNodeTextBytes"] | undefined; readonly maxNodesVisited?: types.SuggestRelatedParams["maxNodesVisited"] | undefined; readonly maxSuggestions?: types.SuggestRelatedParams["maxSuggestions"] | undefined; readonly subtreeScope?: types.SuggestRelatedParams["subtreeScope"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.SuggestRelatedResult> {
+    warnExperimental("page.suggest_related");
+    return this.#host.call("page.suggest_related", defined({ pageId: this.#host.id, example, includeSingleton: options.includeSingleton, maxAncestorDepth: options.maxAncestorDepth, maxCandidatesEvaluated: options.maxCandidatesEvaluated, maxMembersPerSuggestion: options.maxMembersPerSuggestion, maxNodeTextBytes: options.maxNodeTextBytes, maxNodesVisited: options.maxNodesVisited, maxSuggestions: options.maxSuggestions, subtreeScope: options.subtreeScope }), { signal: options.signal });
   }
 
   /**

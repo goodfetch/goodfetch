@@ -61,7 +61,14 @@ describe(
           throw new Error(`missing resolve entry for ${host}`);
         }
 
-        await using foxhound = await Foxhound.connect({ env });
+        await using foxhound = await Foxhound.connect({
+          env,
+          settings: {
+            network: { resolve: { [host]: [ip] } },
+            egress: { privateRanges: [host] },
+            sitePreferences: { respectRobotsTxt: false },
+          },
+        });
         const tools = foxhoundTools(foxhound, { profile: "crawl" });
 
         let runId = "";
@@ -89,9 +96,6 @@ describe(
                       },
                       settings: {
                         fetch: { tier: "http" },
-                        network: { resolve: { [host]: [ip] } },
-                        egress: { private_ranges: [host] },
-                        site_preferences: { respect_robots_txt: false },
                       },
                     }),
                   },

@@ -405,6 +405,22 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 65
+title = "As a developer, I want a run's Timeline to give me frames, a DOM snapshot at each action and Effect, the network log and console messages, recorded with nothing injected, so that I see what each step saw."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 69
+title = "As a user, I want a run that keeps no trace to carry the \"no trace\" mark, so that a missing trace is never a surprise."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 91
 title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
 milestone = "M3 Browser automation"
@@ -724,6 +740,14 @@ status = "active"
 [[story]]
 id = 145
 title = "As a person with only the CLI and a headless browser, I want a grant for a page of my own, with a sample to run, so that I can still watch and act (ADR 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 146
+title = "As a developer, I want to read the Timeline in the CLI, step by step, and write a step's frame and snapshot to files, so that I need no browser to debug."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

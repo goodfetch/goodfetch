@@ -156,7 +156,7 @@ impl StreamRegistry {
         tcp: TcpStream,
         lease_token: CancellationToken,
         clock: Clock,
-        accountant: Option<Arc<dyn StreamAccountant>>,
+        accountant: Option<StreamAccountant>,
     ) -> String {
         self.next_id = self.next_id.saturating_add(1);
         let stream_id = format!("s-{}", self.next_id);
@@ -301,7 +301,7 @@ struct StreamCloseContext {
     destination: String,
     clock: Clock,
     started: tokio::time::Instant,
-    accountant: Option<Arc<dyn StreamAccountant>>,
+    accountant: Option<StreamAccountant>,
 }
 
 async fn run_writer(

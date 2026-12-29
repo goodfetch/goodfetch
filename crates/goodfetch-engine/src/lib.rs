@@ -116,6 +116,7 @@ pub use run_index::CONSENT_WALL_NOTIFICATION;
 pub mod run_key;
 pub mod run_state;
 pub mod run_trace;
+pub mod run_warnings;
 pub mod runs;
 pub mod sandbox_probe;
 pub mod saved_identities;
@@ -154,13 +155,14 @@ pub use call_error::{CallError, named};
 pub use composition::{
     AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, Composition,
     CompositionError, Contribution, Driver, Enclose, GroupMembershipContext, GroupMembershipHook,
-    Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator, Params,
-    PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
+    GroupRuntimeHandles, Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator,
+    Params, PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
     SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{
-    BrowserRoots, CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer,
+    BrowserRoots, CALLER, CapturedTracePage, CodeSourceWebhookHandler, EngineContext, GroupPeer,
+    TracePageCapturer,
 };
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};

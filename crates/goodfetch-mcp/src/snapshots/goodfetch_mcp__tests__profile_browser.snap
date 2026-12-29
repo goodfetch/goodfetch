@@ -532,6 +532,28 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "input_schema_keys": [
+        "allow_positional_selectors",
+        "expected_revision",
+        "max_depth",
+        "max_matches",
+        "max_node_text_bytes",
+        "max_nodes_visited",
+        "max_selector_candidates",
+        "max_selector_depth",
+        "page_id",
+        "query",
+        "scope"
+      ],
+      "name": "page_locate_text",
+      "operation": "page.locate_text"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false,
@@ -676,6 +698,27 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "page_reload",
       "operation": "page.reload"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "input_schema_keys": [
+        "example",
+        "include_singleton",
+        "max_ancestor_depth",
+        "max_candidates_evaluated",
+        "max_members_per_suggestion",
+        "max_node_text_bytes",
+        "max_nodes_visited",
+        "max_suggestions",
+        "page_id",
+        "subtree_scope"
+      ],
+      "name": "page_suggest_related",
+      "operation": "page.suggest_related"
     },
     {
       "annotations": {
@@ -832,5 +875,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 136632
+  "tools_list_bytes": 132706
 }

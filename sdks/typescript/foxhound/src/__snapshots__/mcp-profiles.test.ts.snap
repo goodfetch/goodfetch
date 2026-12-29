@@ -62,7 +62,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
 exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's tools/list projection, annotations, and wire bytes match snapshot and Collie parity > foxhound-mcp-profiles-tools-list 1`] = `
 {
   "agent": {
-    "count": 54,
+    "count": 56,
     "tools": [
       "identity_list",
       "locator_aria_snapshot",
@@ -99,6 +99,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_keyboard_press",
       "page_keyboard_type",
       "page_keyboard_up",
+      "page_locate_text",
       "page_mouse_click",
       "page_mouse_dblclick",
       "page_mouse_down",
@@ -108,6 +109,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_pause",
       "page_read",
       "page_reload",
+      "page_suggest_related",
       "page_touchscreen_tap",
       "run_finish",
       "run_new_session",
@@ -119,10 +121,10 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 137172,
+    "wireBytes": 133340,
   },
   "browser": {
-    "count": 54,
+    "count": 56,
     "tools": [
       "identity_list",
       "locator_aria_snapshot",
@@ -159,6 +161,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_keyboard_press",
       "page_keyboard_type",
       "page_keyboard_up",
+      "page_locate_text",
       "page_mouse_click",
       "page_mouse_dblclick",
       "page_mouse_down",
@@ -168,6 +171,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_pause",
       "page_read",
       "page_reload",
+      "page_suggest_related",
       "page_touchscreen_tap",
       "run_finish",
       "run_new_session",
@@ -179,7 +183,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 137172,
+    "wireBytes": 133340,
   },
   "code": {
     "count": 0,
@@ -187,7 +191,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 12,
   },
   "crawl": {
-    "count": 65,
+    "count": 67,
     "tools": [
       "crawl_map",
       "crawl_read",
@@ -227,6 +231,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_keyboard_press",
       "page_keyboard_type",
       "page_keyboard_up",
+      "page_locate_text",
       "page_mouse_click",
       "page_mouse_dblclick",
       "page_mouse_down",
@@ -236,6 +241,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_pause",
       "page_read",
       "page_reload",
+      "page_suggest_related",
       "page_touchscreen_tap",
       "run_add_seed",
       "run_export",
@@ -255,7 +261,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 165972,
+    "wireBytes": 162195,
   },
   "data": {
     "count": 11,
@@ -272,10 +278,10 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_rejected_records",
       "run_report",
     ],
-    "wireBytes": 16842,
+    "wireBytes": 16816,
   },
   "full": {
-    "count": 135,
+    "count": 138,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -354,6 +360,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_keyboard_press",
       "page_keyboard_type",
       "page_keyboard_up",
+      "page_locate_text",
       "page_mouse_click",
       "page_mouse_dblclick",
       "page_mouse_down",
@@ -363,6 +370,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_pause",
       "page_read",
       "page_reload",
+      "page_suggest_related",
       "page_touchscreen_tap",
       "plugin_list",
       "plugin_search",
@@ -392,6 +400,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_seeds",
       "run_start",
       "run_stop",
+      "run_timeline",
       "run_usage",
       "sample_crawl",
       "sample_echo",
@@ -413,10 +422,10 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 251166,
+    "wireBytes": 247803,
   },
   "run": {
-    "count": 22,
+    "count": 23,
     "tools": [
       "catalog_run_start",
       "recipe_start",
@@ -431,6 +440,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_resume",
       "run_start",
       "run_stop",
+      "run_timeline",
       "run_usage",
       "schedule_create",
       "schedule_delete",
@@ -441,7 +451,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 33501,
+    "wireBytes": 33897,
   },
 }
 `;

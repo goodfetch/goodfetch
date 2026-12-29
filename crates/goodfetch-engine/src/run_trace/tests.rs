@@ -54,17 +54,11 @@ fn trace(
 }
 
 #[rstest]
-#[case::redaction_on(
-    Redaction::On,
-    "{\"data\":{\"url\":\"https://example.test/?p=%proxy.password%\"},\"event\":\"page.request_failed\"}\n"
-)]
-#[case::redaction_off(
-    Redaction::Off,
-    "{\"data\":{\"url\":\"https://example.test/?p=pa%20ss%22w%2Frd%3E%3F9~\"},\"event\":\"page.request_failed\"}\n"
-)]
+#[case::redaction_on(Redaction::On, "https://example.test/?p=%proxy.password%")]
+#[case::redaction_off(Redaction::Off, "https://example.test/?p=pa%20ss%22w%2Frd%3E%3F9~")]
 fn the_request_log_writes_a_resolved_value_only_when_its_runs_redaction_is_off(
     #[case] redaction: Redaction,
-    #[case] written: &str,
+    #[case] expected_url: &str,
 ) {
     let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
@@ -77,9 +71,14 @@ fn the_request_log_writes_a_resolved_value_only_when_its_runs_redaction_is_off(
         ))
         .unwrap();
 
-    assert_eq!(
-        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS)).unwrap(),
-        written
+    let raw = std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS)).unwrap();
+    let line: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(line["event"], json!("page.request_failed"));
+    assert_eq!(line["data"]["url"], json!(expected_url));
+    assert_eq!(line["seq"], json!(1));
+    assert!(
+        line["timestamp"].as_str().is_some_and(|ts| !ts.is_empty()),
+        "expected RFC 3339 timestamp on request log entry: {line}"
     );
 }
 
@@ -551,9 +550,13 @@ fn write_failure_on_threads_actor_spawns_on_stopped_safely_and_never_retries_or_
         mask: joined(Redaction::On),
         work: work.clone(),
         logs_provenance: true,
+        trace_keep: goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
+        frame_interval: std::time::Duration::from_secs(1),
+        initial_seq: 1,
         mirror: None,
         clock: crate::clock::Clock::system(),
         on_stopped: Some(on_stopped),
+        on_segment_closed: None,
     });
     let runtime = goodfetch_test_support::runtime();
 
@@ -1089,4 +1092,452 @@ fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
         [0, 0, 0, 0, 0]
     );
     assert!(!stopped_env.folder().join(RUN_TRACE_REQUESTS).exists());
+}
+
+#[test]
+fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let trace = trace(&owner, &env, Redaction::On, &work);
+
+    let frame_bytes = b"\xff\xd8\xff\xe0fake-jpeg-bytes";
+    let dom_bytes = br#"{"documents":[{"nodes":{"nodeName":["HTML"]}}]}"#;
+    let frame = super::StoredArtifact::from_bytes("image/jpeg", frame_bytes);
+    let dom = super::StoredArtifact::from_bytes("application/json", dom_bytes);
+
+    let snapshot_metas = goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("page-1".to_owned()),
+                name: Some("page.click".to_owned()),
+                url: Some("https://example.test/shop".to_owned()),
+                duration_ms: Some(14),
+                outcome: Some("ok".to_owned()),
+                frame: Some(frame.clone()),
+                dom_snapshot: Some(dom.clone()),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_enqueue(super::TimelineRecord {
+                page_id: Some("page-1".to_owned()),
+                name: Some("console".to_owned()),
+                url: Some("https://example.test/shop".to_owned()),
+                level: Some("warning".to_owned()),
+                message: Some("token=pa ss\"w/rd>?9~".to_owned()),
+                ..super::TimelineRecord::new(TimelineKind::Console)
+            })
+            .await;
+        trace
+            .timeline_enqueue(super::TimelineRecord {
+                page_id: Some("page-1".to_owned()),
+                name: Some("network".to_owned()),
+                url: Some("https://example.test/api?foo=bar&x=1".to_owned()),
+                duration_ms: Some(23),
+                outcome: Some("OK".to_owned()),
+                status: Some(200),
+                method: Some("GET".to_owned()),
+                level: Some("browser".to_owned()),
+                network: Some(super::NetworkTraceDetail {
+                    resource_type: Some("fetch".to_owned()),
+                    mime_type: Some("application/json".to_owned()),
+                    body_size: Some(42),
+                    tier: Some("browser".to_owned()),
+                    request_headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                    response_headers: vec![(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )],
+                }),
+                ..super::TimelineRecord::new(TimelineKind::Network)
+            })
+            .await;
+        RequestLog::new(&trace)
+            .record(
+                &PAGE_REQUEST_FAILED,
+                &json!({ "url": "https://blocked.test/ad.js?tag=1", "method": "GET", "reason": "egress_refused" }),
+            )
+            .await
+            .unwrap();
+        // Non-failure transport resend note must not leak as a synthetic HAR failure.
+        RequestLog::new(&trace)
+            .note(
+                super::TRANSPORT_RESEND,
+                &json!({ "url": "https://example.test/retry", "reason": "goaway_unprocessed", "bytes": 0, "protocol": "h2", "reused": true }),
+            )
+            .await
+            .unwrap();
+        let metas = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+        metas
+    });
+
+    assert_eq!(snapshot_metas.len(), 1);
+    assert_eq!(snapshot_metas[0].segment_id, 1);
+    assert_eq!(snapshot_metas[0].entry_count, 3);
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+
+    // Index into in-memory SQLite using run_trace::TABLES and read back.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for stmt in super::TABLES.statements {
+        conn.execute(stmt, []).unwrap();
+    }
+    super::index::write_run_end_index(&conn, &snapshot_metas, TraceKeep::WhenNeeded, None).unwrap();
+    let indexed = super::index::read_segments(&conn).unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert!(indexed[0].closed);
+
+    // Paged timeline read merges segments + requests.jsonl and masks secrets.
+    let page1 = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &indexed,
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(2),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(page1.steps.len(), 2);
+    assert_eq!(page1.steps[0].kind, TimelineKind::Action);
+    assert_eq!(page1.steps[1].kind, TimelineKind::Console);
+    assert!(
+        page1.steps[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("%proxy.password%")
+    );
+    assert_eq!(page1.next_after, Some(2));
+    assert!(!page1.ended);
+
+    let page2 = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &indexed,
+        no_trace: None,
+        run_ended: true,
+        after: page1.next_after,
+        limit: Some(10),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(page2.steps.len(), 2);
+    assert_eq!(page2.steps[0].kind, TimelineKind::Network);
+    assert_eq!(page2.steps[1].kind, TimelineKind::Network);
+    assert!(page2.ended);
+
+    // Content-bound step artifact resolution verifies SHA-256 and fails closed on mismatch.
+    let frame_handle = page1.steps[0].frame.as_ref().unwrap();
+    let (ct, decoded, digest) =
+        super::read_step_artifact(env.folder(), &frame_handle.handle_id, &frame_handle.digest)
+            .unwrap()
+            .unwrap();
+    assert_eq!(ct, "image/jpeg");
+    assert_eq!(decoded, frame_bytes);
+    assert_eq!(digest, frame.digest);
+    assert!(
+        super::read_step_artifact(env.folder(), &frame_handle.handle_id, "0000bad")
+            .unwrap()
+            .is_none()
+    );
+
+    let dom_handle = page1.steps[0].dom_snapshot.as_ref().unwrap();
+    let (dom_ct, dom_decoded, _) =
+        super::read_step_artifact(env.folder(), &dom_handle.handle_id, &dom_handle.digest)
+            .unwrap()
+            .unwrap();
+    assert_eq!(dom_ct, "application/json");
+    assert_eq!(dom_decoded, dom_bytes);
+
+    // HAR 1.2 synthesis includes both completed network and failed requests.jsonl entries,
+    // parses queryString, populates RFC 3339 timestamps, and skips transport_resend notes.
+    let har_bytes = super::har::build_har(env.folder()).unwrap().unwrap();
+    let har: serde_json::Value = serde_json::from_slice(&har_bytes).unwrap();
+    assert_eq!(har["log"]["version"], "1.2");
+    let har_entries = har["log"]["entries"].as_array().unwrap();
+    assert_eq!(har_entries.len(), 2, "{har}");
+    assert_eq!(
+        har_entries[0]["request"]["queryString"],
+        json!([{ "name": "foo", "value": "bar" }, { "name": "x", "value": "1" }])
+    );
+    assert_eq!(
+        har_entries[1]["request"]["queryString"],
+        json!([{ "name": "tag", "value": "1" }])
+    );
+    assert_ne!(har_entries[1]["startedDateTime"], "1970-01-01T00:00:00Z");
+}
+
+#[test]
+fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: work.clone(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Never,
+        frame_interval: std::time::Duration::from_secs(1),
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+    assert!(!trace.is_timeline_active());
+    assert!(trace.is_stopped());
+    assert_eq!(trace.no_trace_mark().unwrap().reason, "never");
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("p1".to_owned()),
+                name: Some("page.click".to_owned()),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        let metas = trace.flush_segments_snapshot().await.unwrap();
+        assert_eq!(metas, Vec::new());
+        owner.stop().await;
+    });
+
+    assert_eq!(work.read(Row::RunTraceRunFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceRunSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+    assert!(!env.folder().join("trace").exists());
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: trace.no_trace_mark(),
+        run_ended: true,
+        after: None,
+        limit: None,
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.no_trace.as_ref().unwrap().mark, "no_trace");
+    assert_eq!(timeline.no_trace.as_ref().unwrap().reason, "never");
+    assert_eq!(timeline.steps, Vec::new());
+    assert!(timeline.ended);
+}
+
+/// Resolving a Secret inside a DOM snapshot must mask the plaintext JSON
+/// before Base64 encoding so `data_base64`, `size`, and `digest` stay valid
+/// and `read_step_artifact` returns valid masked JSON with zero secret leak.
+#[test]
+fn dom_snapshot_secret_masking_preserves_valid_base64_and_digest() {
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let mask = Masks::new().for_run(Redaction::On);
+    mask.join(
+        "probe_token",
+        &SecretString::from("canary_secret_1026_xQ9z!7"),
+        Reach::Value,
+    );
+    let trace = RunTrace::new(Arc::clone(&owner), env.folder(), mask, work, true);
+
+    let dom_json = br#"{"documents":[{"strings":["canary_secret_1026_xQ9z!7"]}]}"#;
+    let dom = super::StoredArtifact::from_bytes("application/json", dom_json);
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("p1".to_owned()),
+                name: Some("page.goto".to_owned()),
+                dom_snapshot: Some(dom),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+    });
+
+    // Neither raw secret nor its base64 alignment appears in the segment file.
+    let raw_seg = std::fs::read_to_string(env.folder().join("trace/segment-000001.jsonl")).unwrap();
+    assert!(!raw_seg.contains("canary_secret_1026_xQ9z!7"), "{raw_seg}");
+    assert!(
+        !raw_seg.contains("Y2FuYXJ5X3NlY3JldF8xMDI2X3hROXohN"),
+        "{raw_seg}"
+    );
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: None,
+        kinds: None,
+    })
+    .unwrap();
+    let handle = timeline.steps[0].dom_snapshot.as_ref().unwrap();
+    let (ct, bytes, _) = super::read_step_artifact(env.folder(), &handle.handle_id, &handle.digest)
+        .unwrap()
+        .expect("masked DOM snapshot must decode and pass SHA-256 verification");
+    assert_eq!(ct, "application/json");
+    let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        decoded["documents"][0]["strings"][0],
+        json!("%probe_token%")
+    );
+}
+
+/// Live Timeline pagination never shifts, skips, or duplicates steps when
+/// `trace/requests.jsonl` entries interleave with newly appended segment rows.
+#[test]
+fn live_timeline_pagination_stays_stable_with_interleaved_request_log() {
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace = trace(&owner, &env, Redaction::On, &CountedWork::default());
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("action-1".to_owned()),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        RequestLog::new(&trace)
+            .record(
+                &PAGE_REQUEST_FAILED,
+                &json!({ "url": "https://refused.test/a", "method": "GET", "reason": "egress_refused" }),
+            )
+            .await
+            .unwrap();
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+
+        let first = super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: false,
+            after: None,
+            limit: Some(10),
+            kinds: None,
+        })
+        .unwrap();
+        assert_eq!(first.steps.len(), 2);
+        assert_eq!(first.steps[0].step_id, 1);
+        assert_eq!(first.steps[0].name.as_deref(), Some("action-1"));
+        assert_eq!(first.steps[1].step_id, 2);
+        assert_eq!(first.steps[1].name.as_deref(), Some("page.request_failed"));
+        assert_ne!(first.steps[1].timestamp, "");
+
+        // Append a second segment record while the Run is still live.
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("action-2".to_owned()),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+
+        // Paging with `after = 2` sees only the newly appended step (`step_id == 3`).
+        let second = super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: false,
+            after: Some(first.steps[1].step_id),
+            limit: Some(10),
+            kinds: None,
+        })
+        .unwrap();
+        assert_eq!(second.steps.len(), 1, "{second:?}");
+        assert_eq!(second.steps[0].step_id, 3);
+        assert_eq!(second.steps[0].name.as_deref(), Some("action-2"));
+
+        owner.stop().await;
+    });
+}
+
+/// Mirrored Browser-host Timeline records receive engine-allocated `"seq"`
+/// numbers so mixed local + mirrored entries never collide on artifact handles.
+#[test]
+fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
+    use goodfetch_protocol::home::RUN_TRACE_SEGMENT_PREFIX;
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace = trace(&owner, &env, Redaction::On, &CountedWork::default());
+
+    let local_bytes = b"\xff\xd8local-effect-frame";
+    let mirrored_bytes = b"\xff\xd8mirrored-browser-frame";
+    let local_art = super::StoredArtifact::from_bytes("image/jpeg", local_bytes);
+    let mirrored_record = super::TimelineRecord {
+        seq: 1,
+        timestamp: "2026-12-28T00:00:00Z".to_owned(),
+        name: Some("locator.click".to_owned()),
+        frame: Some(super::StoredArtifact::from_bytes(
+            "image/jpeg",
+            mirrored_bytes,
+        )),
+        ..super::TimelineRecord::new(TimelineKind::Action)
+    };
+    let mirrored_line = serde_json::to_vec(&mirrored_record).unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("effect.open".to_owned()),
+                frame: Some(local_art),
+                ..super::TimelineRecord::new(TimelineKind::Effect)
+            })
+            .await
+            .unwrap();
+        trace
+            .append_mirrored(RUN_TRACE_SEGMENT_PREFIX, mirrored_line)
+            .await
+            .unwrap();
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+    });
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(10),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.steps.len(), 2);
+    let h1 = timeline.steps[0].frame.as_ref().unwrap();
+    let h2 = timeline.steps[1].frame.as_ref().unwrap();
+    assert_ne!(
+        h1.handle_id, h2.handle_id,
+        "mirrored handle must not collide"
+    );
+
+    let (_, got1, _) = super::read_step_artifact(env.folder(), &h1.handle_id, &h1.digest)
+        .unwrap()
+        .expect("local artifact must resolve");
+    let (_, got2, _) = super::read_step_artifact(env.folder(), &h2.handle_id, &h2.digest)
+        .unwrap()
+        .expect("mirrored artifact must resolve");
+    assert_eq!(got1, local_bytes);
+    assert_eq!(got2, mirrored_bytes);
 }

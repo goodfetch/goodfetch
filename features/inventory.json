@@ -1249,6 +1249,17 @@
       ]
     },
     {
+      "id": "command:page.locate-text",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:page.mouse.click",
       "kind": "command",
       "area": 11,
@@ -1338,6 +1349,17 @@
     },
     {
       "id": "command:page.reload",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:page.suggest-related",
       "kind": "command",
       "area": 11,
       "milestone": null,
@@ -1753,6 +1775,17 @@
     },
     {
       "id": "command:run.stop",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:run.timeline",
       "kind": "command",
       "area": 11,
       "milestone": null,
@@ -4847,12 +4880,34 @@
       ]
     },
     {
+      "id": "error:snapshot_stale",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:staging_full",
       "kind": "error",
       "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:suggestion_example_invalid",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
         "foxhound"
       ]
     },
@@ -4871,6 +4926,17 @@
       "id": "error:target_unsupported",
       "kind": "error",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:text_pattern_invalid",
+      "kind": "error",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5077,6 +5143,17 @@
     },
     {
       "id": "event:page.download",
+      "kind": "event",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "event:page.file_chooser",
       "kind": "event",
       "area": 5,
       "milestone": null,
@@ -6690,6 +6767,17 @@
       ]
     },
     {
+      "id": "operation:file_chooser.set_files",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:group.init",
       "kind": "operation",
       "area": 3,
@@ -7460,6 +7548,17 @@
       ]
     },
     {
+      "id": "operation:page.locate_text",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:page.mouse.click",
       "kind": "operation",
       "area": 5,
@@ -7628,6 +7727,17 @@
       "id": "operation:page.session_storage",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.suggest_related",
+      "kind": "operation",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -8216,9 +8326,31 @@
       ]
     },
     {
+      "id": "operation:run.timeline",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:run.trace",
       "kind": "operation",
       "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:run.upload_file",
+      "kind": "operation",
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [
@@ -8531,6 +8663,17 @@
     },
     {
       "id": "operation:trace.save_as",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:trace.step_artifact",
       "kind": "operation",
       "area": 3,
       "milestone": null,
@@ -16952,6 +17095,28 @@
       ]
     },
     {
+      "id": "setting:trace.frame_interval",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:trace.keep",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:usage.ledger_read_interval",
       "kind": "setting",
       "area": 3,
@@ -24269,6 +24434,17 @@
       ]
     },
     {
+      "id": "story:12-146",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:12-15",
       "kind": "story",
       "area": 12,
@@ -24888,6 +25064,28 @@
     },
     {
       "id": "story:12-64",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-65",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-69",
       "kind": "story",
       "area": 12,
       "milestone": "M3 Browser automation",

@@ -1584,3 +1584,355 @@ fn own_politeness_reserves_permit_send_at_deterministically() {
     });
     assert_eq!(permit.send_at(), Some(reserved_at));
 }
+
+/// Delegated file wakes honor the `wake_grace` configured on
+/// `PolitenessOptions` rather than catalog defaults: freed room stays
+/// reserved for a woken local waiter past the catalog default window and
+/// opens once the configured grace elapses (#5109).
+#[test]
+fn delegated_file_woken_waiter_room_follows_configured_wake_grace() {
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let rule = spaced(1, Duration::ZERO);
+    let configured_grace = Duration::from_secs(30);
+
+    let (within_grace, after_grace) = run(async |owner| {
+        let politeness = Politeness::open(
+            env.home().join(POLITENESS_FILE),
+            &PolitenessOptions {
+                work: work.clone(),
+                wake_grace: configured_grace,
+                ..PolitenessOptions::default()
+            },
+            vec![STARTS],
+            gone_unless_live,
+            "first".to_owned(),
+            owner,
+        )
+        .await
+        .unwrap();
+        let mut wakes = politeness.wakes();
+        let holding = holder(&env, "holding");
+        let waiting = holder(&env, "waiting");
+
+        let permit = granted(
+            politeness
+                .take("shop.test", &holding, rule.clone(), at(0))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            politeness
+                .take("shop.test", &waiting, rule.clone(), at(0))
+                .await
+                .unwrap(),
+            Taken::Wait(None)
+        );
+
+        politeness
+            .give_back(permit, rule.clone(), Ending::Done, at(1))
+            .await
+            .unwrap();
+        assert_eq!(next_wake(&mut wakes).await, "waiting@shop.test");
+
+        // 5s is past the 2s catalog default wake grace, but within the
+        // configured 30s wake grace: the woken waiter's room must stay kept.
+        let within_grace = politeness
+            .take("shop.test", &holding, rule.clone(), at(6))
+            .await
+            .unwrap();
+        // 31s is past the configured 30s wake grace: room is now free.
+        let after_grace = politeness
+            .take("shop.test", &holding, rule.clone(), at(32))
+            .await
+            .unwrap();
+        (within_grace, matches!(after_grace, Taken::Granted(_)))
+    });
+
+    assert_eq!((within_grace, after_grace), (Taken::Wait(None), true));
+    assert_eq!(transactions(&work)[0], 0, "delegated Permit transactions");
+}
+
+/// When the Run named on the SQLite `delegations` row calls `stop_waiting`
+/// while a second Run on the same engine remains active on the Delegation,
+/// the file adapter runs `REHOLD` onto the surviving Run so another engine
+/// recalls the live Delegation instead of reclaiming it as dead (#5109).
+#[test]
+fn rehold_rehomes_delegation_when_original_holder_stops_while_second_run_is_active() {
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let delay = Duration::from_secs(10);
+
+    let answers = run(async |owner| {
+        let first = delegating_engine(&env, "first", &work, owner).await;
+        let second = delegating_engine(&env, "second", &CountedWork::default(), owner).await;
+        let mut second_wakes = second.wakes();
+
+        // `gone-first` is considered gone by `gone_unless_live`, while
+        // `live-second` is live. Once `gone-first` stops, `REHOLD` must move
+        // the SQLite row to `live-second` so `second` recalls rather than reclaims.
+        let original = holder(&env, "gone-first");
+        let survivor = holder(&env, "live-second");
+        let other = holder(&env, "other");
+        let two_slots = spaced(2, Duration::ZERO);
+
+        let p1 = granted(
+            first
+                .take("shop.test", &original, two_slots.clone(), at(0))
+                .await
+                .unwrap(),
+        );
+        let p2 = granted(
+            first
+                .take("shop.test", &survivor, two_slots.clone(), at(0))
+                .await
+                .unwrap(),
+        );
+        first
+            .give_back(p1, two_slots.clone(), Ending::Done, at(1))
+            .await
+            .unwrap();
+        first.stop_waiting(&original, at(1)).await.unwrap();
+
+        // Another engine now takes with cap 1 and a 10s delay. If REHOLD
+        // succeeded, `second` sees live holder `live-second`, waits, recalls
+        // `first` (which writes `p2` to SQLite), wakes, and still sees Busy
+        // rather than a dead-holder reclaim delay (`Wait(Some((at(20)+10s, Delay)))`).
+        let strict = spaced(1, delay);
+        let first_attempt = second
+            .take("shop.test", &other, strict.clone(), at(20))
+            .await
+            .unwrap();
+        let recalled_wake = next_wake(&mut second_wakes).await;
+        let after_recall = second
+            .take("shop.test", &other, strict.clone(), at(20))
+            .await
+            .unwrap();
+
+        // Giving back `p2` now wakes `second` and lets it take.
+        first
+            .give_back(p2, two_slots, Ending::Done, at(21))
+            .await
+            .unwrap();
+        let return_wake = next_wake(&mut second_wakes).await;
+        let after_return = second
+            .take("shop.test", &other, strict, at(21))
+            .await
+            .unwrap();
+        (
+            first_attempt,
+            recalled_wake,
+            after_recall,
+            return_wake,
+            matches!(after_return, Taken::Granted(_)),
+        )
+    });
+
+    assert_eq!(
+        answers,
+        (
+            Taken::Wait(None),
+            "other@shop.test".to_owned(),
+            Taken::Wait(None),
+            "other@shop.test".to_owned(),
+            true,
+        )
+    );
+}
+
+/// Shared non-delegated SQLite table paired with delegated [`LastStart`] in
+/// [`MemoryTables`], modeling Foxhound's `DocumentStart` / `PacedStart`
+/// `KeyState::load_delegated` reads (#5109).
+struct CombinedCopyAndStart {
+    copy_version: Option<i64>,
+    last_start: Option<i64>,
+}
+
+struct SharedCopyOnly(Option<i64>);
+
+const SHARED_COPY: PolitenessTables = PolitenessTables {
+    name: "test-shared-copy",
+    statements: &[
+        "CREATE TABLE IF NOT EXISTS test_shared_copy (key TEXT NOT NULL PRIMARY KEY, version INTEGER NOT NULL) STRICT",
+    ],
+    prepared: &[
+        "SELECT version FROM test_shared_copy WHERE key = ?1",
+        "INSERT OR REPLACE INTO test_shared_copy (key, version) VALUES (?1, ?2)",
+    ],
+};
+
+impl KeyState for SharedCopyOnly {
+    type Key = str;
+    type Reads = ();
+    type Writes = bool;
+
+    fn load(connection: &Connection, key: &str, (): ()) -> rusqlite::Result<Self> {
+        connection
+            .prepare_cached("SELECT version FROM test_shared_copy WHERE key = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()
+            .map(Self)
+    }
+
+    fn save(&self, connection: &Connection, key: &str, wrote: &bool) -> rusqlite::Result<()> {
+        if let (true, Some(version)) = (wrote, self.0) {
+            connection
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO test_shared_copy (key, version) VALUES (?1, ?2)",
+                )?
+                .execute((key, version))?;
+        }
+        Ok(())
+    }
+
+    fn load_from(_: &MemoryTables, _: &str, (): ()) -> Self {
+        Self(None)
+    }
+
+    fn save_to(&self, _: &mut MemoryTables, _: &str, _: &bool) {}
+}
+
+impl KeyState for CombinedCopyAndStart {
+    type Key = str;
+    type Reads = ();
+    type Writes = bool;
+
+    fn load(connection: &Connection, key: &str, (): ()) -> rusqlite::Result<Self> {
+        Ok(Self {
+            copy_version: SharedCopyOnly::load(connection, key, ())?.0,
+            last_start: LastStart::load(connection, key, ())?.0,
+        })
+    }
+
+    fn save(&self, connection: &Connection, key: &str, wrote: &bool) -> rusqlite::Result<()> {
+        LastStart(self.last_start).save(connection, key, wrote)
+    }
+
+    fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
+        Self {
+            copy_version: None,
+            last_start: LastStart::load_from(tables, key, ()).0,
+        }
+    }
+
+    fn save_to(&self, tables: &mut MemoryTables, key: &str, wrote: &bool) {
+        LastStart(self.last_start).save_to(tables, key, wrote);
+    }
+
+    fn delegated_under(key: &str) -> Option<&str> {
+        Some(key)
+    }
+
+    fn load_delegated(
+        connection: &Connection,
+        tables: &MemoryTables,
+        key: &str,
+        (): (),
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            copy_version: SharedCopyOnly::load(connection, key, ())?.0,
+            last_start: LastStart::load_from(tables, key, ()).0,
+        })
+    }
+
+    fn asked(wrote: &bool) -> bool {
+        *wrote
+    }
+}
+
+/// Under a live Delegation on the SQLite file adapter, `Politeness::change`
+/// invokes `KeyState::load_delegated` so callers read shared SQLite state
+/// alongside coordinator-owned delegated `MemoryTables`, and persists site
+/// asks immediately on `E6.origin_transactions` (#5109).
+#[test]
+fn delegated_change_uses_load_delegated_to_combine_sqlite_and_memory_tables() {
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let rule = spaced(2, Duration::ZERO);
+
+    let (observed_copy, observed_start, origin_tx_after_read, origin_tx_after_ask) =
+        run(async |owner| {
+            let open = |name: &'static str, w: &CountedWork| {
+                let options = PolitenessOptions {
+                    work: w.clone(),
+                    ..PolitenessOptions::default()
+                };
+                let path = env.home().join(POLITENESS_FILE);
+                async move {
+                    Politeness::open(
+                        path,
+                        &options,
+                        vec![STARTS, SHARED_COPY],
+                        gone_unless_live,
+                        name.to_owned(),
+                        owner,
+                    )
+                    .await
+                }
+            };
+            let first = open("first", &work).await.unwrap();
+            let second = open("second", &CountedWork::default()).await.unwrap();
+            let run_holder = holder(&env, "run-1");
+
+            // Engine 1 takes a delegated Permit at `at(5)`, writing `at(5)`
+            // only into delegated `MemoryTables` (not yet in SQLite).
+            let permit = granted(
+                first
+                    .take("shop.test", &run_holder, rule.clone(), at(5))
+                    .await
+                    .unwrap(),
+            );
+            // Engine 2 writes shared non-delegated copy version 42 directly to SQLite.
+            second
+                .change::<SharedCopyOnly, _, _, _>("shop.test", (), |copy| {
+                    copy.0 = Some(42);
+                    ((), true)
+                })
+                .await
+                .unwrap();
+
+            // Engine 1 reads combined state under its live Delegation: it must
+            // see copy_version=42 from SQLite AND last_start=at(5) from memory,
+            // with zero origin transactions for a non-ask change.
+            let (observed_copy, observed_start) = first
+                .change::<CombinedCopyAndStart, _, _, _>("shop.test", (), |state| {
+                    ((state.copy_version, state.last_start), false)
+                })
+                .await
+                .unwrap();
+            let origin_tx_after_read = work.read(Row::PolitenessOriginTransactions);
+
+            // An asked write updates both MemoryTables and SQLite immediately
+            // on `E6.origin_transactions`.
+            first
+                .change::<CombinedCopyAndStart, _, _, _>("shop.test", (), |state| {
+                    state.last_start = Some(super::milliseconds(at(99)));
+                    ((), true)
+                })
+                .await
+                .unwrap();
+            let origin_tx_after_ask = work.read(Row::PolitenessOriginTransactions);
+
+            first
+                .give_back(permit, rule, Ending::Done, at(6))
+                .await
+                .unwrap();
+            (
+                observed_copy,
+                observed_start,
+                origin_tx_after_read,
+                origin_tx_after_ask,
+            )
+        });
+
+    assert_eq!(
+        (observed_copy, observed_start),
+        (Some(42), Some(super::milliseconds(at(5))))
+    );
+    assert_eq!((origin_tx_after_read, origin_tx_after_ask), (0, 1));
+    assert_eq!(transactions(&work)[0], 0, "delegated Permit transactions");
+    assert_eq!(
+        kept_start(&env, "shop.test"),
+        Some(super::milliseconds(at(99)))
+    );
+}

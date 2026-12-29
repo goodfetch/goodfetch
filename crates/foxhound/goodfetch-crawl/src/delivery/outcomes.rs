@@ -110,6 +110,54 @@ struct OutcomeTarget<'a> {
     policy: CrawlPolicy,
 }
 
+impl OutcomeTarget<'_> {
+    async fn queue(
+        self,
+        attempt: AttemptLease,
+        outcome: Outcome,
+        revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
+    ) -> QueuedOutcome {
+        let commits = matches!(outcome.ending, attempt_outcome::Ending::Commit(_));
+        let wrote_warc = !outcome.warc_files.is_empty();
+        let written = self.file.end(outcome).await;
+        QueuedOutcome {
+            leased: attempt.leased,
+            lease: attempt.lease,
+            run: std::sync::Arc::clone(self.run),
+            policy: self.policy,
+            commits,
+            wrote_warc,
+            revisit,
+            written,
+        }
+    }
+
+    /// Releases an attempt without committing when its WARC write failed, so
+    /// resuming after fixing storage retries the work item cleanly (ADR 0122).
+    async fn release_after_warc_failure(
+        self,
+        attempt: AttemptLease,
+        scored: Scored,
+    ) -> QueuedOutcome {
+        let outcome = Outcome {
+            scored: scored.changes,
+            chosen: scored.chosen,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
+            warc_files: Vec::new(),
+            ending: attempt_outcome::Ending::End {
+                work_item: attempt.leased.crawl_request.id.clone(),
+                lease_epoch: attempt.leased.lease_epoch,
+                unsuccessful: Unsuccessful::Released,
+                ended_at: self.run.identity().point_in_time(),
+            },
+        };
+        self.queue(attempt, outcome, None).await
+    }
+}
+
 struct AttemptLease {
     leased: Leased,
     lease: WorkItemLease,
@@ -235,11 +283,9 @@ pub(super) async fn queue_outcome(
         Answer::SourceRead(document) => {
             let warc_files = if run.has_warc() && !warc_exchanges.is_empty() {
                 let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await else {
-                    return Box::pin(release_after_warc_failure(
-                        target,
-                        AttemptLease { leased, lease },
-                        scored,
-                    ))
+                    return Box::pin(
+                        target.release_after_warc_failure(AttemptLease { leased, lease }, scored),
+                    )
                     .await;
                 };
                 touched
@@ -251,20 +297,19 @@ pub(super) async fn queue_outcome(
                 document,
                 source_options.unwrap_or_default(),
             );
-            return queued(
-                target,
-                AttemptLease { leased, lease },
-                QueuedParts {
-                    scored,
-                    revisit: None,
-                    touch_visited: false,
-                    claim_judgement: None,
-                    discovered_feeds: None,
-                    warc_files,
-                    ending,
-                },
-            )
-            .await;
+            let outcome = Outcome {
+                scored: scored.changes,
+                chosen: scored.chosen,
+                revisit: None,
+                touch_visited: false,
+                claim_judgement: None,
+                discovered_feeds: None,
+                warc_files,
+                ending,
+            };
+            return target
+                .queue(AttemptLease { leased, lease }, outcome, None)
+                .await;
         }
         Answer::Unchanged => Unsuccessful::Unchanged,
         Answer::Gone => Unsuccessful::Gone,
@@ -273,8 +318,7 @@ pub(super) async fn queue_outcome(
                 Ok(commit) => {
                     let warc_files = if run.has_warc() && !warc_exchanges.is_empty() {
                         let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await else {
-                            return Box::pin(release_after_warc_failure(
-                                target,
+                            return Box::pin(target.release_after_warc_failure(
                                 AttemptLease { leased, lease },
                                 scored,
                             ))
@@ -284,24 +328,21 @@ pub(super) async fn queue_outcome(
                     } else {
                         Vec::new()
                     };
-                    let ending = attempt_outcome::Ending::Commit(commit);
+                    let outcome = Outcome {
+                        scored: scored.changes,
+                        chosen: scored.chosen,
+                        revisit: revisit.clone(),
+                        touch_visited,
+                        claim_judgement,
+                        discovered_feeds: file
+                            .discovered_feeds(discovered_feeds, leased.crawl_request.label.clone()),
+                        warc_files,
+                        ending: attempt_outcome::Ending::Commit(commit),
+                    };
                     let revisit = revisit.map(|row| (row, (OutcomeKind::Succeeded, String::new())));
-                    let discovered_feeds =
-                        file.discovered_feeds(discovered_feeds, leased.crawl_request.label.clone());
-                    return queued(
-                        target,
-                        AttemptLease { leased, lease },
-                        QueuedParts {
-                            scored,
-                            revisit,
-                            touch_visited,
-                            claim_judgement,
-                            discovered_feeds,
-                            warc_files,
-                            ending,
-                        },
-                    )
-                    .await;
+                    return target
+                        .queue(AttemptLease { leased, lease }, outcome, revisit)
+                        .await;
                 }
                 Err(_) => failure(
                     Failure::new(LEASE_LOST.name, LEASE_LOST.description),
@@ -356,56 +397,25 @@ pub(super) async fn queue_outcome(
             .await;
     }
     let revisit = revisit.zip(unsuccessful_revisit_outcome(&unsuccessful));
-    let ending = attempt_outcome::Ending::End {
-        work_item,
-        lease_epoch,
-        unsuccessful,
-        ended_at: run.identity().point_in_time(),
+    let outcome = Outcome {
+        scored: scored.changes,
+        chosen: scored.chosen,
+        revisit: revisit.as_ref().map(|(row, _)| row.clone()),
+        touch_visited,
+        claim_judgement,
+        discovered_feeds: None,
+        warc_files: Vec::new(),
+        ending: attempt_outcome::Ending::End {
+            work_item,
+            lease_epoch,
+            unsuccessful,
+            ended_at: run.identity().point_in_time(),
+        },
     };
     lease.release_with_reason(ended_reason);
-    queued(
-        target,
-        AttemptLease { leased, lease },
-        QueuedParts {
-            scored,
-            revisit,
-            touch_visited,
-            claim_judgement,
-            discovered_feeds: None,
-            warc_files: Vec::new(),
-            ending,
-        },
-    )
-    .await
-}
-
-/// Releases an attempt without committing when its WARC write failed, so
-/// resuming after fixing storage retries the work item cleanly (ADR 0122).
-async fn release_after_warc_failure(
-    target: OutcomeTarget<'_>,
-    attempt: AttemptLease,
-    scored: Scored,
-) -> QueuedOutcome {
-    let ending = attempt_outcome::Ending::End {
-        work_item: attempt.leased.crawl_request.id.clone(),
-        lease_epoch: attempt.leased.lease_epoch,
-        unsuccessful: Unsuccessful::Released,
-        ended_at: target.run.identity().point_in_time(),
-    };
-    queued(
-        target,
-        attempt,
-        QueuedParts {
-            scored,
-            revisit: None,
-            touch_visited: false,
-            claim_judgement: None,
-            discovered_feeds: None,
-            warc_files: Vec::new(),
-            ending,
-        },
-    )
-    .await
+    target
+        .queue(AttemptLease { leased, lease }, outcome, revisit)
+        .await
 }
 
 #[expect(
@@ -464,57 +474,6 @@ fn unsuccessful_revisit_outcome(
             BlockCause::RateLimit.as_str().to_owned(),
         )),
         Unsuccessful::Retried(_) | Unsuccessful::Released => None,
-    }
-}
-
-struct QueuedParts {
-    scored: Scored,
-    revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
-    touch_visited: bool,
-    claim_judgement: Option<attempt_outcome::ClaimJudgement>,
-    discovered_feeds: Option<attempt_outcome::DiscoveredFeeds>,
-    warc_files: Vec<goodfetch_engine::run_trace::CommittedWarcFile>,
-    ending: attempt_outcome::Ending,
-}
-
-async fn queued(
-    target: OutcomeTarget<'_>,
-    attempt: AttemptLease,
-    parts: QueuedParts,
-) -> QueuedOutcome {
-    let OutcomeTarget { run, file, policy } = target;
-    let AttemptLease { leased, lease } = attempt;
-    let QueuedParts {
-        scored,
-        revisit,
-        touch_visited,
-        claim_judgement,
-        discovered_feeds,
-        warc_files,
-        ending,
-    } = parts;
-    let commits = matches!(ending, attempt_outcome::Ending::Commit(_));
-    let wrote_warc = !warc_files.is_empty();
-    let outcome = Outcome {
-        scored: scored.changes,
-        chosen: scored.chosen,
-        revisit: revisit.as_ref().map(|(row, _)| row.clone()),
-        touch_visited,
-        claim_judgement,
-        discovered_feeds,
-        warc_files,
-        ending,
-    };
-    let written = file.end(outcome).await;
-    QueuedOutcome {
-        leased,
-        lease,
-        run: std::sync::Arc::clone(run),
-        policy,
-        commits,
-        wrote_warc,
-        revisit,
-        written,
     }
 }
 

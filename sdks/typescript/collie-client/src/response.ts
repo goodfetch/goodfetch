@@ -6,7 +6,7 @@
 // `Response` and Python's are its twins.
 
 import { readFile } from "node:fs/promises";
-import { jsonOf, text } from "./decoding.ts";
+import { decode, jsonOf } from "./decoding.ts";
 import { BodyUnavailableError, ResponseNotJSONError } from "./generated/errors.ts";
 import type { CollieOperationTypes } from "./generated/operations.ts";
 import type * as types from "./generated/types.ts";
@@ -101,6 +101,16 @@ export class Response {
     return this.#response.redirectChain ?? [];
   }
 
+  async #readBody(): Promise<{ readonly bytes: Uint8Array; readonly encoding: string }> {
+    warnExperimental(BODY);
+    const handle = await this.#host.call(
+      BODY,
+      { pageId: this.#host.id, requestId: this.#response.requestId },
+      { deadline: { key: "timeout.wait", value: undefined } },
+    );
+    return { bytes: await read(handle), encoding: handle.encoding };
+  }
+
   /**
    * Reads the body of the response a page's request got, once the request finished, as a page body's handle: kept already for a response `page.wait_for_request_finished` answered, and otherwise read from the browser, on the session of the frame that loaded it. A body the browser no longer holds, or a redirect's, which has none, raises `body_unavailable`, whose fix names `page.wait_for_request_finished`; one that broke off raises `response_truncated`, never returned as whole. Past its `timeout`, `timeout.wait` when the call gives none, a request that has not ended fails it with `deadline_exceeded`; a page that ends under it raises what ended it, as a call on the page does.
    *
@@ -111,13 +121,7 @@ export class Response {
    * @experimental
    */
   async body(): Promise<Uint8Array> {
-    warnExperimental(BODY);
-    const handle = await this.#host.call(
-      BODY,
-      { pageId: this.#host.id, requestId: this.#response.requestId },
-      { deadline: { key: "timeout.wait", value: undefined } },
-    );
-    return read(handle);
+    return (await this.#readBody()).bytes;
   }
 
   /**
@@ -138,8 +142,8 @@ export class Response {
    * whole, and `BodyUnavailableError` for one the browser no longer holds.
    */
   async text(): Promise<string> {
-    const body = await this.body();
-    return text(body, this.#response.encoding, this.#response.headers["content-type"]);
+    const { bytes, encoding } = await this.#readBody();
+    return decode(bytes, encoding);
   }
 
   /**

@@ -40,11 +40,13 @@ import type {
  */
 export class CrawlRunView extends RunView {
   readonly #crawlHost: CrawlHost;
+  readonly #actingForModel: boolean;
 
   /** @internal `Foxhound.openCrawlRun()` opens a view; a program never constructs one. */
-  constructor(host: RunHost, id: string, crawlHost: CrawlHost) {
+  constructor(host: RunHost, id: string, crawlHost: CrawlHost, actingForModel = false) {
     super(crawlRunHost(host), id);
     this.#crawlHost = crawlHost;
+    this.#actingForModel = actingForModel;
   }
 
   /**
@@ -108,6 +110,7 @@ export class CrawlRunView extends RunView {
       dataset,
       options,
       "follows",
+      this.#actingForModel,
     );
   }
 

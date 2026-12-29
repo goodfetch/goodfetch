@@ -436,6 +436,10 @@ const SPELLING: Spelling = {
     clientCertificates: "client_certificates",
     trustedCas: "trusted_cas",
   }],
+  trace: ["trace", {
+    frameInterval: "frame_interval",
+    keep: "keep",
+  }],
   usage: ["usage", {
     ledgerReadInterval: "ledger_read_interval",
     thresholds: "thresholds",

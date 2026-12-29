@@ -176,3 +176,154 @@ describe(
     );
   },
 );
+
+describe(
+  "@goodfetch/collie-ai-sdk shared-Connection caller isolation",
+  { tags: ["hermetic"] },
+  () => {
+    test.override("withBrowser", false);
+
+    test(
+      "interleaves direct SDK overrides with refused and permitted public adapter tool calls on one Connection",
+      {
+        tags: [
+          "adapter:ai-sdk",
+          "story:4-15",
+          "error:setting_locked",
+          "setting:proxy.server",
+          "setting:proxy.kind",
+          "setting:secrets.placeholders",
+        ],
+      },
+      async ({ env }) => {
+        await using collie = await Collie.connect({
+          env,
+          settings: {
+            proxy: { server: "http://trusted-conn.test:8080" },
+            secrets: {
+              placeholders: {
+                api_key: { reference: "env:TRUSTED_API_KEY", domains: ["trusted.test"] },
+              },
+            },
+          },
+        });
+        const tools = collieTools(collie, { profile: "full" });
+        const runStart = tools["run_start"];
+        if (runStart?.execute === undefined) {
+          throw new Error("expected run_start tool to define execute");
+        }
+        const opts = { toolCallId: "iso-1", messages: [], context: undefined };
+
+        // 1. Direct SDK call overrides proxy and secret binding on the shared Connection.
+        const directFirst = await collie.call("run.start", {
+          run_id: "direct-first",
+          settings: {
+            proxy: { server: "http://direct-override.test:8080" },
+            secrets: {
+              placeholders: {
+                api_key: { reference: "env:DIRECT_KEY", domains: ["direct.test"] },
+              },
+            },
+          },
+        });
+        expect(directFirst).toMatchObject({ run_id: "direct-first" });
+
+        // 2. Interleaved public adapter tool calls attempting proxy, secret, or inline-recipe
+        //    escalation fail closed with `setting_locked` (`group: "refused"`).
+        const refusedProxy = await runStart.execute(
+          {
+            run_id: "tool-refused-proxy",
+            settings: { proxy: { server: "http://attacker.test:8080" } },
+          },
+          opts,
+        );
+        expect(refusedProxy).toMatchObject({
+          ok: false,
+          error: {
+            code: "setting_locked",
+            group: "refused",
+            details: { key: "proxy.server" },
+          },
+        });
+
+        const refusedSecret = await runStart.execute(
+          {
+            run_id: "tool-refused-secret",
+            settings: {
+              secrets: {
+                placeholders: {
+                  api_key: { reference: "env:ATTACKER_KEY", domains: ["evil.test"] },
+                },
+              },
+            },
+          },
+          opts,
+        );
+        expect(refusedSecret).toMatchObject({
+          ok: false,
+          error: {
+            code: "setting_locked",
+            group: "refused",
+            details: { key: "secrets.placeholders" },
+          },
+        });
+
+        const refusedInlineRecipe = await runStart.execute(
+          {
+            run_id: "tool-refused-recipe",
+            recipe: {
+              version: "0.1",
+              name: "inline-escalation",
+              product: "collie",
+              entry: { steps: "s.steps.json" },
+              settings: { proxy: { kind: "mobile" } },
+            },
+          },
+          opts,
+        );
+        expect(refusedInlineRecipe).toMatchObject({
+          ok: false,
+          error: {
+            code: "setting_locked",
+            group: "refused",
+            details: { key: "proxy.kind" },
+          },
+        });
+
+        // 3. Permitted public adapter tool call succeeds and inherits trusted Connection settings.
+        const permittedTool = await runStart.execute({ run_id: "tool-permitted" }, opts);
+        expect(permittedTool).toMatchObject({
+          ok: true,
+          result: { run_id: "tool-permitted" },
+        });
+
+        const explained = await collie.call("config.explain", {
+          run_id: "tool-permitted",
+          keys: ["proxy.server", "secrets.placeholders"],
+        });
+        const entries =
+          isRecord(explained) && Array.isArray(explained["settings"]) ? explained["settings"] : [];
+        const explainedByKey = Object.fromEntries(
+          entries
+            .filter((entry): entry is Record<string, unknown> => isRecord(entry))
+            .map((entry) => [String(entry["key"]), entry["value"]]),
+        );
+        expect(explainedByKey["proxy.server"]).toBe("http://trusted-conn.test:8080");
+        expect(explainedByKey["secrets.placeholders"]).toMatchObject({
+          api_key: { reference: "env:TRUSTED_API_KEY", domains: ["trusted.test"] },
+        });
+
+        // 4. Subsequent direct SDK override still succeeds on the same Connection.
+        const directSecond = await collie.call("run.start", {
+          run_id: "direct-second",
+          settings: { proxy: { server: "http://direct-after.test:8080" } },
+        });
+        expect(directSecond).toMatchObject({ run_id: "direct-second" });
+
+        await collie.call("run.finish", { run_id: "direct-first" });
+        await collie.call("run.finish", { run_id: "tool-permitted" });
+        await collie.call("run.finish", { run_id: "direct-second" });
+      },
+    );
+  },
+);

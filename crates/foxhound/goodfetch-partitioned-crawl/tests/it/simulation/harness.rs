@@ -87,6 +87,8 @@ impl Default for HandlePlan {
 }
 
 pub(super) type HandleCallback = Arc<dyn Fn(&str, &Value) -> HandlePlan + Send + Sync>;
+pub(super) type HandleGate =
+    Arc<dyn Fn(&str, &Value) -> Option<Arc<tokio::sync::Notify>> + Send + Sync>;
 pub(super) type FetchObserver = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 /// Injected fault for a peer-extension RPC in `turmoil` simulations (#4512).
@@ -117,6 +119,7 @@ struct ClusterInner {
     forward_retries: u64,
     last_forward_err: Option<String>,
     handler: HandleCallback,
+    handle_gate: Option<HandleGate>,
     on_start_handle: Option<FetchObserver>,
     on_end_handle: Option<FetchObserver>,
     peer_extension_fault: Option<PeerExtensionFaultHook>,
@@ -151,12 +154,21 @@ impl SimCluster {
                 forward_retries: 0,
                 last_forward_err: None,
                 handler,
+                handle_gate: None,
                 on_start_handle: None,
                 on_end_handle: None,
                 peer_extension_fault: None,
                 local_starters: BTreeMap::new(),
             })),
         }
+    }
+
+    pub(super) fn with_handle_gate(self, gate: HandleGate) -> Self {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.handle_gate = Some(gate);
+        }
+        self
     }
 
     pub(super) fn with_fetch_observers(
@@ -276,6 +288,14 @@ impl SimCluster {
                 .unwrap_or_else(PoisonError::into_inner)
                 .handler,
         )
+    }
+
+    fn handle_gate(&self) -> Option<HandleGate> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle_gate
+            .clone()
     }
 
     fn observers(&self) -> (Option<FetchObserver>, Option<FetchObserver>) {
@@ -801,6 +821,7 @@ fn spawn_crawl_handle_loop(
     mut write: goodfetch_engine::transport::ConnectionWriter,
 ) {
     let handler = cluster.handler();
+    let handle_gate = cluster.handle_gate();
     let (on_start, on_end) = cluster.observers();
     owner.spawn(async move {
         let mut next_call_id = 10_u64;
@@ -838,6 +859,12 @@ fn spawn_crawl_handle_loop(
                 cb(&member_owned, &host, &url);
             }
             let plan = handler(&member_owned, &req_params);
+            if let Some(gate) = handle_gate
+                .as_ref()
+                .and_then(|gate| gate(&member_owned, &req_params))
+            {
+                gate.notified().await;
+            }
             if !plan.delay.is_zero() {
                 tokio::time::sleep(plan.delay).await;
             }

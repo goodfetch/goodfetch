@@ -293,10 +293,12 @@ impl ToOwner {
         let span = trace::client_span(method);
         let mut params = serde_json::to_value(params).expect("invariant: params encode");
         // A raw call's request keeps its raw mark on its way to the owner,
-        // whose Run trace records it (ADR 0099).
+        // whose Run trace records it (ADR 0099), and a model call keeps its
+        // `acting_for_model` restriction (ADR 0092).
         let raw = trace::in_raw_call();
+        let acting_for_model = trace::in_model_call();
         let sent = trace::sent(&span);
-        if (raw || sent.is_some())
+        if (raw || acting_for_model || sent.is_some())
             && let Value::Object(members) = &mut params
         {
             let TraceContext {
@@ -308,6 +310,7 @@ impl ToOwner {
                 tracestate,
                 raw,
                 form: None,
+                acting_for_model,
             };
             members.insert(
                 META.to_owned(),

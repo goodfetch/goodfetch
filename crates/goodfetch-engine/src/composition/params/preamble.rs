@@ -22,7 +22,13 @@ use crate::trace;
 use crate::wire::{Key, KeySeed, skip_json_ws, string_stop_mask_exact};
 
 /// The members a request's `_meta` may carry, matching [`RequestMeta`].
-const META_FIELDS: &[&str] = &["traceparent", "tracestate", "raw", "form"];
+const META_FIELDS: &[&str] = &[
+    "traceparent",
+    "tracestate",
+    "raw",
+    "form",
+    "acting_for_model",
+];
 
 /// What dispatch takes of a request's params.
 #[derive(Debug, Default)]
@@ -34,6 +40,9 @@ pub(crate) struct Preamble<'a> {
     pub(crate) raw: bool,
     /// Optional per-call naming form override from `_meta.form` (ADR 0099).
     pub(crate) form: Option<Form>,
+    /// Whether `_meta.acting_for_model` restricts this call to model
+    /// permissions on a shared SDK Connection (ADR 0092).
+    pub(crate) acting_for_model: bool,
     /// Their Run ID and Session ID.
     pub(crate) ids: trace::Ids<'a>,
 }
@@ -120,8 +129,8 @@ impl<'a> Found<'a> {
     /// # Errors
     ///
     /// `invalid_params` when their `_meta` holds a key other than
-    /// `traceparent`, `tracestate`, `raw` and `form`, or a value of another
-    /// type.
+    /// `traceparent`, `tracestate`, `raw`, `form` and `acting_for_model`, or a
+    /// value of another type.
     pub(super) fn checked(self) -> Result<Preamble<'a>, CallError> {
         let meta = match self.meta {
             Some(FoundMeta::Parsed(meta)) => Some(meta),
@@ -129,18 +138,20 @@ impl<'a> Found<'a> {
             Some(FoundMeta::Raw(raw)) => Some(request_meta(raw)?),
             None => None,
         };
-        let (meta, raw, form) = match meta {
+        let (meta, raw, form, acting_for_model) = match meta {
             Some(meta) => {
                 let raw = meta.raw;
                 let form = meta.form;
-                (Some(meta.trace_context()), raw, form)
+                let acting_for_model = meta.acting_for_model;
+                (Some(meta.trace_context()), raw, form, acting_for_model)
             }
-            None => (None, false, None),
+            None => (None, false, None, false),
         };
         Ok(Preamble {
             meta,
             raw,
             form,
+            acting_for_model,
             ids: self.ids,
         })
     }
@@ -190,6 +201,7 @@ pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
     let mut traceparent: Option<Option<&str>> = None;
     let mut tracestate: Option<Option<&str>> = None;
     let mut raw: Option<bool> = None;
+    let mut acting_for_model: Option<bool> = None;
 
     if bytes.get(i) == Some(&b'}') {
         i += 1;
@@ -227,6 +239,14 @@ pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
                     raw = Some(value);
                     i = next;
                 }
+                b"acting_for_model" => {
+                    if acting_for_model.is_some() {
+                        return None;
+                    }
+                    let (value, next) = parse_json_bool(bytes, i)?;
+                    acting_for_model = Some(value);
+                    i = next;
+                }
                 _ => return None,
             }
             i = skip_json_ws(bytes, i);
@@ -254,6 +274,7 @@ pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
         tracestate: tracestate.flatten().map(str::to_owned),
         raw: raw.unwrap_or(false),
         form: None,
+        acting_for_model: acting_for_model.unwrap_or(false),
     })
 }
 
@@ -388,6 +409,7 @@ impl<'de> Visitor<'de> for MetaVisitor {
         let mut tracestate: Option<Option<String>> = None;
         let mut raw: Option<bool> = None;
         let mut form: Option<Option<Form>> = None;
+        let mut acting_for_model: Option<bool> = None;
         let mut first_error: Option<CallError> = None;
 
         while let Some(Key(key)) = map.next_key_seed(KeySeed)? {
@@ -420,6 +442,15 @@ impl<'de> Visitor<'de> for MetaVisitor {
                 "form" => {
                     read_meta_field(&mut map, &mut form, "form", OptFormSeed, &mut first_error)?;
                 }
+                "acting_for_model" => {
+                    read_meta_field(
+                        &mut map,
+                        &mut acting_for_model,
+                        "acting_for_model",
+                        BoolSeed,
+                        &mut first_error,
+                    )?;
+                }
                 unknown => {
                     map.next_value::<IgnoredAny>()?;
                     first_error = Some(refused_unknown(unknown));
@@ -436,6 +467,7 @@ impl<'de> Visitor<'de> for MetaVisitor {
             tracestate: tracestate.flatten(),
             raw: raw.unwrap_or(false),
             form: form.flatten(),
+            acting_for_model: acting_for_model.unwrap_or(false),
         }))
     }
 }

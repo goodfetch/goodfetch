@@ -41,8 +41,8 @@ use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
 use super::{
-    OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
-    interception_run, wait_deadline,
+    OpenPage, OpenPageInner, Session, Sessions, action_timeout, events_run, interception_run,
+    wait_deadline,
 };
 use crate::cdp::driver::{
     GUARD_MARKER, GUARD_WORLD, PageDriver, SessionEgress, counted_as_stealth_setup,
@@ -61,7 +61,7 @@ use crate::interception::{
 };
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
-use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
+use crate::page_owner::{PageOwner, PageOwnerStart};
 use crate::page_value::{Observer, PageValue, Reader};
 use crate::pool::InBrowser;
 use crate::recovery::{Checking, Declared};
@@ -99,8 +99,7 @@ pub(super) struct Adopted {
 }
 
 /// Closes a newly opened target and releases its browser slot if dropped
-/// before [`TakenIn`] is constructed (whether before first poll or while
-/// awaiting `next_page_id()`).
+/// before [`TakenIn`] is constructed (for example before first poll).
 pub(super) struct Unadopted {
     page: Option<(PageDriver, InBrowser)>,
     run: Arc<BrowserRun>,
@@ -164,13 +163,16 @@ struct TakenIn {
     walls: Walls,
     /// Its hiding, once live hiding and the Consent prompt runner started.
     hiding: Option<Hiding>,
+    /// Shared Live view screencast frame slot reused by Timeline capture.
+    latest_frame: crate::cdp::LatestFrame,
 }
 
 impl TakenIn {
     /// The page goes into its Session's table with nothing awaited first,
     /// where its close, its Session's end or its Run's takes it out:
-    /// answers its place in its browser, and its parts its owner holds.
-    fn kept(mut self) -> (InBrowser, PageParts) {
+    /// answers its place in its browser, the inputs to start its owner, and
+    /// its shared latest screencast frame slot.
+    fn kept(mut self) -> (InBrowser, PageOwnerStart, crate::cdp::LatestFrame) {
         let in_browser = self
             .in_browser
             .take()
@@ -197,25 +199,18 @@ impl TakenIn {
             .expect("invariant: a page is kept once its hiding started");
         (
             in_browser,
-            PageParts {
-                browser: BrowserPagePart {
-                    walls: self.walls.clone(),
-                    hiding,
-                    worlds: self.driver.worlds().clone(),
-                },
-                request: RequestPart {
-                    page_id: Arc::clone(&self.served),
-                    events,
-                    dialogs,
-                    init_scripts,
-                    interception,
-                    recovery: crate::page_owner::PageRecovery::default(),
-                    challenge: crate::page_owner::PageChallenge::default(),
-                    wall_ask: crate::wall_state::WallAskSlot::default(),
-                    observed_document: crate::page_owner::ObservedDocument::default(),
-                },
+            PageOwnerStart {
+                cdp: CdpPage::of(&self.driver),
+                walls: self.walls.clone(),
+                hiding,
+                page_id: Arc::clone(&self.served),
+                events,
+                dialogs,
+                init_scripts,
+                interception,
                 tasks: self.tasks.clone(),
             },
+            self.latest_frame.clone(),
         )
     }
 }
@@ -282,9 +277,9 @@ impl Drop for Listening {
 }
 
 impl Sessions {
-    /// The ID of the next page the engine opens.
-    async fn next_page_id(&self) -> PageId {
-        next_page_id(&mut *self.state.lock().await)
+    /// The ID of the next page the engine opens, allocated lock-free.
+    pub(super) fn next_page_id(&self) -> PageId {
+        mint_page_id(&self.page_ids_given)
     }
 
     /// The page `page`, which `driver` drives for `run` in its place
@@ -308,7 +303,11 @@ impl Sessions {
             run,
             tasks,
         } = page_ctx;
-        let TakingInEvents { stream, observer } = event_ctx;
+        let TakingInEvents {
+            stream,
+            observer,
+            trace_capture,
+        } = event_ctx;
         let refusals = Refusals::default();
         let served = Arc::new(watch::Sender::new(page.clone()));
         let events = PageEvents::start(
@@ -321,8 +320,12 @@ impl Sessions {
             stream.clone(),
             refusals.clone(),
             wait_deadline(&run.identity),
-            observer,
+            page_events::PageEventsOptions {
+                observer,
+                trace_capture,
+            },
         );
+        let latest_frame = events.latest_frame();
         let cdp = CdpPage::of(driver);
         let init_scripts = InitScripts::new(cdp.clone(), tasks.clone(), served.subscribe());
         let in_frames = vec![events.frames(), init_scripts.frames()];
@@ -340,6 +343,7 @@ impl Sessions {
             interception: None,
             walls: Walls::default(),
             hiding: None,
+            latest_frame,
         };
         (taken_in, refusals, in_frames)
     }
@@ -379,7 +383,7 @@ impl Sessions {
         let run = Arc::clone(&open.run);
         let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
-        let page = self.next_page_id().await;
+        let page = self.next_page_id();
         let (driver, in_browser) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
@@ -399,6 +403,7 @@ impl Sessions {
             TakingInEvents {
                 stream: &stream,
                 observer,
+                trace_capture: open.trace_capture.clone(),
             },
         );
         if let (Some(refused), Some(events)) = (
@@ -463,7 +468,7 @@ impl Sessions {
         };
         // Nothing awaits from here until `Ok(Adopted)` returns, so a
         // committed page can never be dropped by a timeout wrapper.
-        let (in_browser, parts) = taken_in.kept();
+        let (in_browser, parts, latest_frame) = taken_in.kept();
         let owner = PageOwner::start(
             (&open.owner, tasks),
             run.identity.span(),
@@ -472,7 +477,6 @@ impl Sessions {
             run.identity.metrics(),
         );
         unkept.disarm();
-        self.keep_page_owner(page.clone(), owner.clone());
         let test_id_attribute =
             super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
         let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
@@ -511,15 +515,20 @@ impl Sessions {
             session_quarantine: Arc::clone(&open.lend_quarantine),
             page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
+            trace_capture: open.trace_capture.clone(),
+            latest_frame,
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
-            self.close_page_owners(std::slice::from_ref(&page));
+            opened.owner.close_parts();
             return Err(self.closed_session(&session));
         }
         open.live_view_control.hold_if_controlled(&page, &opened);
         if !self.index.kept(&page, (&session, &open)) {
+            if let Some(removed) = open.pages.remove(&page) {
+                removed.owner.close_parts();
+            }
             return Err(self.closed_session(&session));
         }
         self.watch(&opened, Arc::clone(&open), browser);
@@ -774,12 +783,10 @@ impl Sessions {
             return false;
         };
         let driver = opener.driver.attach_popup(attached);
-        let Ok(opener_events) = self.page_events(&opener_id) else {
+        let Some(opener_owner) = self.page_owner(&opener_id) else {
             return false;
         };
-        let discovery = self
-            .page_owner(&opener_id)
-            .and_then(|owner| owner.interception().discovery());
+        let discovery = opener_owner.active_discovery();
         let run = Arc::clone(&open.run);
         // The popup target is already open in the browser; record it without
         // blocking so adopting it cannot self-deadlock when pressure clamps
@@ -806,7 +813,7 @@ impl Sessions {
                 open,
                 page: Unadopted::new(driver, in_browser, run),
                 admission,
-                events: opener_events.stream().clone(),
+                events: opener_owner.event_stream(),
                 observer: None,
                 settings: Values::default(),
                 popup_of,
@@ -817,8 +824,8 @@ impl Sessions {
                 if let Some(discovery) = discovery {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owner(&popup) {
-                        popup_owner.interception().set_popup_discovery(discovery);
-                        if let Err(error) = popup_owner.interception().ensure_fetch().await {
+                        popup_owner.set_popup_discovery(discovery);
+                        if let Err(error) = popup_owner.ensure_fetch().await {
                             tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
                             let _ = self.close_page(&popup, false).await;
                             return false;
@@ -827,7 +834,7 @@ impl Sessions {
                     return true;
                 }
                 if announce_popup {
-                    opener_events.publish(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
+                    opener_owner.publish_event(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
                         page_id: opener_id,
                         popup: PageOpened {
                             page_id: popup,
@@ -901,10 +908,10 @@ impl Sessions {
         page_id: &PageId,
         run_before_unload: bool,
     ) -> Result<(), CallError> {
-        let page = match self.page_for_close(page_id).await {
+        let page = match self.page_for_close(page_id) {
             Ok(page) => page,
             Err(error) => {
-                return if self.opened(page_id).await {
+                return if self.opened(page_id) {
                     Ok(())
                 } else {
                     Err(error)
@@ -921,7 +928,7 @@ impl Sessions {
         }
         match page.life.end(&Ending::Closed(ClosedValue::Page))? {
             PageEffect::Close => {
-                page.owner.events().flush_observer().await;
+                page.owner.flush_observer().await;
                 page.driver.close().await;
                 // The close the engine sent is confirmed (P29).
                 let effect = page.life.end(&Ending::Destroyed)?;
@@ -969,20 +976,20 @@ impl Sessions {
                 return;
             }
         };
-        // Evict `page_id` from both open-page tables synchronously before
+        // Evict `page_id` from open-page membership synchronously before
         // returning so `page.on`, `page.route`, `page.on_dialog`, and every
         // other page call immediately raise `closed` while `Target.closeTarget`
         // runs in the background.
-        if effect != PageEffect::Quit
-            && let Some(owner) = self.page_owner(page_id)
-        {
-            owner.events().publish_end(
-                PageEventName::Close,
-                &goodfetch_protocol::page::events::PAGE_CLOSE,
-            );
+        if let Some(removed) = self.index.remove_page(page_id) {
+            if effect != PageEffect::Quit {
+                removed.owner.publish_end_event(
+                    PageEventName::Close,
+                    &goodfetch_protocol::page::events::PAGE_CLOSE,
+                );
+            }
+            removed.owner.close_parts();
+            drop(removed);
         }
-        let _ = self.index.remove_page(page_id);
-        self.close_page_owners(std::slice::from_ref(page_id));
         let pruned = page.run.navigation_provenance.drain_and_prune_page(page_id);
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
@@ -1024,7 +1031,7 @@ impl Sessions {
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
     pub(crate) async fn mark_borrowed_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page_for_close(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id) else {
             return;
         };
         if let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) {
@@ -1040,7 +1047,7 @@ impl Sessions {
     /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
     /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
     pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page_for_close(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id) else {
             return;
         };
         if let Ok(effect) = page.life.destroyed() {
@@ -1048,65 +1055,19 @@ impl Sessions {
         }
     }
 
-    /// Replaces the request part of the open page `page_id` (ADR 0146's "A
-    /// released Page"): the page serves its next request under a Page ID
-    /// of its own, which this answers, and under `value`, that request's
-    /// gate, lease check and Page check, and a call on `page_id` raises
-    /// `closed` from then on. It sends the browser only the removal of the
-    /// earlier request's init scripts. `closed` when the page is not
-    /// `Open`: gone, ending, navigating or paused.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "#2182's release replaces a Page's request part with it"
-        )
-    )]
-    pub(crate) async fn replace_request(
-        &self,
-        page_id: &PageId,
-        value: PageValue,
-    ) -> Result<PageId, CallError> {
-        // Under the table's lock, under which a page's end reads its ID, so
-        // that end finds the page by one ID or the other, never by neither.
-        let mut state = self.state.lock().await;
-        let Some(page) = self.index.page(page_id).filter(|page| page.life.open()) else {
-            return Err(page_closed(page_id));
-        };
-        let Some(session) = self.index.session(&page.session) else {
-            return Err(page_closed(page_id));
-        };
-        let page_check = session.checking(value.page_check())?;
-        let next = next_page_id(&mut state);
-        let owner = page.owner.for_request(&next);
-        let renamed = page.for_next_request(owner.clone(), page_check);
-        if !self.index.renamed(page_id, next.clone(), renamed) {
-            return Err(page_closed(page_id));
-        }
-        self.rename_page_owner(page_id, next.clone(), owner);
-        page.life.renamed(next.clone(), value.lease().cloned());
-        // Every clone of the page's driver, its frames' and workers'
-        // included, serves the next request under its value.
-        session.interception.replace_worker_value(value.clone());
-        page.driver.replace_value(value);
-        drop(state);
-        crate::recovery::flush_and_prune_page_provenance(&page.run, page_id).await;
-        Ok(next)
-    }
-
     /// Whether `page_id` is a Page ID this engine gave, to a page it opened
-    /// or to a request one of its pages serves next.
-    async fn opened(&self, page_id: &PageId) -> bool {
-        let given = self.state.lock().await.page_ids_given;
+    /// or to a request one of its pages serves next (lock-free).
+    pub(super) fn opened(&self, page_id: &PageId) -> bool {
+        let given = self.page_ids_given.load(crate::sync::Ordering::Acquire);
         opening_number(page_id).is_some_and(|number| (1..=given).contains(&number))
     }
 }
 
-/// The next Page ID `state` gives, a page's the engine opens or a request's
-/// a page serves next, in one order.
-pub(super) fn next_page_id(state: &mut State) -> PageId {
-    state.page_ids_given += 1;
-    PageId(format!("page-{}", state.page_ids_given))
+/// Allocates the next monotonic Page ID lock-free, for a freshly opened page
+/// or a reused Spare page serving its next request (ADR 0146).
+pub(super) fn mint_page_id(given: &crate::sync::AtomicU64) -> PageId {
+    let number = given.fetch_add(1, crate::sync::Ordering::AcqRel) + 1;
+    PageId(format!("page-{number}"))
 }
 
 /// Page identity and run context passed to [`Sessions::taking_in`].
@@ -1122,6 +1083,7 @@ struct TakingInPage<'a> {
 struct TakingInEvents<'a> {
     stream: &'a Events,
     observer: Option<Observer>,
+    trace_capture: Option<crate::cdp::TraceCaptureStage>,
 }
 
 /// Page adoption context passed to [`Sessions::hold`].

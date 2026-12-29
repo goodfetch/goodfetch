@@ -13,12 +13,18 @@
     reason = "a synchronous test writes the gateway's token file and polls its ready file"
 )]
 
-use std::net::TcpStream;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
-use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, Process, TestEnv, browser_cache, tools};
+use goodfetch_test_support::{
+    AnsweredCalls, BROWSERS_PATH_VARIABLE, Canaries, Output, Process, ProvingGround,
+    ReceivedRequests, SecretKind, TestEnv, browser_cache, tools,
+};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::{Message, WebSocket};
@@ -38,13 +44,28 @@ const STOP_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) struct Gateway {
     process: Process,
     pub(crate) address: String,
+    folder: PathBuf,
 }
 
 impl Gateway {
     /// Starts the gateway on port 0 with this commit's executables, once
     /// it reports its address.
     pub(crate) fn start(env: &TestEnv) -> Self {
-        Self::launch(env, true, None, None, None)
+        Self::launch(env, true, None, None, None, &[])
+    }
+
+    /// Starts the gateway with the pinned Chrome for Testing browser cache so
+    /// tests can open real headless Sessions.
+    pub(crate) fn start_with_browsers(env: &TestEnv) -> Self {
+        let browsers = browser_cache(env).unwrap();
+        Self::launch(env, true, None, None, Some(&browsers), &[])
+    }
+
+    /// Starts the gateway with the pinned Chrome for Testing browser cache and
+    /// extra environment variables (for `env:` Secret references).
+    pub(crate) fn start_with_browsers_and_env(env: &TestEnv, extra_env: &[(&str, &str)]) -> Self {
+        let browsers = browser_cache(env).unwrap();
+        Self::launch(env, true, None, None, Some(&browsers), extra_env)
     }
 
     /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
@@ -55,7 +76,14 @@ impl Gateway {
         audit_log: &Path,
     ) -> Self {
         let policy_path = write_policy_file(env, policy);
-        Self::launch(env, true, policy_path.as_deref(), Some(audit_log), None)
+        Self::launch(
+            env,
+            true,
+            policy_path.as_deref(),
+            Some(audit_log),
+            None,
+            &[],
+        )
     }
 
     /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
@@ -74,13 +102,14 @@ impl Gateway {
             policy_path.as_deref(),
             Some(audit_log),
             Some(&browsers),
+            &[],
         )
     }
 
     /// The same, given no Foxhound executable, so it runs Collie's engine
     /// alone.
     pub(crate) fn start_without_foxhound(env: &TestEnv) -> Self {
-        Self::launch(env, false, None, None, None)
+        Self::launch(env, false, None, None, None, &[])
     }
 
     fn launch(
@@ -89,6 +118,7 @@ impl Gateway {
         cookie_replay_policy: Option<&Path>,
         audit_log: Option<&Path>,
         browsers_path: Option<&Path>,
+        extra_env: &[(&str, &str)],
     ) -> Self {
         let tools = tools().unwrap();
         let token_file = env.folder().join("token");
@@ -97,6 +127,9 @@ impl Gateway {
         let mut command = env.process_command(GATEWAY);
         if let Some(browsers) = browsers_path {
             command.env(BROWSERS_PATH_VARIABLE, browsers);
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
         }
         command
             .arg("--collie")
@@ -121,6 +154,7 @@ impl Gateway {
         Self {
             process,
             address: reported["address"].as_str().unwrap().to_owned(),
+            folder: env.folder().to_owned(),
         }
     }
 
@@ -143,6 +177,8 @@ impl Gateway {
         let mut connection = Connection {
             socket: self.socket(),
             next: 0,
+            folder: self.folder.clone(),
+            answered: AnsweredCalls::default(),
         };
         let hello = connection.call(
             "hello",
@@ -154,6 +190,35 @@ impl Gateway {
                 "product_version": VERSION,
             }),
         );
+        assert_eq!(hello["result"]["product"], json!(needs), "{hello}");
+        connection
+    }
+
+    /// A Connection signed in with explicit `surface` and optional Connection
+    /// `settings`.
+    pub(crate) fn connection_as(
+        &self,
+        needs: &str,
+        surface: &str,
+        settings: Option<Value>,
+    ) -> Connection {
+        let mut connection = Connection {
+            socket: self.socket(),
+            next: 0,
+            folder: self.folder.clone(),
+            answered: AnsweredCalls::default(),
+        };
+        let mut params = json!({
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "surface": surface,
+            "token": TOKEN,
+            "needs": needs,
+            "product_version": VERSION,
+        });
+        if let Some(settings) = settings {
+            params["settings"] = settings;
+        }
+        let hello = connection.call("hello", &params);
         assert_eq!(hello["result"]["product"], json!(needs), "{hello}");
         connection
     }
@@ -172,6 +237,21 @@ impl Drop for Gateway {
 pub(crate) struct Connection {
     socket: WebSocket<TcpStream>,
     next: u64,
+    folder: PathBuf,
+    answered: AnsweredCalls,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.folder.is_dir() {
+            return;
+        }
+        if let Err(error) = self.answered.record_in(&self.folder)
+            && !std::thread::panicking()
+        {
+            panic!("the test's answer record cannot be written: {error}");
+        }
+    }
 }
 
 impl Connection {
@@ -203,6 +283,7 @@ impl Connection {
         self.next += 1;
         let id = self.next;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.answered.sent(&request);
         self.socket
             .send(Message::text(request.to_string()))
             .unwrap();
@@ -224,6 +305,7 @@ impl Connection {
                 continue;
             };
             let reply: Value = serde_json::from_str(&text).unwrap();
+            self.answered.read(&reply);
             if let Some(slot) = ids.iter().position(|id| reply["id"] == json!(id)) {
                 replies[slot] = Some(reply);
             }
@@ -403,6 +485,1000 @@ fn two_starts_of_one_new_run_id_at_once_start_one_run() {
 
     answers.sort_unstable();
     assert_eq!(answers, ["new", "run_in_use"]);
+}
+
+/// On one shared SDK Connection behind the Stub gateway, interleaving direct
+/// program calls with per-call model-acting calls (`_meta.acting_for_model`)
+/// preserves each invocation's authority in both orders, inherits trusted
+/// Connection proxy settings on permitted tool calls, enforces `setting_locked`
+/// on tool overrides, keeps `surface: "mcp"` non-relaxable, and preserves
+/// independent rights across failure and reconnect (Spec #4875, #4935; ADR 0092).
+///
+/// Covers: `story:12-232`, `story:14-14`, `error:setting_locked`
+#[rstest::rstest]
+#[case::direct_first(false)]
+#[case::tool_first(true)]
+fn shared_sdk_connection_over_gateway_isolates_per_call_model_authority(#[case] tool_first: bool) {
+    let env = TestEnv::new();
+    let gateway = Gateway::start(&env);
+    let approved_proxy = "http://approved-gateway-proxy.test:8080";
+    let override_proxy = "http://override-gateway-proxy.test:9090";
+
+    let mut conn = gateway.connection_as(
+        "collie",
+        "sdk_typescript",
+        Some(json!({ "proxy": { "server": approved_proxy } })),
+    );
+
+    let direct_override = json!({
+        "settings": { "proxy": { "server": override_proxy } }
+    });
+    let tool_refused = json!({
+        "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+        "settings": { "proxy": { "server": override_proxy } }
+    });
+    let tool_inherited = json!({
+        "_meta": { "raw": true, "form": "tool", "acting_for_model": true }
+    });
+
+    let tool_run_id = if tool_first {
+        let refused = conn.call("run.start", &tool_refused);
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            json!("setting_locked"),
+            "{refused}"
+        );
+        let started = conn.call("run.start", &tool_inherited);
+        let run_id = started["result"]["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("permitted tool start failed: {started}"))
+            .to_owned();
+        let direct = conn.call("run.start", &direct_override);
+        assert!(
+            direct.get("result").is_some(),
+            "direct override failed: {direct}"
+        );
+        let refused_again = conn.call("run.start", &tool_refused);
+        assert_eq!(
+            refused_again["error"]["data"]["code"],
+            json!("setting_locked"),
+            "{refused_again}"
+        );
+        run_id
+    } else {
+        let direct = conn.call("run.start", &direct_override);
+        assert!(
+            direct.get("result").is_some(),
+            "direct override failed: {direct}"
+        );
+        let refused = conn.call("run.start", &tool_refused);
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            json!("setting_locked"),
+            "{refused}"
+        );
+        let started = conn.call("run.start", &tool_inherited);
+        let run_id = started["result"]["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("permitted tool start failed: {started}"))
+            .to_owned();
+        let direct_again = conn.call("run.start", &direct_override);
+        assert!(
+            direct_again.get("result").is_some(),
+            "direct override after tool failed: {direct_again}"
+        );
+        run_id
+    };
+
+    // Trusted Connection proxy is inherited on the tool-started Run.
+    let explained = conn.call(
+        "config.explain",
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+            "run_id": tool_run_id,
+            "keys": ["proxy.server"],
+        }),
+    );
+    let proxy_entry = explained["result"]["settings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("config.explain failed: {explained}"))
+        .iter()
+        .find(|entry| entry["key"] == "proxy.server")
+        .unwrap();
+    assert_eq!(proxy_entry["value"], json!(approved_proxy));
+
+    // Session-level override on the same Run: model refused, direct program allowed.
+    let model_session = conn.call(
+        "run.new_session",
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+            "run_id": tool_run_id,
+            "settings": { "proxy": { "server": override_proxy } },
+        }),
+    );
+    assert_eq!(
+        model_session["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{model_session}"
+    );
+
+    // Reconnect on a fresh SDK Connection and verify MCP cannot be relaxed.
+    drop(conn);
+    let mut reconnected = gateway.connection_as("collie", "sdk_typescript", None);
+    let reconnected_refused = reconnected.call("run.start", &tool_refused);
+    assert_eq!(
+        reconnected_refused["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{reconnected_refused}"
+    );
+    let reconnected_direct = reconnected.call("run.start", &direct_override);
+    assert!(
+        reconnected_direct.get("result").is_some(),
+        "{reconnected_direct}"
+    );
+
+    let mut mcp = gateway.connection_as("collie", "mcp", None);
+    let mcp_escape = mcp.call(
+        "run.start",
+        &json!({
+            "_meta": { "acting_for_model": false, "form": "typescript" },
+            "settings": { "proxy": { "server": override_proxy } },
+        }),
+    );
+    assert_eq!(
+        mcp_escape["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{mcp_escape}"
+    );
+}
+
+/// Asserts that `conn.call(method, params)` refuses with `setting_locked` on
+/// `expected_key`.
+fn assert_setting_locked(conn: &mut Connection, method: &str, params: &Value, expected_key: &str) {
+    let refused = conn.call(method, params);
+    assert_eq!(
+        (
+            &refused["error"]["data"]["code"],
+            &refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_locked"), &json!(expected_key)),
+        "{method} for {expected_key} was not locked: {refused}"
+    );
+}
+
+/// Spins up a loopback listener standing in for a disallowed proxy: any TCP
+/// connect increments the returned counter, proving a refused override leaked
+/// traffic.
+fn start_disallowed_proxy_observer() -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_for_thread = Arc::clone(&hits);
+    let stop_for_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_for_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    hits_for_thread.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (url, hits, stop, handle)
+}
+
+/// Representative proxy override payloads refused for a model-acting caller.
+fn proxy_override_cases(disallowed_proxy: &str) -> [(&'static str, Value); 7] {
+    [
+        (
+            "proxy.server",
+            json!({ "proxy": { "server": disallowed_proxy } }),
+        ),
+        (
+            "proxy.server",
+            json!({ "proxy": { "server": Value::Null } }),
+        ),
+        (
+            "proxy.bypass",
+            json!({ "proxy": { "bypass": "scope.test" } }),
+        ),
+        ("proxy.provider", json!({ "proxy": { "provider": "list" } })),
+        ("proxy.kind", json!({ "proxy": { "kind": "residential" } })),
+        ("proxy.country", json!({ "proxy": { "country": "DE" } })),
+        (
+            "proxy.sticky_lifetime",
+            json!({ "proxy": { "sticky_lifetime": 60_000 } }),
+        ),
+    ]
+}
+
+/// Opens a Session on `run_id`, opens a Page, and navigates to `url`,
+/// asserting HTTP 200.
+fn open_session_page_and_goto(
+    conn: &mut Connection,
+    run_id: &str,
+    meta: Option<&Value>,
+    session_settings: Option<Value>,
+    url: &str,
+) {
+    let mut session_params = json!({ "run_id": run_id });
+    if let Some(meta) = meta {
+        session_params["_meta"] = meta.clone();
+    }
+    if let Some(settings) = session_settings {
+        session_params["settings"] = settings;
+    }
+    let session = conn.call("run.new_session", &session_params);
+    let session_id = session["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run.new_session failed: {session}"))
+        .to_owned();
+    let mut page_params = json!({ "session_id": session_id });
+    if let Some(meta) = meta {
+        page_params["_meta"] = meta.clone();
+    }
+    let page = conn.call("session.new_page", &page_params);
+    let page_id = page["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session.new_page failed: {page}"))
+        .to_owned();
+    let mut goto_params = json!({ "page_id": page_id, "url": url });
+    if let Some(meta) = meta {
+        goto_params["_meta"] = meta.clone();
+    }
+    let navigated = conn.call("page.goto", &goto_params);
+    assert_eq!(
+        navigated["result"]["response"]["status"],
+        json!(200),
+        "{navigated}"
+    );
+}
+
+/// Asserts that `proving_ground` received ONLY `expected_marks` and that every
+/// one arrived through the original approved `"open"` proxy identity.
+fn assert_approved_proxy_observations(proving_ground: &ProvingGround, expected_marks: &[&str]) {
+    let observations = proving_ground.observations().unwrap();
+    let received_targets: Vec<String> = ReceivedRequests::of(&observations)
+        .of_the_case()
+        .filter(|req| req.target.starts_with("/storage?mark="))
+        .map(|req| req.target.clone())
+        .collect();
+    let expected_targets: Vec<String> = expected_marks
+        .iter()
+        .map(|mark| format!("/storage?mark={mark}"))
+        .collect();
+    assert_eq!(received_targets, expected_targets, "{observations}");
+
+    let relayed: Vec<(String, String, String)> = observations["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|relay| {
+            relay["outcome"] == json!("relayed")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains("/storage?mark="))
+        })
+        .map(|relay| {
+            let target = relay["target"].as_str().unwrap();
+            let mark = target[target.find("/storage?mark=").unwrap()..].to_owned();
+            (
+                relay["proxy"].as_str().unwrap().to_owned(),
+                relay["exit"].as_str().unwrap().to_owned(),
+                mark,
+            )
+        })
+        .collect();
+    let expected_relayed: Vec<(String, String, String)> = expected_targets
+        .into_iter()
+        .map(|mark| ("open".to_owned(), "open".to_owned(), mark))
+        .collect();
+    assert_eq!(relayed, expected_relayed, "{observations}");
+}
+
+/// Builds trusted Connection `settings` pinning `proxy.server` to the Proving
+/// ground's `"open"` proxy and mapping its hosts into `network.resolve` and
+/// `egress.private_ranges`.
+fn proving_ground_proxy_connection_settings(proving_ground: &ProvingGround) -> Value {
+    let approved_proxy = format!(
+        "http://{}",
+        proving_ground.description().fixtures.proxies["open"]
+    );
+    let resolve: serde_json::Map<String, Value> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), json!([address])))
+        .collect();
+    let private_ranges: Vec<String> = resolve.keys().cloned().collect();
+    json!({
+        "proxy": { "server": approved_proxy },
+        "network": { "resolve": resolve },
+        "egress": { "private_ranges": private_ranges },
+    })
+}
+
+/// Asserts every proxy override payload in `overrides` is refused with
+/// `setting_locked` at `run.new_session` for a model-acting caller.
+fn assert_tool_session_overrides_locked(
+    conn: &mut Connection,
+    run_id: &str,
+    tool_meta: &Value,
+    overrides: &[(&str, Value)],
+) {
+    for (key, settings) in overrides {
+        assert_setting_locked(
+            conn,
+            "run.new_session",
+            &json!({ "_meta": tool_meta, "run_id": run_id, "settings": settings }),
+            key,
+        );
+    }
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): repeating representative proxy
+/// overrides (`server`, clear `server`, `bypass`, `provider`, `kind`,
+/// `country`, `sticky_lifetime`, and project `providers`) through the Stub
+/// gateway with a direct program call between rejected tool calls keeps every
+/// navigation on the original approved proxy identity and sends zero traffic
+/// to any disallowed proxy or direct bypass.
+///
+/// Covers: `story:12-232`, `story:5-88`, `setting:proxy.server`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`, `setting:proxy.kind`, `error:setting_locked`
+#[test]
+fn gateway_proxy_overrides_interleaved_with_direct_program_keep_approved_network_identity() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 4936).unwrap();
+    let gateway = Gateway::start_with_browsers(&env);
+    let (disallowed_proxy, disallowed_hits, stop_observer, observer) =
+        start_disallowed_proxy_observer();
+
+    let mut conn = gateway.connection_as(
+        "collie",
+        "sdk_typescript",
+        Some(proving_ground_proxy_connection_settings(&proving_ground)),
+    );
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+    let run_overrides = proxy_override_cases(&disallowed_proxy);
+
+    for (key, settings) in &run_overrides {
+        assert_setting_locked(
+            &mut conn,
+            "run.start",
+            &json!({ "_meta": tool_meta, "settings": settings }),
+            key,
+        );
+    }
+    assert_setting_locked(
+        &mut conn,
+        "run.start",
+        &json!({
+            "_meta": tool_meta,
+            "project": {
+                "path": "goodfetch.toml",
+                "settings": {
+                    "proxy": {
+                        "providers": {
+                            "list": {
+                                "servers": [{ "server": disallowed_proxy, "kind": "datacenter" }]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        "proxy.providers",
+    );
+
+    let run_id = conn.start("run.start", &json!({ "_meta": tool_meta }));
+    open_session_page_and_goto(
+        &mut conn,
+        &run_id,
+        Some(&tool_meta),
+        None,
+        &proving_ground.url("scope.test", "/storage?mark=tool-before"),
+    );
+    assert_tool_session_overrides_locked(&mut conn, &run_id, &tool_meta, &run_overrides);
+    open_session_page_and_goto(
+        &mut conn,
+        &run_id,
+        None,
+        Some(json!({ "proxy": { "sticky_lifetime": 60_000 } })),
+        &proving_ground.url("scope.test", "/storage?mark=program-between"),
+    );
+    assert_tool_session_overrides_locked(&mut conn, &run_id, &tool_meta, &run_overrides);
+    open_session_page_and_goto(
+        &mut conn,
+        &run_id,
+        Some(&tool_meta),
+        None,
+        &proving_ground.url("scope.test", "/storage?mark=tool-after"),
+    );
+
+    let finished = conn.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    drop(conn);
+
+    stop_observer.store(true, Ordering::Relaxed);
+    observer.join().unwrap();
+
+    assert_eq!(
+        disallowed_hits.load(Ordering::SeqCst),
+        0,
+        "disallowed proxy observer must never receive traffic"
+    );
+    assert_approved_proxy_observations(
+        &proving_ground,
+        &["tool-before", "program-between", "tool-after"],
+    );
+}
+
+/// Recorded HTTP request seen by [`start_secret_test_server`].
+#[derive(Clone, Debug)]
+struct GatewayHttpHit {
+    host: String,
+    path: String,
+    raw: String,
+}
+
+/// Running loopback HTTP server for gateway Secret-authority tests.
+struct SecretTestServer {
+    port: u16,
+    seen: Arc<Mutex<Vec<GatewayHttpHit>>>,
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl SecretTestServer {
+    /// Stops the server thread and returns every recorded request.
+    fn stop_and_drain(self) -> Vec<GatewayHttpHit> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.join().unwrap();
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// Spins up a loopback HTTP server for gateway Secret-authority tests serving
+/// `/login`, `/iframe-form`, `/with-iframe`, `/redirect` (302 to `orig.test/landed`),
+/// and `/landed`, recording every raw HTTP request.
+fn start_secret_test_server() -> SecretTestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_thread = Arc::clone(&seen);
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 8192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let head = raw.split("\r\n\r\n").next().unwrap_or(&raw);
+            let mut lines = head.lines();
+            let path = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_owned();
+            let host = lines
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("host")
+                        .then(|| v.trim().split(':').next().unwrap_or("").to_owned())
+                })
+                .unwrap_or_default();
+            seen_thread.lock().unwrap().push(GatewayHttpHit {
+                host,
+                path: path.clone(),
+                raw,
+            });
+            let resp = match path.as_str() {
+                "/redirect" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://orig.test:{port}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "/with-iframe" => {
+                    let body = format!(
+                        "<html><body><iframe id=\"child\" src=\"http://orig.test:{port}/iframe-form\"></iframe></body></html>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                "/iframe-form" => {
+                    let body =
+                        "<html><body><input id=\"iframe-pw\" type=\"password\"></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                "/login" => {
+                    let body = "<html><body><input id=\"pw\" type=\"password\"></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ => {
+                    let body = "<html><body>landed</body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    SecretTestServer {
+        port,
+        seen,
+        stop,
+        handle,
+    }
+}
+
+/// Asserts that model-acting overrides of `secrets.placeholders`,
+/// `session.http_credentials`, and Run-scope `egress.{allowed,blocked}_domains`
+/// are refused with `setting_locked` over the gateway.
+fn assert_gateway_model_secret_overrides_locked(
+    conn: &mut Connection,
+    run_id: &str,
+    tool_meta: &Value,
+    transcript: &mut Vec<u8>,
+) {
+    let session_overrides = [
+        (
+            "secrets.placeholders",
+            json!({
+                "secrets": {
+                    "placeholders": {
+                        "site_pw": { "reference": "env:ORIG_SECRET", "domains": ["orig.test", "repl.test"] }
+                    }
+                }
+            }),
+        ),
+        (
+            "session.http_credentials",
+            json!({
+                "session.http_credentials": [{
+                    "username": "alice",
+                    "password": "env:ORIG_SECRET",
+                    "domains": ["repl.test"],
+                }]
+            }),
+        ),
+    ];
+    for (key, settings) in session_overrides {
+        let refused = conn.call(
+            "run.new_session",
+            &json!({ "_meta": tool_meta, "run_id": run_id, "settings": settings }),
+        );
+        assert_eq!(
+            (
+                &refused["error"]["data"]["code"],
+                &refused["error"]["data"]["key"]
+            ),
+            (&json!("setting_locked"), &json!(key)),
+            "expected setting_locked on {key}: {refused}"
+        );
+        transcript.extend_from_slice(refused.to_string().as_bytes());
+    }
+    let run_overrides = [
+        (
+            "egress.allowed_domains",
+            json!({ "egress.allowed_domains": ["orig.test", "repl.test", "sibling.test", "blocked.test"] }),
+        ),
+        (
+            "egress.blocked_domains",
+            json!({ "egress.blocked_domains": [] }),
+        ),
+    ];
+    for (key, settings) in run_overrides {
+        let refused = conn.call(
+            "run.start",
+            &json!({ "_meta": tool_meta, "settings": settings }),
+        );
+        assert_eq!(
+            (
+                &refused["error"]["data"]["code"],
+                &refused["error"]["data"]["key"]
+            ),
+            (&json!("setting_locked"), &json!(key)),
+            "expected setting_locked on {key}: {refused}"
+        );
+        transcript.extend_from_slice(refused.to_string().as_bytes());
+    }
+    let project_refused = conn.call(
+        "run.start",
+        &json!({
+            "_meta": tool_meta,
+            "project": {
+                "path": "goodfetch.toml",
+                "settings": {
+                    "secrets": {
+                        "placeholders": {
+                            "site_pw": { "reference": "env:ORIG_SECRET", "domains": ["orig.test"] }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        (
+            &project_refused["error"]["data"]["code"],
+            &project_refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_locked"), &json!("secrets.placeholders")),
+        "{project_refused}"
+    );
+    transcript.extend_from_slice(project_refused.to_string().as_bytes());
+}
+
+/// Navigates `page_id` to `url` using `meta`, fills `#pw` with `placeholder`,
+/// and verifies real Chromium received `expected_secret` while masking RPC output.
+fn assert_gateway_fill_secret(
+    conn: &mut Connection,
+    page_id: &str,
+    meta: &Value,
+    url: &str,
+    placeholder: &str,
+    expected_secret: &str,
+    transcript: &mut Vec<u8>,
+) {
+    let went = conn.call(
+        "page.goto",
+        &json!({ "_meta": meta, "page_id": page_id, "url": url }),
+    );
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let filled = conn.call(
+        "locator.fill",
+        &json!({
+            "_meta": meta,
+            "locator": { "page_id": page_id, "selector": "#pw" },
+            "value": "",
+            "secret": placeholder,
+        }),
+    );
+    assert!(filled.get("result").is_some(), "fill failed: {filled}");
+    transcript.extend_from_slice(filled.to_string().as_bytes());
+    let typed = conn.call(
+        "page.evaluate",
+        &json!({
+            "page_id": page_id,
+            "function": "() => ({ raw: document.getElementById('pw').value, codes: Array.from(document.getElementById('pw').value).map(c => c.charCodeAt(0)) })"
+        }),
+    );
+    assert_eq!(
+        typed["result"]["value"]["raw"],
+        json!(format!("%{placeholder}%")),
+        "{typed}"
+    );
+    let expected_codes: Vec<u16> = expected_secret.encode_utf16().collect();
+    assert_eq!(typed["result"]["value"]["codes"], json!(expected_codes));
+    transcript.extend_from_slice(typed.to_string().as_bytes());
+}
+
+/// Runs refused domain, cross-origin iframe, redirect hop, and per-field Secret
+/// checks on `page_id` over the gateway.
+fn assert_gateway_refused_secret_flows(
+    conn: &mut Connection,
+    page_id: &str,
+    tool_meta: &Value,
+    port: u16,
+    transcript: &mut Vec<u8>,
+) {
+    // 1. Removed original domain -> secret_domain_not_allowed.
+    let went_orig = conn.call(
+        "page.goto",
+        &json!({ "_meta": tool_meta, "page_id": page_id, "url": format!("http://orig.test:{port}/login") }),
+    );
+    assert_eq!(
+        went_orig["result"]["response"]["status"],
+        json!(200),
+        "{went_orig}"
+    );
+    let refused_orig = conn.call(
+        "locator.fill",
+        &json!({
+            "_meta": tool_meta,
+            "locator": { "page_id": page_id, "selector": "#pw" },
+            "value": "",
+            "secret": "site_pw",
+        }),
+    );
+    assert_eq!(
+        refused_orig["error"]["data"]["code"],
+        json!("secret_domain_not_allowed"),
+        "{refused_orig}"
+    );
+    transcript.extend_from_slice(refused_orig.to_string().as_bytes());
+
+    // 2. Cross-origin iframe on orig.test inside repl.test -> secret_domain_not_allowed.
+    let went_iframe = conn.call(
+        "page.goto",
+        &json!({ "_meta": tool_meta, "page_id": page_id, "url": format!("http://repl.test:{port}/with-iframe") }),
+    );
+    assert_eq!(
+        went_iframe["result"]["response"]["status"],
+        json!(200),
+        "{went_iframe}"
+    );
+    let refused_iframe = conn.call(
+        "locator.fill",
+        &json!({
+            "_meta": tool_meta,
+            "locator": { "page_id": page_id, "selector": "#iframe-pw" },
+            "value": "",
+            "secret": "site_pw",
+        }),
+    );
+    assert_eq!(
+        refused_iframe["error"]["data"]["code"],
+        json!("secret_domain_not_allowed"),
+        "{refused_iframe}"
+    );
+    transcript.extend_from_slice(refused_iframe.to_string().as_bytes());
+
+    // 3. Redirect hop via page.request with secret_headers -> refused before orig.test/landed.
+    let refused_hop = conn.call(
+        "page.request",
+        &json!({
+            "_meta": tool_meta,
+            "page_id": page_id,
+            "url": format!("http://repl.test:{port}/redirect"),
+            "secret_headers": {
+                "X-Site-Token": {
+                    "form": "value",
+                    "placeholder": "site_pw",
+                    "prefix": "Bearer "
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        refused_hop["error"]["data"]["code"],
+        json!("secret_domain_not_allowed"),
+        "{refused_hop}"
+    );
+    transcript.extend_from_slice(refused_hop.to_string().as_bytes());
+
+    // 4. Existing per-field rules: value+secret -> -32602; literal %site_pw% stays verbatim.
+    let _ = conn.call(
+        "page.goto",
+        &json!({ "_meta": tool_meta, "page_id": page_id, "url": format!("http://repl.test:{port}/login") }),
+    );
+    let both = conn.call(
+        "locator.fill",
+        &json!({
+            "_meta": tool_meta,
+            "locator": { "page_id": page_id, "selector": "#pw" },
+            "value": "plain",
+            "secret": "site_pw",
+        }),
+    );
+    assert_eq!(both["error"]["code"], json!(-32602), "{both}");
+    let literal = conn.call(
+        "locator.fill",
+        &json!({
+            "_meta": tool_meta,
+            "locator": { "page_id": page_id, "selector": "#pw" },
+            "value": "%site_pw%",
+        }),
+    );
+    assert!(literal.get("result").is_some(), "{literal}");
+    let read_literal = conn.call(
+        "page.evaluate",
+        &json!({ "page_id": page_id, "function": "() => document.getElementById('pw').value" }),
+    );
+    assert_eq!(read_literal["result"]["value"], json!("%site_pw%"));
+}
+
+/// Builds trusted Connection settings for gateway Secret-authority tests.
+fn secret_gateway_connection_settings() -> Value {
+    json!({
+        "egress": {
+            "allowed_domains": ["orig.test", "repl.test", "sibling.test"],
+            "blocked_domains": ["blocked.test"],
+            "private_ranges": ["orig.test", "repl.test", "sibling.test"],
+        },
+        "network": {
+            "resolve": {
+                "orig.test": ["127.0.0.1"],
+                "repl.test": ["127.0.0.1"],
+                "sibling.test": ["127.0.0.1"],
+            }
+        },
+        "secrets": {
+            "placeholders": {
+                "site_pw": { "reference": "env:ORIG_SECRET", "domains": ["orig.test"] },
+                "by_reference": { "reference": "env:BY_REF_SECRET", "domains": ["sibling.test"] },
+            }
+        }
+    })
+}
+
+/// Verifies redirect hop observations and runs the Canary leak oracle across
+/// model-facing replies, denied-receiver traffic, and `home`.
+fn assert_gateway_secret_observations(
+    recorded: &[GatewayHttpHit],
+    repl_secret: &str,
+    canaries: &Canaries,
+    transcript: &[u8],
+    home: &Path,
+) {
+    assert!(
+        recorded.iter().any(|hit| {
+            hit.host == "repl.test"
+                && hit.path == "/redirect"
+                && hit.raw.contains(&format!("Bearer {repl_secret}"))
+        }),
+        "expected replacement secret header on first hop repl.test/redirect: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|hit| hit.host == "orig.test" && hit.path == "/landed"),
+        "redirect hop to orig.test/landed must be refused before sending: {recorded:?}"
+    );
+    let denied_traffic: Vec<u8> = recorded
+        .iter()
+        .filter(|hit| hit.host == "orig.test")
+        .map(|hit| hit.raw.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    let leaks = canaries
+        .leaks(&[
+            Output::Read {
+                name: "model_transcript",
+                bytes: transcript,
+            },
+            Output::Read {
+                name: "denied_receiver",
+                bytes: &denied_traffic,
+            },
+            Output::Path(home),
+        ])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "Secret canary leaked over gateway: {leaks:?}"
+    );
+}
+
+/// Spec #4875 / ticket #4937 (ADR 0092): on one shared `sdk_typescript`
+/// Connection over the Stub gateway, permitted model-acting calls use a
+/// narrowed replacement Secret binding and inherited sibling `by_reference`,
+/// while refused model overrides, removed domains, cross-origin iframes, and
+/// redirect hops fail cleanly with zero Secret reaching denied receivers or
+/// model-facing errors.
+///
+/// Covers: `story:12-232`, `story:4-55`, `story:5-84`, `operation:locator.fill`, `operation:page.request`, `setting:secrets.placeholders`, `setting:session.http_credentials`, `error:setting_locked`, `error:secret_domain_not_allowed`
+#[test]
+fn shared_sdk_connection_over_gateway_enforces_secret_binding_authority() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let orig_secret = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let repl_secret = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let by_ref_secret = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let gateway = Gateway::start_with_browsers_and_env(
+        &env,
+        &[
+            ("ORIG_SECRET", &orig_secret),
+            ("REPL_SECRET", &repl_secret),
+            ("BY_REF_SECRET", &by_ref_secret),
+        ],
+    );
+    let server = start_secret_test_server();
+    let port = server.port;
+
+    let mut conn = gateway.connection_as(
+        "collie",
+        "sdk_typescript",
+        Some(secret_gateway_connection_settings()),
+    );
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+    let run_id = conn.start(
+        "run.start",
+        &json!({
+            "settings": {
+                "secrets": {
+                    "placeholders": {
+                        "site_pw": { "reference": "env:REPL_SECRET", "domains": ["repl.test"] }
+                    }
+                }
+            }
+        }),
+    );
+
+    let mut transcript = Vec::new();
+    assert_gateway_model_secret_overrides_locked(&mut conn, &run_id, &tool_meta, &mut transcript);
+    assert!(
+        server.seen.lock().unwrap().is_empty(),
+        "locked model overrides must trigger zero HTTP traffic"
+    );
+
+    let session = conn.call(
+        "run.new_session",
+        &json!({ "_meta": tool_meta, "run_id": run_id }),
+    );
+    let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+    let page = conn.call(
+        "session.new_page",
+        &json!({ "_meta": tool_meta, "session_id": session_id }),
+    );
+    let page_id = page["result"]["page_id"].as_str().unwrap().to_owned();
+
+    assert_gateway_fill_secret(
+        &mut conn,
+        &page_id,
+        &tool_meta,
+        &format!("http://repl.test:{port}/login"),
+        "site_pw",
+        &repl_secret,
+        &mut transcript,
+    );
+    assert_gateway_fill_secret(
+        &mut conn,
+        &page_id,
+        &tool_meta,
+        &format!("http://sibling.test:{port}/login"),
+        "by_reference",
+        &by_ref_secret,
+        &mut transcript,
+    );
+    assert_gateway_refused_secret_flows(&mut conn, &page_id, &tool_meta, port, &mut transcript);
+
+    let direct_session = conn.call(
+        "run.new_session",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "secrets": {
+                    "placeholders": {
+                        "site_pw": { "reference": "env:REPL_SECRET", "domains": ["repl.test"] }
+                    }
+                }
+            }
+        }),
+    );
+    assert!(
+        direct_session["result"]["session_id"].is_string(),
+        "{direct_session}"
+    );
+    let finished = conn.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    drop(conn);
+
+    let recorded = server.stop_and_drain();
+    assert_gateway_secret_observations(&recorded, &repl_secret, &canaries, &transcript, env.home());
 }
 
 /// Interrupted, the gateway kills each engine it started and exits only

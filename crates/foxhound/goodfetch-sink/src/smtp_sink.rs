@@ -274,6 +274,7 @@ impl Primitives for SmtpSink {
         Ok(Probe {
             class: GuaranteeClass::AtLeastOnce,
             delivered: BTreeMap::new(),
+            superseded_by: None,
         })
     }
 

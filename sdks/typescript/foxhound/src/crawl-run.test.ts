@@ -597,6 +597,7 @@ describe("a crawl's Run", () => {
                   body: isPdf ? "a".repeat(64) : "b".repeat(64),
                   path: isPdf ? pdfPath : jsonPath,
                   size: isPdf ? pdfBytes.byteLength : jsonBytes.byteLength,
+                  encoding: "UTF-8",
                 },
               });
             } else if (method === "crawl_request.kept_response") {

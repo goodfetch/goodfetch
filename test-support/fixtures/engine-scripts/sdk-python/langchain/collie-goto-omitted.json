@@ -30,7 +30,11 @@
         "params": {
           "page_id": "page-1",
           "url": "https://shop.test/missing",
-          "_meta": { "raw": true, "form": "tool" }
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          }
         }
       }
     },
@@ -41,7 +45,9 @@
             "url": "https://shop.test/missing",
             "status": 404,
             "status_text": "Not Found",
-            "headers": { "content-type": "text/html; charset=utf-8" },
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
             "request_id": "request-1",
             "from_service_worker": false,
             "encoding": "UTF-8"

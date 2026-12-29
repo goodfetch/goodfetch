@@ -45,6 +45,7 @@ mod secrets_and_auth;
 mod served_calls;
 mod session_counts;
 mod session_end;
+mod table_grids_and_selectors;
 mod turns;
 mod url_pattern;
 mod version_check;

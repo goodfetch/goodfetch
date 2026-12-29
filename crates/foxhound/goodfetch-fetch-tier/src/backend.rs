@@ -893,6 +893,10 @@ impl Transport for FetchBackendTransport {
         self.fallback.resend_trace()
     }
 
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        Some(&self.run.trace)
+    }
+
     fn resend_charging(
         &self,
         url: &url::Url,

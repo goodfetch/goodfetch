@@ -269,10 +269,12 @@ fn every_catalog_operation_has_a_daemon_group_route() {
                 | "group" | "human_pause" | "needs_you" | "usage" => GroupRouting::Local,
                 "batch" | "catalog_run" | "cdp_endpoint" | "cdp_session" | "checkpoint"
                 | "crawl" | "crawl_request" | "dataset" | "dialog" | "download" | "effect"
-                | "engine" | "events" | "export" | "identity" | "key_value_store" | "locator"
-                | "notification" | "page" | "plugin" | "recipe" | "record" | "recording"
-                | "response" | "route" | "run" | "sample" | "schedule" | "session"
-                | "signing_key" | "sink" | "static_export" | "trace" => GroupRouting::RunOwner,
+                | "engine" | "events" | "export" | "file_chooser" | "identity"
+                | "key_value_store" | "locator" | "notification" | "page" | "plugin" | "recipe"
+                | "record" | "recording" | "response" | "route" | "run" | "sample" | "schedule"
+                | "session" | "signing_key" | "sink" | "static_export" | "trace" => {
+                    GroupRouting::RunOwner
+                }
                 _ => panic!("choose a Group route for {name}"),
             },
         };

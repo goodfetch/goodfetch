@@ -27,9 +27,6 @@
 
 mod admission;
 mod again;
-mod deadline;
-mod in_flight;
-mod notification;
 #[cfg(test)]
 mod tests;
 
@@ -45,11 +42,18 @@ use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId, Version};
 use goodfetch_protocol::log::LOG;
 use goodfetch_protocol::settings::SettingLimit;
-use serde::{Deserialize as _, Serialize};
-use serde_json::Value;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, Lines,
+use goodfetch_rpc_client::call_bounds::CallBounds;
+pub(crate) use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::deadline::{
+    ActiveDeadline, Deadlines, KeptBy, apply_queued_wire_timeout, elapsed_millis, now,
 };
+use goodfetch_rpc_client::in_flight::InFlightCap;
+pub(crate) use goodfetch_rpc_client::wire::WIRE_TIMEOUT;
+use goodfetch_rpc_client::wire::{cancel_notification, encode_line};
+use goodfetch_rpc_client::write_queue::{self, Frame, WriteQueue, run_writer};
+use serde::Deserialize as _;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader, Lines};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -57,7 +61,6 @@ use tokio::time::Instant;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tokio_util::time::delay_queue::Key;
 
-use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
 use crate::logging;
@@ -65,16 +68,9 @@ use crate::opening_process::OpeningProcess;
 use crate::relink::Relinking;
 use crate::trace_context::{self, TraceContext, TraceContextSource};
 use crate::transport::{Exit, Link};
-use crate::write_queue::{self, Frame, QueuedLines, WriteQueue};
 
 use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
 use self::again::Again;
-use self::deadline::{
-    ActiveDeadline, Deadlines, KeptBy, apply_queued_wire_timeout, elapsed_millis, now,
-};
-pub(crate) use self::deadline::{Deadline, WIRE_TIMEOUT};
-use self::in_flight::InFlight;
-use self::notification::{cancelled, credited, encoded};
 
 /// How long a Connection whose engine ended it waits to hear how, before
 /// its calls fail without that evidence, as the other SDKs wait.
@@ -99,14 +95,15 @@ impl Deref for OutgoingParams {
     }
 }
 
-/// Borrowed JSON-RPC request shape for encoding without cloning `method` or
-/// `params`.
-#[derive(Serialize)]
-struct BorrowedRequest<'a> {
-    jsonrpc: Version,
-    id: RequestId,
-    method: &'a str,
-    params: &'a Value,
+/// Encodes `notification` as one newline-terminated wire line, logging a
+/// warning and returning `None` if serialization fails.
+fn encode_notification(notification: &Notification) -> Option<Vec<u8>> {
+    if let Ok(line) = encode_line(notification) {
+        Some(line)
+    } else {
+        tracing::warn!(target: logging::CLIENT, method = %notification.method, "a notification that is no JSON was not sent");
+        None
+    }
 }
 
 /// What a call's caller hands the Connection's tasks.
@@ -302,7 +299,9 @@ impl Sender {
     /// Grants the streaming call `id` `credits` more items with
     /// `$/credit`.
     pub(crate) fn credit(&self, id: i64, credits: u32) {
-        self.notification(&credited(id, credits));
+        self.notification(&goodfetch_rpc_client::wire::credit_notification(
+            id, credits,
+        ));
     }
 
     /// Sends a JSON-RPC notification of `method` with `params`.
@@ -318,7 +317,7 @@ impl Sender {
         if !self.in_opener() {
             return;
         }
-        let Some(line) = encoded(notification) else {
+        let Some(line) = encode_notification(notification) else {
             return;
         };
         let params = notification.params.as_ref();
@@ -386,18 +385,40 @@ pub(crate) fn start(
     bounds: CallBounds,
     trace_context_source: Option<Arc<dyn TraceContextSource>>,
 ) -> Sender {
+    start_from_id(
+        link,
+        runtime,
+        tracker,
+        streams,
+        bounds,
+        trace_context_source,
+        0,
+    )
+}
+
+/// Starts a Connection's tasks numbering subsequent calls from `last_id + 1`.
+pub(crate) fn start_from_id(
+    link: Link,
+    runtime: &Handle,
+    tracker: &TaskTracker,
+    streams: Streams,
+    bounds: CallBounds,
+    trace_context_source: Option<Arc<dyn TraceContextSource>>,
+    last_id: i64,
+) -> Sender {
     let (reader, writer, exit) = link.split();
     let (queue, queued_lines) = write_queue::write_queue();
-    let writing = tracker.spawn_on(write(writer, queued_lines), runtime);
+    let writing = tracker.spawn_on(run_writer(queued_lines, writer, None), runtime);
     let ended = Arc::new(OnceLock::new());
-    let admission = Admission::new(bounds, &queue);
+    let admission = Admission::new_with_last_id(bounds, &queue, last_id);
     let (commands, commands_in) = admission.mailbox(Arc::clone(&ended));
+    let calls = Calls::new(queue, admission);
     let ending = Ending { exit, ended };
     logging::spawn_under_opener(
         correlate(
             Input::new(reader, writing),
             commands_in,
-            Calls::new(queue, admission),
+            calls,
             streams,
             ending,
         ),
@@ -418,24 +439,6 @@ struct Ending {
     exit: Option<Exit>,
     /// Where it notes how the Connection ended.
     ended: Arc<OnceLock<Ended>>,
-}
-
-/// Writes each line until every sender is gone, then closes the output,
-/// which tells the engine the Connection is over.
-async fn write(mut writer: Box<dyn AsyncWrite + Send + Unpin>, mut lines: QueuedLines) {
-    while let Some(frame) = lines.next().await {
-        if let Err(error) = writer.write_all(frame.line()).await {
-            tracing::debug!(target: logging::CLIENT, %error, "the Connection's output closed");
-            return;
-        }
-        if let Err(error) = writer.flush().await {
-            tracing::debug!(target: logging::CLIENT, %error, "the Connection's output closed");
-            return;
-        }
-    }
-    if let Err(error) = writer.shutdown().await {
-        tracing::debug!(target: logging::CLIENT, %error, "the Connection's output was already closed");
-    }
 }
 
 /// The caller waiting for the result, shared by both stages of a call.
@@ -489,12 +492,12 @@ struct Held {
 struct Calls {
     writes: WriteQueue,
     admission: Admission,
-    in_flight: InFlight,
+    in_flight: InFlightCap,
     /// The calls sent and waiting for their reply.
     pending: BTreeMap<i64, Pending>,
     /// The calls queued behind the cap, in order of admission.
     queued: BTreeMap<Ticket, Held>,
-    deadlines: Deadlines,
+    deadlines: Deadlines<Ticket>,
     /// How it reaches the engine again once the link drops, if it does.
     relinking: Option<Arc<Relinking>>,
     /// The engine instance the last `hello` answered.
@@ -506,7 +509,7 @@ impl Calls {
         Self {
             writes,
             admission,
-            in_flight: InFlight::on_link(None),
+            in_flight: InFlightCap::on_link(None),
             pending: BTreeMap::new(),
             queued: BTreeMap::new(),
             deadlines: Deadlines::new(),
@@ -695,7 +698,7 @@ impl Calls {
 
     /// A newly greeted link has no calls in flight yet.
     fn cap(&mut self, cap: Option<NonZeroU64>) {
-        self.in_flight = InFlight::on_link(cap);
+        self.in_flight = InFlightCap::on_link(cap);
         self.drain();
     }
 
@@ -730,7 +733,7 @@ impl Calls {
     fn fail_sent(&self, waiting: Waiting, error: Error) {
         let ticket = waiting.permit.ticket;
         if ticket.cancellable {
-            self.send(&cancelled(ticket.id));
+            self.send(&cancel_notification(ticket.id));
         }
         waiting.fail(error);
     }
@@ -773,8 +776,8 @@ impl Calls {
 
     /// Sends `notification`, about a call already sent.
     fn send(&self, notification: &Notification) {
-        if let Some(line) = encoded(notification) {
-            let _closed = self.writes.send(line);
+        if let Some(line) = encode_notification(notification) {
+            let _closed = self.writes.send_control(line);
         }
     }
 

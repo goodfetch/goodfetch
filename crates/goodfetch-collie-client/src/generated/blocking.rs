@@ -207,6 +207,22 @@ impl Run {
         crate::blocking::Call::new(self.inner.stop(), self.inner.host.runtime())
     }
 
+    /// Reads paged Run trace Timeline steps.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn timeline(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::run_trace::RunTimelineResult>,
+        ::goodfetch_protocol::run_trace::RunTimelineParams,
+    > {
+        crate::blocking::Call::new(self.inner.timeline(), self.inner.host.runtime())
+    }
+
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -953,6 +969,23 @@ impl Page {
         crate::blocking::Call::new(self.inner.local_storage(action), self.inner.host.runtime())
     }
 
+    /// Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn locate_text(
+        &self,
+        query: ::goodfetch_protocol::page::selectors::TextQuery,
+    ) -> crate::blocking::Query<
+        crate::Answer<::goodfetch_protocol::page::selectors::LocateTextResult>,
+        ::goodfetch_protocol::page::selectors::LocateTextParams,
+    > {
+        crate::blocking::Query::new(self.inner.locate_text(query), self.inner.host.runtime())
+    }
+
     /// Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1064,6 +1097,26 @@ impl Page {
     > {
         crate::blocking::Call::new(
             self.inner.session_storage(action),
+            self.inner.host.runtime(),
+        )
+    }
+
+    /// Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn suggest_related(
+        &self,
+        example: ::goodfetch_protocol::page::selectors::ExampleTarget,
+    ) -> crate::blocking::Query<
+        crate::Answer<::goodfetch_protocol::page::selectors::SuggestRelatedResult>,
+        ::goodfetch_protocol::page::selectors::SuggestRelatedParams,
+    > {
+        crate::blocking::Query::new(
+            self.inner.suggest_related(example),
             self.inner.host.runtime(),
         )
     }
@@ -1642,7 +1695,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn set_input_files(
         &self,
-        files: Vec<::goodfetch_protocol::page::actions::InputFile>,
+        files: Vec<::goodfetch_protocol::page::files::InputFile>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::SetInputFilesParams,
@@ -2565,6 +2618,139 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunStopParams> {
     }
 }
 
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run_trace::RunTimelineParams> {
+    /// Start after this step position.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn after(self, after: u64) -> Self {
+        self.edit(move |request| request.after = Some(after))
+    }
+    /// Optional step kind filter.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn kinds(self, kinds: Vec<::goodfetch_protocol::run_trace::TimelineKind>) -> Self {
+        self.edit(move |request| request.kinds = Some(kinds))
+    }
+    /// Maximum steps to return.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn limit(self, limit: u32) -> Self {
+        self.edit(move |request| request.limit = Some(limit))
+    }
+}
+
+impl<T> crate::blocking::Query<T, ::goodfetch_protocol::page::selectors::LocateTextParams> {
+    /// Allow positional selectors.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn allow_positional_selectors(self, allow_positional_selectors: bool) -> Self {
+        self.edit(move |request| {
+            request.allow_positional_selectors = Some(allow_positional_selectors);
+        })
+    }
+    /// Expected snapshot revision.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn expected_revision(self, expected_revision: impl Into<String>) -> Self {
+        self.edit(move |request| request.expected_revision = Some(expected_revision.into()))
+    }
+    /// Max traversal depth.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_depth(self, max_depth: u32) -> Self {
+        self.edit(move |request| request.max_depth = Some(max_depth))
+    }
+    /// Max matches returned.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_matches(self, max_matches: u32) -> Self {
+        self.edit(move |request| request.max_matches = Some(max_matches))
+    }
+    /// Max node text bytes.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_node_text_bytes(self, max_node_text_bytes: u32) -> Self {
+        self.edit(move |request| request.max_node_text_bytes = Some(max_node_text_bytes))
+    }
+    /// Max elements visited.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_nodes_visited(self, max_nodes_visited: u32) -> Self {
+        self.edit(move |request| request.max_nodes_visited = Some(max_nodes_visited))
+    }
+    /// Max selector candidates.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_selector_candidates(self, max_selector_candidates: u32) -> Self {
+        self.edit(move |request| request.max_selector_candidates = Some(max_selector_candidates))
+    }
+    /// Max selector depth.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_selector_depth(self, max_selector_depth: u32) -> Self {
+        self.edit(move |request| request.max_selector_depth = Some(max_selector_depth))
+    }
+    /// Optional CSS scope.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn scope(self, scope: impl Into<String>) -> Self {
+        self.edit(move |request| request.scope = Some(scope.into()))
+    }
+}
+
+impl<T> crate::blocking::Query<T, ::goodfetch_protocol::page::selectors::SuggestRelatedParams> {
+    /// Allow singleton groups.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn include_singleton(self, include_singleton: bool) -> Self {
+        self.edit(move |request| request.include_singleton = Some(include_singleton))
+    }
+    /// Max ancestor depth.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_ancestor_depth(self, max_ancestor_depth: u32) -> Self {
+        self.edit(move |request| request.max_ancestor_depth = Some(max_ancestor_depth))
+    }
+    /// Max candidates evaluated.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_candidates_evaluated(self, max_candidates_evaluated: u32) -> Self {
+        self.edit(move |request| request.max_candidates_evaluated = Some(max_candidates_evaluated))
+    }
+    /// Max members per suggestion.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_members_per_suggestion(self, max_members_per_suggestion: u32) -> Self {
+        self.edit(move |request| {
+            request.max_members_per_suggestion = Some(max_members_per_suggestion);
+        })
+    }
+    /// Max node text bytes.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_node_text_bytes(self, max_node_text_bytes: u32) -> Self {
+        self.edit(move |request| request.max_node_text_bytes = Some(max_node_text_bytes))
+    }
+    /// Max elements visited.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_nodes_visited(self, max_nodes_visited: u32) -> Self {
+        self.edit(move |request| request.max_nodes_visited = Some(max_nodes_visited))
+    }
+    /// Max suggestions returned.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn max_suggestions(self, max_suggestions: u32) -> Self {
+        self.edit(move |request| request.max_suggestions = Some(max_suggestions))
+    }
+    /// Subtree boundary CSS.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn subtree_scope(self, subtree_scope: impl Into<String>) -> Self {
+        self.edit(move |request| request.subtree_scope = Some(subtree_scope.into()))
+    }
+}
+
 /// Blocking faces of the event markers in [`crate::events`], implemented
 /// only for this crate's markers.
 #[expect(
@@ -2806,6 +2992,21 @@ pub mod events {
             data: ::goodfetch_protocol::page::session_pages::PagePopup,
             _runtime: &crate::connection::BlockingRuntime,
         ) -> ::goodfetch_protocol::page::session_pages::PagePopup {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::FileChooser {
+        type BlockingData = ::goodfetch_protocol::page::files::PageFileChooser;
+    }
+
+    impl sealed::PageEvent for crate::events::FileChooser {
+        type BlockingBuilt = ::goodfetch_protocol::page::files::PageFileChooser;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::files::PageFileChooser,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::files::PageFileChooser {
             data
         }
     }

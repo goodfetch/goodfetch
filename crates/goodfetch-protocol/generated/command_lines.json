@@ -409,6 +409,10 @@
           {
             "commands": [],
             "name": "resume"
+          },
+          {
+            "commands": [],
+            "name": "timeline"
           }
         ],
         "name": "run"
@@ -442,6 +446,14 @@
           {
             "commands": [],
             "name": "read"
+          },
+          {
+            "commands": [],
+            "name": "locate-text"
+          },
+          {
+            "commands": [],
+            "name": "suggest-related"
           },
           {
             "commands": [],
@@ -1158,6 +1170,10 @@
           },
           {
             "commands": [],
+            "name": "timeline"
+          },
+          {
+            "commands": [],
             "name": "seeds"
           },
           {
@@ -1236,6 +1252,14 @@
           {
             "commands": [],
             "name": "read"
+          },
+          {
+            "commands": [],
+            "name": "locate-text"
+          },
+          {
+            "commands": [],
+            "name": "suggest-related"
           },
           {
             "commands": [],

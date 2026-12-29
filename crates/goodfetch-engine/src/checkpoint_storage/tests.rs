@@ -10,11 +10,11 @@ use hyper::body::Bytes;
 use rstest::rstest;
 use secrecy::SecretString;
 
-use super::azure::{self, AzureAuth, AzureConfig};
-use super::gcs;
-use super::s3;
 use super::url::{Location, LocationError, ObjectLocation, Scheme};
 use super::{StoreError, StoreKind};
+use crate::object_storage::azure::{self, AzureAuth, AzureConfig};
+use crate::object_storage::gcs;
+use crate::object_storage::s3;
 
 #[test]
 fn location_parses_local_and_object_urls() {
@@ -330,9 +330,10 @@ fn spawn_cutoff_http_server(responses: Vec<(u16, &'static str, &'static str)>) -
 
 #[test]
 fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
-    use super::{Driver, S3_MULTIPART_THRESHOLD, StoreConfig};
+    use super::Driver;
     use crate::clock::Clock;
     use crate::http_client::EndpointSettings;
+    use crate::object_storage::S3_MULTIPART_THRESHOLD;
     use crate::settings::{Layers, resolve};
     use crate::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::catalog::Product;
@@ -357,22 +358,19 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
     ]);
 
     let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
     let driver = Driver {
-        endpoint: EndpointSettings::of(
-            &resolved,
+        inner: crate::object_storage::Driver::for_test_s3(
+            EndpointSettings::of(&resolved, Clock::system(), blocking.clone()),
             Clock::system(),
-            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+            blocking,
+            s3::S3Config {
+                endpoint: Some(format!("http://127.0.0.1:{}", server.port)),
+                region: "us-east-1".to_owned(),
+                credentials: None,
+            },
+            resolved.waits(),
         ),
-        clock: Clock::system(),
-        blocking: TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
-        config: StoreConfig::S3(s3::S3Config {
-            endpoint: Some(format!("http://127.0.0.1:{}", server.port)),
-            region: "us-east-1".to_owned(),
-            credentials: None,
-        }),
-        waits: resolved.waits(),
-        s3_part_size: S3_MULTIPART_THRESHOLD,
-        azure_block_size: super::AZURE_BLOCK_THRESHOLD,
     };
     let object = ObjectLocation {
         scheme: Scheme::S3,
@@ -415,9 +413,10 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
 
 #[test]
 fn azure_block_cutoff_never_commits_block_list() {
-    use super::{AZURE_BLOCK_THRESHOLD, Driver, StoreConfig};
+    use super::Driver;
     use crate::clock::Clock;
     use crate::http_client::EndpointSettings;
+    use crate::object_storage::AZURE_BLOCK_THRESHOLD;
     use crate::settings::{Layers, resolve};
     use crate::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::catalog::Product;
@@ -434,22 +433,19 @@ fn azure_block_cutoff_never_commits_block_list() {
     ]);
 
     let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
     let driver = Driver {
-        endpoint: EndpointSettings::of(
-            &resolved,
+        inner: crate::object_storage::Driver::for_test_azure(
+            EndpointSettings::of(&resolved, Clock::system(), blocking.clone()),
             Clock::system(),
-            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+            blocking,
+            AzureConfig {
+                endpoint: Some(format!("http://127.0.0.1:{}/devstoreaccount1", server.port)),
+                account: Some("devstoreaccount1".to_owned()),
+                auth: None,
+            },
+            resolved.waits(),
         ),
-        clock: Clock::system(),
-        blocking: TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
-        config: StoreConfig::Azure(AzureConfig {
-            endpoint: Some(format!("http://127.0.0.1:{}/devstoreaccount1", server.port)),
-            account: Some("devstoreaccount1".to_owned()),
-            auth: None,
-        }),
-        waits: resolved.waits(),
-        s3_part_size: super::S3_MULTIPART_THRESHOLD,
-        azure_block_size: AZURE_BLOCK_THRESHOLD,
     };
     let object = ObjectLocation {
         scheme: Scheme::Az,

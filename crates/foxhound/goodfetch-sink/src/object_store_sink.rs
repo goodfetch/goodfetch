@@ -1,26 +1,29 @@
-//! Object-store Files-mode destination over `object_store` (ADRs 0026 and 0127;
-//! issues 1152 and 1156): serves `s3`, `gcs` and `azure_blob` Sinks.
+//! Object-store Files-mode destination over [`goodfetch_engine::object_storage`]
+//! (ADRs 0017, 0026, 0043, and 0127; issues 1152, 1156, and 5215): serves `s3`,
+//! `gcs`, and `azure_blob` Sinks.
 //!
-//! Each part is uploaded in one atomic PUT so an interrupted write is never
-//! visible as a part. When the store supports conditional writes (`If-None-Match`
-//! / `If-Match` on `_goodfetch_fence.json`), the destination proves
-//! [`GuaranteeClass::Fenced`] and fences out zombie copies with an older
-//! `run_epoch`; otherwise it proves [`GuaranteeClass::Keyed`].
+//! Every request goes through the engine's own `http_client` under
+//! [`goodfetch_engine::egress::ConfiguredKind::Sink`], enforcing egress policy,
+//! DNS-rebinding pinning, `network.resolve`, cached `tls.trusted_cas`,
+//! `tls.client_certificates`, and Happy Eyeballs dialing. Each part is uploaded
+//! atomically so an interrupted write is never visible as a part. When the store
+//! supports conditional writes (`If-None-Match` / `If-Match` / `ifGenerationMatch`
+//! on `_goodfetch_fence.json`), the destination proves [`GuaranteeClass::Fenced`]
+//! and fences out zombie copies with an older `run_epoch`; otherwise it degrades
+//! cleanly to [`GuaranteeClass::Keyed`].
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt as _;
-use object_store::aws::AmazonS3Builder;
-use object_store::azure::MicrosoftAzureBuilder;
-use object_store::gcp::GoogleCloudStorageBuilder;
-use object_store::path::Path as ObjectPath;
-use object_store::{
-    ClientOptions, ObjectStore, ObjectStoreExt as _, PutMode, PutPayload, UpdateVersion,
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::object_storage::{
+    Driver as ObjectStorageDriver, ObjectLocation, ObjectVersion, PutCondition, Scheme, StoreError,
 };
+use goodfetch_engine::secrets::RunSecrets;
+use goodfetch_engine::settings::{Layers, Resolved, resolve};
+use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
+use goodfetch_protocol::catalog::Product;
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::files::{FileDestination, FileProbe, PutOutcome, relative_run_root};
@@ -30,10 +33,20 @@ use crate::files::{FileDestination, FileProbe, PutOutcome, relative_run_root};
 pub enum ObjectStoreBackend {
     /// AWS S3 or S3-compatible (`RustFS`, `LocalStack`, R2, etc.).
     S3,
-    /// Google Cloud Storage (or fake-gcs-server).
+    /// Google Cloud Storage (or `fake-gcs-server`).
     Gcs,
     /// Azure Blob Storage (or Azurite).
     AzureBlob,
+}
+
+impl ObjectStoreBackend {
+    const fn scheme(self) -> Scheme {
+        match self {
+            Self::S3 => Scheme::S3,
+            Self::Gcs => Scheme::Gs,
+            Self::AzureBlob => Scheme::Az,
+        }
+    }
 }
 
 /// Errors from [`ObjectStoreDestination`] before translation.
@@ -42,9 +55,9 @@ pub enum ObjectStoreError {
     /// Destination URL could not be parsed or is missing required parameters.
     #[error("invalid object-store destination: {0}")]
     InvalidDestination(String),
-    /// Error returned by the `object_store` client.
+    /// Typed error returned by [`goodfetch_engine::object_storage`].
     #[error("{0}")]
-    Store(#[from] object_store::Error),
+    Store(#[from] StoreError),
     /// Fence metadata could not be serialized or parsed.
     #[error("fence object JSON error: {0}")]
     FenceJson(String),
@@ -60,9 +73,10 @@ struct FenceRecord {
     run_epoch: u64,
 }
 
-/// An object-store [`FileDestination`] backed by `object_store::ObjectStore`.
+/// An object-store [`FileDestination`] backed by [`goodfetch_engine::object_storage::Driver`].
 pub struct ObjectStoreDestination {
-    store: Arc<dyn ObjectStore>,
+    driver: Arc<ObjectStorageDriver>,
+    bucket: String,
     prefix: String,
     sink_name: String,
     fence_supported: Option<bool>,
@@ -72,6 +86,7 @@ impl std::fmt::Debug for ObjectStoreDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectStoreDestination")
             .field("sink_name", &self.sink_name)
+            .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
             .field("fence_supported", &self.fence_supported)
             .finish_non_exhaustive()
@@ -79,65 +94,97 @@ impl std::fmt::Debug for ObjectStoreDestination {
 }
 
 impl ObjectStoreDestination {
-    /// Builds an [`ObjectStoreDestination`] from a configured URL and backend.
+    /// Opens an [`ObjectStoreDestination`] with full resolved Run/Machine
+    /// settings, pre-loading `tls.trusted_cas` once and presenting
+    /// `tls.client_certificates` when `secrets` are provided.
+    ///
+    /// # Errors
+    ///
+    /// [`ObjectStoreError::InvalidDestination`] if the URL or store
+    /// configuration is invalid.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels Trust pre-loading with no side effects.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Sink opener threads backend, URL parts, resolved settings, secrets, clock, and blocking pool"
+    )]
+    pub async fn open(
+        backend: ObjectStoreBackend,
+        sink_name: impl Into<String>,
+        destination: &str,
+        target_prefix: Option<&str>,
+        settings: &Resolved,
+        secrets: Option<&RunSecrets>,
+        clock: Clock,
+        blocking: BlockingThreads,
+    ) -> Result<Self, ObjectStoreError> {
+        let opened = ObjectStorageDriver::from_sink_url(
+            backend.scheme(),
+            destination,
+            target_prefix,
+            settings,
+            secrets,
+            clock,
+            blocking,
+        )
+        .await
+        .map_err(map_open_error)?;
+        Ok(Self {
+            driver: Arc::new(opened.driver),
+            bucket: opened.bucket,
+            prefix: opened.prefix,
+            sink_name: sink_name.into(),
+            fence_supported: None,
+        })
+    }
+
+    /// Builds an [`ObjectStoreDestination`] from a configured URL and backend
+    /// using default Foxhound settings (primarily for standalone callers and
+    /// conformance tests; Run delivery uses [`Self::open`]).
     ///
     /// Supported URL shapes:
     /// - S3: `s3://[access_key:secret_key@]bucket[/prefix][?endpoint=http://...&region=us-east-1&allow_http=true]`
-    /// - GCS: `gs://bucket[/prefix][?endpoint=http://...&allow_http=true&service_account_key=...]`
+    /// - GCS: `gs://bucket[/prefix][?endpoint=http://...&allow_http=true&service_account_key=...&access_token=...]`
     /// - Azure: `az://[account:key@]container[/prefix][?endpoint=http://...&allow_http=true&use_emulator=true]`
     ///
     /// # Errors
     ///
-    /// [`ObjectStoreError::InvalidDestination`] or [`ObjectStoreError::Store`]
-    /// if the URL or client configuration is invalid.
+    /// [`ObjectStoreError::InvalidDestination`] if the URL or client
+    /// configuration is invalid.
     pub fn from_url(
         backend: ObjectStoreBackend,
         sink_name: impl Into<String>,
         destination: &str,
         target_prefix: Option<&str>,
     ) -> Result<Self, ObjectStoreError> {
-        let url = Url::parse(destination)
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound)
             .map_err(|err| ObjectStoreError::InvalidDestination(err.to_string()))?;
-        let bucket = url
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| ObjectStoreError::InvalidDestination("missing bucket/container".into()))?
-            .to_owned();
-        let url_prefix = url.path().trim_matches('/').to_owned();
-        let prefix = match (
-            url_prefix.is_empty(),
-            target_prefix.map(|p| p.trim_matches('/')),
-        ) {
-            (true, Some(t)) if !t.is_empty() => t.to_owned(),
-            (false, Some(t)) if !t.is_empty() => format!("{url_prefix}/{t}"),
-            (false, _) => url_prefix,
-            (true, _) => String::new(),
-        };
-        let params: BTreeMap<String, String> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let allow_http = params
-            .get("allow_http")
-            .is_some_and(|v| v == "true" || v == "1")
-            || params
-                .get("endpoint")
-                .is_some_and(|e| e.starts_with("http://"));
-        let client_options = ClientOptions::new().with_allow_http(allow_http);
+        let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
+        let opened = ObjectStorageDriver::from_sink_url_sync(
+            backend.scheme(),
+            destination,
+            target_prefix,
+            &settings,
+            None,
+            Clock::system(),
+            blocking,
+        )
+        .map_err(map_open_error)?;
+        Ok(Self {
+            driver: Arc::new(opened.driver),
+            bucket: opened.bucket,
+            prefix: opened.prefix,
+            sink_name: sink_name.into(),
+            fence_supported: None,
+        })
+    }
 
-        let store = match backend {
-            ObjectStoreBackend::S3 => {
-                build_s3_store(&bucket, &url, &params, client_options, allow_http)?
-            }
-            ObjectStoreBackend::Gcs => {
-                build_gcs_store(&bucket, &params, client_options, allow_http)?
-            }
-            ObjectStoreBackend::AzureBlob => {
-                build_azure_store(&bucket, &url, &params, client_options, allow_http)?
-            }
-        };
-
-        Ok(Self::from_store(store, sink_name, prefix))
+    /// Returns the bucket (S3/GCS) or container (Azure) name.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
     }
 
     /// Returns the combined prefix (URL path + target) used for part keys and
@@ -147,68 +194,58 @@ impl ObjectStoreDestination {
         &self.prefix
     }
 
-    /// Creates an [`ObjectStoreDestination`] directly from an existing
-    /// [`ObjectStore`] instance.
+    /// Returns a shared handle to the underlying engine [`ObjectStorageDriver`].
     #[must_use]
-    pub fn from_store(
-        store: Arc<dyn ObjectStore>,
-        sink_name: impl Into<String>,
-        prefix: impl Into<String>,
-    ) -> Self {
-        Self {
-            store,
-            prefix: prefix.into().trim_matches('/').to_owned(),
-            sink_name: sink_name.into(),
-            fence_supported: None,
-        }
+    pub fn driver(&self) -> Arc<ObjectStorageDriver> {
+        Arc::clone(&self.driver)
     }
 
-    /// Returns a clone of the underlying [`ObjectStore`].
+    /// Builds an [`ObjectLocation`] in this destination's bucket/container for `key`.
     #[must_use]
-    pub fn store(&self) -> Arc<dyn ObjectStore> {
-        Arc::clone(&self.store)
+    pub fn object_location(&self, key: &str) -> ObjectLocation {
+        ObjectLocation::new(self.driver.scheme(), &self.bucket, key)
     }
 
-    fn run_prefix(&self, run: &RunCopy) -> ObjectPath {
-        ObjectPath::from(relative_run_root(
-            &self.prefix,
-            &run.run_id,
-            &self.sink_name,
-        ))
+    fn run_prefix(&self, run: &RunCopy) -> String {
+        relative_run_root(&self.prefix, &run.run_id, &self.sink_name)
+    }
+
+    fn fence_location(&self, root: &str) -> ObjectLocation {
+        let key = if root.is_empty() {
+            FENCE_NAME.to_owned()
+        } else {
+            format!("{root}/{FENCE_NAME}")
+        };
+        self.object_location(&key)
     }
 
     async fn read_fence(
         &self,
-        path: &ObjectPath,
-    ) -> Result<Option<(u64, UpdateVersion)>, ObjectStoreError> {
-        match self.store.get(path).await {
-            Ok(result) => {
-                let version = UpdateVersion {
-                    e_tag: result.meta.e_tag.clone(),
-                    version: result.meta.version.clone(),
-                };
-                let bytes = result.bytes().await?;
-                let record: FenceRecord = serde_json::from_slice(&bytes)
+        location: &ObjectLocation,
+    ) -> Result<Option<(u64, ObjectVersion)>, ObjectStoreError> {
+        match self.driver.get_object(location).await {
+            Ok(got) => {
+                let record: FenceRecord = serde_json::from_slice(&got.bytes)
                     .map_err(|err| ObjectStoreError::FenceJson(err.to_string()))?;
-                Ok(Some((record.run_epoch, version)))
+                Ok(Some((record.run_epoch, got.version)))
             }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(StoreError::NotFound { .. }) => Ok(None),
             Err(err) => Err(ObjectStoreError::Store(err)),
         }
     }
 
     async fn ensure_fence(
         &mut self,
-        root: &ObjectPath,
+        root: &str,
         run_epoch: u64,
     ) -> Result<(GuaranteeClass, Option<u64>), ObjectStoreError> {
-        let path = root.clone().join(FENCE_NAME);
+        let location = self.fence_location(root);
         let payload = serde_json::to_vec(&FenceRecord { run_epoch })
-            .map(PutPayload::from)
+            .map(Bytes::from)
             .map_err(|err| ObjectStoreError::FenceJson(err.to_string()))?;
 
         for _ in 0..3 {
-            let mode = match self.read_fence(&path).await? {
+            let condition = match self.read_fence(&location).await? {
                 Some((epoch, _)) if epoch > run_epoch => {
                     self.fence_supported = Some(true);
                     return Ok((GuaranteeClass::Fenced, Some(epoch)));
@@ -224,27 +261,24 @@ impl ObjectStoreDestination {
                         };
                         return Ok((class, None));
                     }
-                    PutMode::Update(version)
+                    PutCondition::Update(version)
                 }
-                None => PutMode::Create,
+                None => PutCondition::Create,
             };
-            let creating = matches!(mode, PutMode::Create);
             match self
-                .store
-                .put_opts(&path, payload.clone(), mode.into())
+                .driver
+                .put_bytes(&location, payload.clone(), condition)
                 .await
             {
-                Ok(_) => {
+                Ok(()) => {
                     self.fence_supported = Some(true);
                     return Ok((GuaranteeClass::Fenced, None));
                 }
-                Err(object_store::Error::AlreadyExists { .. }) if creating => {}
-                Err(object_store::Error::Precondition { .. }) => {}
-                Err(
-                    object_store::Error::NotImplemented { .. }
-                    | object_store::Error::NotSupported { .. },
-                ) => {
-                    self.store.put(&path, payload).await?;
+                Err(StoreError::PreconditionFailed { .. }) => {}
+                Err(StoreError::ConditionalUnsupported { .. }) => {
+                    self.driver
+                        .put_bytes(&location, payload, PutCondition::Overwrite)
+                        .await?;
                     self.fence_supported = Some(false);
                     return Ok((GuaranteeClass::Keyed, None));
                 }
@@ -252,7 +286,7 @@ impl ObjectStoreDestination {
             }
         }
 
-        if let Some((epoch, _)) = self.read_fence(&path).await?
+        if let Some((epoch, _)) = self.read_fence(&location).await?
             && epoch > run_epoch
         {
             self.fence_supported = Some(true);
@@ -267,14 +301,34 @@ impl ObjectStoreDestination {
         if self.fence_supported != Some(true) {
             return Ok(None);
         }
-        let path = self.run_prefix(run).join(FENCE_NAME);
-        if let Some((epoch, _)) = self.read_fence(&path).await?
+        let location = self.fence_location(&self.run_prefix(run));
+        if let Some((epoch, _)) = self.read_fence(&location).await?
             && epoch > run.run_epoch
         {
             return Ok(Some(epoch));
         }
         Ok(None)
     }
+}
+
+fn map_open_error(error: StoreError) -> ObjectStoreError {
+    match error {
+        StoreError::InvalidConfig(msg) => ObjectStoreError::InvalidDestination(msg),
+        StoreError::InvalidLocation(err) => ObjectStoreError::InvalidDestination(err.to_string()),
+        other => ObjectStoreError::Store(other),
+    }
+}
+
+fn flatten_chunks(chunks: Vec<Bytes>) -> Bytes {
+    if chunks.len() == 1 {
+        return chunks.into_iter().next().expect("invariant: len == 1");
+    }
+    let total: usize = chunks.iter().map(Bytes::len).sum();
+    let mut buf = Vec::with_capacity(total);
+    for chunk in chunks {
+        buf.extend_from_slice(&chunk);
+    }
+    Bytes::from(buf)
 }
 
 impl FileDestination for ObjectStoreDestination {
@@ -286,9 +340,13 @@ impl FileDestination for ObjectStoreDestination {
             let (class, superseded_by) = self.ensure_fence(&root, run.run_epoch).await?;
             let mut probe = FileProbe::new(class, superseded_by);
             if superseded_by.is_none() {
-                let mut stream = self.store.list(Some(&root));
-                while let Some(meta) = stream.try_next().await? {
-                    probe.observe_key(root.as_ref(), run.run_epoch, meta.location.as_ref());
+                let list_prefix = if root.is_empty() {
+                    String::new()
+                } else {
+                    format!("{root}/")
+                };
+                for key in self.driver.list_prefix(&self.bucket, &list_prefix).await? {
+                    probe.observe_key(&root, run.run_epoch, &key);
                 }
             }
             Ok(probe)
@@ -305,8 +363,11 @@ impl FileDestination for ObjectStoreDestination {
             if let Some(newer) = self.check_fence_before_put(run).await? {
                 return Ok(PutOutcome::Superseded { run_epoch: newer });
             }
-            let path = ObjectPath::from(key);
-            self.store.put(&path, PutPayload::from_iter(chunks)).await?;
+            let location = self.object_location(key);
+            let payload = flatten_chunks(chunks);
+            self.driver
+                .put_bytes(&location, payload, PutCondition::Overwrite)
+                .await?;
             Ok(PutOutcome::Written)
         })
     }
@@ -320,178 +381,337 @@ impl FileDestination for ObjectStoreDestination {
                 FailureKind::Permanent,
                 "object-store Sink requires an active Tokio runtime",
             ),
-            ObjectStoreError::Store(err) => map_object_store_error(&err),
+            ObjectStoreError::Store(err) => map_store_error(err),
         }
     }
 }
 
-fn build_s3_store(
-    bucket: &str,
-    url: &Url,
-    params: &BTreeMap<String, String>,
-    client_options: ClientOptions,
-    allow_http: bool,
-) -> Result<Arc<dyn ObjectStore>, ObjectStoreError> {
-    let mut builder = AmazonS3Builder::new()
-        .with_bucket_name(bucket)
-        .with_client_options(client_options)
-        .with_allow_http(allow_http);
-    let region = params.get("region").map_or("us-east-1", String::as_str);
-    builder = builder.with_region(region);
-    if let Some(endpoint) = params.get("endpoint") {
-        builder = builder
-            .with_endpoint(endpoint)
-            .with_virtual_hosted_style_request(false);
-    }
-    let access_key = params
-        .get("access_key_id")
-        .cloned()
-        .or_else(|| (!url.username().is_empty()).then(|| url.username().to_owned()));
-    let secret_key = params
-        .get("secret_access_key")
-        .cloned()
-        .or_else(|| url.password().map(str::to_owned));
-    if let Some(key) = access_key {
-        builder = builder.with_access_key_id(key);
-    }
-    if let Some(secret) = secret_key {
-        builder = builder.with_secret_access_key(secret);
-    }
-    if params
-        .get("skip_signature")
-        .is_some_and(|v| v == "true" || v == "1")
-    {
-        builder = builder.with_skip_signature(true);
-    }
-    Ok(Arc::new(builder.build()?))
-}
-
-fn build_gcs_store(
-    bucket: &str,
-    params: &BTreeMap<String, String>,
-    client_options: ClientOptions,
-    allow_http: bool,
-) -> Result<Arc<dyn ObjectStore>, ObjectStoreError> {
-    let mut builder = GoogleCloudStorageBuilder::new()
-        .with_bucket_name(bucket)
-        .with_client_options(client_options);
-    if let Some(endpoint) = params.get("endpoint") {
-        builder = builder.with_base_url(endpoint);
-    }
-    if let Some(key_json) = params.get("service_account_key") {
-        builder = builder.with_service_account_key(key_json);
-    } else if allow_http {
-        builder = builder
-            .with_skip_signature(true)
-            .with_bearer_token("anonymous");
-    }
-    Ok(Arc::new(builder.build()?))
-}
-
-fn build_azure_store(
-    container: &str,
-    url: &Url,
-    params: &BTreeMap<String, String>,
-    client_options: ClientOptions,
-    allow_http: bool,
-) -> Result<Arc<dyn ObjectStore>, ObjectStoreError> {
-    let mut builder = MicrosoftAzureBuilder::new()
-        .with_container_name(container)
-        .with_client_options(client_options)
-        .with_allow_http(allow_http);
-    if params
-        .get("use_emulator")
-        .is_some_and(|v| v == "true" || v == "1")
-    {
-        builder = builder.with_use_emulator(true);
-    }
-    if let Some(endpoint) = params.get("endpoint") {
-        builder = builder.with_endpoint(endpoint.clone());
-    }
-    let account = params
-        .get("account")
-        .cloned()
-        .or_else(|| (!url.username().is_empty()).then(|| url.username().to_owned()));
-    let key = params
-        .get("access_key")
-        .cloned()
-        .or_else(|| url.password().map(str::to_owned));
-    if let Some(account) = account {
-        builder = builder.with_account(account);
-    }
-    if let Some(key) = key {
-        builder = builder.with_access_key(key);
-    }
-    Ok(Arc::new(builder.build()?))
-}
-
-/// Translates `object_store::Error` into the driver's [`Failure`] (ADR 0127).
-fn map_object_store_error(error: &object_store::Error) -> Failure {
+/// Translates typed [`StoreError`] into the driver's [`Failure`] with zero
+/// substring matching (ADR 0127).
+fn map_store_error(error: StoreError) -> Failure {
     match error {
-        object_store::Error::PermissionDenied { .. }
-        | object_store::Error::Unauthenticated { .. } => {
+        StoreError::InvalidCredentials { .. }
+        | StoreError::AccessDenied { .. }
+        | StoreError::CredentialUnavailable { .. } => {
             Failure::new(FailureKind::Auth, error.to_string())
         }
-        object_store::Error::NotFound { .. } | object_store::Error::InvalidPath { .. } => {
-            Failure::new(FailureKind::Permanent, error.to_string())
+        StoreError::Refused(refused) => {
+            let rule = refused.rule;
+            Failure::new(FailureKind::Permanent, refused.to_string()).with_egress_rule(rule)
         }
-        object_store::Error::Precondition { .. }
-        | object_store::Error::AlreadyExists { .. }
-        | object_store::Error::JoinError { .. } => {
+        StoreError::CertificateInvalid(_)
+        | StoreError::ClientCertificate(_)
+        | StoreError::InvalidLocation(_)
+        | StoreError::InvalidConfig(_)
+        | StoreError::NotFound { .. }
+        | StoreError::BucketNotFound { .. }
+        | StoreError::LocalIo(_) => Failure::new(FailureKind::Permanent, error.to_string()),
+        StoreError::Gone { .. } => Failure::new(FailureKind::Gone, error.to_string()),
+        StoreError::Throttled { .. } => {
+            Failure::new(FailureKind::QuotaExhausted, error.to_string())
+        }
+        StoreError::Transient { .. }
+        | StoreError::Network(_)
+        | StoreError::PreconditionFailed { .. }
+        | StoreError::ConditionalUnsupported { .. } => {
             Failure::new(FailureKind::Transient, error.to_string())
         }
-        other => {
-            let text = other.to_string();
-            if text.contains("429") || text.contains("Too Many Requests") {
-                Failure::new(FailureKind::QuotaExhausted, text)
-            } else if text.contains("410") && text.contains("Gone") {
-                Failure::new(FailureKind::Gone, text)
-            } else if text.contains("403") || text.contains("401") {
-                Failure::new(FailureKind::Auth, text)
-            } else if text.contains("500")
-                || text.contains("502")
-                || text.contains("503")
-                || text.contains("504")
-                || text.contains("408")
-                || text.contains("timed out")
-                || text.contains("connection")
-            {
-                Failure::new(FailureKind::Transient, text)
-            } else {
-                tracing::warn!(error = %text, "unrecognized object_store failure; treating as transient");
-                Failure::new(FailureKind::Unrecognized, text)
-            }
+        StoreError::Unrecognized { .. } => {
+            Failure::new(FailureKind::Unrecognized, error.to_string())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use goodfetch_engine::clock::Clock;
-    use object_store::memory::InMemory;
 
     use super::*;
+    use crate::sync::Mutex;
     use crate::{Batch, Delivered, FilesConfig, FilesError, FilesSink, Primitives};
 
-    fn store_with_part(prefix: &str, key: &str) -> (RunCopy, ObjectStoreDestination) {
+    #[derive(Default)]
+    struct LoopbackState {
+        objects: BTreeMap<String, (Vec<u8>, String)>,
+        next_etag: u64,
+        reject_conditional_501: bool,
+    }
+
+    /// Lightweight loopback S3 server exercising the real
+    /// `goodfetch_engine::object_storage::Driver` over `http_client`.
+    struct LoopbackS3 {
+        endpoint: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackS3 {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "unit test runs a loopback S3 HTTP stub outside the Simulation"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test runs a loopback S3 HTTP stub on a background thread"
+        )]
+        fn start(reject_conditional_501: bool) -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(LoopbackState {
+                reject_conditional_501,
+                ..LoopbackState::default()
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let state_bg = Arc::clone(&state);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            handle_s3_connection(&mut stream, &state_bg);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, prefix: &str) -> String {
+            let encoded_prefix = prefix
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(encode_segment)
+                .collect::<Vec<_>>()
+                .join("/");
+            if encoded_prefix.is_empty() {
+                format!("s3://test-bucket?endpoint={}", self.endpoint)
+            } else {
+                format!(
+                    "s3://test-bucket/{encoded_prefix}?endpoint={}",
+                    self.endpoint
+                )
+            }
+        }
+
+        fn destination(&self, prefix: &str) -> ObjectStoreDestination {
+            ObjectStoreDestination::from_url(
+                ObjectStoreBackend::S3,
+                "sink",
+                &self.url(prefix),
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for LoopbackS3 {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn encode_segment(s: &str) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "loopback S3 test server connection handler"
+    )]
+    fn handle_s3_connection(stream: &mut std::net::TcpStream, state: &Mutex<LoopbackState>) {
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 8192];
+        let header_end = loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = header_text.lines();
+        let first_line = lines.next().unwrap_or_default().to_owned();
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = raw[header_end..].to_vec();
+        while body.len() < content_len {
+            let to_read = (content_len - body.len()).min(buf.len());
+            match stream.read(&mut buf[..to_read]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+            }
+        }
+        body.truncate(content_len);
+
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let trimmed = path.trim_start_matches('/');
+        let (_bucket, key_encoded) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+        let key = crate::contract::percent_decode(key_encoded);
+
+        let (status, extra_headers, resp_body) = match method {
+            "GET" if query.contains("list-type=2") => {
+                let prefix = query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("prefix="))
+                    .map(crate::contract::percent_decode)
+                    .unwrap_or_default();
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                let guard = state.lock();
+                for k in guard.objects.keys() {
+                    if k.starts_with(&prefix) {
+                        xml.push_str("<Contents><Key>");
+                        xml.push_str(&xml_escape(k));
+                        xml.push_str("</Key></Contents>");
+                    }
+                }
+                xml.push_str("</ListBucketResult>");
+                (
+                    200_u16,
+                    "Content-Type: application/xml\r\n".to_owned(),
+                    xml.into_bytes(),
+                )
+            }
+            "GET" => {
+                let guard = state.lock();
+                if let Some((data, etag)) = guard.objects.get(&key) {
+                    (200, format!("ETag: {etag}\r\n"), data.clone())
+                } else {
+                    (
+                        404,
+                        "Content-Type: application/xml\r\n".to_owned(),
+                        b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                    )
+                }
+            }
+            "PUT" => {
+                let mut guard = state.lock();
+                let if_none_match = headers.get("if-none-match").map(String::as_str);
+                let if_match = headers.get("if-match").map(String::as_str);
+                if (if_none_match.is_some() || if_match.is_some()) && guard.reject_conditional_501 {
+                    (
+                        501,
+                        "Content-Type: application/xml\r\n".to_owned(),
+                        b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+                    )
+                } else if if_none_match == Some("*") && guard.objects.contains_key(&key) {
+                    (
+                        412,
+                        "Content-Type: application/xml\r\n".to_owned(),
+                        b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+                    )
+                } else if let Some(expected) = if_match {
+                    let current = guard.objects.get(&key).map(|(_, e)| e.as_str());
+                    if current != Some(expected) {
+                        (
+                            412,
+                            "Content-Type: application/xml\r\n".to_owned(),
+                            b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+                        )
+                    } else {
+                        guard.next_etag += 1;
+                        let etag = format!("\"v{}\"", guard.next_etag);
+                        guard.objects.insert(key, (body, etag.clone()));
+                        (200, format!("ETag: {etag}\r\n"), Vec::new())
+                    }
+                } else {
+                    guard.next_etag += 1;
+                    let etag = format!("\"v{}\"", guard.next_etag);
+                    guard.objects.insert(key, (body, etag.clone()));
+                    (200, format!("ETag: {etag}\r\n"), Vec::new())
+                }
+            }
+            _ => (405, String::new(), Vec::new()),
+        };
+
+        let head = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+            resp_body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&resp_body);
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn store_with_part(prefix: &str, key: &str) -> (LoopbackS3, RunCopy, ObjectStoreDestination) {
+        let server = LoopbackS3::start(false);
         let run = RunCopy {
             run_id: "run".to_owned(),
             run_epoch: 2,
         };
-        let mut store =
-            ObjectStoreDestination::from_store(Arc::new(InMemory::new()), "sink", prefix);
+        let mut store = server.destination(prefix);
+        // Normalize URL-encoded prefix on destination to match caller's unencoded prefix.
+        store.prefix = prefix.trim_matches('/').to_owned();
         assert_eq!(
             store.put_part(key, b"part".to_vec(), &run).unwrap(),
             PutOutcome::Written
         );
-        (run, store)
+        (server, run, store)
     }
 
     #[test]
     fn a_probe_recovers_parts_under_an_encoded_object_store_prefix() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (run, mut store) =
+        let (_server, run, mut store) =
             store_with_part("100%", "100%/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
 
         let recovered = store.probe(&run).unwrap();
@@ -502,9 +722,9 @@ mod tests {
 
     #[test]
     fn a_part_without_a_successor_advances_neither_recovery_position() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (run, mut store) = store_with_part(
+        let (_server, run, mut store) = store_with_part(
             "p",
             "p/run/sink/a/epoch-2/part-18446744073709551615-id-r1-4.jsonl",
         );
@@ -517,10 +737,10 @@ mod tests {
 
     #[test]
     fn exhausted_part_numbers_fail_before_publishing_or_acknowledging_a_record() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
         let key = "p/run/sink/a/epoch-2/part-18446744073709551614-id-r1-4.jsonl";
-        let (run, store) = store_with_part("p", key);
+        let (_server, run, store) = store_with_part("p", key);
         let config = FilesConfig {
             max_records: 1,
             ..FilesConfig::default()
@@ -548,18 +768,18 @@ mod tests {
         assert_eq!(sink.map_failure(error).kind(), FailureKind::Permanent);
         assert_eq!(sink.unacknowledged_from("a"), Some(5));
         assert_eq!(sink.published_records(), Some(0));
-        let prefix = ObjectPath::from("p/run/sink/a");
-        let parts = sink.destination().store().list(Some(&prefix));
-        let parts = runtime.block_on(parts.try_collect::<Vec<_>>()).unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].location.as_ref(), key);
+        let dest = sink.destination();
+        let parts = runtime
+            .block_on(dest.driver().list_prefix(dest.bucket(), "p/run/sink/a/"))
+            .unwrap();
+        assert_eq!(parts, vec![key]);
     }
 
     #[test]
     fn a_reopened_store_recovers_each_dataset_for_the_requested_epoch() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (run, mut first) =
+        let (server, run, mut first) =
             store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
         for key in [
             "p/run/sink/a/epoch-2/part-00002-id-r6-10.jsonl",
@@ -572,7 +792,7 @@ mod tests {
             );
         }
 
-        let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
+        let mut reopened = server.destination("p");
         let recovered = reopened.probe(&run).unwrap();
         assert_eq!(recovered.class, GuaranteeClass::Fenced);
         assert_eq!(
@@ -585,18 +805,18 @@ mod tests {
         );
     }
 
-    fn fenced_store() -> (RunCopy, ObjectStoreDestination) {
-        let (run, mut first) =
+    fn fenced_store() -> (LoopbackS3, RunCopy, ObjectStoreDestination) {
+        let (server, run, mut first) =
             store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
         assert_eq!(first.probe(&run).unwrap().class, GuaranteeClass::Fenced);
-        (run, first)
+        (server, run, first)
     }
 
     #[test]
     fn advancing_the_epoch_starts_without_delivered_records() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (mut run, mut store) = fenced_store();
+        let (_server, mut run, mut store) = fenced_store();
         run.run_epoch = 3;
 
         let newer = store.probe(&run).unwrap();
@@ -604,41 +824,56 @@ mod tests {
         assert!(newer.delivered.is_empty() && newer.next_parts.is_empty());
     }
 
-    fn superseded_store() -> (RunCopy, ObjectStoreDestination) {
-        let (run, first) = fenced_store();
-        let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
+    fn superseded_store() -> (LoopbackS3, RunCopy, ObjectStoreDestination) {
+        let (server, run, first) = fenced_store();
+        let mut reopened = server.destination("p");
         let newer = RunCopy {
             run_epoch: 3,
             ..run.clone()
         };
         reopened.probe(&newer).unwrap();
-        (run, first)
+        (server, run, first)
     }
 
     #[test]
     fn a_superseded_copy_cannot_publish_a_part() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (run, mut first) = superseded_store();
+        let (_server, run, mut first) = superseded_store();
 
         let outcome = first.put_part("late", Vec::new(), &run).unwrap();
 
         assert_eq!(outcome, PutOutcome::Superseded { run_epoch: 3 });
         assert!(matches!(
-            runtime.block_on(first.store().head(&ObjectPath::from("late"))),
-            Err(object_store::Error::NotFound { .. })
+            runtime.block_on(first.driver().get_object(&first.object_location("late"))),
+            Err(StoreError::NotFound { .. })
         ));
     }
 
     #[test]
     fn a_superseded_copy_reports_the_new_epoch_without_recovery_positions() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let runtime = test_runtime();
         let _entered = runtime.enter();
-        let (run, mut first) = superseded_store();
+        let (_server, run, mut first) = superseded_store();
 
         let stale = first.probe(&run).unwrap();
 
         assert_eq!(stale.superseded_by, Some(3));
         assert!(stale.delivered.is_empty() && stale.next_parts.is_empty());
+    }
+
+    #[test]
+    fn conditional_write_501_degrades_fenced_to_keyed() {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        let server = LoopbackS3::start(true);
+        let run = RunCopy {
+            run_id: "run".to_owned(),
+            run_epoch: 1,
+        };
+        let mut store = server.destination("p");
+        let probe = store.probe(&run).unwrap();
+        assert_eq!(probe.class, GuaranteeClass::Keyed);
+        assert_eq!(probe.superseded_by, None);
     }
 }

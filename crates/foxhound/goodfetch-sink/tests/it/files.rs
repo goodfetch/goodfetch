@@ -3,7 +3,8 @@
 //! final part on `finish`, part keys carrying the delivery ID and run epoch,
 //! atomic visibility (interrupted writes never appear as parts), valid Export
 //! encoding/compression with Records in number order, and end-to-end S3
-//! delivery through `object_store` against the pinned RustFS container.
+//! delivery through `goodfetch-engine::object_storage` against the pinned
+//! RustFS container.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -31,8 +32,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
-#[cfg(target_os = "linux")]
-use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_protocol::foxhound::report::SinkStatus;
@@ -48,8 +47,6 @@ use goodfetch_test_support::{
     ContainerState, container_engine, container_logs, container_state, detached_run_args,
     force_remove_container, published_port, unicode_record,
 };
-#[cfg(target_os = "linux")]
-use object_store::ObjectStoreExt as _;
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use tempfile::TempDir;
@@ -440,8 +437,8 @@ async fn deliver_s3_run(url: String, recs: Vec<Value>, epoch: u64) -> Option<Gua
     .unwrap()
 }
 
-/// End-to-end Files-mode Sink conformance over `object_store`'s S3 driver
-/// against the pinned RustFS container: parts roll by count, final part is
+/// End-to-end Files-mode Sink conformance over `goodfetch-engine::object_storage`'s
+/// S3 driver against the pinned RustFS container: parts roll by count, final part is
 /// written at finish, keys carry delivery ID and epoch, Unicode round-trips
 /// byte for byte, and a zombie copy with an older epoch is fenced out when
 /// conditional writes are supported.
@@ -452,9 +449,8 @@ async fn deliver_s3_run(url: String, recs: Vec<Value>, epoch: u64) -> Option<Gua
 async fn s3_files_mode_conformance_against_rustfs() {
     let rustfs = RustFs::start("goodfetch-sink-test");
     let url = rustfs.s3_url("goodfetch-sink-test");
-    let store = ObjectStoreDestination::from_url(ObjectStoreBackend::S3, SINK, &url, None)
-        .unwrap()
-        .store();
+    let inspect =
+        ObjectStoreDestination::from_url(ObjectStoreBackend::S3, SINK, &url, None).unwrap();
 
     let mut recs = items("s3-", 4);
     let unicode: Value = unicode_record()
@@ -472,14 +468,14 @@ async fn s3_files_mode_conformance_against_rustfs() {
     ));
 
     // Read all parts back directly from RustFS and verify valid Exports in order.
-    let mut part_keys = Vec::new();
-    let mut stream = store.list(None);
-    while let Some(meta) = stream.try_next().await.unwrap() {
-        let key = meta.location.as_ref().to_owned();
-        if key.contains("/part-") {
-            part_keys.push(key);
-        }
-    }
+    let mut part_keys: Vec<String> = inspect
+        .driver()
+        .list_prefix(inspect.bucket(), "")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.contains("/part-"))
+        .collect();
     part_keys.sort();
     assert_eq!(
         part_keys.len(),
@@ -494,11 +490,9 @@ async fn s3_files_mode_conformance_against_rustfs() {
             key.contains("run-1_lake_products_"),
             "missing delivery ID in {key}"
         );
-        let data = store
-            .get(&object_store::path::Path::from(key.as_str()))
-            .await
-            .unwrap()
-            .bytes()
+        let data = inspect
+            .driver()
+            .download_bytes(&inspect.object_location(key))
             .await
             .unwrap();
         round_tripped.extend(decode_jsonl(&data, ExportCompression::Zstd));

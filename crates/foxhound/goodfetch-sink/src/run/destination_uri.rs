@@ -19,6 +19,9 @@ pub(super) async fn judge_destination_endpoint_with(
     if let Some(is_srv) = mongodb_uri_scheme(trimmed) {
         return judge_mongodb_uri_with(endpoint, no_private_endpoints, trimmed, is_srv).await;
     }
+    if is_object_store_uri(trimmed) {
+        return judge_object_store_uri_with(endpoint, trimmed).await;
+    }
     let Ok(url) = Url::parse(trimmed) else {
         return judge_libpq_dsn_with(endpoint, trimmed).await;
     };
@@ -53,6 +56,43 @@ pub(super) async fn judge_destination_endpoint_with(
             .judge_host(&named, host, port)
             .await
             .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Returns whether `trimmed` uses an object-storage Sink scheme (`s3://`, `gs://`, `az://`).
+fn is_object_store_uri(trimmed: &str) -> bool {
+    trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        goodfetch_engine::object_storage::Scheme::from_scheme_str(scheme).is_some()
+    })
+}
+
+/// Resolves every concrete HTTP(S) endpoint URL an `s3://`, `gs://`, or `az://`
+/// Sink destination will contact (default endpoints, custom `?endpoint=`, and
+/// GCS `service_account_key` `token_uri`) through `goodfetch_engine::object_storage`
+/// and judges every URL fail-closed before `probe()` (ADRs 0017 and 0026).
+async fn judge_object_store_uri_with(
+    endpoint: &NotificationEndpoint,
+    trimmed: &str,
+) -> Result<(), String> {
+    const REFUSED: &str = "Sink destination endpoint refused by egress policy";
+    let urls = goodfetch_engine::object_storage::sink_endpoint_urls(trimmed)
+        .map_err(|_| REFUSED.to_owned())?;
+    if urls.is_empty() {
+        return Err(REFUSED.to_owned());
+    }
+    for ep_url in urls {
+        endpoint.judge(&ep_url).map_err(|_| REFUSED.to_owned())?;
+        let Some(host) = ep_url.host_str() else {
+            return Err(REFUSED.to_owned());
+        };
+        let Some(port) = ep_url.port_or_known_default() else {
+            return Err(REFUSED.to_owned());
+        };
+        endpoint
+            .judge_host(ep_url.as_str(), host, port)
+            .await
+            .map_err(|_| REFUSED.to_owned())?;
     }
     Ok(())
 }
@@ -601,5 +641,85 @@ mod tests {
                 "hash URI mask leaked `{secret}`: {masked}"
             );
         }
+    }
+
+    #[test]
+    fn object_store_egress_judge_resolves_default_custom_and_token_uri_fail_closed() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict = endpoint_with_policy(true);
+            let relaxed = endpoint_with_policy(false);
+
+            // Private custom endpoints, emulator, malformed endpoints, missing Azure account,
+            // and invalid GCS service_account_key must fail closed under strict policy.
+            for refused_uri in [
+                "s3://bucket/prefix?endpoint=http://127.0.0.1:9000",
+                "s3://bucket/prefix?endpoint=http://169.254.169.254:9000",
+                "s3://bucket/prefix?endpoint=not-a-url",
+                "s3://bucket/prefix?endpoint=ftp://example.com",
+                "gs://bucket/prefix?endpoint=http://127.0.0.1:4443",
+                "gs://bucket/prefix?service_account_key=not-json",
+                "az://container/prefix?use_emulator=true",
+                "az://container/prefix?endpoint=http://10.0.0.5:10000/acct",
+                "az://container/prefix",
+            ] {
+                assert!(
+                    judge_destination_endpoint_with(&strict, true, refused_uri)
+                        .await
+                        .is_err(),
+                    "must refuse `{refused_uri}` under egress.no_private_endpoints"
+                );
+            }
+
+            // Default cloud endpoints resolved via `network.resolve` to loopback must ALSO be refused!
+            let serde_json::Value::Object(policy_obj) = json!({
+                "egress": { "no_private_endpoints": true },
+                "network": { "resolve": { "s3.us-east-1.amazonaws.com": ["127.0.0.1"], "storage.googleapis.com": ["127.0.0.1"], "acct.blob.core.windows.net": ["127.0.0.1"] } }
+            }) else {
+                unreachable!("object");
+            };
+            let layers = Layers {
+                operator_policy: Policy {
+                    settings: Values::read(
+                        SettingsLayer::OperatorPolicy,
+                        &policy_obj,
+                        Product::Foxhound,
+                    )
+                    .unwrap(),
+                    ..Policy::default()
+                },
+                ..Layers::default()
+            };
+            let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+            let strict_pinned = NotificationEndpoint::of(
+                &resolved,
+                Clock::system(),
+                TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+            );
+            for default_uri in [
+                "s3://my-bucket/prefix",
+                "gs://my-bucket/prefix",
+                "az://acct:a2V5@container/prefix",
+            ] {
+                assert!(
+                    judge_destination_endpoint_with(&strict_pinned, true, default_uri)
+                        .await
+                        .is_err(),
+                    "must refuse default endpoint `{default_uri}` when host resolves to loopback"
+                );
+            }
+
+            // Loopback custom endpoint is allowed when no_private_endpoints is false.
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "s3://bucket/prefix?endpoint=http://127.0.0.1:9000",
+            )
+            .await
+            .expect("loopback s3 endpoint allowed when no_private_endpoints is false");
+        });
     }
 }

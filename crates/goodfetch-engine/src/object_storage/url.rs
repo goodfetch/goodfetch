@@ -1,9 +1,9 @@
-//! Parsing Checkpoint locations: local paths vs `s3://`, `gs://`, `az://` URLs.
+//! Parsing object-storage locations: local paths vs `s3://`, `gs://`, `az://` URLs.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-/// An object-storage scheme supported for Checkpoints (issue 3472).
+/// An object-storage scheme supported for Checkpoints and Sinks (ADRs 0026 and 0129).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scheme {
     /// Amazon S3 and S3-compatible stores (`s3://bucket/key`).
@@ -24,6 +24,20 @@ impl Scheme {
             Self::Az => "az",
         }
     }
+
+    /// Parses a case-insensitive scheme name (`s3`, `gs`, `az`).
+    #[must_use]
+    pub fn from_scheme_str(scheme: &str) -> Option<Self> {
+        if scheme.eq_ignore_ascii_case("s3") {
+            Some(Self::S3)
+        } else if scheme.eq_ignore_ascii_case("gs") {
+            Some(Self::Gs)
+        } else if scheme.eq_ignore_ascii_case("az") {
+            Some(Self::Az)
+        } else {
+            None
+        }
+    }
 }
 
 /// A validated object-storage location (`<scheme>://<bucket>/<key>`).
@@ -37,6 +51,22 @@ pub struct ObjectLocation {
     pub key: String,
     /// Original URL string, reported back in `Checkpoint.location`.
     pub raw: String,
+}
+
+impl ObjectLocation {
+    /// Builds an [`ObjectLocation`] from its parts without reparsing.
+    #[must_use]
+    pub fn new(scheme: Scheme, bucket: impl Into<String>, key: impl Into<String>) -> Self {
+        let bucket = bucket.into();
+        let key = key.into().trim_start_matches('/').to_owned();
+        let raw = format!("{}://{bucket}/{key}", scheme.as_str());
+        Self {
+            scheme,
+            bucket,
+            key,
+            raw,
+        }
+    }
 }
 
 /// A parsed Checkpoint location: either a local filesystem path or an
@@ -156,4 +186,33 @@ pub(super) fn encode_path(key: &str) -> String {
         .map(encode_component)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Percent-decodes a URI component (such as URL userinfo credentials).
+pub(super) fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }

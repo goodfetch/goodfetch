@@ -23,6 +23,7 @@ const HTTP_CLIENT: &str = "http_client";
 enum Destination {
     PinnedDownload,
     Configured(ConfiguredKind),
+    ConfiguredMany(&'static [ConfiguredKind]),
 }
 
 impl Destination {
@@ -32,6 +33,12 @@ impl Destination {
         match self {
             Self::PinnedDownload => true,
             Self::Configured(kind) => CONFIGURED_KINDS.iter().any(|row| row.kind == kind),
+            Self::ConfiguredMany(kinds) => {
+                !kinds.is_empty()
+                    && kinds
+                        .iter()
+                        .all(|kind| CONFIGURED_KINDS.iter().any(|row| row.kind == *kind))
+            }
         }
     }
 }
@@ -56,8 +63,8 @@ const CALLERS: [(&str, Destination); 8] = [
         Destination::Configured(ConfiguredKind::SecretProvider),
     ),
     (
-        "checkpoint_storage",
-        Destination::Configured(ConfiguredKind::CheckpointStorage),
+        "object_storage",
+        Destination::ConfiguredMany(&[ConfiguredKind::CheckpointStorage, ConfiguredKind::Sink]),
     ),
     // A Plugin's `net.fetch` (ADR 0033): a Plugin endpoint, or a destination
     // judged as a page's under the run's own egress policy.

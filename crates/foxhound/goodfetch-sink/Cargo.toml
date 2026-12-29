@@ -10,7 +10,7 @@ publish.workspace = true
 autobenches = false
 
 [dependencies]
-# Encoded Export part bytes handed to `object_store`.
+# Encoded Export part bytes handed to object-storage Sinks.
 bytes.workspace = true
 # DuckDB in-binary Sink (ADR 0026; issue 1163).
 duckdb = { workspace = true, features = ["bundled"] }
@@ -39,8 +39,6 @@ mail-send = { workspace = true, features = ["tls12"] }
 smtp-proto.workspace = true
 # MySQL and MariaDB Sink (ADR 0026; issue 1163).
 mysql_async.workspace = true
-# Object-store Sinks (S3, GCS, Azure Blob) in Files mode (ADR 0026).
-object_store = { workspace = true, features = ["aws", "gcp", "azure"] }
 rusqlite.workspace = true
 # SHA-256 digest verification for cached first-party Sink processes (ADR 0026).
 sha2.workspace = true

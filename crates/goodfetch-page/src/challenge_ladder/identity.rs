@@ -8,10 +8,13 @@
 //!    main target and every attached OOPIF — light DOM, open and closed author
 //!    shadow roots, `<template>`, same-origin `contentDocument`),
 //! 3. guard-world node preservation, rendered `innerText`, CSSOM
-//!    (`adoptedStyleSheets` and `styleSheets`), Web Animations
-//!    (`getAnimations`), and computed visual properties across the main frame,
-//!    open shadow roots, same-origin child frames, and every attached OOPIF,
-//! 4. persistent mutator epochs (`init_scripts`, `routes`, `external_drivers`).
+//!    (`adoptedStyleSheets`, `styleSheets`, and `@import` rules), script-created
+//!    Web Animations (`getAnimations`), and computed visual properties across
+//!    the main frame, open shadow roots, and every non-main descendant frame
+//!    (in-process frames including opaque-origin `data:` iframes, plus every
+//!    attached OOPIF),
+//! 4. page- and Session-level mutator epochs (`init_scripts`, `routes`,
+//!    `external_drivers`, `js_evaluations`, `session_pages`).
 
 use std::collections::BTreeMap;
 
@@ -24,9 +27,9 @@ pub(crate) fn urls_match_ignoring_fragment(left: &str, right: &str) -> bool {
 }
 
 /// Guard-world runtime DOM, CSSOM, Web Animations, and computed visual
-/// fingerprint of a challenged document (main frame or OOPIF) captured
-/// immediately before Step 4 invokes `challenge.solve` and re-checked before
-/// opening a Human pause (ADR 0033; story:8-86).
+/// fingerprint of a challenged document (main frame or descendant frame)
+/// captured immediately before Step 4 invokes `challenge.solve` and re-checked
+/// before opening a Human pause (ADR 0033; story:8-86).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ChallengeGuardDom {
     /// Normalized `document.title`.
@@ -40,19 +43,21 @@ pub(crate) struct ChallengeGuardDom {
     /// direct child element stayed connected (and visible if initially
     /// visible) under this snapshot's guard-world token.
     pub(crate) root_preserved: bool,
-    /// Signature of `document.adoptedStyleSheets`, `document.styleSheets`,
-    /// open shadow root sheets, and accessible same-origin child document
-    /// stylesheets.
+    /// Signature of `document.adoptedStyleSheets`, `document.styleSheets`
+    /// (recursing into `CSSImportRule.styleSheet`), open shadow root sheets,
+    /// and accessible same-origin child document stylesheets.
     pub(crate) stylesheet_signature: String,
-    /// Signature of Web Animations (`getAnimations({ subtree: true })` — count,
+    /// Signature of script-created Web Animations (`getAnimations()` filtered
+    /// to `Animation`, excluding benign CSS `@keyframes` / transitions — count,
     /// target tag/id/pseudo, keyframes, composite, fill, and `playState`)
     /// across the document, open shadow roots, and accessible same-origin child
     /// documents.
     pub(crate) animation_signature: String,
     /// Signature of computed visual-presentation properties (`position`,
     /// `transform`, `clipPath`, `filter`, `backgroundImage`, `backgroundColor`,
-    /// `color`, `fontSize`, `display`, `visibility`, `opacity`, `zIndex`) on
-    /// `documentElement`, `body`, initial `body.children`, open shadow root
+    /// `color`, `fontSize`, `display`, `visibility`, `opacity`, `zIndex`, with
+    /// CSS-animated elements preserving non-interpolated layout/overlay fields)
+    /// on `documentElement`, `body`, initial `body.children`, open shadow root
     /// children, and accessible same-origin child documents.
     pub(crate) visual_signature: String,
 }
@@ -86,9 +91,10 @@ impl ChallengeGuardDom {
 }
 
 /// Guard-world runtime DOM, CSSOM, Web Animations, and visual fingerprint of
-/// one attached cross-origin OOPIF target.
+/// one non-main descendant frame (in-process child frame, including opaque-origin
+/// `data:` iframes, or attached cross-origin OOPIF target).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OopifGuardDom {
+pub(crate) struct FrameGuardDom {
     pub(crate) frame_id: String,
     pub(crate) base_url: String,
     pub(crate) guard_dom: ChallengeGuardDom,
@@ -144,13 +150,15 @@ pub(crate) struct PiercedDomIdentity {
     pub(crate) reload_structure: PiercedReloadIdentity,
 }
 
-/// Lock-free monotonic counts of persistent page-level mutators captured
+/// Lock-free monotonic counts of page- and Session-level mutators captured
 /// before Step 4 and re-read before opening a Human pause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PageMutatorEpochs {
     pub(crate) init_scripts: u64,
     pub(crate) routes: u64,
     pub(crate) external_drivers: u64,
+    pub(crate) js_evaluations: u64,
+    pub(crate) session_pages: u64,
 }
 
 /// How [`ChallengedPageIdentity::verify`] checks a live page before opening
@@ -191,9 +199,9 @@ pub(crate) struct ChallengedPageIdentity {
     /// Guard-world runtime DOM, CSSOM, Web Animations, and visual fingerprint
     /// of the main frame.
     pub(crate) guard_dom: ChallengeGuardDom,
-    /// Guard-world fingerprints of every attached cross-origin OOPIF target,
-    /// ordered by root `frame_id`.
-    pub(crate) oopif_guard_doms: Vec<OopifGuardDom>,
+    /// Guard-world fingerprints of every non-main descendant frame (in-process
+    /// child frames and attached cross-origin OOPIFs), ordered by `frame_id`.
+    pub(crate) frame_guard_doms: Vec<FrameGuardDom>,
 }
 
 /// Fast-path metadata slice verified before running guard JS or block
@@ -231,9 +239,10 @@ pub(crate) struct ReCheckedPage {
     /// Live guard-world runtime DOM, CSSOM, Web Animations, and visual
     /// fingerprint of the main frame read during re-check.
     pub(crate) guard_dom: ChallengeGuardDom,
-    /// Live guard-world fingerprints of every attached cross-origin OOPIF
-    /// target, ordered by root `frame_id`.
-    pub(crate) oopif_guard_doms: Vec<OopifGuardDom>,
+    /// Live guard-world fingerprints of every non-main descendant frame
+    /// (in-process child frames and attached cross-origin OOPIFs), ordered by
+    /// `frame_id`.
+    pub(crate) frame_guard_doms: Vec<FrameGuardDom>,
 }
 
 /// Outcome of re-checking page identity and challenge context before opening a
@@ -326,9 +335,9 @@ impl ChallengedPageIdentity {
             RecheckMode::StrictSameDocument => {
                 observed.pierced_dom.exact_digest == self.pierced_dom.exact_digest
                     && self.guard_dom.matches_same_document(&observed.guard_dom)
-                    && oopif_guards_match_same_document(
-                        &self.oopif_guard_doms,
-                        &observed.oopif_guard_doms,
+                    && frame_guards_match_same_document(
+                        &self.frame_guard_doms,
+                        &observed.frame_guard_doms,
                     )
             }
             RecheckMode::AfterEngineReload => {
@@ -338,9 +347,9 @@ impl ChallengedPageIdentity {
                     && self
                         .guard_dom
                         .matches_after_engine_reload(&observed.guard_dom)
-                    && oopif_guards_match_after_engine_reload(
-                        &self.oopif_guard_doms,
-                        &observed.oopif_guard_doms,
+                    && frame_guards_match_after_engine_reload(
+                        &self.frame_guard_doms,
+                        &observed.frame_guard_doms,
                     )
             }
         };
@@ -351,9 +360,9 @@ impl ChallengedPageIdentity {
     }
 }
 
-fn oopif_guards_match_same_document(
-    expected: &[OopifGuardDom],
-    observed: &[OopifGuardDom],
+fn frame_guards_match_same_document(
+    expected: &[FrameGuardDom],
+    observed: &[FrameGuardDom],
 ) -> bool {
     expected.len() == observed.len()
         && expected.iter().zip(observed).all(|(exp, obs)| {
@@ -363,9 +372,9 @@ fn oopif_guards_match_same_document(
         })
 }
 
-fn oopif_guards_match_after_engine_reload(
-    expected: &[OopifGuardDom],
-    observed: &[OopifGuardDom],
+fn frame_guards_match_after_engine_reload(
+    expected: &[FrameGuardDom],
+    observed: &[FrameGuardDom],
 ) -> bool {
     if expected.len() != observed.len() {
         return false;

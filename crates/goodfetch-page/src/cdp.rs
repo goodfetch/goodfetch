@@ -172,7 +172,7 @@ pub(crate) const CREATE_TARGET: &str = goodfetch_cdp::generated::target::CreateT
 
 pub(crate) use self::carried::ConsentAcceptedItems;
 pub(crate) use self::challenge_snapshot::{
-    ChallengePageSnapshot, ChildFrameSnapshot, OopifSnapshotTarget, PiercedDomSnapshot,
+    ChallengePageSnapshot, ChildFrameSnapshot, FrameSnapshotTarget, PiercedDomSnapshot,
 };
 pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents};
 pub(crate) use self::consent::{ConsentEvent, ConsentEvents, FrameOwnerRect, FrameRect};

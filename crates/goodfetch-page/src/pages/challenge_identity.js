@@ -1,8 +1,10 @@
 // Snapshots or re-checks runtime DOM node preservation, rendered text, CSSOM
-// stylesheets, Web Animations (`getAnimations`), and computed visual properties
-// in the guard's isolated world so page scripts cannot observe or forge the
-// check (ADR 0033; story:8-86). Runs in both the main frame and every attached
-// cross-origin OOPIF target.
+// stylesheets (including recursive `@import` rules), script-created Web
+// Animations (`getAnimations`), and computed visual properties in the guard's
+// isolated world so page scripts cannot observe or forge the check (ADR 0033;
+// story:8-86). Runs in the main frame and every non-main descendant frame
+// (in-process frames, including opaque-origin `data:` iframes, and attached
+// cross-origin OOPIF targets).
 // oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function challengeIdentity(argument) {
   const key = Symbol.for("goodfetch.challenge_identity");
@@ -43,14 +45,21 @@ function challengeIdentity(argument) {
     }
   }
 
-  const readSheet = (sheet) => {
+  const readSheet = (sheet, seenSheets) => {
+    if (!sheet) return "";
     const href = baseHref(sheet.href);
+    if (seenSheets.has(sheet)) return `cycle:${href || "inline"}`;
+    seenSheets.add(sheet);
     try {
       const rules = sheet.cssRules;
       if (!rules) return `${href || "inline"}:`;
       const parts = [];
       for (let i = 0; i < rules.length; i += 1) {
-        parts.push(rules[i].cssText);
+        const rule = rules[i];
+        parts.push(rule.cssText);
+        if (rule.styleSheet) {
+          parts.push(`@import(${readSheet(rule.styleSheet, seenSheets)})`);
+        }
       }
       return `${href || "inline"}:${parts.join("\n")}`;
     } catch {
@@ -63,16 +72,21 @@ function challengeIdentity(argument) {
     if (!owner) return;
     if (owner.adoptedStyleSheets) {
       for (let i = 0; i < owner.adoptedStyleSheets.length; i += 1) {
-        sheetParts.push(`${prefix}a${i}=${readSheet(owner.adoptedStyleSheets[i])}`);
+        sheetParts.push(`${prefix}a${i}=${readSheet(owner.adoptedStyleSheets[i], new Set())}`);
       }
     }
     if (owner.styleSheets) {
       for (let i = 0; i < owner.styleSheets.length; i += 1) {
-        sheetParts.push(`${prefix}s${i}=${readSheet(owner.styleSheets[i])}`);
+        sheetParts.push(`${prefix}s${i}=${readSheet(owner.styleSheets[i], new Set())}`);
       }
     }
   };
 
+  // Only script-created WAAPI animations (`Animation`) can alter presentation
+  // without changing DOM attributes or CSSOM; CSS `@keyframes` (`CSSAnimation`)
+  // and transitions (`CSSTransition`) are already bound by CSSOM/DOM and may
+  // legitimately finish while an honest solver runs.
+  const isScriptAnimation = (anim) => anim?.constructor?.name === "Animation";
   const animationParts = [];
   const readAnimation = (anim) => {
     const effect = anim.effect;
@@ -104,12 +118,19 @@ function challengeIdentity(argument) {
   };
   const collectAnimations = (owner, prefix) => {
     if (!owner || typeof owner.getAnimations !== "function") return;
-    const anims = owner.getAnimations({ subtree: true });
+    const anims = owner.getAnimations().filter(isScriptAnimation);
     animationParts.push(`${prefix}n=${anims.length}`);
     for (let i = 0; i < anims.length; i += 1) {
       animationParts.push(`${prefix}a${i}=${readAnimation(anims[i])}`);
     }
   };
+
+  const hasCssMotion = (style) =>
+    (Boolean(style.animationName) && style.animationName !== "none") ||
+    (Boolean(style.transitionProperty) &&
+      style.transitionProperty !== "none" &&
+      Boolean(style.transitionDuration) &&
+      style.transitionDuration !== "0s");
 
   const visualParts = [];
   const readVisualProps = (el) => {
@@ -119,6 +140,15 @@ function challengeIdentity(argument) {
     const style = view.getComputedStyle(el);
     const tag = el.tagName ? el.tagName.toLowerCase() : "";
     const id = el.id ? `#${el.id}` : "";
+    if (hasCssMotion(style)) {
+      return [
+        `${tag}${id}`,
+        `pos=${style.position}`,
+        `bg=${style.backgroundImage}`,
+        `d=${style.display}`,
+        `an=${style.animationName}`,
+      ].join("|");
+    }
     return [
       `${tag}${id}`,
       `pos=${style.position}`,
@@ -194,7 +224,7 @@ function challengeIdentity(argument) {
             walkTree(subDoc, subPrefix);
           }
         } catch {
-          // Cross-origin OOPIF documents are verified independently in each OOPIF's guard world and via CDP DOM.getDocument.
+          // Opaque-origin and cross-origin child documents are verified independently in their own guard world and via CDP DOM.getDocument.
         }
       }
     }

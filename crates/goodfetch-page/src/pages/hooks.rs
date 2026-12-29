@@ -294,6 +294,7 @@ impl HookPageCallBack {
         })?;
         let prepared =
             page_functions::prepare(&parsed.function, parsed.arg.as_ref(), World::Isolated);
+        self.page.owner.record_js_evaluation();
         let returns = self
             .page
             .life

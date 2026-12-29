@@ -8,7 +8,8 @@
 //! Contains no solving logic, scripted interactive steps, or built-in solver
 //! adapters (ADR 0150).
 
-use std::collections::BTreeMap;
+mod identity;
+
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
@@ -30,34 +31,26 @@ use goodfetch_protocol::plugin::kinds::{
     CHALLENGE_SOLVER_UNAVAILABLE, ChallengeSolveParams, ChallengeSolveResult,
 };
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_CHALLENGE, TIMEOUT_PLUGIN};
-use serde::Serialize;
 
+use self::identity::{
+    ChallengedSnapshot, convert_child_frames, convert_pierced_dom, read_challenge_guards,
+    read_mutator_epochs, snapshot_challenged_identity,
+};
 use super::arrival;
 use super::blocked;
 use super::{ConsentObserved, DetectedNavigation, Pages};
+use crate::cdp::CdpPage;
 use crate::cdp::driver::{Arrived, ArrivedDocument};
-use crate::cdp::{CdpPage, ChildFrameSnapshot, OopifSnapshotTarget, PiercedDomSnapshot};
 use crate::challenge_ladder::{
-    BoundedWindow, ChallengeGuardDom, ChallengeLadder, ChallengedPageIdentity, ChildFrameIdentity,
-    LadderEvent, NeedsHumanCheck, OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity,
-    PiercedReloadIdentity, ReCheckedMetadata, ReCheckedPage, RecheckMode,
-    urls_match_ignoring_fragment,
+    BoundedWindow, ChallengeLadder, ChallengedPageIdentity, LadderEvent, NeedsHumanCheck,
+    ReCheckedMetadata, ReCheckedPage, RecheckMode, urls_match_ignoring_fragment,
 };
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination};
-use crate::page_reads::{self, Reads};
+use crate::page_reads;
 use crate::recovery;
 use crate::sessions::{OpenPage, PageEvent};
-use crate::sync::{Ordering, StaticAtomicU64};
 use crate::trace;
-
-/// Guard-world script that snapshots and re-verifies runtime DOM node
-/// preservation, rendered text, and CSSOM stylesheets for Step 4 handover
-/// checks (ADR 0033; story:8-86).
-const CHALLENGE_IDENTITY_READ: &str = include_str!("challenge_identity.js");
-
-/// Monotonic token generator for guard-world challenge DOM snapshots.
-static NEXT_DOM_TOKEN: StaticAtomicU64 = StaticAtomicU64::new(1);
 
 /// Maximum characters copied from an untrusted solver's optional `reason` into
 /// a step record or Run trace entry (ADR 0033).
@@ -154,30 +147,13 @@ pub(super) struct ChallengedDocument<'a> {
 }
 
 /// Context needed to re-verify page identity, frame tree, mutator epochs,
-/// pierced DOM, and CSSOM integrity before opening Step 6 (`HumanPaused`).
+/// pierced DOM, CSSOM, Web Animations, and visual integrity before opening
+/// Step 6 (`HumanPaused`).
 #[derive(Clone, Copy)]
 struct RecheckContext<'a> {
     ctx: Step4Context<'a>,
     identity: Option<&'a ChallengedPageIdentity>,
     challenged_response: &'a PageResponse,
-}
-
-/// Result of snapshotting the challenged page before Step 4 invokes a solver.
-enum ChallengedSnapshot {
-    /// Live page matches `ladder.url()` and `challenged_response`'s loader with
-    /// its captured frame tree, pierced DOM, guard DOM/CSSOM, and mutator epochs.
-    Matched(Box<ChallengedPageIdentity>),
-    /// Live page moved off `ladder.url()` or superseded `challenged_response`'s
-    /// document before Step 4 started.
-    Drifted(&'static str),
-    /// Non-fatal error prevented capturing a stable baseline (fail-closed on re-check).
-    Unavailable,
-}
-
-#[derive(Serialize)]
-struct ChallengeIdentityArg {
-    mode: &'static str,
-    token: u64,
 }
 
 impl Pages {
@@ -500,8 +476,10 @@ impl Pages {
             return Ok(refused);
         }
 
-        let (live_guard_dom, live_oopif_guards) =
-            match read_challenge_guards(page, &snap.oopifs, "verify", expected.dom_token).await {
+        let (live_guard_dom, live_frame_guards) =
+            match read_challenge_guards(page, &snap.guard_frames, "verify", expected.dom_token)
+                .await
+            {
                 Ok(Some(guards)) => guards,
                 Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
                 Ok(None) | Err(_) => {
@@ -552,7 +530,7 @@ impl Pages {
             detected_cause,
             pierced_dom,
             guard_dom: live_guard_dom,
-            oopif_guard_doms: live_oopif_guards,
+            frame_guard_doms: live_frame_guards,
         };
         Ok(expected.verify(&observed, mode))
     }
@@ -821,51 +799,6 @@ async fn resolve_run_solver(
     }
 }
 
-fn read_mutator_epochs(page: &OpenPage) -> PageMutatorEpochs {
-    PageMutatorEpochs {
-        init_scripts: page.owner.init_script_generation(),
-        routes: page.owner.route_generation(),
-        external_drivers: page.driver.other_code_generation(),
-    }
-}
-
-fn convert_child_frames(
-    frames: BTreeMap<String, ChildFrameSnapshot>,
-) -> BTreeMap<String, ChildFrameIdentity> {
-    frames
-        .into_iter()
-        .map(|(id, frame)| {
-            (
-                id,
-                ChildFrameIdentity {
-                    frame_id: frame.frame_id,
-                    parent_id: frame.parent_id,
-                    url: frame.url,
-                    loader: frame.loader,
-                },
-            )
-        })
-        .collect()
-}
-
-fn convert_pierced_dom(dom: PiercedDomSnapshot) -> PiercedDomIdentity {
-    PiercedDomIdentity {
-        exact_digest: dom.exact_digest,
-        reload_structure: PiercedReloadIdentity {
-            closed_shadow_roots: dom.reload_structure.closed_shadow_roots,
-            open_shadow_roots: dom.reload_structure.open_shadow_roots,
-            password_inputs: dom.reload_structure.password_inputs,
-            forms: dom.reload_structure.forms,
-            editable_inputs: dom.reload_structure.editable_inputs,
-            embed_owners: dom.reload_structure.embed_owners,
-            headings: dom.reload_structure.headings,
-            links: dom.reload_structure.links,
-            body_landmarks: dom.reload_structure.body_landmarks,
-            normalized_text_digest: dom.reload_structure.normalized_text_digest,
-        },
-    }
-}
-
 async fn trace_step(
     page_id: &PageId,
     page: &OpenPage,
@@ -876,101 +809,6 @@ async fn trace_step(
         ladder.trace_entry(page_id, &page.session, record)
     })
     .await;
-}
-
-async fn read_challenge_guards(
-    page: &OpenPage,
-    oopifs: &[OopifSnapshotTarget],
-    mode: &'static str,
-    token: u64,
-) -> Result<Option<(ChallengeGuardDom, Vec<OopifGuardDom>)>, CallError> {
-    let reads = Reads::of(CdpPage::of(&page.driver));
-    let arg = ChallengeIdentityArg { mode, token };
-    let Some(main) = reads
-        .in_page_typed::<_, ChallengeGuardDom>(CHALLENGE_IDENTITY_READ, &arg, "challenge_identity")
-        .await?
-    else {
-        return Ok(None);
-    };
-    let mut per_oopif = Vec::with_capacity(oopifs.len());
-    for oopif in oopifs {
-        let Some((_, guard_dom)) = reads
-            .in_target_frame_typed::<_, ChallengeGuardDom>(
-                (&oopif.session, &oopif.frame_id),
-                CHALLENGE_IDENTITY_READ,
-                &arg,
-                "challenge_identity",
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        per_oopif.push(OopifGuardDom {
-            frame_id: oopif.frame_id.clone(),
-            base_url: oopif.base_url.clone(),
-            guard_dom,
-        });
-    }
-    Ok(Some((main, per_oopif)))
-}
-
-async fn snapshot_challenged_identity(
-    page: &OpenPage,
-    ladder: &ChallengeLadder,
-    challenged_response: &PageResponse,
-) -> Result<ChallengedSnapshot, CallError> {
-    let expected_loader = PageEvents::loader_of(&challenged_response.request_id);
-    for _attempt in 0..2 {
-        let gen_before = page.owner.document_generation();
-        let snap = match page_reads::challenge_page_snapshot(&CdpPage::of(&page.driver)).await {
-            Ok(snap) => snap,
-            Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-            Err(_) => return Ok(ChallengedSnapshot::Unavailable),
-        };
-        if !urls_match_ignoring_fragment(&snap.url, ladder.url())
-            || page
-                .owner
-                .current_url()
-                .as_deref()
-                .is_some_and(|url| !urls_match_ignoring_fragment(url, ladder.url()))
-        {
-            return Ok(ChallengedSnapshot::Drifted("page_url_changed"));
-        }
-        if snap.loader.as_deref() != Some(expected_loader) {
-            return Ok(ChallengedSnapshot::Drifted("page_document_changed"));
-        }
-        let mutator_epochs = read_mutator_epochs(page);
-        let dom_token = NEXT_DOM_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let (guard_dom, oopif_guard_doms) =
-            match read_challenge_guards(page, &snap.oopifs, "snapshot", dom_token).await {
-                Ok(Some(guards)) => guards,
-                Err(error) if is_fatal_lifecycle_error(&error) => return Err(error),
-                Ok(None) | Err(_) => return Ok(ChallengedSnapshot::Unavailable),
-            };
-        let gen_after = page.owner.document_generation();
-        if gen_after != gen_before {
-            continue;
-        }
-        let epochs_after = read_mutator_epochs(page);
-        if epochs_after != mutator_epochs {
-            continue;
-        }
-        return Ok(ChallengedSnapshot::Matched(Box::new(
-            ChallengedPageIdentity {
-                url: snap.url,
-                loader: snap.loader,
-                generation: gen_after,
-                block_cause: ladder.block_cause().clone(),
-                dom_token,
-                mutator_epochs: epochs_after,
-                child_frames: convert_child_frames(snap.child_frames),
-                pierced_dom: convert_pierced_dom(snap.pierced_dom),
-                guard_dom,
-                oopif_guard_doms,
-            },
-        )));
-    }
-    Ok(ChallengedSnapshot::Unavailable)
 }
 
 fn deadline_for_window(window: BoundedWindow) -> Deadline {

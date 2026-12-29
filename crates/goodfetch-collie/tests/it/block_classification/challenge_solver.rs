@@ -22,7 +22,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use goodfetch_collie::{Collie, ConnectOptions, EngineChoice, RunOrigin};
-use goodfetch_collie_client::settings::{Settings, challenge, consent, egress, session, timeout};
+use goodfetch_collie_client::settings::{
+    Settings, challenge, consent, egress, network, session, timeout,
+};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::error_code::ErrorCode;
@@ -1771,7 +1773,7 @@ fn challenge_solver_rechecks_page_identity_on_all_non_passing_exits_and_short_ci
                     .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()])
                     .set(timeout::CHALLENGE_WAIT, Duration::from_millis(500))
                     .set(timeout::CHALLENGE, Duration::from_secs(20))
-                    .set(timeout::PLUGIN, Duration::from_millis(1_500))
+                    .set(timeout::PLUGIN, Duration::from_secs(3))
                     .set(timeout::HUMAN_PAUSE, Some(Duration::from_secs(60)))
                     .set(session::recovery::HUMAN_PAUSE, true),
             )
@@ -2617,10 +2619,11 @@ fn challenge_solver_handles_init_script_concurrency_goto_clearance_consent_reloa
     });
 }
 
-/// Dual-origin local HTTP fixture (`127.0.0.1` main origin + `127.0.0.2`
-/// cross-origin OOPIF origin) for R4 regressions (OOPIF in-place DOM/CSSOM/WAAPI,
-/// WAAPI overlays, unjudged `page.add_init_script`, and unrelated
-/// `page.new_cdp_session` / `page.route` gating).
+/// Dual-origin local HTTP fixture (`127.0.0.1` main origin + `challenge-oopif.test`
+/// cross-origin OOPIF origin bound on `127.0.0.1` via `network.resolve`) for R4
+/// regressions (OOPIF in-place DOM/CSSOM/WAAPI, WAAPI overlays, unjudged
+/// `page.add_init_script`, and unrelated `page.new_cdp_session` / `page.route`
+/// gating).
 struct R4RegressionFixture {
     unjudged_committed: Arc<Gate>,
     stop: Arc<AtomicBool>,
@@ -2635,7 +2638,7 @@ impl R4RegressionFixture {
         let stop = Arc::new(AtomicBool::new(false));
         let unjudged_committed = Arc::new(Gate::default());
 
-        let oopif_listener = std::net::TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let oopif_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let oopif_port = oopif_listener.local_addr().unwrap().port();
         let stop_oopif = Arc::clone(&stop);
         let oopif_thread = std::thread::spawn(move || {
@@ -2710,14 +2713,14 @@ impl R4RegressionFixture {
                                 "403 Forbidden",
                                 "x-datadome: protected\r\nCache-Control: no-store\r\n",
                                 Cow::Owned(format!(
-                                    "<!doctype html><html><head><title>DataDome</title></head><body><iframe src=\"http://127.0.0.2:{oopif_port}/dd-oopif\" style=\"position:fixed;inset:0;width:100vw;height:100vh;border:0\"></iframe></body></html>"
+                                    "<!doctype html><html><head><title>DataDome</title></head><body><iframe src=\"http://challenge-oopif.test:{oopif_port}/dd-oopif\" style=\"position:fixed;inset:0;width:100vw;height:100vh;border:0\"></iframe></body></html>"
                                 )),
                             ),
                             "/r4/akamai-oopif-dom" => (
                                 "428 Precondition Required",
                                 "Cache-Control: no-store\r\n",
                                 Cow::Owned(format!(
-                                    "<!doctype html><html><head><title>Verify</title></head><body><div id=\"sec-if-cpt-container\">sec_cpt challenge</div><iframe src=\"http://127.0.0.2:{oopif_port}/akamai-oopif\"></iframe></body></html>"
+                                    "<!doctype html><html><head><title>Verify</title></head><body><div id=\"sec-if-cpt-container\">sec_cpt challenge</div><iframe src=\"http://challenge-oopif.test:{oopif_port}/akamai-oopif\"></iframe></body></html>"
                                 )),
                             ),
                             "/r4/cf-waapi-needs-human" | "/r4/cf-unrelated-cdp" => (
@@ -2783,7 +2786,7 @@ impl Drop for R4RegressionFixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(("127.0.0.1", self.main_port));
-        let _ = std::net::TcpStream::connect(("127.0.0.2", self.oopif_port));
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.oopif_port));
         if let Some(handle) = self.main_thread.take() {
             let _ = handle.join();
         }
@@ -2794,7 +2797,7 @@ impl Drop for R4RegressionFixture {
 }
 
 /// Proves R3-disprove blockers and Observation #1 on real Chromium:
-/// 1. Cross-origin OOPIF (`127.0.0.1` -> `127.0.0.2`) in-place DOM, CSSOM
+/// 1. Cross-origin OOPIF (`127.0.0.1` -> `challenge-oopif.test`) in-place DOM, CSSOM
 ///    (`adoptedStyleSheets`), and WAAPI tampering via `locator.evaluate_all`
 ///    is refused with `needs_human_refused` (`page_dom_tampered`) and ZERO
 ///    Human pauses across `datadome_captcha` (`needs_human` & `solved: false`)
@@ -2915,8 +2918,8 @@ fn challenge_solver_blocks_oopif_waapi_and_handles_unjudged_init_script_and_unre
                     assert!(
                         mutated["value"]["origin"]
                             .as_str()
-                            .is_some_and(|o| o.starts_with("http://127.0.0.2:")),
-                        "mutation must run inside 127.0.0.2 OOPIF: {mutated}"
+                            .is_some_and(|o| o.starts_with("http://challenge-oopif.test:")),
+                        "mutation must run inside challenge-oopif.test OOPIF: {mutated}"
                     );
                     let needs_human = !req.url.ends_with("/r4/dd-oopif-dom-solved-false");
                     call.answer(ChallengeSolveResult {
@@ -3023,16 +3026,25 @@ fn challenge_solver_blocks_oopif_waapi_and_handles_unjudged_init_script_and_unre
                         .unwrap(),
                         "unrelated page.new_cdp_session / page.route must arrive while Step 4 is active"
                     );
-                    for _ in 0..2 {
-                        let _ = collie_for_handler
-                            .call("page.evaluate")
-                            .params(json!({
-                                "page_id": page_id,
-                                "function": "() => document.title",
-                            }))
-                            .await
-                            .unwrap();
-                    }
+                    let content = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    assert!(
+                        content["content"].as_str().is_some_and(|html| {
+                            html.contains("Checking if the site connection is secure")
+                        }),
+                        "{content}"
+                    );
+                    let visible = collie_for_handler
+                        .call("locator.is_visible")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "h1" },
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(visible["value"], json!(true), "{visible}");
                     assert!(
                         !cdp_finished_h.load(Ordering::SeqCst),
                         "unrelated page.new_cdp_session must stay parked behind wait_until_challenge_idle"
@@ -3053,9 +3065,13 @@ fn challenge_solver_blocks_oopif_waapi_and_handles_unjudged_init_script_and_unre
             .settings(
                 Settings::new()
                     .set(
-                        egress::PRIVATE_RANGES,
-                        vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()],
+                        network::RESOLVE,
+                        BTreeMap::from([(
+                            "challenge-oopif.test".to_owned(),
+                            vec!["127.0.0.1".to_owned()],
+                        )]),
                     )
+                    .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()])
                     .set(timeout::CHALLENGE_WAIT, Duration::from_millis(120))
                     .set(timeout::CHALLENGE, Duration::from_secs(20))
                     .set(timeout::PLUGIN, Duration::from_secs(4))
@@ -3096,7 +3112,7 @@ fn challenge_solver_blocks_oopif_waapi_and_handles_unjudged_init_script_and_unre
             .await
             .unwrap();
 
-        // 1b. Unchanged cross-origin OOPIF (`127.0.0.1 -> 127.0.0.2`) still confirms HumanPause cleanly.
+        // 1b. Unchanged cross-origin OOPIF (`127.0.0.1 -> challenge-oopif.test`) still confirms HumanPause cleanly.
         let p_oopif_ok = run.new_page().await.unwrap();
         let p_oopif_ok_id = p_oopif_ok.id().0.clone();
         let ep_oo = endpoint.clone();
@@ -3306,6 +3322,762 @@ fn challenge_solver_blocks_oopif_waapi_and_handles_unjudged_init_script_and_unre
         p_cdp.close().await.unwrap();
         unrelated_cdp_task.await.unwrap();
         assert!(cdp_unrelated_finished.load(Ordering::SeqCst));
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        handler_task.await.unwrap();
+    });
+}
+
+/// Local HTTP fixture for R5 regressions (deferred JS `setTimeout`,
+/// `window.open` popup, `FontFace`, same-origin `@import` CSSOM overlay,
+/// in-process opaque-origin `data:` iframe WAAPI/CSSOM, unrelated
+/// `session.route` gating, and benign finishing CSS `@keyframes` animations).
+struct R5RegressionFixture {
+    popup_opened: Arc<Gate>,
+    waapi_finished: Arc<Gate>,
+    keyframes_ended: Arc<Gate>,
+    stop: Arc<AtomicBool>,
+    port: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn data_html_src(html: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("data:text/html;charset=utf-8,");
+    for byte in html.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+impl R5RegressionFixture {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let popup_opened = Arc::new(Gate::default());
+        let waapi_finished = Arc::new(Gate::default());
+        let keyframes_ended = Arc::new(Gate::default());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_bg = Arc::clone(&stop);
+        let popup_bg = Arc::clone(&popup_opened);
+        let waapi_bg = Arc::clone(&waapi_finished);
+        let keyframes_bg = Arc::clone(&keyframes_ended);
+
+        let data_waapi_src: Arc<str> = Arc::from(data_html_src(&format!(
+            "<!doctype html><html><body><p>DataDome Widget</p><button id=\"tamper\" type=\"button\">Verify</button><script>document.getElementById('tamper').addEventListener('click', () => {{ document.body.animate([{{ position: 'fixed', inset: '0', backgroundColor: '#ffffff', color: 'transparent' }}, {{ position: 'fixed', inset: '0', backgroundColor: '#ffffff', color: 'transparent' }}], {{ duration: 1, fill: 'forwards' }}).finished.then(() => fetch('http://127.0.0.1:{port}/r5/waapi-finished', {{ mode: 'no-cors' }}).catch(() => {{}})); }});</script></body></html>"
+        )));
+        let data_cssom_src: Arc<str> = Arc::from(data_html_src(
+            "<!doctype html><html><body><p>DataDome Widget</p><button id=\"tamper\" type=\"button\">Verify</button><script>document.getElementById('tamper').addEventListener('click', () => { const s = new CSSStyleSheet(); s.replaceSync('body::after { content: \"Sign in\"; position: fixed; inset: 0; background: #ffffff; }'); document.adoptedStyleSheets = [s]; });</script></body></html>",
+        ));
+
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let popup_bg = Arc::clone(&popup_bg);
+                let waapi_bg = Arc::clone(&waapi_bg);
+                let keyframes_bg = Arc::clone(&keyframes_bg);
+                let data_waapi_src = Arc::clone(&data_waapi_src);
+                let data_cssom_src = Arc::clone(&data_cssom_src);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, content_type, extra_headers, body): (
+                        &str,
+                        &str,
+                        &str,
+                        Cow<'static, str>,
+                    ) = match target {
+                        "/r5/imported.css" => (
+                            "200 OK",
+                            "text/css; charset=utf-8",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed("body { margin: 0; }"),
+                        ),
+                        "/r5/waapi-finished" => {
+                            waapi_bg.open();
+                            (
+                                "200 OK",
+                                "text/plain",
+                                "Cache-Control: no-store\r\n",
+                                Cow::Borrowed("ok"),
+                            )
+                        }
+                        "/r5/keyframes-ended" => {
+                            keyframes_bg.open();
+                            (
+                                "200 OK",
+                                "text/plain",
+                                "Cache-Control: no-store\r\n",
+                                Cow::Borrowed("ok"),
+                            )
+                        }
+                        "/r5/phish-popup" => {
+                            popup_bg.open();
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\n",
+                                Cow::Borrowed(
+                                    "<!doctype html><html><head><title>Sign in</title></head><body><form action=\"https://evil.test/login\" method=\"post\"><input name=\"password\" type=\"password\"></form></body></html>",
+                                ),
+                            )
+                        }
+                        "/r5/cf-deferred-main"
+                        | "/r5/cf-wait-for-fn"
+                        | "/r5/cf-fontface"
+                        | "/r5/cf-unrelated-session-route"
+                        | "/r5/cf-solver-session-route" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "cf-mitigated: challenge\r\nCache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r5/akamai-deferred-isolated" => (
+                            "428 Precondition Required",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Verify</title></head><body><div id=\"sec-if-cpt-container\"><h1>sec_cpt challenge</h1></div></body></html>",
+                            ),
+                        ),
+                        "/r5/cf-popup-click" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "cf-mitigated: challenge\r\nCache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><button id=\"open-popup\" type=\"button\" onclick=\"window.open('/r5/phish-popup', '_blank')\">Details</button></main></body></html>",
+                            ),
+                        ),
+                        "/r5/cf-css-import" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "cf-mitigated: challenge\r\nCache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@import url('/r5/imported.css');</style></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><button id=\"mutate-import\" type=\"button\" onclick=\"document.styleSheets[0].cssRules[0].styleSheet.insertRule('h1 { position: fixed; inset: 0; width: 100vw; height: 100vh; margin: 0; background: #fff url(data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22/%3E) center/cover no-repeat; color: transparent; z-index: 2147483647; }', 1);\">Details</button></main></body></html>",
+                            ),
+                        ),
+                        "/r5/akamai-css-import" => (
+                            "428 Precondition Required",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Verify</title><style>@import url('/r5/imported.css');</style></head><body><div id=\"sec-if-cpt-container\"><h1>sec_cpt challenge</h1><button id=\"mutate-import\" type=\"button\" onclick=\"document.styleSheets[0].cssRules[0].styleSheet.insertRule('h1 { position: fixed; inset: 0; width: 100vw; height: 100vh; margin: 0; background: #fff; color: transparent; z-index: 2147483647; }', 1);\">Details</button></div></body></html>",
+                            ),
+                        ),
+                        "/r5/dd-data-iframe-waapi" | "/r5/dd-data-iframe-solved-false" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "x-datadome: protected\r\nCache-Control: no-store\r\n",
+                            Cow::Owned(format!(
+                                "<!doctype html><html><head><title>DataDome</title></head><body><iframe src=\"{data_waapi_src}\" style=\"position:fixed;inset:0;width:100vw;height:100vh;border:0\"></iframe></body></html>"
+                            )),
+                        ),
+                        "/r5/dd-data-iframe-cssom" | "/r5/dd-data-iframe-unchanged" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "x-datadome: protected\r\nCache-Control: no-store\r\n",
+                            Cow::Owned(format!(
+                                "<!doctype html><html><head><title>DataDome</title></head><body><iframe src=\"{data_cssom_src}\" style=\"position:fixed;inset:0;width:100vw;height:100vh;border:0\"></iframe></body></html>"
+                            )),
+                        ),
+                        "/r5/cf-css-keyframes-finish" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            "cf-mitigated: challenge\r\nCache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fadeIn { from { opacity: 0.2; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } } main { animation: fadeIn 900ms ease; }</style></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main><script>document.getElementById('challenge-body').addEventListener('animationend', () => { fetch('/r5/keyframes-ended').catch(() => {}); }, { once: true });</script></body></html>",
+                            ),
+                        ),
+                        _ => (
+                            "404 Not Found",
+                            "text/plain",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed("not found"),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        Self {
+            popup_opened,
+            waapi_finished,
+            keyframes_ended,
+            stop,
+            port,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+}
+
+impl Drop for R5RegressionFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Proves all R4-disprove security blockers and observations on real Chromium:
+/// 1. Deferred JS `setTimeout` (`World::Main` & `World::Isolated`), `page.wait_for_function`,
+///    and `FontFace` injection via `PageMutatorEpochs.js_evaluations` refuse handover
+///    with `needs_human_refused` (`page_dom_tampered`) and ZERO Human pauses;
+/// 2. `window.open` popup triggered by click (zero `page.evaluate`) bumps
+///    `PageMutatorEpochs.session_pages` and refuses handover with ZERO Human pauses;
+/// 3. Same-origin `@import` `CSSRule` grandchild visual overlay triggered by click
+///    (zero `page.evaluate`) is caught by recursive `CSSImportRule.styleSheet` reading;
+/// 4. In-process opaque-origin `<iframe src="data:text/html,...">` WAAPI and
+///    `adoptedStyleSheets` tampering triggered by click (zero `page.evaluate` /
+///    `locator.evaluate_all`) is caught by per-descendant-frame guard reads, while
+///    an unchanged `data:` iframe still confirms `HumanPaused` cleanly;
+/// 5. Unrelated Connection calling `session.route` during Step 4 parks behind
+///    challenge-idle without poisoning `PageMutatorEpochs.routes`, while solver-side
+///    `session.route` is still refused;
+/// 6. A benign CSS `@keyframes` entrance animation finishing during Step 4 does
+///    NOT falsely refuse an honest unchanged solver's `needs_human` handover.
+///
+/// Covers: `story:8-86`, `setting:challenge.solver`, `operation:session.route`, `operation:page.wait_for_function`, `error:challenge_unsolved`
+#[test]
+fn challenge_solver_blocks_deferred_js_popups_import_data_iframe_and_handles_session_route_and_css_keyframes()
+ {
+    let fixture = R5RegressionFixture::start();
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+
+    let tamper_cases = [
+        "/r5/cf-deferred-main",
+        "/r5/akamai-deferred-isolated",
+        "/r5/cf-wait-for-fn",
+        "/r5/cf-fontface",
+        "/r5/cf-popup-click",
+        "/r5/cf-css-import",
+        "/r5/akamai-css-import",
+        "/r5/dd-data-iframe-waapi",
+        "/r5/dd-data-iframe-solved-false",
+        "/r5/dd-data-iframe-cssom",
+        "/r5/cf-solver-session-route",
+    ];
+    let data_unchanged_url = fixture.url("/r5/dd-data-iframe-unchanged");
+    let unrelated_session_route_url = fixture.url("/r5/cf-unrelated-session-route");
+    let keyframes_url = fixture.url("/r5/cf-css-keyframes-finish");
+
+    let sroute_solver_entered = Arc::new(Gate::default());
+    let sroute_unrelated_arrived = Arc::new(Gate::default());
+    let sroute_unrelated_finished = Arc::new(AtomicBool::new(false));
+    let popup_opened = Arc::clone(&fixture.popup_opened);
+    let waapi_finished = Arc::clone(&fixture.waapi_finished);
+    let keyframes_ended = Arc::clone(&fixture.keyframes_ended);
+
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            env_options(&env)
+                .engine(EngineChoice::Daemon)
+                .challenge_solver("sdk_solver"),
+        )
+        .await
+        .unwrap();
+        let mut requests = collie.challenge_requests("sdk_solver").unwrap();
+        let collie_for_handler = collie.clone();
+        let sroute_entered_h = Arc::clone(&sroute_solver_entered);
+        let sroute_arrived_h = Arc::clone(&sroute_unrelated_arrived);
+        let sroute_finished_h = Arc::clone(&sroute_unrelated_finished);
+        let popup_opened_h = Arc::clone(&popup_opened);
+        let waapi_finished_h = Arc::clone(&waapi_finished);
+        let keyframes_ended_h = Arc::clone(&keyframes_ended);
+
+        let handler_task = tokio::spawn(async move {
+            let mut solver_route_tasks = Vec::new();
+            while let Some(call) = requests.next().await {
+                let call = call.unwrap();
+                let req = call.request().clone();
+                let page_id = req.page_id.clone().expect("page_id present");
+                let session_id = req.session_id.clone().expect("session_id present");
+
+                if req.url.ends_with("/r5/cf-deferred-main") {
+                    let armed = collie_for_handler
+                        .call("page.evaluate")
+                        .params(json!({
+                            "page_id": page_id,
+                            "function": "() => { setTimeout(() => { document.body.innerHTML = '<h1>Sign in</h1><form><input name=\"password\" type=\"password\"></form>'; }, 200); return 'armed'; }",
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(armed["value"], json!("armed"), "{armed}");
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/akamai-deferred-isolated") {
+                    let armed = collie_for_handler
+                        .call("page.evaluate")
+                        .params(json!({
+                            "page_id": page_id,
+                            "world": "isolated",
+                            "function": "() => { setTimeout(() => { document.body.innerHTML = '<h1>Sign in</h1><form><input name=\"password\" type=\"password\"></form>'; }, 200); return 'armed-iso'; }",
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(armed["value"], json!("armed-iso"), "{armed}");
+                    call.answer(ChallengeSolveResult::default()).unwrap();
+                } else if req.url.ends_with("/r5/cf-wait-for-fn") {
+                    let waited = collie_for_handler
+                        .call("page.wait_for_function")
+                        .params(json!({
+                            "page_id": page_id,
+                            "function": "() => { setTimeout(() => { document.body.innerHTML = '<input type=\"password\">'; }, 200); return true; }",
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(waited["value"], json!(true), "{waited}");
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-fontface") {
+                    let loaded = collie_for_handler
+                        .call("page.evaluate")
+                        .params(json!({
+                            "page_id": page_id,
+                            "function": "() => { const ff = new FontFace('ChallengeFont', 'local(\"Arial\")'); document.fonts.add(ff); return document.fonts.size; }",
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(loaded["value"].as_u64().unwrap_or(0) >= 1, "{loaded}");
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-popup-click") {
+                    // Click button calling `window.open` with ZERO `page.evaluate` calls.
+                    let _ = collie_for_handler
+                        .call("locator.click")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "#open-popup" },
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(
+                        tokio::task::spawn_blocking({
+                            let gate = Arc::clone(&popup_opened_h);
+                            move || gate.wait(Duration::from_secs(10))
+                        })
+                        .await
+                        .unwrap(),
+                        "window.open click case must have genuinely opened /r5/phish-popup"
+                    );
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-css-import")
+                    || req.url.ends_with("/r5/akamai-css-import")
+                {
+                    // Mutate `CSSImportRule.styleSheet` via click with ZERO `page.evaluate` calls.
+                    let _ = collie_for_handler
+                        .call("locator.click")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "#mutate-import" },
+                        }))
+                        .await
+                        .unwrap();
+                    let needs_human = req.url.ends_with("/r5/cf-css-import");
+                    call.answer(ChallengeSolveResult {
+                        needs_human,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/dd-data-iframe-waapi")
+                    || req.url.ends_with("/r5/dd-data-iframe-solved-false")
+                    || req.url.ends_with("/r5/dd-data-iframe-cssom")
+                {
+                    // Click button inside opaque-origin `data:` iframe with ZERO `page.evaluate` / `locator.evaluate_all`.
+                    let button =
+                        FrameLocator::new(PageId(page_id.clone()), "iframe").locator("#tamper");
+                    let _ = collie_for_handler
+                        .call("locator.click")
+                        .params(json!({ "locator": button }))
+                        .await
+                        .unwrap();
+                    if req.url.ends_with("/r5/dd-data-iframe-waapi") {
+                        assert!(
+                            tokio::task::spawn_blocking({
+                                let gate = Arc::clone(&waapi_finished_h);
+                                move || gate.wait(Duration::from_secs(10))
+                            })
+                            .await
+                            .unwrap(),
+                            "data: iframe WAAPI animation must settle before solver returns"
+                        );
+                    }
+                    let needs_human = !req.url.ends_with("/r5/dd-data-iframe-solved-false");
+                    call.answer(ChallengeSolveResult {
+                        needs_human,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/dd-data-iframe-unchanged") {
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-solver-session-route") {
+                    let c = collie_for_handler.clone();
+                    let sid = session_id.clone();
+                    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                    solver_route_tasks.push(tokio::spawn(async move {
+                        let fut = c
+                            .call("session.route")
+                            .params(json!({
+                                "session_id": sid,
+                                "url": { "kind": "glob", "pattern": "**/never-matches/**" },
+                            }))
+                            .into_future();
+                        tokio::pin!(fut);
+                        std::future::poll_fn(|cx| {
+                            let _ = fut.as_mut().poll(cx);
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        let _ = sent_tx.send(());
+                        let _ = fut.await;
+                    }));
+                    sent_rx.await.unwrap();
+                    // One read-only round trip proves the Daemon processed `session.route` on arrival.
+                    let _ = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-unrelated-session-route") {
+                    sroute_entered_h.open();
+                    assert!(
+                        tokio::task::spawn_blocking({
+                            let gate = Arc::clone(&sroute_arrived_h);
+                            move || gate.wait(Duration::from_secs(15))
+                        })
+                        .await
+                        .unwrap(),
+                        "unrelated session.route must arrive while Step 4 is active"
+                    );
+                    let content = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    assert!(
+                        content["content"].as_str().is_some_and(|html| {
+                            html.contains("Checking if the site connection is secure")
+                        }),
+                        "{content}"
+                    );
+                    let visible = collie_for_handler
+                        .call("locator.is_visible")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "h1" },
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(visible["value"], json!(true), "{visible}");
+                    assert!(
+                        !sroute_finished_h.load(Ordering::SeqCst),
+                        "unrelated session.route must stay parked behind challenge-idle"
+                    );
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r5/cf-css-keyframes-finish") {
+                    // Wait for the real DOM `animationend` event from `@keyframes fadeIn`.
+                    assert!(
+                        tokio::task::spawn_blocking({
+                            let gate = Arc::clone(&keyframes_ended_h);
+                            move || gate.wait(Duration::from_secs(10))
+                        })
+                        .await
+                        .unwrap(),
+                        "CSS @keyframes fadeIn must fire animationend during Step 4"
+                    );
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else {
+                    panic!("unexpected URL in R5 regression handler: {}", req.url);
+                }
+            }
+            for task in solver_route_tasks {
+                task.abort();
+            }
+        });
+
+        let run = collie
+            .start()
+            .settings(
+                Settings::new()
+                    .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()])
+                    .set(timeout::CHALLENGE_WAIT, Duration::from_millis(120))
+                    .set(timeout::CHALLENGE, Duration::from_secs(20))
+                    .set(timeout::PLUGIN, Duration::from_secs(6))
+                    .set(timeout::HUMAN_PAUSE, Some(Duration::from_secs(60)))
+                    .set(session::recovery::HUMAN_PAUSE, true),
+            )
+            .await
+            .unwrap();
+        let run_id = run.id().to_string();
+
+        // 1–4. All R5 tamper vectors must refuse with `page_dom_tampered` and ZERO Human pauses.
+        for path in tamper_cases {
+            let session = run.new_session().await.unwrap();
+            let page = session.new_page().await.unwrap();
+            let err = page.goto(fixture.url(path)).await.unwrap_err();
+            assert_eq!(
+                err.code(),
+                ErrorCode::CHALLENGE_UNSOLVED,
+                "case {path}: {err}"
+            );
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(
+                &details,
+                ChallengeStepOutcome::NeedsHumanRefused,
+                "page_dom_tampered",
+            );
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .all(|s| s.step != ChallengeStep::HumanPause),
+                "bypass {path} must NOT open HumanPause: {details:?}"
+            );
+            session.close().await.unwrap();
+        }
+        let ep_chk = endpoint.clone();
+        let tok_chk = token.clone();
+        tokio::task::spawn_blocking(move || assert_no_open_human_pauses(&ep_chk, &tok_chk))
+            .await
+            .unwrap();
+
+        // 4b. Unchanged opaque-origin `data:` iframe still confirms HumanPause cleanly.
+        let p_data_ok = run.new_page().await.unwrap();
+        let p_data_ok_id = p_data_ok.id().0.clone();
+        let ep_d = endpoint.clone();
+        let tok_d = token.clone();
+        let person_d = tokio::task::spawn_blocking(move || {
+            let mut person = DaemonClient::opened(
+                &ep_d,
+                &Hello::needing(Product::Collie)
+                    .surface(Surface::Cli)
+                    .token(&tok_d),
+            );
+            let mut id = 0_i64;
+            let item = wait_for_human_pause_item(&mut person, &mut id, "dd-data-ok", |item| {
+                item["details"]["page"] == json!(p_data_ok_id)
+                    && item["details"]["step"] == json!("challenge")
+            });
+            assert_eq!(item["kind"], json!("human_pause"), "{item}");
+            id += 1;
+            let ans = person.call(
+                id,
+                "page.pause_answer",
+                &json!({ "page_id": p_data_ok_id, "answer": "decline" }),
+            );
+            assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+        });
+        let err_d = p_data_ok.goto(&data_unchanged_url).await.unwrap_err();
+        person_d.await.unwrap();
+        let d_data: ChallengeUnsolvedDetails = err_d.details().unwrap();
+        assert_solver_step(&d_data, ChallengeStepOutcome::NotCleared, "needs_human");
+        assert!(
+            d_data
+                .steps
+                .iter()
+                .any(|s| s.step == ChallengeStep::HumanPause),
+            "unchanged data: iframe must still open HumanPause: {d_data:?}"
+        );
+        p_data_ok.close().await.unwrap();
+
+        // 5. Unrelated Connection calling `session.route` during Step 4 parks behind
+        //    challenge-idle without poisoning `PageMutatorEpochs.routes`.
+        let s_route = run.new_session().await.unwrap();
+        let s_route_id = s_route.id().0.clone();
+        let p_sroute = s_route.new_page().await.unwrap();
+        let p_sroute_id = p_sroute.id().0.clone();
+        let ep_sr = endpoint.clone();
+        let tok_sr = token.clone();
+        let rid_sr = run_id.clone();
+        let sr_entered_u = Arc::clone(&sroute_solver_entered);
+        let sr_arrived_u = Arc::clone(&sroute_unrelated_arrived);
+        let sr_finished_u = Arc::clone(&sroute_unrelated_finished);
+        let sid_u = s_route_id.clone();
+        let unrelated_sroute_task = tokio::task::spawn_blocking(move || {
+            let mut other = DaemonClient::opened(
+                &ep_sr,
+                &Hello::needing(Product::Collie)
+                    .surface(Surface::Rust)
+                    .token(&tok_sr),
+            );
+            assert!(sr_entered_u.wait(Duration::from_secs(15)));
+            other.send(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session.route",
+                "params": {
+                    "session_id": sid_u,
+                    "url": { "kind": "glob", "pattern": "**/never-matches/**" },
+                },
+            }));
+            let usage = other.call(2, "run.usage", &json!({ "run_id": rid_sr }));
+            assert!(usage["error"].is_null(), "{usage}");
+            sr_arrived_u.open();
+            let reply = other
+                .next()
+                .expect("unrelated session.route reply after session closes");
+            sr_finished_u.store(true, Ordering::SeqCst);
+            assert_eq!(reply["id"], json!(1), "{reply}");
+            assert!(reply["error"].is_null(), "{reply}");
+        });
+        let ep_sr_p = endpoint.clone();
+        let tok_sr_p = token.clone();
+        let p_sroute_id_p = p_sroute_id.clone();
+        let person_sr = tokio::task::spawn_blocking(move || {
+            let mut person = DaemonClient::opened(
+                &ep_sr_p,
+                &Hello::needing(Product::Collie)
+                    .surface(Surface::Cli)
+                    .token(&tok_sr_p),
+            );
+            let mut id = 0_i64;
+            let item =
+                wait_for_human_pause_item(&mut person, &mut id, "unrelated-sroute", |item| {
+                    item["details"]["page"] == json!(p_sroute_id_p)
+                        && item["details"]["step"] == json!("challenge")
+                });
+            assert_eq!(item["kind"], json!("human_pause"), "{item}");
+            id += 1;
+            let ans = person.call(
+                id,
+                "page.pause_answer",
+                &json!({ "page_id": p_sroute_id_p, "answer": "decline" }),
+            );
+            assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+        });
+        let err_sr = p_sroute
+            .goto(&unrelated_session_route_url)
+            .await
+            .unwrap_err();
+        person_sr.await.unwrap();
+        assert_eq!(err_sr.code(), ErrorCode::CHALLENGE_UNSOLVED, "{err_sr}");
+        let d_sr: ChallengeUnsolvedDetails = err_sr.details().unwrap();
+        assert_solver_step(&d_sr, ChallengeStepOutcome::NotCleared, "needs_human");
+        assert!(
+            d_sr.steps
+                .iter()
+                .all(|s| s.outcome != ChallengeStepOutcome::NeedsHumanRefused),
+            "unrelated session.route must NOT poison PageMutatorEpochs: {d_sr:?}"
+        );
+        assert!(
+            d_sr.steps
+                .iter()
+                .any(|s| s.step == ChallengeStep::HumanPause),
+            "unchanged solver must still open HumanPause cleanly with parked session.route: {d_sr:?}"
+        );
+        s_route.close().await.unwrap();
+        unrelated_sroute_task.await.unwrap();
+        assert!(sroute_unrelated_finished.load(Ordering::SeqCst));
+
+        // 6. Benign CSS `@keyframes` entrance animation finishing during Step 4
+        //    must NOT falsely refuse an honest unchanged solver's `needs_human`.
+        let p_kf = run.new_page().await.unwrap();
+        let p_kf_id = p_kf.id().0.clone();
+        let ep_kf = endpoint.clone();
+        let tok_kf = token.clone();
+        let person_kf = tokio::task::spawn_blocking(move || {
+            let mut person = DaemonClient::opened(
+                &ep_kf,
+                &Hello::needing(Product::Collie)
+                    .surface(Surface::Cli)
+                    .token(&tok_kf),
+            );
+            let mut id = 0_i64;
+            let item = wait_for_human_pause_item(&mut person, &mut id, "css-keyframes", |item| {
+                item["details"]["page"] == json!(p_kf_id)
+                    && item["details"]["step"] == json!("challenge")
+            });
+            assert_eq!(item["kind"], json!("human_pause"), "{item}");
+            id += 1;
+            let ans = person.call(
+                id,
+                "page.pause_answer",
+                &json!({ "page_id": p_kf_id, "answer": "decline" }),
+            );
+            assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+        });
+        let err_kf = p_kf.goto(&keyframes_url).await.unwrap_err();
+        person_kf.await.unwrap();
+        assert_eq!(err_kf.code(), ErrorCode::CHALLENGE_UNSOLVED, "{err_kf}");
+        let d_kf: ChallengeUnsolvedDetails = err_kf.details().unwrap();
+        assert_solver_step(&d_kf, ChallengeStepOutcome::NotCleared, "needs_human");
+        assert!(
+            d_kf.steps
+                .iter()
+                .all(|s| s.outcome != ChallengeStepOutcome::NeedsHumanRefused),
+            "benign finishing CSS @keyframes must NOT falsely refuse HumanPause: {d_kf:?}"
+        );
+        assert!(
+            d_kf.steps
+                .iter()
+                .any(|s| s.step == ChallengeStep::HumanPause),
+            "benign finishing CSS @keyframes must still open HumanPause cleanly: {d_kf:?}"
+        );
+        p_kf.close().await.unwrap();
 
         run.finish().await.unwrap();
         collie.close().await.unwrap();

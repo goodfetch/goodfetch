@@ -812,6 +812,9 @@ pub(super) struct HeldPages {
     /// Whether this Session holds a login for ADR 0006's built-in detector
     /// (ticket #2447), shared by every page of the Session.
     login: Arc<crate::recovery::LoginState>,
+    /// Lock-free monotonic count of pages and popups opened in this Session,
+    /// shared with open pages for Step 4 handover checks (ADR 0033; #4400).
+    pages_opened: Arc<crate::sync::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -828,7 +831,20 @@ impl HeldPages {
         Self {
             held: crate::sync::Mutex::owned(Held::default(), owner),
             login: Arc::default(),
+            pages_opened: Arc::new(crate::sync::AtomicU64::new(0)),
         }
+    }
+
+    /// Shared lock-free monotonic counter of pages and popups opened in this
+    /// Session (ADR 0033; #4400).
+    pub(super) fn pages_opened_counter(&self) -> Arc<crate::sync::AtomicU64> {
+        Arc::clone(&self.pages_opened)
+    }
+
+    /// Records that a page or popup opened in this Session (ADR 0033; #4400).
+    pub(super) fn record_page_opened(&self) {
+        self.pages_opened
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Marks that the Session holds a login, for ADR 0006's built-in
@@ -873,6 +889,8 @@ impl HeldPages {
             return false;
         }
         held.pages.insert(page, opened);
+        drop(held);
+        self.record_page_opened();
         true
     }
 

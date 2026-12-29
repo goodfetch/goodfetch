@@ -524,9 +524,9 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
     use std::collections::BTreeMap;
 
     use super::{
-        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
-        OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
-        RecheckMode,
+        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, FrameGuardDom,
+        NeedsHumanCheck, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity,
+        ReCheckedPage, RecheckMode,
     };
 
     let base_guard = ChallengeGuardDom {
@@ -538,7 +538,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         animation_signature: "n=0".to_owned(),
         visual_signature: "body=body|pos=static|tr=none".to_owned(),
     };
-    let base_oopif_guard = OopifGuardDom {
+    let base_frame_guard = FrameGuardDom {
         frame_id: "F1".to_owned(),
         base_url: "https://example.test/dd-frame".to_owned(),
         guard_dom: ChallengeGuardDom {
@@ -587,11 +587,13 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
             init_scripts: 2,
             routes: 1,
             external_drivers: 0,
+            js_evaluations: 0,
+            session_pages: 1,
         },
         child_frames: base_frames.clone(),
         pierced_dom: base_pierced.clone(),
         guard_dom: base_guard.clone(),
-        oopif_guard_doms: vec![base_oopif_guard.clone()],
+        frame_guard_doms: vec![base_frame_guard.clone()],
     };
     let unchanged = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
@@ -603,7 +605,7 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
         detected_cause: Some(BlockCause::Challenge),
         pierced_dom: base_pierced,
         guard_dom: base_guard.clone(),
-        oopif_guard_doms: vec![base_oopif_guard.clone()],
+        frame_guard_doms: vec![base_frame_guard.clone()],
     };
     let strict = |page: &ReCheckedPage| baseline.verify(page, RecheckMode::StrictSameDocument);
     assert_eq!(strict(&unchanged), NeedsHumanCheck::Confirmed);
@@ -694,14 +696,14 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
             body_text: "Checking if the site connection is secure Ray ID 999999".to_owned(),
             ..base_guard
         },
-        oopif_guard_doms: vec![OopifGuardDom {
+        frame_guard_doms: vec![FrameGuardDom {
             frame_id: "F_NEW".to_owned(),
             guard_dom: ChallengeGuardDom {
                 root_preserved: false,
                 body_text: "DataDome frame Token 999999".to_owned(),
-                ..base_oopif_guard.guard_dom
+                ..base_frame_guard.guard_dom
             },
-            ..base_oopif_guard
+            ..base_frame_guard
         }],
     };
     assert_eq!(
@@ -778,9 +780,13 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 #[case::init_script_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.init_scripts += 1)]
 #[case::route_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.routes += 1)]
 #[case::external_driver_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.external_drivers += 1)]
+#[case::js_evaluation_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.js_evaluations += 1)]
+#[case::session_pages_epoch_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.session_pages += 1)]
 #[case::init_script_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.init_scripts += 1)]
 #[case::route_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.routes += 1)]
 #[case::external_driver_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.external_drivers += 1)]
+#[case::js_evaluation_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.js_evaluations += 1)]
+#[case::session_pages_epoch_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.mutator_epochs.session_pages += 1)]
 #[case::closed_shadow_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.closed_shadow_roots = 1)]
 #[case::open_shadow_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.open_shadow_roots = 1)]
 #[case::password_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.pierced_dom.reload_structure.password_inputs = 1)]
@@ -796,10 +802,10 @@ fn challenged_page_identity_confirms_unchanged_and_refuses_every_drift() {
 #[case::waapi_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
 #[case::visual_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.visual_signature = "body=body|pos=fixed|tr=matrix(1, 0, 0, 1, -99999, 0)".to_owned())]
 #[case::visual_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.guard_dom.visual_signature = "body=body|pos=fixed|tr=matrix(1, 0, 0, 1, -99999, 0)".to_owned())]
-#[case::oopif_cssom_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
-#[case::oopif_cssom_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
-#[case::oopif_waapi_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
-#[case::oopif_visual_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.oopif_guard_doms[0].guard_dom.visual_signature = "body=body|pos=fixed|tr=none".to_owned())]
+#[case::oopif_cssom_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.frame_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
+#[case::oopif_cssom_reload(RecheckMode::AfterEngineReload, |p: &mut crate::challenge_ladder::ReCheckedPage| p.frame_guard_doms[0].guard_dom.stylesheet_signature = "a0=inline:body::after{content:'Sign in'}".to_owned())]
+#[case::oopif_waapi_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.frame_guard_doms[0].guard_dom.animation_signature = "n=1\x1fa0=body#|finished|replace|forwards|position=fixed".to_owned())]
+#[case::oopif_visual_strict(RecheckMode::StrictSameDocument, |p: &mut crate::challenge_ladder::ReCheckedPage| p.frame_guard_doms[0].guard_dom.visual_signature = "body=body|pos=fixed|tr=none".to_owned())]
 fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
     #[case] mode: super::RecheckMode,
     #[case] mutate: fn(&mut crate::challenge_ladder::ReCheckedPage),
@@ -807,8 +813,9 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
     use std::collections::BTreeMap;
 
     use super::{
-        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, NeedsHumanCheck,
-        OopifGuardDom, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity, ReCheckedPage,
+        ChallengeGuardDom, ChallengedPageIdentity, ChildFrameIdentity, FrameGuardDom,
+        NeedsHumanCheck, PageMutatorEpochs, PiercedDomIdentity, PiercedReloadIdentity,
+        ReCheckedPage,
     };
 
     let base_guard = ChallengeGuardDom {
@@ -820,7 +827,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         animation_signature: "n=0".to_owned(),
         visual_signature: "body=body|pos=static|tr=none".to_owned(),
     };
-    let base_oopif = OopifGuardDom {
+    let base_frame_guard = FrameGuardDom {
         frame_id: "F1".to_owned(),
         base_url: "https://example.test/dd-frame".to_owned(),
         guard_dom: ChallengeGuardDom {
@@ -862,7 +869,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         child_frames: base_frames.clone(),
         pierced_dom: base_pierced.clone(),
         guard_dom: base_guard.clone(),
-        oopif_guard_doms: vec![base_oopif.clone()],
+        frame_guard_doms: vec![base_frame_guard.clone()],
     };
     let mut observed = ReCheckedPage {
         live_url: "https://example.test/challenge".to_owned(),
@@ -874,7 +881,7 @@ fn challenged_page_identity_refuses_each_in_place_dom_tamper_mutation(
         detected_cause: Some(BlockCause::Challenge),
         pierced_dom: base_pierced,
         guard_dom: base_guard,
-        oopif_guard_doms: vec![base_oopif],
+        frame_guard_doms: vec![base_frame_guard],
     };
     mutate(&mut observed);
     assert_eq!(

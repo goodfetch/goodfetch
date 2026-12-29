@@ -326,6 +326,32 @@ pub(super) async fn page_after_challenge_idle(
     }
 }
 
+/// Returns the Session interception handle for `session_id` once every page of
+/// the Session running a Challenge ladder for another Connection has finished,
+/// while letting the authorized Step 4 Challenge solver through immediately so
+/// solver-side `session.route` mutations remain tracked by `PageMutatorEpochs`
+/// (ADR 0033; #4400).
+async fn session_interception_after_challenge_idle(
+    sessions: &Sessions,
+    session_id: &SessionId,
+    context: &CallContext,
+) -> Result<Arc<crate::interception::SessionInterception>, CallError> {
+    loop {
+        let interception = sessions.interception_of(session_id)?;
+        let Some(blocking) = sessions.active_challenge_blocker(session_id, context.client()) else {
+            return Ok(interception);
+        };
+        tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Err(crate::browser_host::cancelled_by_client());
+            }
+            _ended = blocking.life.wait_ended() => {}
+            () = blocking.owner.wait_until_challenge_idle() => {}
+        }
+    }
+}
+
 /// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
 struct PageRuns {
     sessions: Sessions,
@@ -1070,21 +1096,46 @@ fn with_route_handlers(
         .with_handler(Handler::new(
             &SESSION_ROUTE,
             move |params: SessionRouteParams, context: CallContext| {
-                let session = sessions.interception_of(&params.session_id);
-                let armed = session.as_ref().map_or_else(
-                    |error| Err(error.clone()),
-                    |session| {
-                        Interception::arm(
-                            Scope::Session(session),
+                let deferred_for_challenge = sessions
+                    .active_challenge_blocker(&params.session_id, context.client())
+                    .is_some();
+                let immediate = if deferred_for_challenge {
+                    None
+                } else {
+                    let session = sessions.interception_of(&params.session_id);
+                    let armed = session.as_ref().map_or_else(
+                        |error| Err(error.clone()),
+                        |session| {
+                            Interception::arm(
+                                Scope::Session(session),
+                                &params.url,
+                                context.client(),
+                                &context.id(),
+                            )
+                        },
+                    );
+                    Some((session, armed))
+                };
+                let sessions = sessions.clone();
+                async move {
+                    let (session, armed) = if let Some((session, armed)) = immediate {
+                        (session.ok(), armed?)
+                    } else {
+                        let session = session_interception_after_challenge_idle(
+                            &sessions,
+                            &params.session_id,
+                            &context,
+                        )
+                        .await?;
+                        let armed = Interception::arm(
+                            Scope::Session(&session),
                             &params.url,
                             context.client(),
                             &context.id(),
-                        )
-                    },
-                );
-                async move {
-                    let armed = armed?;
-                    if let Ok(session) = session {
+                        )?;
+                        (Some(session), armed)
+                    };
+                    if let Some(session) = session {
                         session.ensure_fetch_all().await?;
                     }
                     armed.ended().await
@@ -2415,6 +2466,7 @@ async fn admit_navigation(
         egress::Destination::JavaScript => {
             let document = page_reads::document_url(&CdpPage::of(&page.driver)).await?;
             page.owner.judge_javascript_navigation(url, &document)?;
+            page.owner.record_js_evaluation();
             Ok(None)
         }
         egress::Destination::Network if charge == Charge::OneRequest => {
@@ -3719,6 +3771,7 @@ impl Pages {
                 .await;
         }
         page.sending(operation).await?;
+        page.owner.record_js_evaluation();
         let locator_ref = crate::locator::LocatorRef::of(locator);
         let returns = page
             .life
@@ -3770,6 +3823,7 @@ impl Pages {
                 .await;
         }
         page.sending(operation).await?;
+        page.owner.record_js_evaluation();
         let returns = page
             .life
             .call(PageEvent::read(context.acts_for_model()), async {

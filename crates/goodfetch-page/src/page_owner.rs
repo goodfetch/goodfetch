@@ -159,6 +159,11 @@ struct RequestPart {
     /// observation time, if known (for localized date/date-time field
     /// evidence; ADR 0123).
     observed_document: ObservedDocument,
+    /// Lock-free monotonic count of caller-supplied JavaScript evaluations
+    /// (`page.evaluate`, `locator.evaluate_all`, `wait_for_function`,
+    /// `locator.scroll_collect`, `javascript:` navigations) started on this
+    /// Page (ADR 0033; #4400).
+    js_evaluations: Arc<crate::sync::AtomicU64>,
 }
 
 /// Per-request recorded observation time paired with the document `loaderId`
@@ -420,6 +425,7 @@ impl PageOwner {
                 challenge: PageChallenge::default(),
                 wall_ask: crate::wall_state::WallAskSlot::default(),
                 observed_document: ObservedDocument::default(),
+                js_evaluations: Arc::new(crate::sync::AtomicU64::new(0)),
             },
             tasks: start.tasks,
         };

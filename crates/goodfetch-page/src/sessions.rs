@@ -968,16 +968,25 @@ struct SessionPopups {
     session: SessionId,
     /// On a Borrowed browser, the frames it held.
     held: Option<HeldFrames>,
+    /// Lock-free monotonic count of pages and popups opened in this Session
+    /// (bumped as soon as Chromium attaches a popup owned by this Session,
+    /// before asynchronous adoption finishes; ADR 0033; #4400).
+    pages_opened: Arc<crate::sync::AtomicU64>,
 }
 
 impl PopupHandler for SessionPopups {
     fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let held = self.held.clone();
+        let pages_opened = Arc::clone(&self.pages_opened);
         Box::pin(async move {
-            match held {
+            let matched = match held {
                 Some(held) => held.0.lock().await.contains(&opener),
                 None => true,
+            };
+            if matched {
+                pages_opened.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
+            matched
         })
     }
 
@@ -1314,6 +1323,9 @@ pub(crate) struct OpenPageInner {
         reason = "per-page open-popup count, never locked or held across `.await` (ADR 0060)"
     )]
     open_popups: Arc<std::sync::atomic::AtomicU32>,
+    /// Lock-free monotonic count of pages and popups opened in this page's
+    /// Session (ADR 0033; #4400).
+    session_pages_opened: Arc<crate::sync::AtomicU64>,
     /// When this page is a popup, decrements its opener's `open_popups` on drop.
     _popup_of: Option<Arc<PopupOfOpener>>,
     /// The `Page.addScriptToEvaluateOnNewDocument` identifier for
@@ -1580,6 +1592,13 @@ impl OpenPage {
     /// Whether any popup opened by this page is still open.
     pub(super) fn has_open_popup(&self) -> bool {
         self.open_popups.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Returns the lock-free monotonic count of pages and popups opened in
+    /// this page's Session (ADR 0033; #4400).
+    pub(crate) fn session_pages_generation(&self) -> u64 {
+        self.session_pages_opened
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Records one popup opened by this page until the returned guard drops.
@@ -4508,6 +4527,23 @@ impl Sessions {
         Ok(Arc::clone(&open.interception))
     }
 
+    /// Returns an open page of `session` currently running a Challenge ladder
+    /// for which `client` is not the authorized Step 4 solver, if any
+    /// (ADR 0033; #4400).
+    pub(crate) fn active_challenge_blocker(
+        &self,
+        session: &SessionId,
+        client: &goodfetch_engine::client::Client,
+    ) -> Option<OpenPage> {
+        let open = self.index.session(session)?;
+        open.pages
+            .find(|page| {
+                page.owner.is_challenge_active()
+                    && !page.owner.is_authorized_challenge_solver(client)
+            })
+            .map(|(_, page)| page)
+    }
+
     /// Retires the Session a crawl's Session pool names `pooled` in the
     /// Run `run_id` (spec #594's `Retire`): its pages and its browser
     /// context close, as `session.close` closes them, and the pool opens
@@ -4836,6 +4872,7 @@ impl Sessions {
             sessions: self.clone(),
             session: session.clone(),
             held: open.held_frames.clone(),
+            pages_opened: open.pages.pages_opened_counter(),
         });
         driver.follow_popups(popups);
     }

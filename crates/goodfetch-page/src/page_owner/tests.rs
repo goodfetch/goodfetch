@@ -493,6 +493,10 @@ fn spare_release_activation_and_close_parts_unify_page_owner_lifecycle() {
             .enter_challenge()
             .expect("challenge gate should be idle before enter");
         assert!(page.is_challenge_active());
+        assert_eq!(page.js_evaluation_generation(), 0);
+        page.record_js_evaluation();
+        page.record_js_evaluation();
+        assert_eq!(page.js_evaluation_generation(), 2);
         assert_eq!(page.record_recovery_attempt(3), Some(1));
         page.put_wall_ask(crate::wall_state::WallAsk {
             domain: "example.test".to_owned(),

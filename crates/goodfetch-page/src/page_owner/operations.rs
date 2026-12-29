@@ -651,6 +651,24 @@ impl PageOwner {
         self.parts.request.challenge.wait_until_idle().await;
     }
 
+    /// Records that a caller-supplied JavaScript evaluation started on this
+    /// Page, across either `World::Main` or `World::Isolated` (ADR 0033; #4400).
+    pub(crate) fn record_js_evaluation(&self) {
+        self.parts
+            .request
+            .js_evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns the lock-free monotonic count of caller-supplied JavaScript
+    /// evaluations started on this Page (ADR 0033; #4400).
+    pub(crate) fn js_evaluation_generation(&self) -> u64 {
+        self.parts
+            .request
+            .js_evaluations
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     // ── Consent prompt walls ────────────────────────────────────────────────
 
     /// Permanently closes Consent prompt wall tracking (e.g. on crash).

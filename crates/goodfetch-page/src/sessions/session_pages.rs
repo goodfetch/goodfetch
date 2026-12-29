@@ -509,6 +509,7 @@ impl Sessions {
             admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
+            session_pages_opened: open.pages.pages_opened_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
             lend_teardown: open.lend_teardown.clone(),
@@ -792,6 +793,7 @@ impl Sessions {
         // the share, the Run's oldest Spare page gives its place, as for a
         // page a Session waits for (ADR 0143).
         let admission = self.admit_open_page(&run, &open.evicting_spares);
+        open.pages.record_page_opened();
         let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver

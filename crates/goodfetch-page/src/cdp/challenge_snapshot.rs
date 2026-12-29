@@ -13,7 +13,7 @@
 //! on Shared paths `C2` and `C4` when `challenge.solver` is unset or on
 //! non-challenged navigations).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_cdp::generated::{dom, page};
 use goodfetch_cdp::{Failure, Refusal};
@@ -32,9 +32,10 @@ const TEXT_NODE: i64 = 3;
 const CDATA_SECTION_NODE: i64 = 4;
 
 /// Full browser-side snapshot of a challenged page: main frame, every
-/// descendant frame (same-origin and OOPIF), live attached OOPIF targets
-/// ordered by root `frame_id`, and a pierced DOM digest and reload structure
-/// covering both the main target and every attached OOPIF target.
+/// descendant frame (same-origin, opaque-origin `data:`, and OOPIF), live
+/// non-main descendant frame targets ordered by `frame_id` for per-frame guard
+/// reads, and a pierced DOM digest and reload structure covering both the main
+/// target and every attached OOPIF target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChallengePageSnapshot {
     /// Main-frame URL (`unreachable_url`, else `url + url_fragment` when
@@ -45,18 +46,23 @@ pub(crate) struct ChallengePageSnapshot {
     /// Every descendant frame across the main target and attached OOPIFs,
     /// keyed by `frame_id`.
     pub(crate) child_frames: BTreeMap<String, ChildFrameSnapshot>,
-    /// Attached OOPIF targets ordered by root `frame_id`, used for per-OOPIF
-    /// guard-world CSSOM and Web Animations reads.
-    pub(crate) oopifs: Vec<OopifSnapshotTarget>,
+    /// Every non-main descendant frame target (in-process child frames from
+    /// `main_tree.child_frames`, including opaque-origin `data:` iframes, plus
+    /// every attached OOPIF root and its in-process descendants), ordered by
+    /// `frame_id`, used for per-frame guard-world CSSOM, WAAPI, and visual
+    /// reads.
+    pub(crate) guard_frames: Vec<FrameSnapshotTarget>,
     /// Pierced DOM exact digest and reload-invariant structural summary across
     /// the main target and every attached OOPIF target.
     pub(crate) pierced_dom: PiercedDomSnapshot,
 }
 
-/// One live attached out-of-process iframe target captured during
-/// [`CdpPage::challenge_page_snapshot`].
+/// One live non-main descendant frame target captured during
+/// [`CdpPage::challenge_page_snapshot`] paired with its owning CDP target
+/// session (main session for in-process frames, or the OOPIF session for
+/// out-of-process frames).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OopifSnapshotTarget {
+pub(crate) struct FrameSnapshotTarget {
     pub(crate) session: TargetSession,
     pub(crate) frame_id: String,
     pub(crate) base_url: String,
@@ -71,7 +77,8 @@ pub(crate) struct ChildFrameSnapshot {
     pub(crate) loader: Option<String>,
 }
 
-/// Pierced DOM snapshot computed in one `DOM.getDocument(depth: -1, pierce: true)` pass.
+/// Pierced DOM snapshot computed across `DOM.getDocument(depth: -1, pierce: true)`
+/// on the main target and every attached OOPIF target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PiercedDomSnapshot {
     /// Deterministic SHA-256 over the full pierced DOM (excluding volatile
@@ -113,6 +120,7 @@ impl CdpPage {
         &self,
         call: &Call,
     ) -> Result<ChallengePageSnapshot, CallError> {
+        let (main_session, _) = self.page.main_document_key();
         let main_tree = self
             .page
             .command_for(&page::GetFrameTreeParams {}, call)
@@ -128,7 +136,7 @@ impl CdpPage {
             }
         }
 
-        let mut live_oopifs: Vec<(String, String, TargetSession)> = Vec::new();
+        let mut live_oopifs: Vec<(String, String, TargetSession, page::FrameTree)> = Vec::new();
         let mut gone_targets: Vec<String> = Vec::new();
         for entry in self.page.worlds().oopifs() {
             let session = TargetSession(entry.session);
@@ -141,7 +149,7 @@ impl CdpPage {
                     let root_frame_id = tree.frame_tree.frame.id.clone();
                     let root_url = frame_url(&tree.frame_tree.frame);
                     collect_frame_tree(&tree.frame_tree, &mut child_frames);
-                    live_oopifs.push((root_frame_id, root_url, session));
+                    live_oopifs.push((root_frame_id, root_url, session, tree.frame_tree));
                 }
                 Err(Failure::Refused {
                     refusal: Refusal::TargetGone,
@@ -169,8 +177,9 @@ impl CdpPage {
             )
             .await?;
 
-        let mut oopif_roots: Vec<dom::Node> = Vec::with_capacity(live_oopifs.len());
-        for (frame_id, _, session) in &live_oopifs {
+        let mut oopif_docs: Vec<(String, String, dom::Node)> =
+            Vec::with_capacity(live_oopifs.len());
+        for (frame_id, oopif_url, session, _) in &live_oopifs {
             match self
                 .page
                 .command_on(
@@ -182,40 +191,93 @@ impl CdpPage {
                 )
                 .await
             {
-                Ok(oopif_doc) => oopif_roots.push(oopif_doc.root),
+                Ok(oopif_doc) => {
+                    oopif_docs.push((frame_id.clone(), oopif_url.clone(), oopif_doc.root));
+                }
                 Err(Failure::Refused {
                     refusal: Refusal::TargetGone,
                     ..
-                }) => {
-                    if child_frames.contains_key(frame_id) {
-                        return Err(oopif_detached_error());
-                    }
-                }
+                }) => return Err(oopif_detached_error()),
                 Err(failure) => return Err(self.page.raised(call, &failure).await),
             }
         }
-        let oopif_inputs: Vec<(&str, &str, &dom::Node)> = live_oopifs
+        let oopif_inputs: Vec<(&str, &str, &dom::Node)> = oopif_docs
             .iter()
-            .zip(&oopif_roots)
-            .map(|((frame_id, oopif_url, _), root)| (frame_id.as_str(), oopif_url.as_str(), root))
+            .map(|(frame_id, oopif_url, root)| (frame_id.as_str(), oopif_url.as_str(), root))
             .collect();
         let pierced_dom = snapshot_pierced_dom_with_oopifs(&doc.root, &oopif_inputs);
-        let oopifs = live_oopifs
-            .into_iter()
-            .map(|(frame_id, oopif_url, session)| OopifSnapshotTarget {
-                session,
-                frame_id,
-                base_url: strip_query_and_fragment(&oopif_url).to_owned(),
-            })
-            .collect();
+        let guard_frames = collect_guard_frame_targets(&main_session, &main_tree, &live_oopifs);
 
         Ok(ChallengePageSnapshot {
             url,
             loader,
             child_frames,
-            oopifs,
+            guard_frames,
             pierced_dom,
         })
+    }
+}
+
+/// Collects every non-main descendant frame target paired with its owning CDP
+/// target session: in-process child frames from `main_tree.child_frames`
+/// (including opaque-origin `data:` iframes) under `main_session`, plus every
+/// attached OOPIF root and its in-process descendants under that OOPIF's own
+/// session. Ordered deterministically by `frame_id`.
+fn collect_guard_frame_targets(
+    main_session: &TargetSession,
+    main_tree: &page::FrameTree,
+    live_oopifs: &[(String, String, TargetSession, page::FrameTree)],
+) -> Vec<FrameSnapshotTarget> {
+    let oopif_roots: BTreeSet<&str> = live_oopifs
+        .iter()
+        .map(|(root_frame_id, _, _, _)| root_frame_id.as_str())
+        .collect();
+    let mut targets = BTreeMap::new();
+    if let Some(children) = &main_tree.child_frames {
+        for child in children {
+            collect_descendant_targets(child, main_session, &oopif_roots, &mut targets);
+        }
+    }
+    for (root_frame_id, root_url, session, tree) in live_oopifs {
+        targets.insert(
+            root_frame_id.clone(),
+            FrameSnapshotTarget {
+                session: session.clone(),
+                frame_id: root_frame_id.clone(),
+                base_url: strip_query_and_fragment(root_url).to_owned(),
+            },
+        );
+        if let Some(children) = &tree.child_frames {
+            for child in children {
+                collect_descendant_targets(child, session, &oopif_roots, &mut targets);
+            }
+        }
+    }
+    targets.into_values().collect()
+}
+
+fn collect_descendant_targets(
+    tree: &page::FrameTree,
+    session: &TargetSession,
+    oopif_roots: &BTreeSet<&str>,
+    out: &mut BTreeMap<String, FrameSnapshotTarget>,
+) {
+    if oopif_roots.contains(tree.frame.id.as_str()) {
+        return;
+    }
+    let url = frame_url(&tree.frame);
+    out.insert(
+        tree.frame.id.clone(),
+        FrameSnapshotTarget {
+            session: session.clone(),
+            frame_id: tree.frame.id.clone(),
+            base_url: strip_query_and_fragment(&url).to_owned(),
+        },
+    );
+    if let Some(children) = &tree.child_frames {
+        for child in children {
+            collect_descendant_targets(child, session, oopif_roots, out);
+        }
     }
 }
 
@@ -903,7 +965,7 @@ mod tests {
         let mut host_iframe = elem(
             4,
             "iframe",
-            &[("src", "http://127.0.0.2/dd-frame?t=1")],
+            &[("src", "http://challenge-oopif.test/dd-frame?t=1")],
             vec![],
         );
         host_iframe.frame_id = Some("OOPIF-1".to_owned());
@@ -931,11 +993,19 @@ mod tests {
 
         let snap_clean = snapshot_pierced_dom_with_oopifs(
             &main_doc,
-            &[("OOPIF-1", "http://127.0.0.2/dd-frame?t=1", &oopif_clean)],
+            &[(
+                "OOPIF-1",
+                "http://challenge-oopif.test/dd-frame?t=1",
+                &oopif_clean,
+            )],
         );
         let snap_tampered = snapshot_pierced_dom_with_oopifs(
             &main_doc,
-            &[("OOPIF-1", "http://127.0.0.2/dd-frame?t=1", &oopif_tampered)],
+            &[(
+                "OOPIF-1",
+                "http://challenge-oopif.test/dd-frame?t=1",
+                &oopif_tampered,
+            )],
         );
 
         assert_ne!(snap_clean.exact_digest, snap_tampered.exact_digest);
@@ -959,18 +1029,139 @@ mod tests {
         let reload_1 = snapshot_pierced_dom_with_oopifs(
             &main_doc,
             &[
-                ("F-1", "http://127.0.0.2/a?tok=111111", &oopif_a),
-                ("F-2", "http://127.0.0.2/b?tok=222222", &oopif_b),
+                ("F-1", "http://challenge-oopif.test/a?tok=111111", &oopif_a),
+                ("F-2", "http://challenge-oopif.test/b?tok=222222", &oopif_b),
             ],
         );
         let reload_2 = snapshot_pierced_dom_with_oopifs(
             &main_doc,
             &[
-                ("F-1", "http://127.0.0.2/b?tok=999999", &oopif_b),
-                ("F-2", "http://127.0.0.2/a?tok=888888", &oopif_a),
+                ("F-1", "http://challenge-oopif.test/b?tok=999999", &oopif_b),
+                ("F-2", "http://challenge-oopif.test/a?tok=888888", &oopif_a),
             ],
         );
         assert_eq!(reload_1.reload_structure, reload_2.reload_structure);
         assert_ne!(reload_1.exact_digest, reload_2.exact_digest);
+    }
+
+    #[test]
+    fn guard_frame_targets_cover_data_iframes_and_nested_oopifs_with_true_owning_sessions() {
+        use goodfetch_cdp::generated::page;
+
+        use super::{FrameSnapshotTarget, TargetSession, collect_guard_frame_targets};
+
+        let frame = |id: &str, parent: Option<&str>, url: &str| page::Frame {
+            id: id.to_owned(),
+            parent_id: parent.map(str::to_owned),
+            loader_id: format!("L-{id}"),
+            name: None,
+            url: url.to_owned(),
+            url_fragment: None,
+            domain_and_registry: String::new(),
+            security_origin: String::new(),
+            security_origin_details: None,
+            mime_type: "text/html".to_owned(),
+            unreachable_url: None,
+            ad_frame_status: None,
+            secure_context_type: page::SecureContextType::Secure,
+            cross_origin_isolated_context_type: page::CrossOriginIsolatedContextType::NotIsolated,
+            gated_api_features: Vec::new(),
+        };
+
+        let main_session = TargetSession("S-MAIN".to_owned());
+        let outer_oopif_session = TargetSession("S-OOPIF-A".to_owned());
+        let inner_oopif_session = TargetSession("S-OOPIF-B".to_owned());
+
+        let main_tree = page::FrameTree {
+            frame: frame("MAIN", None, "http://main.test/challenge"),
+            child_frames: Some(vec![
+                page::FrameTree {
+                    frame: frame("F-DATA", Some("MAIN"), "data:text/html,<h1>Data</h1>"),
+                    child_frames: None,
+                },
+                page::FrameTree {
+                    frame: frame("F-SAME", Some("MAIN"), "http://main.test/same?x=1"),
+                    child_frames: None,
+                },
+                // Stub for OOPIF A inside main tree — must be assigned to S-OOPIF-A, not S-MAIN.
+                page::FrameTree {
+                    frame: frame("F-OOPIF-A", Some("MAIN"), "http://a.test/frame?t=1"),
+                    child_frames: None,
+                },
+            ]),
+        };
+
+        let outer_oopif_tree = page::FrameTree {
+            frame: frame("F-OOPIF-A", Some("MAIN"), "http://a.test/frame?t=1"),
+            child_frames: Some(vec![
+                page::FrameTree {
+                    frame: frame(
+                        "F-OOPIF-A-DATA",
+                        Some("F-OOPIF-A"),
+                        "data:text/html,<p>Nested</p>",
+                    ),
+                    child_frames: None,
+                },
+                // Stub for nested OOPIF B inside OOPIF A — must keep S-OOPIF-B regardless of order.
+                page::FrameTree {
+                    frame: frame("F-OOPIF-B", Some("F-OOPIF-A"), "http://b.test/inner?k=2"),
+                    child_frames: None,
+                },
+            ]),
+        };
+        let inner_oopif_tree = page::FrameTree {
+            frame: frame("F-OOPIF-B", Some("F-OOPIF-A"), "http://b.test/inner?k=2"),
+            child_frames: None,
+        };
+
+        let targets = collect_guard_frame_targets(
+            &main_session,
+            &main_tree,
+            &[
+                (
+                    "F-OOPIF-A".to_owned(),
+                    "http://a.test/frame?t=1".to_owned(),
+                    outer_oopif_session.clone(),
+                    outer_oopif_tree,
+                ),
+                (
+                    "F-OOPIF-B".to_owned(),
+                    "http://b.test/inner?k=2".to_owned(),
+                    inner_oopif_session.clone(),
+                    inner_oopif_tree,
+                ),
+            ],
+        );
+
+        assert_eq!(
+            targets,
+            vec![
+                FrameSnapshotTarget {
+                    session: main_session.clone(),
+                    frame_id: "F-DATA".to_owned(),
+                    base_url: "data:text/html,<h1>Data</h1>".to_owned(),
+                },
+                FrameSnapshotTarget {
+                    session: outer_oopif_session.clone(),
+                    frame_id: "F-OOPIF-A".to_owned(),
+                    base_url: "http://a.test/frame".to_owned(),
+                },
+                FrameSnapshotTarget {
+                    session: outer_oopif_session,
+                    frame_id: "F-OOPIF-A-DATA".to_owned(),
+                    base_url: "data:text/html,<p>Nested</p>".to_owned(),
+                },
+                FrameSnapshotTarget {
+                    session: inner_oopif_session,
+                    frame_id: "F-OOPIF-B".to_owned(),
+                    base_url: "http://b.test/inner".to_owned(),
+                },
+                FrameSnapshotTarget {
+                    session: main_session,
+                    frame_id: "F-SAME".to_owned(),
+                    base_url: "http://main.test/same".to_owned(),
+                },
+            ]
+        );
     }
 }

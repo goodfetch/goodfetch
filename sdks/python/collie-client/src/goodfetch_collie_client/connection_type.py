@@ -13,6 +13,10 @@ import functools
 import threading
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client._internal import (
+    register_async_model_caller,
+    register_sync_model_caller,
+)
 from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -61,6 +65,18 @@ class AsyncConnection:
         self._connection = connection
         self._schedules = AsyncSchedules(connection)
         self._identities = AsyncIdentities(connection)
+
+        async def _call_as_model(
+            operation: str,
+            params: Mapping[str, JsonValue] | None,
+            form: Form | str | None,
+        ) -> JsonValue:
+            sent = raw_params(
+                operation, params, not_given, form=form, acting_for_model=True
+            )
+            return await connection.raw(operation, sent)
+
+        register_async_model_caller(self, _call_as_model)
 
     @property
     def engine(self) -> EngineInfo:
@@ -337,6 +353,21 @@ class Connection:
         self._close_lock = threading.Lock()
         self._closed = False
         self._close_failure: Exception | None = None
+
+        def _call_as_model(
+            operation: str,
+            params: Mapping[str, JsonValue] | None,
+            form: Form | str | None,
+        ) -> JsonValue:
+            sent = raw_params(
+                operation, params, not_given, form=form, acting_for_model=True
+            )
+            try:
+                return loop.call(functools.partial(connection.raw, operation, sent))
+            except LoopStopped:
+                raise closed_error(operation) from None
+
+        register_sync_model_caller(self, _call_as_model)
 
     @property
     def engine(self) -> EngineInfo:
@@ -649,3 +680,13 @@ class Connection:
     def __exit__(self, *_: object) -> None:
         """Closes the Connection."""
         self.close()
+
+
+def sync_connection_parts(
+    connection: Connection,
+) -> tuple[PrivateLoop, ClientConnection]:
+    """Returns a sync `Connection`'s internal `(PrivateLoop, ClientConnection)`."""
+    return (
+        connection._loop,  # pyright: ignore[reportPrivateUsage]
+        connection._connection,  # pyright: ignore[reportPrivateUsage]
+    )

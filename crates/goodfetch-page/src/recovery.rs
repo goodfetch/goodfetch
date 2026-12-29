@@ -459,8 +459,7 @@ pub(crate) async fn detect(
     } = plan.consent
         && !judging
             .owner
-            .consent_walls()
-            .wait_started(loader, wait_limit, judging.run.identity.clock())
+            .wait_consent_started(loader, wait_limit, judging.run.identity.clock())
             .await
     {
         tracing::debug!(
@@ -633,7 +632,7 @@ async fn by_built_in(
         holds_login && detected.ran && detected.read.password
     };
     let consent_detected = detected.check_consent
-        && (detected.consent_detected() || judging.owner.consent_walls().pending());
+        && (detected.consent_detected() || judging.owner.has_pending_consent());
     let key = NavigationKey::new(judging.page_id.clone(), detected.loader);
     let deferred = DeferredOrdinary {
         session_id: judging.session.0.clone(),

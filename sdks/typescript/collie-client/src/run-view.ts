@@ -12,6 +12,8 @@ import {
   type RecordingSaved,
   type RunProgress,
   type RunReport,
+  type RunTimelineParams,
+  type RunTimelineResult,
 } from "./generated/index.ts";
 import { runtimeMessage, spelledOperation } from "./goodfetch-error.ts";
 import { KeyValueStore, KeyValueStoreView, keyValueStoreHost } from "./key-value-store.ts";
@@ -36,6 +38,18 @@ export interface RunViewStopOptions {
   readonly signal?: AbortSignal | undefined;
   /** When `false`, suppresses automatic transport resend across reconnects. */
   readonly resend?: boolean | undefined;
+}
+
+/** What `RunView.timeline()` takes. */
+export interface RunViewTimelineOptions {
+  /** Start after this step position. */
+  readonly after?: RunTimelineParams["after"] | undefined;
+  /** Optional step kind filter. */
+  readonly kinds?: RunTimelineParams["kinds"] | undefined;
+  /** Maximum steps to return. */
+  readonly limit?: RunTimelineParams["limit"] | undefined;
+  /** Cancels `run.timeline` on the client side. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** A Run named by its Run ID, opened as a view: its close never stops it. */
@@ -187,6 +201,26 @@ export class RunView implements AsyncDisposable {
           ? {}
           : { deadline: { key: "timeout.close", value: options.timeout } }),
       },
+    );
+  }
+
+  /**
+   * Reads paged Run trace Timeline steps.
+   *
+   * @experimental
+   */
+  async timeline(options: RunViewTimelineOptions = {}): Promise<RunTimelineResult> {
+    warnEntry(collieOperations, "run.timeline");
+    this.#ensureOpen("run.timeline");
+    return this.#host.calls.call(
+      "run.timeline",
+      {
+        runId: this.#id,
+        ...(options.after === undefined ? {} : { after: options.after }),
+        ...(options.kinds === undefined ? {} : { kinds: options.kinds }),
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+      },
+      { signal: options.signal },
     );
   }
 

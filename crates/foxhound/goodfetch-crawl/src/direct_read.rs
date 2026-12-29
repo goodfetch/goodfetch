@@ -399,14 +399,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn direct_read_prepare_and_assemble_carries_passages_when_requested() {
-        let params = CrawlReadParams {
-            url: "https://example.test/docs".to_owned(),
-            formats: Some(FormatsRequest {
-                passages: Some(Asked),
-                ..FormatsRequest::default()
-            }),
+    fn direct_read_params(url: &str, formats: FormatsRequest) -> CrawlReadParams {
+        CrawlReadParams {
+            url: url.to_owned(),
+            formats: Some(formats),
             fields: ExtractionFields::default(),
             run_id: None,
             tags: Tags::default(),
@@ -416,7 +412,18 @@ mod tests {
             timeout: None,
             recording: None,
             recording_bytes: None,
-        };
+        }
+    }
+
+    #[test]
+    fn direct_read_prepare_and_assemble_carries_passages_when_requested() {
+        let params = direct_read_params(
+            "https://example.test/docs",
+            FormatsRequest {
+                passages: Some(Asked),
+                ..FormatsRequest::default()
+            },
+        );
 
         let (start, prepared) = prepare(params);
         let extraction = start
@@ -499,5 +506,121 @@ mod tests {
 
         assert_eq!(result.markdown.as_deref(), Some("# Hello"));
         assert!(result.passages.is_none());
+    }
+
+    #[test]
+    fn direct_read_prepare_and_assemble_carries_expanded_table_grids() {
+        use goodfetch_protocol::page::tables::{
+            GridOverflowPolicy, TableCellKind, TableGrid, TableGridOutcome, TableGridSlot,
+            TableHeaderRef, TableSection, TableSectionKind, TableSourceCell, TablesFormat,
+            TablesOptions,
+        };
+
+        let table_opts = TablesOptions {
+            expand_grid: true,
+            max_rows: Some(64),
+            max_cols: Some(16),
+            max_area: Some(1024),
+            max_header_refs: None,
+            max_overlaps: None,
+            overflow_policy: Some(GridOverflowPolicy::Refuse),
+        };
+        let params = direct_read_params(
+            "https://example.test/pricing",
+            FormatsRequest {
+                tables: Some(TablesFormat::Options(table_opts)),
+                ..FormatsRequest::default()
+            },
+        );
+
+        let (start, prepared) = prepare(params);
+        let extraction = start
+            .extraction
+            .expect("direct read always configures code-free extraction");
+        assert_eq!(
+            extraction.formats.tables,
+            Some(TablesFormat::Options(table_opts))
+        );
+        assert!(!prepared.effective_formats.reads_main_content());
+
+        let expected_table = Table {
+            caption: Some("EU Prices".to_owned()),
+            header_rows: vec![vec!["Country".to_owned(), "Before Tax".to_owned()]],
+            body_rows: vec![vec!["France".to_owned(), "100 EUR".to_owned()]],
+            table_index: Some(0),
+            parent_table_index: None,
+            grid: Some(TableGridOutcome::Expanded {
+                grid: TableGrid {
+                    row_count: 1,
+                    col_count: 1,
+                    sections: vec![TableSection {
+                        kind: TableSectionKind::Body,
+                        start_row: 0,
+                        row_count: 1,
+                    }],
+                    cells: vec![TableSourceCell {
+                        id: 0,
+                        section: TableSectionKind::Body,
+                        section_row_index: 0,
+                        source_row_index: 0,
+                        source_cell_index: 0,
+                        kind: TableCellKind::Data,
+                        text: "100 EUR".to_owned(),
+                        colspan: 1,
+                        rowspan: 1,
+                        scope: None,
+                        html_id: None,
+                        headers_attr: Vec::new(),
+                        origin: None,
+                        nested_table_indices: Vec::new(),
+                    }],
+                    rows: vec![vec![TableGridSlot::Occupied {
+                        cell_id: 0,
+                        is_origin: true,
+                        row_offset: 0,
+                        col_offset: 0,
+                        overlapping_cells: Vec::new(),
+                        headers: vec![TableHeaderRef {
+                            cell_id: 0,
+                            text: "Before Tax".to_owned(),
+                        }],
+                        column_headers: Vec::new(),
+                        row_headers: Vec::new(),
+                        explicit_headers: Vec::new(),
+                    }]],
+                    anomalies: Vec::new(),
+                    truncated: None,
+                },
+            }),
+        };
+
+        let record_json = serde_json::to_string(&json!({
+            "url": "https://example.test/pricing",
+            "base_url": "https://example.test/pricing",
+            "status": 200,
+            "tables": [expected_table],
+        }))
+        .unwrap();
+
+        let result = assemble(
+            RunId::parse("read-tables").unwrap(),
+            prepared.source_url,
+            Enqueued::Added {
+                id: "req-1".to_owned(),
+                url: "https://example.test/pricing".to_owned(),
+            },
+            None,
+            Some(record_json),
+            prepared.requested_formats,
+            prepared.effective_formats,
+        );
+
+        let tables = result.tables.expect("tables decoded");
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].table_index, Some(0));
+        assert!(matches!(
+            tables[0].grid,
+            Some(TableGridOutcome::Expanded { .. })
+        ));
     }
 }

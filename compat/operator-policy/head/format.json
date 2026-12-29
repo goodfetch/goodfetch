@@ -1068,7 +1068,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
               }
             },
             "type": "object"
@@ -1476,6 +1476,17 @@
               },
               "wait": {
                 "description": "How long a wait for an application state, such as `page.wait_for_request_finished`, may take before it fails with `deadline_exceeded`: 30 s.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -7189,7 +7200,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`)."
+                "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`."
               },
               "kind": {
                 "anyOf": [
@@ -7334,7 +7345,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
               },
               "username": {
                 "anyOf": [
@@ -10622,6 +10633,25 @@
                 },
                 "description": "Extra certificate authorities by domain: a host or a registrable domain with its subdomains, mapped to certificate files or Secret references, trusted beside the default roots for that domain and nowhere else. Taken only from an Operator policy and user and project configuration, never from a Recipe or a run; on a Daemon with accounts only the operator role writes it, in the Operator policy.",
                 "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "keep": {
+                "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+                "enum": [
+                  "when_needed",
+                  "always",
+                  "never"
+                ]
               }
             },
             "type": "object"
@@ -15444,7 +15474,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`)."
+                "description": "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`."
               },
               "kind": {
                 "anyOf": [
@@ -15589,7 +15619,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes."
+                "description": "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`."
               },
               "username": {
                 "anyOf": [
@@ -18877,6 +18907,25 @@
                 },
                 "description": "Extra certificate authorities by domain: a host or a registrable domain with its subdomains, mapped to certificate files or Secret references, trusted beside the default roots for that domain and nowhere else. Taken only from an Operator policy and user and project configuration, never from a Recipe or a run; on a Daemon with accounts only the operator role writes it, in the Operator policy.",
                 "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "keep": {
+                "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+                "enum": [
+                  "when_needed",
+                  "always",
+                  "never"
+                ]
               }
             },
             "type": "object"

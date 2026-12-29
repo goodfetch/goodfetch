@@ -18,7 +18,9 @@ use goodfetch_protocol::run::{
     RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RecordingSaveAsParams,
     RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
 };
-use goodfetch_protocol::run_trace::{RUN_TRACE, RunTraceResult};
+use goodfetch_protocol::run_trace::{
+    RUN_TIMELINE, RUN_TRACE, RunTimelineParams, RunTimelineResult, RunTraceResult,
+};
 use goodfetch_protocol::schema_validator::{SCHEMA_VALIDATOR_FAILED, SchemaValidatorFailedDetails};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -162,6 +164,22 @@ impl RunView {
                 },
             )
             .wire_timeout("timeout.close")
+    }
+
+    /// Reads paged Run trace Timeline steps.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn timeline(&self) -> Call<Answer<RunTimelineResult>, RunTimelineParams> {
+        warn_operation(RUN_TIMELINE.name);
+        self.core.view_call(
+            RUN_TIMELINE.name,
+            RunTimelineParams {
+                run_id: self.run_id.clone(),
+                after: None,
+                limit: None,
+                kinds: None,
+            },
+        )
     }
 
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps

@@ -15,21 +15,15 @@ mod xhtml_text;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertResult, ConvertUnsupportedReason, DocumentOmission,
-    DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
+    ConvertUnsupportedReason, DocumentOmission, DocumentOmissionReason, DocumentPage,
+    DocumentPageStatus, DocumentTextStatus,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
+use goodfetch_protocol::page::Metadata;
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
-use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
-    validate_family_convert_formats, validate_family_page_formats,
-};
 
 /// Canonical MIME type essence for EPUB 2 & EPUB 3 e-books.
 pub(crate) const EPUB_CONTENT_TYPE: &str = "application/epub+zip";
@@ -240,83 +234,6 @@ pub(crate) fn parse_ebook_document_with_budget(
         }
         other => Err(unsupported_ebook_error(other)),
     }
-}
-
-const EBOOK_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
-    family: "E-book",
-    tables: false,
-    per_page_markdown: true,
-    supported_list: "`markdown`, `text`, `per_page_markdown`, and `metadata`",
-};
-
-/// Validates requested `document.convert` formats for an e-book BEFORE parsing.
-pub(crate) fn validate_ebook_convert_formats(
-    content_type: &str,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-) -> Result<(), ConvertError> {
-    validate_family_convert_formats(content_type, formats, fields, &EBOOK_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedEbook`] into a protocol [`ConvertResult`].
-pub(crate) fn ebook_convert_result(
-    parsed: &ParsedEbook,
-    formats: ConvertFormats,
-    fields: &BTreeMap<String, String>,
-    base_url: Option<String>,
-    raw_bytes_length: u64,
-) -> Result<ConvertResult, ConvertError> {
-    validate_ebook_convert_formats(&parsed.content_type, formats, fields)?;
-    Ok(project_convert_result(
-        DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: None,
-            encoding_source: None,
-            markdown: &parsed.combined_markdown,
-            text: &parsed.combined_text,
-            tables: None,
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        formats,
-        base_url,
-        raw_bytes_length,
-        || parsed.metadata.clone(),
-        |include_md| Some(parsed.project_pages(include_md)),
-    ))
-}
-
-/// Validates `page.formats` compatibility for an e-book BEFORE parsing.
-pub(crate) fn validate_ebook_page_formats(
-    content_type: &str,
-    request: &FormatsRequest,
-) -> Result<(), ConvertError> {
-    validate_family_page_formats(content_type, request, &EBOOK_FORMAT_POLICY)
-}
-
-/// Projects a [`ParsedEbook`] into a [`PageFormats`] answer.
-pub(crate) fn ebook_page_formats(
-    parsed: &ParsedEbook,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_ebook_page_formats(&parsed.content_type, request)?;
-    Ok(project_page_formats(
-        &DocumentOutput {
-            content_type: &parsed.content_type,
-            encoding: None,
-            encoding_source: None,
-            markdown: &parsed.combined_markdown,
-            text: &parsed.combined_text,
-            tables: None,
-            text_status: parsed.text_status,
-            omissions: &parsed.omissions,
-        },
-        request,
-        url,
-        || parsed.metadata.clone(),
-        |include_md| Some(parsed.project_pages(include_md)),
-    ))
 }
 
 fn unsupported_ebook_error(content_type: &str) -> ConvertError {

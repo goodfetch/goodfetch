@@ -24,7 +24,7 @@ from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
 from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label, read_record
-from goodfetch_foxhound.crawl_run import record_of
+from goodfetch_foxhound.crawl_run import record_of, resumed_records
 from goodfetch_foxhound.export import (
     AsyncExport,
     AsyncStaticExport,
@@ -64,6 +64,7 @@ from goodfetch_foxhound.generated.operations import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.portal import PrivateLoop
 
@@ -79,18 +80,29 @@ _Item = TypeVar("_Item")
 class AsyncCrawlRunView(AsyncRunView):
     """A read-only view of a crawl's Run opened by `AsyncFoxhound.open_crawl_run`."""
 
-    def __init__(self, connection: ClientConnection, run_id: str) -> None:
+    def __init__(
+        self,
+        connection: ClientConnection,
+        run_id: str,
+        *,
+        acting_for_model: bool = False,
+    ) -> None:
         """Takes the Connection and the Run ID `open_crawl_run()` was given."""
         super().__init__(connection, run_id)
+        self._acting_for_model = acting_for_model
 
     def _read(
         self,
         operation: str,
         params: Mapping[str, object],
         item_of: Callable[[str, object], _Item | None],
+        *,
+        resume: ResumableStream | None = None,
     ) -> AsyncSequence[_Item]:
         self._ensure_open(operation)
-        reading = Reading(self._connection, operation, params, item_of, Order())
+        reading = Reading(
+            self._connection, operation, params, item_of, Order(), resume=resume
+        )
         spawner()(reading.run)
         return AsyncSequence(reading)
 
@@ -157,12 +169,16 @@ class AsyncCrawlRunView(AsyncRunView):
             params["wall"] = wall
         if fresh:
             params["fresh"] = True
+        if self._acting_for_model:
+            params["_meta"] = {"form": "tool", "acting_for_model": True}
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = record_of(method, notified)
             return None if record is None else read_record(dataset, record)
 
-        return self._read("run.records", params, item_of)
+        return self._read(
+            "run.records", params, item_of, resume=resumed_records(params)
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None

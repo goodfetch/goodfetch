@@ -105,7 +105,14 @@ def test_foxhound_langchain_agent_scripts_effect_read_and_failing_call(
     seed_url = proving_ground.url(host, "/1")
     ip = proving_ground.resolve[host]
 
-    with Foxhound.connect(env=env) as foxhound:
+    with Foxhound.connect(
+        env=env,
+        settings={
+            "network": {"resolve": {host: [ip]}},
+            "egress": {"private_ranges": [host]},
+            "site_preferences": {"respect_robots_txt": False},
+        },
+    ) as foxhound:
         tools = foxhound_tools(foxhound, profile="crawl")
         state: dict[str, Any] = {
             "step": 0,
@@ -134,9 +141,6 @@ def test_foxhound_langchain_agent_scripts_effect_read_and_failing_call(
                                 },
                                 "settings": {
                                     "fetch": {"tier": "http"},
-                                    "network": {"resolve": {host: [ip]}},
-                                    "egress": {"private_ranges": [host]},
-                                    "site_preferences": {"respect_robots_txt": False},
                                 },
                             },
                             "type": "tool_call",
@@ -233,7 +237,14 @@ class _LiveFoxhoundToolIntegrationBase(ToolsIntegrationTests):
         host = "shop.test"
         seed_url = proving_ground.url(host, "/1")
         ip = proving_ground.resolve[host]
-        with Foxhound.connect(env=env) as foxhound:
+        with Foxhound.connect(
+            env=env,
+            settings={
+                "network": {"resolve": {host: [ip]}},
+                "egress": {"private_ranges": [host]},
+                "site_preferences": {"respect_robots_txt": False},
+            },
+        ) as foxhound:
             started = foxhound.call(
                 "crawl.start",
                 {
@@ -317,14 +328,10 @@ class TestIntegrationFoxhoundCrawlStartEffect(_LiveFoxhoundToolIntegrationBase):
     @property
     def tool_invoke_params_example(self) -> dict[str, Any]:
         """Example params for `crawl_start`."""
-        host = self._live_context["host"]
         return {
             "seeds": [{"url": self._live_context["seed_url"], "label": "page"}],
             "extraction": {"formats": {"markdown": True}, "follow": "none"},
             "settings": {
                 "fetch": {"tier": "http"},
-                "network": {"resolve": {host: [self._live_context["ip"]]}},
-                "egress": {"private_ranges": [host]},
-                "site_preferences": {"respect_robots_txt": False},
             },
         }

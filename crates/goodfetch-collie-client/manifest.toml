@@ -540,6 +540,10 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
 
 [[unreached]]
+entries = ["file_chooser.set_files", "run.upload_file"]
+reason = "File chooser handle replies and streamed upload helpers are not generated on a handle; area 11 SDK helpers wrap `run.upload_file` and `file_chooser.set_files` (issue 3287)."
+
+[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
@@ -597,6 +601,14 @@ receiver = "RunTrace"
 member = "stream"
 entry = "trace.stream"
 words = ["stream"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
 form = "read"
 
 [[member]]
@@ -665,6 +677,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "blocking::Checkpoint"
 member = "save_as"
 entry = "checkpoint.save_as"
@@ -693,6 +713,14 @@ receiver = "blocking::RunTrace"
 member = "stream"
 entry = "trace.stream"
 words = ["stream"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
 form = "read"
 
 [[member]]
@@ -757,6 +785,14 @@ receiver = "blocking::RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
 form = "round_trip"
 
 [[member]]

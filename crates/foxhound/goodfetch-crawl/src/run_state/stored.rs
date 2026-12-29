@@ -27,11 +27,11 @@ use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
-use goodfetch_engine::admission::{Admission, Journal, Keys, Placement, Waiting};
+use goodfetch_engine::admission::{Journal, Keys, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
-use goodfetch_engine::ledger::{RunCharging, UnjournaledCharges};
+use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::{
     BatchRows as _, BatchWriter, RunStateError, SealedBatch, Syncing,
@@ -874,10 +874,10 @@ impl Stored {
     }
 
     /// What the crawl's Run state starts from as it opens: fills Frontier
-    /// memory first so `frontier_bytes()` reflects the memory budget share,
-    /// then reads the Session pool, the requests by state, the pending work
-    /// items whole when they fit within the Run's memory budget (#2169), and
-    /// the Continuous crawl revisit schedule.
+    /// memory first so [`SharedBudget`] reflects Frontier's share, then reads
+    /// the Session pool, the requests by state, the pending work items whole
+    /// when they fit within the Run's memory budget (#2169), and the
+    /// Continuous crawl revisit schedule.
     ///
     /// # Errors
     ///
@@ -889,19 +889,18 @@ impl Stored {
     ) -> Result<(SessionPool, Opening), StateError> {
         self.fill_memory().await?;
         let budget = self.shared_budget();
-        let beside = self.frontier_bytes();
         let batch_enabled = Arc::clone(&self.batch_enabled);
         let work = self.work.clone();
         Ok(self
             .writer
             .read(move |connection| {
                 batch_enabled.store(batch::is_batch_run(connection)?, Ordering::Relaxed);
-                let whole = match budget.clone() {
-                    Some(budget) => Whole::read(connection, budget, beside, &work, continuous)?,
+                let whole = match budget.as_ref() {
+                    Some(budget) => Whole::read(connection, budget, &work, continuous)?,
                     None => None,
                 };
                 let revisits = if continuous {
-                    OpenedRevisits::read(connection, budget, beside)?
+                    OpenedRevisits::read(connection, budget.as_ref())?
                 } else {
                     OpenedRevisits::disabled()
                 };
@@ -914,21 +913,13 @@ impl Stored {
     }
 
     /// The Run's memory budget, which the Frontier's visits share with the
-    /// pending work items, at a level that batches attempts.
-    fn shared_budget(&self) -> Option<SharedBudget> {
+    /// pending work items and scheduled revisits, at a level that batches
+    /// attempts.
+    pub(super) fn shared_budget(&self) -> Option<SharedBudget> {
         self.invariants
             .frontier()
             .unwritten()
             .map(goodfetch_frontier::UnwrittenVisits::budget)
-    }
-
-    /// The bytes the Frontier holds of the visits not in the run file yet,
-    /// which share the Run's memory budget with the pending work items.
-    pub(super) fn frontier_bytes(&self) -> u64 {
-        self.invariants
-            .frontier()
-            .unwritten()
-            .map_or(0, goodfetch_frontier::UnwrittenVisits::bytes)
     }
 
     /// Whether each attempt commits in a batch of its own (`per_attempt`).
@@ -1074,43 +1065,54 @@ impl Stored {
             .await?)
     }
 
-    /// Keys every unkeyed pending work item in rounds of `KEYED_AT_ONCE`,
-    /// offers each to `admission`, and seals each keyed round (ADR 0142).
-    /// Returns whether any item was keyed.
+    /// Keys up to `KEYED_AT_ONCE` unkeyed pending work items using this Run's
+    /// gate keying function, writes the domain keys, seals the round, and
+    /// returns the keyed items plus whether another round may remain (ADR 0142).
     ///
     /// # Errors
     ///
     /// The run file's.
-    pub(crate) async fn key_unkeyed(
+    pub(super) async fn key_unkeyed_round(
         &self,
-        admission: &mut Admission,
         found: Unkeyed,
-        mut enqueued: impl FnMut(Placement),
-    ) -> Result<bool, StateError> {
+    ) -> Result<(Vec<Waiting>, bool), StateError> {
+        let unkeyed = self.unkeyed(KEYED_AT_ONCE).await?;
+        let read = unkeyed.len();
+        if read == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let items: Vec<Waiting> = unkeyed
+            .into_iter()
+            .map(|(url, waiting)| Waiting {
+                key: self.keys.key(&url),
+                ..waiting
+            })
+            .collect();
+        let keys: Vec<(String, String)> = items
+            .iter()
+            .map(|waiting| (waiting.id.clone(), waiting.key.clone()))
+            .collect();
+        self.key(keys, found).await?;
+        self.seal().await?;
+        Ok((items, read == KEYED_AT_ONCE))
+    }
+
+    /// Keys every unkeyed pending work item in sealed rounds of
+    /// `KEYED_AT_ONCE` without offering them to `Admission` (used before
+    /// opening in-memory caches on crawl start/resume). Returns whether any
+    /// item was keyed.
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn key_all_unkeyed(&self, found: Unkeyed) -> Result<bool, StateError> {
         let mut keyed = false;
         loop {
-            let unkeyed = self.unkeyed(KEYED_AT_ONCE).await?;
-            let read = unkeyed.len();
-            if read > 0 {
-                let items: Vec<Waiting> = unkeyed
-                    .into_iter()
-                    .map(|(url, waiting)| Waiting {
-                        key: admission.key(&url),
-                        ..waiting
-                    })
-                    .collect();
-                let keys: Vec<(String, String)> = items
-                    .iter()
-                    .map(|waiting| (waiting.id.clone(), waiting.key.clone()))
-                    .collect();
-                self.key(keys, found).await?;
-                for waiting in items {
-                    enqueued(admission.enqueue(waiting));
-                }
-                self.seal().await?;
+            let (items, more) = self.key_unkeyed_round(found).await?;
+            if !items.is_empty() {
                 keyed = true;
             }
-            if read < KEYED_AT_ONCE {
+            if !more {
                 return Ok(keyed);
             }
         }
@@ -1259,18 +1261,24 @@ impl Stored {
             .await?)
     }
 
-    /// Queues a charged claim job on `charging` for `count` leased work items;
-    /// at `run_state.batch.per_attempt` levels (`full`, `fast`, `periodic`),
-    /// waits for the claim to land before returning and counts `F2.page_waits`
-    /// (ADR 0142).
+    /// Queues a claim job for `count` leased work items (journaling `charges`
+    /// through `charging` when provided, or deferred on the run-state writer
+    /// otherwise); at `run_state.batch.per_attempt` levels (`full`, `fast`,
+    /// `periodic`), waits for the claim to land before returning and counts
+    /// `F2.page_waits` (ADR 0142).
     pub(super) async fn queue_claim(
         &self,
-        charging: &RunCharging,
-        charges: UnjournaledCharges,
+        charging: Option<(&RunCharging, UnjournaledCharges)>,
         count: usize,
         job: impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static,
     ) -> Result<Claim, StateError> {
-        let claim = charging.queue_charged(charges, job).await?;
+        let claim: Claim = if let Some((charging, charges)) = charging {
+            Box::pin(charging.queue_charged(charges, job).await?)
+        } else {
+            let place = self.writer.reserve().await?;
+            let future = place.write_with(Syncing::Deferred { charged: 0 }, job);
+            Box::pin(async move { future.await.map_err(ChargeError::from) })
+        };
         if self.writer.per_attempt() {
             // Each claim is in the file before its fetch, as each attempt's
             // own batch promises: one page wait (`F2.page_waits.full`).
@@ -1278,7 +1286,7 @@ impl Stored {
             let answered = claim.await;
             Ok(Box::pin(std::future::ready(answered)))
         } else {
-            Ok(Box::pin(claim))
+            Ok(claim)
         }
     }
 

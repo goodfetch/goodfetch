@@ -344,7 +344,15 @@ async fn deliver_replayed(
     // Store directly in `page.bodies` when no `KeptResponses` collector owns
     // body capping, or when an armed `wait_for_*` waiter matches this call.
     if kept.is_none() || tiers.matches_waiter(page_id, &url) {
-        let Ok(stored) = run.files.store_body(fetched.body.clone()).await else {
+        let content_type = response.headers.get("content-type").map(String::as_str);
+        let Ok(stored) = run
+            .files
+            .store_body(
+                fetched.body.clone(),
+                goodfetch_engine::run_files::BodyEncodingHint::content_type(content_type),
+            )
+            .await
+        else {
             return false;
         };
         tiers.keep_body(page_id, &request_id, stored);

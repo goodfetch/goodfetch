@@ -187,6 +187,10 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
 /// in its turn after the first, which costs it no command more; the press
 /// checks, sends its key down and up, and waits for the renderer; each scroll
 /// collection's scroll checks and scrolls the last match in one command (#807).
+/// With Run trace Timeline capture active by default (#1026), each guarded
+/// action also sends `Page.captureScreenshot` and `DOMSnapshot.captureSnapshot`
+/// inside the guard (+2 commands per attempt); under `trace.keep: "never"`
+/// (`trace_off`), each kind returns to its non-trace baseline `[15, 12, 12, 3]`.
 #[test]
 fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     let counted = run(None);
@@ -214,10 +218,26 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
             Row::ActionScrollCollectCommands,
         ]
         .map(|row| counted.count(row)),
-        [15, 12, 12, 3]
+        [21, 24, 18, 9]
     );
     // Each attempt asks its Page's owner for its turn, once.
     assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 15);
+
+    let trace_off = run_with(
+        Map::from_iter([("trace".to_owned(), json!({ "keep": "never" }))]),
+        None,
+    );
+    assert_eq!(
+        [
+            Row::ActionClickCommands,
+            Row::ActionFillCommands,
+            Row::ActionPressCommands,
+            Row::ActionScrollCollectCommands,
+        ]
+        .map(|row| trace_off.count(row)),
+        [15, 12, 12, 3]
+    );
+    assert_eq!(trace_off.count(Row::ActionOwnerRoundTrips), 15);
 }
 
 /// A page with no `page.on` listener formats no page event even when every
@@ -1314,7 +1334,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [15, 12, 12, 0]
+        [21, 24, 18, 0]
     );
 }
 
@@ -1349,13 +1369,13 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
             Row::ActionPressCommands,
         ]
         .map(|row| counted.count(row)),
-        [0, 0, 12]
+        [0, 0, 18]
     );
     let human = counted.count(Row::ActionHumanInputCommands);
-    // Three clicks (<= 100 moves + press/release + check + disarm each) and
-    // six 5-char fills (<= 3 keystrokes * 2 events + check + verify each).
+    // Three clicks (<= 100 moves + press/release + check + disarm + 2 trace capture each) and
+    // six 5-char fills (<= 3 keystrokes * 2 events + check + verify + 2 trace capture each).
     assert!(
-        human > 21 && human <= 3 * 105 + 6 * 36,
+        human > 39 && human <= 3 * 107 + 6 * 38,
         "unexpected human-like input C3.commands count: {human}"
     );
     #[expect(

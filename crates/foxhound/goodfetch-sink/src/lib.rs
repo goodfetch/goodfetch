@@ -24,6 +24,7 @@ mod object_store_sink;
 mod plugin_sink;
 mod postgres;
 pub mod report;
+mod row_store;
 mod run;
 mod schedule;
 pub mod schema;
@@ -41,11 +42,13 @@ pub use bridge::{
     parse_bridge_image, release_bridge_config,
 };
 pub use contract::{
-    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    Written,
+    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
+    ProbeOutcome, RunCopy, Written,
 };
 pub use driver::{DeliverySideEffects, Driver, RedeliverOutcome, RetryOutcome, Status};
-pub use duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink, map_duckdb_error};
+pub use duckdb_sink::{
+    DEFAULT_DUCKDB_TARGET, DuckDbDialect, DuckDbError, DuckDbSink, map_duckdb_error,
+};
 pub use files::{
     CONTINUOUS_DEFAULT_ROTATE_AFTER, CONTINUOUS_DEFAULT_ROTATE_SIZE, DEFAULT_MAX_AGE,
     DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, FileDestination, FileProbe, FilesConfig, FilesError,
@@ -53,11 +56,14 @@ pub use files::{
 };
 pub use ftp::{FtpDestination, FtpSinkError, map_ftp_error};
 pub use guarantee::{meets, require};
-pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
+pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlDialect, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
 pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
-pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
+pub use postgres::{
+    DEFAULT_POSTGRES_TARGET, PostgresDialect, PostgresError, PostgresSink, map_postgres_error,
+};
 pub use report::{SinkReportPart, SinkStateRow};
+pub use row_store::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};
 pub use schedule::{
     PAUSE_AFTER, PauseReason, RetryDecision, RetryState, SCHEDULE, SinkNotification,
@@ -70,7 +76,7 @@ pub use sink_process::{
     SinkProcessSpec, default_search_dirs, first_party_sink_process, map_sink_process_failure,
 };
 pub use smtp_sink::{SmtpError, SmtpSink, map_smtp_error};
-pub use sqlite::{SqliteError, SqliteSink};
+pub use sqlite::{SqliteDialect, SqliteError, SqliteSink};
 pub use throughput::{
     AdaptiveConcurrency, BatchPolicy, DEFAULT_WRITE_TIMEOUT, Preset, RateLimit, Throughput,
     TokenBucket, write_bounded,

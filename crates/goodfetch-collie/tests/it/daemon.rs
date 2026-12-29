@@ -49,6 +49,22 @@ pub(crate) struct StopsTheDaemon<'env> {
 
 impl<'env> StopsTheDaemon<'env> {
     pub(crate) fn of(env: &'env TestEnv, executable: impl Into<PathBuf>) -> Self {
+        let executable = executable.into();
+        if executable == Path::new(COLLIE) {
+            goodfetch_test_support::stage_executable_copy_in_home(
+                env,
+                &executable,
+                Product::Collie.executable_name(),
+                VERSION,
+            )
+            .unwrap();
+        }
+        Self { env, executable }
+    }
+
+    /// Stops the test home's Daemon without pre-staging its `executable_copy`,
+    /// so the test exercises fresh copy placement end-to-end.
+    pub(crate) fn unstaged(env: &'env TestEnv, executable: impl Into<PathBuf>) -> Self {
         Self {
             env,
             executable: executable.into(),
@@ -146,7 +162,7 @@ fn a_stop_blocked_by_an_unreadable_runtime_file_names_no_operation() {
 fn daemon_start_status_and_stop_run_one_daemon_of_the_major_under_goodfetch_home() {
     let env = TestEnv::new();
     short_idle(&env, 60_000);
-    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let _stops = StopsTheDaemon::unstaged(&env, COLLIE);
 
     let started = json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
     let status = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);

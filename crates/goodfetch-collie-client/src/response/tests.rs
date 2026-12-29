@@ -1,15 +1,15 @@
-//! A response's body as text and as JSON (ADR 0119): `text()` decodes with
-//! the response's own encoding, a navigation's document with the one its
-//! document was decoded with, any other with its BOM, its `Content-Type`
-//! charset, Chrome's `<meta>` prescan for HTML or the XML declaration for
-//! an XML type, then UTF-8; `json()` decodes UTF-8 and ignores a BOM.
+//! A response's body decoded from its Engine-resolved canonical WHATWG
+//! Encoding name and parsed as JSON (ADR 0119): `decode` strips a matching
+//! BOM, honours legacy and special WHATWG encodings, replaces invalid bytes
+//! with U+FFFD, and falls back defensively to UTF-8 on an unknown name;
+//! `json` decodes UTF-8 and ignores a leading BOM.
 //! Covers: `story:11-85`
 
 use goodfetch_protocol::error_code::ErrorCode;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::decoding::{json, text};
+use super::decoding::{decode, json};
 
 /// The URL of the response a JSON test reads.
 const URL: &str = "https://shop.test/data.json";
@@ -17,110 +17,40 @@ const URL: &str = "https://shop.test/data.json";
 /// 日本語 in `Shift_JIS`.
 const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
 
-/// `é` in windows-1252.
-const E_ACUTE: u8 = 0xE9;
-
-/// `head`, then the `Shift_JIS` bytes of 日本語, then `tail`.
-fn with_shift_jis(head: &str, tail: &str) -> Vec<u8> {
-    [head.as_bytes(), &SHIFT_JIS, tail.as_bytes()].concat()
-}
-
-/// `head`, then the windows-1252 byte of `é`, then `tail`.
-fn with_e_acute(head: &str, tail: &str) -> Vec<u8> {
-    [head.as_bytes(), &[E_ACUTE], tail.as_bytes()].concat()
-}
-
-#[test]
-fn a_navigations_document_decodes_with_the_encoding_its_document_was_decoded_with() {
-    let body = with_shift_jis("<p>", "</p>");
-
-    let decoded = text(&body, Some("Shift_JIS"), Some("text/html; charset=utf-8"));
-
-    assert_eq!(decoded, "<p>日本語</p>");
-}
-
-#[test]
-fn a_bom_wins_over_the_content_type_charset_and_is_left_out() {
-    let body = [b"\xEF\xBB\xBF".as_slice(), "café".as_bytes()].concat();
-
-    let decoded = text(&body, None, Some("text/plain; charset=windows-1252"));
-
-    assert_eq!(decoded, "café");
+#[rstest]
+#[case::utf8_bom(b"\xEF\xBB\xBFcaf\xC3\xA9".as_slice(), "UTF-8", "café")]
+#[case::utf16le_bom(b"\xFF\xFEa\x00\xE9\x00".as_slice(), "UTF-16LE", "aé")]
+#[case::utf16be_bom(b"\xFE\xFF\x00a\x00\xE9".as_slice(), "UTF-16BE", "aé")]
+fn decode_strips_matching_bom(#[case] body: &[u8], #[case] encoding: &str, #[case] expected: &str) {
+    assert_eq!(decode(body, encoding), expected);
 }
 
 #[rstest]
-#[case::plain("text/plain; charset=Shift_JIS")]
-#[case::quoted("text/plain; charset=\"shift_jis\"")]
-#[case::among_parameters("text/plain; format=flowed; Charset=sjis")]
-fn a_legacy_content_type_charset_decodes_the_body(#[case] content_type: &str) {
-    let decoded = text(&SHIFT_JIS, None, Some(content_type));
-
-    assert_eq!(decoded, "日本語");
-}
-
-/// The `<meta>` reads as Chrome's prescan reads it, as the fetch tiers
-/// read it: one among head tags past the first 1,024 bytes is still read,
-/// where the HTML standard's byte-level prescan stops at 1,024.
-#[rstest]
-#[case::charset_attribute(
-    "<!doctype html><html><head><meta charset=\"shift_jis\"><title>",
-    "</title>"
-)]
-#[case::pragma(
-    "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=Shift_JIS\"><title>",
-    "</title>"
-)]
-#[case::late_among_head_tags(
-    &format!("<html><head>{}<meta charset=sjis><title>", "<meta name=k content=v>".repeat(50)),
-    "</title>"
-)]
-fn an_html_body_declaring_its_encoding_in_a_meta_decodes_with_it(
-    #[case] head: &str,
-    #[case] tail: &str,
+#[case::shift_jis(&SHIFT_JIS, "Shift_JIS", "日本語")]
+#[case::windows_1252_with_c1_euro(&[0x80, b' ', 0xE9], "windows-1252", "€ é")]
+#[case::koi8_u(&[0xA4, 0xA6, 0xA7, 0xAD], "KOI8-U", "єіїґ")]
+#[case::windows_1255(&[0xCA], "windows-1255", "ֺ")]
+#[case::replacement_non_empty(b"anything", "replacement", "\u{FFFD}")]
+#[case::replacement_empty(b"", "replacement", "")]
+#[case::x_user_defined(&[b'A', 0x80, 0xFF], "x-user-defined", "A\u{F780}\u{F7FF}")]
+fn decode_honours_canonical_whatwg_encodings(
+    #[case] body: &[u8],
+    #[case] encoding: &str,
+    #[case] expected: &str,
 ) {
-    let body = with_shift_jis(head, tail);
-
-    let decoded = text(&body, None, Some("text/html"));
-
-    assert_eq!(decoded, format!("{head}日本語{tail}"));
+    assert_eq!(decode(body, encoding), expected);
 }
 
 #[test]
-fn a_content_type_charset_no_encoding_has_gives_way_to_the_meta() {
-    let head = "<meta charset=\"windows-1252\"><p>";
-    let body = with_e_acute(head, "</p>");
-
-    let decoded = text(&body, None, Some("text/html; charset=no-such-encoding"));
-
-    assert_eq!(decoded, format!("{head}é</p>"));
+fn decode_replaces_invalid_bytes_with_replacement_character() {
+    assert_eq!(decode(&[b'a', 0xFF, b'b'], "UTF-8"), "a\u{FFFD}b");
 }
 
-#[rstest]
-#[case::xml("application/xml")]
-#[case::text_xml("text/xml")]
-#[case::suffixed("application/atom+xml")]
-#[case::html_without_a_meta("text/html")]
-fn an_xml_declaration_at_the_start_decodes_the_body(#[case] content_type: &str) {
-    let head = "<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>";
-    let body = with_e_acute(head, "</a>");
+#[test]
+fn decode_falls_back_defensively_to_utf8_when_encoding_name_is_unknown() {
+    let body = [b"\xEF\xBB\xBF".as_slice(), "café".as_bytes(), &[0xFF]].concat();
 
-    let decoded = text(&body, None, Some(content_type));
-
-    assert_eq!(decoded, format!("{head}é</a>"));
-}
-
-#[rstest]
-#[case::another_type(Some("text/plain"))]
-#[case::no_type(None)]
-fn a_body_of_another_type_reads_no_declaration_and_decodes_as_utf_8(
-    #[case] content_type: Option<&str>,
-) {
-    let head = "<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>";
-    let body = with_e_acute(head, "</a>");
-
-    let decoded = text(&body, None, content_type);
-
-    assert_eq!(decoded, format!("{head}\u{FFFD}</a>"));
+    assert_eq!(decode(&body, "no-such-encoding"), "café\u{FFFD}");
 }
 
 #[test]

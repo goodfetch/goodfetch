@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
-use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::waits::ElementState;
 use goodfetch_protocol::page::{LocatorBy, LocatorStep};
 use serde::{Deserialize, Serialize};
@@ -136,8 +136,9 @@ pub(crate) struct CheckExtras<'a> {
     pub(crate) events: &'static [&'static str],
     /// Option matchers for `locator.select_option`.
     pub(crate) options: Option<&'a [SelectOption]>,
-    /// Files for `locator.set_input_files`.
-    pub(crate) files: Option<&'a [InputFile]>,
+    /// Number of files for `locator.set_input_files` (for checking `multiple`
+    /// before staging via `DOM.setFileInputFiles`).
+    pub(crate) file_count: Option<usize>,
     /// Deterministic normalized truncated 2D Gaussian click-offset candidates
     /// tested inside the single guard check for human-like pointer actions.
     pub(crate) click_offsets: Option<&'a [[f64; 2]]>,
@@ -166,7 +167,7 @@ pub(crate) struct CheckArgument<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<&'a [SelectOption]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    files: Option<&'a [InputFile]>,
+    file_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_identity: Option<&'a TargetIdentity>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -318,7 +319,7 @@ pub(crate) fn argument<'a>(
         click_offsets: extras.click_offsets,
         force: extras.force,
         options: extras.options,
-        files: extras.files,
+        file_count: extras.file_count,
         expected_identity: extras.expected_identity,
         fast_miss: extras.fast_miss,
         test_id_attribute: (test_id_attribute
@@ -426,9 +427,13 @@ pub(crate) enum Seen {
     /// the top of the view.
     Scrolled,
     /// An in-page action (`focus`, `blur`, `scroll_into_view_if_needed`,
-    /// `select_text`, `set_input_files`, or idempotent `check`/`uncheck`)
-    /// completed inside the check call.
+    /// `select_text`, or idempotent `check`/`uncheck`) completed inside the
+    /// check call.
     Done,
+    /// `set_input_files` verified its `<input type="file">` control is unique,
+    /// kind-compatible and enabled (unless forced), and stashed it in the
+    /// guard world for `DOM.setFileInputFiles`.
+    FileInputReady,
     /// `select_option` selected its requested options and returned the values
     /// of every currently selected option.
     Selected {

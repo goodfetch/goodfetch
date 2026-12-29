@@ -1331,6 +1331,10 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
 
 [[unreached]]
+entries = ["file_chooser.set_files", "run.upload_file"]
+reason = "File chooser handle replies and streamed upload helpers are not generated on a handle; area 11 SDK helpers wrap `run.upload_file` and `file_chooser.set_files` (issue 3287)."
+
+[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
@@ -1500,6 +1504,14 @@ form = "read"
 
 [[member]]
 package = "goodfetch_collie_client.run_copies"
+receiver = "AsyncRunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.run_copies"
 receiver = "RunTrace"
 member = "save_as"
 entry = "trace.save_as"
@@ -1547,6 +1559,14 @@ words = ["stream"]
 form = "read"
 
 [[member]]
+package = "goodfetch_collie_client.run_copies"
+receiver = "RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
+form = "read"
+
+[[member]]
 package = "goodfetch_collie_client.key_value_store"
 receiver = "AsyncKeyValueStoreView"
 member = "get"
@@ -1628,6 +1648,14 @@ form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie_client.run_view"
+receiver = "AsyncRunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
 receiver = "RunView"
 member = "progress"
 entry = "run.progress"
@@ -1656,6 +1684,14 @@ receiver = "RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
+receiver = "RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
 form = "round_trip"
 
 [[member]]

@@ -43,24 +43,16 @@ impl Sessions {
     /// past its memory cap, `engine_panicked` again for one a panic of its
     /// owner's tasks closed and `page_events_lost` again for one whose
     /// reader fell behind; a page whose browser crashed leaves its browser,
-    /// as a released one does. The page is found by the ID of the request it
-    /// serves, read under the table's lock, under which a replacement of its
-    /// request part renames it.
+    /// as a released one does.
     pub(super) async fn page_ended(&self, run: &BrowserRun, life: &PageLife, effect: PageEffect) {
         match effect {
             PageEffect::RendererCrash | PageEffect::BrowserCrash => {
                 if effect == PageEffect::RendererCrash {
                     charge_a_crash(run).await;
                 }
-                let owner = {
-                    let _table = self.state.lock().await;
-                    self.page_owner(&life.page_id())
-                };
-                if let Some(owner) = owner {
-                    owner.consent_walls().close();
-                    owner
-                        .events()
-                        .publish_end(PageEventName::Crash, &PAGE_CRASH);
+                if let Some(owner) = self.page_owner(&life.page_id()) {
+                    owner.close_consent_walls();
+                    owner.publish_end_event(PageEventName::Crash, &PAGE_CRASH);
                 }
                 if effect == PageEffect::BrowserCrash {
                     // Its browser is gone: nothing is left to release, and
@@ -72,30 +64,25 @@ impl Sessions {
             | PageEffect::Confirm
             | PageEffect::CloseOvertaken
             | PageEffect::Quit => {
-                let mut state = self.state.lock().await;
                 let page_id = life.page_id();
-                if effect != PageEffect::Quit
-                    && let Some(owner) = self.page_owner(&page_id)
-                {
-                    owner
-                        .events()
-                        .publish_end(PageEventName::Close, &PAGE_CLOSE);
-                }
                 // One the Resource governor ended past its memory cap, or a
                 // panic of one of its owner's tasks or its reader fallen
-                // behind closed, goes into the ended pages before it leaves
-                // its Session, so a call finds it in one or the other and
-                // raises `page_memory_exceeded`, `engine_panicked` or
-                // `page_events_lost` again until its Run stops; once the
-                // Run's clean-up took it out, nothing keeps it.
-                if life.keeps_its_end() && state.runs.contains_key(run.identity.id()) {
-                    state
-                        .crashed
-                        .insert(page_id.clone(), (run.identity.id().clone(), life.clone()));
+                // behind closed, goes into the ended pages atomically while
+                // leaving open-page membership, so a call finds it in one or
+                // the other and raises `page_memory_exceeded`,
+                // `engine_panicked`, or `page_events_lost` again until its
+                // Run stops; once the Run's clean-up took it out, nothing
+                // keeps it.
+                let record_ended = life.keeps_its_end().then_some((run.identity.id(), life));
+                if let Some(removed) = self.index.end_page(&page_id, record_ended) {
+                    if effect != PageEffect::Quit {
+                        removed
+                            .owner
+                            .publish_end_event(PageEventName::Close, &PAGE_CLOSE);
+                    }
+                    removed.owner.close_parts();
+                    drop(removed);
                 }
-                self.index.remove_page(&page_id);
-                drop(state);
-                self.close_page_owners(std::slice::from_ref(&page_id));
                 crate::recovery::flush_and_prune_page_provenance(run, &page_id).await;
             }
             // A crashed page releases what is left, its admission and its
@@ -122,18 +109,15 @@ impl Sessions {
     /// admission and its place in its browser, its events, dialogs and routes,
     /// and stays `Crashed` for its later calls.
     async fn release(&self, run: &BrowserRun, life: &PageLife) {
-        let mut state = self.state.lock().await;
         let page_id = life.page_id();
-        // It goes into the ended pages before it leaves its Session.
-        if let Some(page) = self.index.page(&page_id) {
-            state.crashed.insert(
-                page_id.clone(),
-                (run.identity.id().clone(), page.life.clone()),
-            );
-            self.index.remove_page(&page_id);
+        // Atomically insert into `crashed` while leaving open-page membership.
+        if let Some(removed) = self
+            .index
+            .release_crashed_page(run.identity.id(), &page_id, life)
+        {
+            removed.owner.close_parts();
+            drop(removed);
         }
-        drop(state);
-        self.close_page_owners(std::slice::from_ref(&page_id));
         crate::recovery::flush_and_prune_page_provenance(run, &page_id).await;
     }
 

@@ -1,6 +1,12 @@
 // Shared internal helpers for both Products' TypeScript framework adapters
 // (ADRs 0011, 0070, 0095 and 0099; specs #608 and #611): canonical JSON value
 // conversion, parameter normalization, and structured Goodfetch Error mapping.
+import {
+  UNREGISTERED_PRIVILEGED_OP_PREFIXES,
+  UNREGISTERED_PRIVILEGED_OPS,
+  UNREGISTERED_RESTRICTED_NAMESPACES,
+  UNREGISTERED_RESTRICTED_SETTING_KEYS,
+} from "./generated/model-guard.ts";
 
 /** Readonly JSON value structurally identical to `@goodfetch/collie-client`'s `JSONValue`. */
 export type ReadonlyJsonValue =
@@ -113,6 +119,297 @@ export type ToolCallInvoker = (
   },
 ) => Promise<ReadonlyJsonValue>;
 
+/** Optional SDK runtime hook that dispatches a call marked `acting_for_model: true`. */
+export type ModelCallHook = (
+  connection: object,
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+  options: {
+    readonly signal?: AbortSignal | undefined;
+    readonly form?: "tool" | undefined;
+  },
+) => Promise<ReadonlyJsonValue> | undefined;
+
+function matchedRestrictedSettingKey(key: string): string | undefined {
+  if (UNREGISTERED_RESTRICTED_SETTING_KEYS.has(key)) {
+    return key;
+  }
+  let dot = key.indexOf(".");
+  while (dot !== -1) {
+    const prefix = key.slice(0, dot);
+    if (UNREGISTERED_RESTRICTED_SETTING_KEYS.has(prefix)) {
+      return prefix;
+    }
+    dot = key.indexOf(".", dot + 1);
+  }
+  return undefined;
+}
+
+function findRestrictedSetting(value: unknown, prefix = ""): string | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  for (const key of Object.keys(value)) {
+    const full = prefix === "" ? key : `${prefix}.${key}`;
+    const matched = matchedRestrictedSettingKey(full);
+    if (matched !== undefined) {
+      return matched;
+    }
+    const nested = value[key];
+    if (isRecord(nested)) {
+      const found = findRestrictedSetting(nested, full);
+      if (found !== undefined) {
+        return found;
+      }
+    } else if (UNREGISTERED_RESTRICTED_NAMESPACES.has(full)) {
+      return full;
+    }
+  }
+  return undefined;
+}
+
+function findRestrictedSettingInLabels(labels: unknown): string | undefined {
+  if (Array.isArray(labels)) {
+    for (const entry of labels) {
+      if (isRecord(entry)) {
+        const found = findRestrictedSetting(entry["settings"]);
+        if (found !== undefined) {
+          return found;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (isRecord(labels)) {
+    for (const entry of Object.values(labels)) {
+      if (isRecord(entry)) {
+        const found = findRestrictedSetting(entry["settings"]);
+        if (found !== undefined) {
+          return found;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function findRestrictedSettingInParams(
+  params: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const direct = findRestrictedSetting(params["settings"]);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const recipe = params["recipe"];
+  if (isRecord(recipe)) {
+    const fromRecipe = findRestrictedSetting(recipe["settings"]);
+    if (fromRecipe !== undefined) {
+      return fromRecipe;
+    }
+  }
+  const declaration = params["declaration"];
+  if (isRecord(declaration)) {
+    const fromDecl = findRestrictedSetting(declaration["settings"]);
+    if (fromDecl !== undefined) {
+      return fromDecl;
+    }
+    const fromDeclLabels = findRestrictedSettingInLabels(declaration["labels"]);
+    if (fromDeclLabels !== undefined) {
+      return fromDeclLabels;
+    }
+  }
+  const fromLabels = findRestrictedSettingInLabels(params["labels"]);
+  if (fromLabels !== undefined) {
+    return fromLabels;
+  }
+  const definition = params["definition"];
+  if (isRecord(definition)) {
+    const fromDef = findRestrictedSetting(definition["settings"]);
+    if (fromDef !== undefined) {
+      return fromDef;
+    }
+    const target = definition["target"];
+    if (isRecord(target)) {
+      const fromTarget = findRestrictedSetting(target["settings"]);
+      if (fromTarget !== undefined) {
+        return fromTarget;
+      }
+      const runParams = target["run"];
+      if (isRecord(runParams)) {
+        return findRestrictedSettingInParams(runParams);
+      }
+    }
+  }
+  return undefined;
+}
+
+function nestedScheduledRunParams(
+  params: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> | undefined {
+  const definition = params["definition"];
+  if (!isRecord(definition)) {
+    return undefined;
+  }
+  const target = definition["target"];
+  if (!isRecord(target)) {
+    return undefined;
+  }
+  const runParams = target["run"];
+  return isRecord(runParams) ? runParams : undefined;
+}
+
+/**
+ * Local fail-closed refusal raised when a model tool call targets a custom
+ * connection that cannot guarantee per-call `acting_for_model` separation
+ * (ADR 0092).
+ */
+export class UnregisteredModelCallError extends Error {
+  readonly toolError: ToolError;
+
+  constructor(toolError: ToolError) {
+    super(toolError.message);
+    this.name = "UnregisteredModelCallError";
+    this.toolError = toolError;
+  }
+}
+
+/**
+ * Returns a structured {@link ToolError} when `operation` / `params` cannot be
+ * safely dispatched over an unregistered custom connection lacking per-call
+ * `acting_for_model` enforcement; returns `undefined` for safe non-privileged calls.
+ */
+export function checkUnregisteredModelCall(
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+): ToolError | undefined {
+  if (Object.hasOwn(params, "_meta")) {
+    return {
+      code: "invalid_params",
+      group: "program",
+      retryable: false,
+      operation,
+      message: `${operation}: \`_meta\` is the call's envelope, which the SDK writes`,
+      fix: "Leave `_meta` out of its params.",
+    };
+  }
+  if (
+    UNREGISTERED_PRIVILEGED_OPS.has(operation) ||
+    UNREGISTERED_PRIVILEGED_OP_PREFIXES.some((prefix) => operation.startsWith(prefix))
+  ) {
+    return {
+      code: "person_required",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: requires a person and cannot run through a model adapter on an unverified custom Connection`,
+      fix: "Use a Goodfetch SDK Connection or run this operation directly as a person.",
+    };
+  }
+  const scheduledRun = nestedScheduledRunParams(params);
+  if (
+    (params["project"] !== undefined && params["project"] !== null) ||
+    (scheduledRun !== undefined &&
+      scheduledRun["project"] !== undefined &&
+      scheduledRun["project"] !== null)
+  ) {
+    return {
+      code: "setting_locked",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: a model call on a custom Connection without per-call caller separation cannot pass \`project\` configuration`,
+      fix: "Pass a Goodfetch SDK Connection (`Collie` or `Foxhound`) or configure project settings outside model tool arguments.",
+    };
+  }
+  if (
+    (params["accept_plugin_change"] !== undefined && params["accept_plugin_change"] !== null) ||
+    (scheduledRun !== undefined &&
+      scheduledRun["accept_plugin_change"] !== undefined &&
+      scheduledRun["accept_plugin_change"] !== null)
+  ) {
+    return {
+      code: "person_required",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: a model call cannot grant \`accept_plugin_change\``,
+      fix: "Approve plugin changes directly from trusted program code or as a person.",
+    };
+  }
+  if (
+    operation === "run.new_session" &&
+    params["source"] !== undefined &&
+    params["source"] !== null
+  ) {
+    return {
+      code: "person_required",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: a model call on a custom Connection without per-call caller separation cannot open a Session with \`source\``,
+      fix: "Use a Goodfetch SDK Connection (`Collie` or `Foxhound`) so login-source approval is enforced, or configure the Session source in trusted program code.",
+    };
+  }
+  if (params["force"] === true) {
+    return {
+      code: "setting_locked",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: a model call on a custom Connection without per-call caller separation cannot set \`force: true\``,
+      fix: "Use a Goodfetch SDK Connection (`Collie` or `Foxhound`), or leave `force` out of the call unless trusted layers enable `action.force`.",
+      details: { key: "action.force" },
+    };
+  }
+  const restricted = findRestrictedSettingInParams(params);
+  if (restricted !== undefined) {
+    return {
+      code: "setting_locked",
+      group: "refused",
+      retryable: false,
+      operation,
+      message: `${operation}: a model call on a custom Connection without per-call caller separation cannot set \`${restricted}\``,
+      fix: "Use a Goodfetch SDK Connection (`Collie` or `Foxhound`) and configure privileged settings on the trusted Connection or in configuration.",
+      details: { key: restricted },
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Throws {@link UnregisteredModelCallError} when `operation`/`params` require
+ * per-call model authority on an unregistered custom connection.
+ */
+export function assertUnregisteredModelCallSafe(
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+): void {
+  const refused = checkUnregisteredModelCall(operation, params);
+  if (refused !== undefined) {
+    throw new UnregisteredModelCallError(refused);
+  }
+}
+
+/**
+ * Invokes `operation` through the SDK's trusted model-acting seam when
+ * `connection` is a registered Goodfetch Connection, else enforces local
+ * fail-closed checks before falling back to `connection.call`.
+ */
+export function invokeModelToolConnection(
+  connection: { readonly call: ToolCallInvoker },
+  tryInvokeAsModel: ModelCallHook,
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+  options: { readonly signal?: AbortSignal | undefined; readonly form?: "tool" | undefined },
+): Promise<ReadonlyJsonValue> {
+  const modelCall = tryInvokeAsModel(connection, operation, params, options);
+  if (modelCall !== undefined) {
+    return modelCall;
+  }
+  assertUnregisteredModelCallSafe(operation, params);
+  return connection.call(operation, params, options);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -173,6 +470,9 @@ export async function executeToolCall(
     });
     return { ok: true, result };
   } catch (error) {
+    if (error instanceof UnregisteredModelCallError) {
+      return { ok: false, error: error.toolError };
+    }
     if (isError(error)) {
       return { ok: false, error: toToolError(error, operation) };
     }

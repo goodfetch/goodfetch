@@ -243,6 +243,21 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Reads paged Run trace Timeline steps.",
+      "input_schema_keys": [
+        "after",
+        "kinds",
+        "limit",
+        "run_id"
+      ],
+      "name": "run_timeline",
+      "operation": "run.timeline"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",
       "input_schema_keys": [
         "run_id"
@@ -364,5 +379,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 33102
+  "tools_list_bytes": 33451
 }

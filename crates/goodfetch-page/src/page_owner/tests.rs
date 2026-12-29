@@ -11,7 +11,7 @@ use goodfetch_test_support::{TestEnv, runtime};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{BrowserPagePart, PageOwner, PageParts, RequestPart};
+use super::{PageOwner, PageOwnerStart};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::consent_walls::Walls;
@@ -25,41 +25,50 @@ use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::PageEvents;
 use crate::page_events::tests::started;
 
-/// The parts of the page whose request's Page ID `page_id` holds, which
-/// `driver` drives for the test's Run: `events` and `interception`, read
-/// from the same cell, its dialogs, which `dialogs` answers, its init
-/// scripts, none yet, and no wall nor live hiding.
-pub(crate) fn parts(
+/// The inputs to start the owner of the page whose request's Page ID
+/// `page_id` holds, which `driver` drives for the test's Run: `events` and
+/// `interception`, read from the same cell, its dialogs, which `dialogs`
+/// answers, its init scripts, none yet, and `walls` for Consent walls.
+pub(crate) fn parts_with_walls(
     (page_id, driver, live): (&Arc<watch::Sender<PageId>>, &PageDriver, &LiveRun),
     dialogs: &Dialogs,
     (events, interception): (PageEvents, PageInterception),
-) -> PageParts {
+    walls: Walls,
+) -> PageOwnerStart {
     let run = &live.run.identity;
-    PageParts {
-        browser: BrowserPagePart {
-            walls: Walls::default(),
-            hiding: Hiding::new(None, Arc::new(Sheets::new(driver, run))),
-            worlds: driver.worlds().clone(),
-        },
-        request: RequestPart {
-            page_id: Arc::clone(page_id),
-            events,
-            dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run),
-            init_scripts: InitScripts::new(CdpPage::of(driver), run.clone(), page_id.subscribe()),
-            interception,
-            recovery: crate::page_owner::PageRecovery::default(),
-            challenge: crate::page_owner::PageChallenge::default(),
-            wall_ask: crate::wall_state::WallAskSlot::default(),
-            observed_document: crate::page_owner::ObservedDocument::default(),
-        },
+    PageOwnerStart {
+        cdp: CdpPage::of(driver),
+        walls,
+        hiding: Hiding::new(None, Arc::new(Sheets::new(driver, run))),
+        page_id: Arc::clone(page_id),
+        events,
+        dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run),
+        init_scripts: InitScripts::new(CdpPage::of(driver), run.clone(), page_id.subscribe()),
+        interception,
         tasks: run.clone(),
     }
 }
 
-/// The parts of the page `page_id`, as its Session holds them, its events
-/// read for the test's Run from a page a played browser drives, handed to
-/// `body`, which runs beside the engine and the page's connection.
-async fn with_parts<T>(page_id: &PageId, body: impl AsyncFnOnce(PageParts) -> T) -> T {
+/// The inputs to start the owner of the page whose request's Page ID
+/// `page_id` holds, which `driver` drives for the test's Run, with default
+/// Consent walls.
+pub(crate) fn parts(
+    (page_id, driver, live): (&Arc<watch::Sender<PageId>>, &PageDriver, &LiveRun),
+    dialogs: &Dialogs,
+    (events, interception): (PageEvents, PageInterception),
+) -> PageOwnerStart {
+    parts_with_walls(
+        (page_id, driver, live),
+        dialogs,
+        (events, interception),
+        Walls::default(),
+    )
+}
+
+/// The start inputs of the page `page_id`, as its Session holds them, its
+/// events read for the test's Run from a page a played browser drives,
+/// handed to `body`, which runs beside the engine and the page's connection.
+async fn with_parts<T>(page_id: &PageId, body: impl AsyncFnOnce(PageOwnerStart) -> T) -> T {
     let env = TestEnv::new();
     let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
     let (driver, played, mut connection) = played_page();
@@ -164,41 +173,36 @@ fn an_ask_whose_owner_ended_without_a_panic_raises_closed() {
     assert_eq!(asked.code(), "closed");
 }
 
-/// Closing a page through the one teardown (`PageOwners::close`) clears any
-/// Consent wall left on the page and closes its events, dialogs and
-/// interception (#2181).
+/// Closing a page through [`PageOwner::close_parts`] clears any Consent wall
+/// left on the page and closes its events, dialogs and interception (#2181).
 #[test]
 fn closing_a_page_clears_its_consent_wall_and_tears_down_events_dialogs_and_routes() {
     let page_id = PageId("page-wall".to_owned());
 
-    let (wall_after, pending_after, owner_removed) =
-        runtime().block_on(with_parts(&page_id, async |parts| {
-            let session = TaskOwner::root(BlockingPolicy::Inline);
-            let page = PageOwner::start(
-                (&session, session.child()),
-                &tracing::Span::none(),
-                (parts, GestureOrder::new().0),
-                page_closed(&page_id),
-                &Metrics::default(),
-            );
-            let walls = page.consent_walls().clone();
-            walls.detected();
-            walls.put(crate::consent_walls::Wall {
-                loader: "loader-1".to_owned(),
-                rule: "pay-or-accept",
-            });
-            assert!(walls.pending());
+    let (wall_after, pending_after) = runtime().block_on(with_parts(&page_id, async |parts| {
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let page = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            page_closed(&page_id),
+            &Metrics::default(),
+        );
+        let walls = page.parts.browser.walls.clone();
+        walls.detected();
+        walls.put(crate::consent_walls::Wall {
+            loader: "loader-1".to_owned(),
+            rule: "pay-or-accept",
+        });
+        assert!(walls.pending());
 
-            let owners = super::PageOwners::default();
-            owners.kept(page_id.clone(), page);
-            owners.close(std::slice::from_ref(&page_id));
+        page.close_parts();
 
-            let wall_after = walls.take();
-            let pending_after = walls.pending();
-            let owner_removed = owners.get(&page_id).is_none();
-            session.stop().await;
-            (wall_after, pending_after, owner_removed)
-        }));
+        let wall_after = walls.take();
+        let pending_after = walls.pending();
+        session.stop().await;
+        (wall_after, pending_after)
+    }));
 
     assert!(
         wall_after.is_none(),
@@ -208,7 +212,6 @@ fn closing_a_page_clears_its_consent_wall_and_tears_down_events_dialogs_and_rout
         !pending_after,
         "closed page must clear pending Consent first-pass state"
     );
-    assert!(owner_removed, "closed page must be removed from PageOwners");
 }
 
 /// Regression for #4900 (R3): `PageOwner::observed_at` lazily syncs across
@@ -249,7 +252,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
 
     async fn wait_for_loader(page: &PageOwner, expected: &str) {
         for _ in 0..200 {
-            if page.events().document_loader().as_deref() == Some(expected) {
+            if page.parts.request.events.document_loader().as_deref() == Some(expected) {
                 return;
             }
             tokio::task::yield_now().await;
@@ -257,7 +260,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
         }
         panic!(
             "timed out waiting for document_loader={expected}, got {:?}",
-            page.events().document_loader()
+            page.parts.request.events.document_loader()
         );
     }
 
@@ -426,8 +429,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             );
 
             // 8. Request replacement & release reset observed_document.
-            page.request_part()
-                .replace_request(PageId("page-obs-reused".to_owned()));
+            let _ = page.activate_for_request(PageId("page-obs-reused".to_owned()), None);
             let after_replace = page
                 .observed_at(&clock)
                 .expect("reused page syncs current document loader via clock");
@@ -446,6 +448,327 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             () = body => {}
             () = &mut engine => panic!("the engine ended before the test"),
             () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop(live);
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Unified Spare release, reactivation, and close-parts lifecycle on
+/// `PageOwner` (#5127):
+/// - `clear_for_release` resets the Challenge gate alongside recovery, Wall
+///   ask, observed document time, and Consent prompt walls;
+/// - `activate_for_request` replaces request state for the next Page ID,
+///   resumes Consent prompt walls from Spare state, and mints a handle whose
+///   `closed` error names the next Page ID;
+/// - `close_parts` closes Consent prompt walls, events, dialogs, and
+///   interception cleanly.
+#[test]
+fn spare_release_activation_and_close_parts_unify_page_owner_lifecycle() {
+    use goodfetch_protocol::wall::WallKind;
+
+    let first_id = PageId("page-spare-1".to_owned());
+    let next_id = PageId("page-spare-2".to_owned());
+
+    runtime().block_on(with_parts(&first_id, async |parts| {
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let page = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            page_closed(&first_id),
+            &Metrics::default(),
+        );
+
+        let walls = page.parts.browser.walls.clone();
+        walls.attach_runner();
+        walls.navigated("loader-first");
+        walls.detected();
+        walls.put(crate::consent_walls::Wall {
+            loader: "loader-first".to_owned(),
+            rule: "pay-or-accept",
+        });
+        let challenge_guard = page
+            .enter_challenge()
+            .expect("challenge gate should be idle before enter");
+        assert!(page.is_challenge_active());
+        assert_eq!(page.record_recovery_attempt(3), Some(1));
+        page.put_wall_ask(crate::wall_state::WallAsk {
+            domain: "example.test".to_owned(),
+            kind: WallKind::Paywall,
+            url: "https://example.test/article".to_owned(),
+        });
+
+        page.clear_for_release();
+        assert!(
+            !page.is_challenge_active(),
+            "clear_for_release must reset active Challenge gate"
+        );
+        drop(challenge_guard);
+        assert_eq!(page.recovery_attempts(), 0);
+        assert!(page.take_wall_ask().is_none());
+        assert!(!walls.pending());
+        assert!(walls.take().is_none());
+        assert!(!walls.accepts_navigation_loader("loader-first"));
+        assert!(!walls.accepts_navigation_loader("loader-next"));
+
+        let next_owner = page.activate_for_request(next_id.clone(), None);
+        assert!(
+            Arc::ptr_eq(&page.parts, &next_owner.parts),
+            "Spare activation must share the browser-page parts (hiding, worlds, walls, cdp)"
+        );
+        assert!(
+            walls.accepts_navigation_loader("loader-next"),
+            "activate_for_request must resume Consent walls from Spare"
+        );
+        assert!(
+            !walls.accepts_navigation_loader("loader-first"),
+            "released loader must stay fenced after Spare activation"
+        );
+
+        next_owner.close_parts();
+        assert!(!walls.accepts_navigation_loader("loader-next"));
+
+        session.cancel();
+        let gone = next_owner.gone().await;
+        assert_eq!(gone.code(), "closed");
+        assert_eq!(
+            gone.details().and_then(|d| d.get("page_id")),
+            Some(&json!("page-spare-2"))
+        );
+        session.stop().await;
+    }));
+}
+
+/// Owner-backed `Ask::Read` returns a genuine `Reads` handle from owner-held
+/// CDP state, `guard_turn` bundles owner-held CDP and worlds, each counts
+/// exactly one owner round trip (`C2.owner_round_trips` /
+/// `C3.owner_round_trips`), and both propagate ADR 0148 `engine_panicked` and
+/// `closed` once the owner ends (#5130).
+#[test]
+fn owner_backed_reads_and_guard_turn_count_once_and_propagate_owner_end() {
+    use goodfetch_counted_work::Row;
+
+    use crate::cdp::driver::replay;
+
+    let page_id = PageId("page-reads-grant".to_owned());
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let page_parts = parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+
+        let body = async {
+            let root = TaskOwner::root(BlockingPolicy::Inline);
+            let run = root.child_for(OwnerKind::Run);
+            let session = run.child();
+            let owner_tasks = session.child();
+            let (panic_tx, panic_rx) = tokio::sync::oneshot::channel::<()>();
+            owner_tasks.spawn(async move {
+                assert!(panic_rx.await.is_err(), "boom in page task");
+            });
+            let metrics = Metrics::default();
+            let work = metrics.counted_work().clone();
+            let owner = PageOwner::start(
+                (&session, owner_tasks),
+                &tracing::Span::none(),
+                (page_parts, GestureOrder::new().0),
+                page_closed(&page_id),
+                &metrics,
+            );
+
+            // 1. `owner.reads()` needs no external `CdpPage`, counts 1 C2 round trip,
+            //    and the returned handle genuinely issues CDP reads.
+            let reads = owner.reads().await.expect("live owner grants reads");
+            assert_eq!(work.read(Row::PageReadOwnerRoundTrips), 1);
+
+            let eval_read = reads.in_page("() => 'owner-ok'", json!(null), "page.read");
+            tokio::pin!(eval_read);
+            let value = loop {
+                tokio::select! {
+                    biased;
+                    res = &mut eval_read => break res.expect("owner-backed read succeeds"),
+                    cmd = played.command() => match cmd["method"].as_str() {
+                        Some("Page.createIsolatedWorld") => {
+                            played
+                                .send(&[replay::answer(&cmd, json!({ "executionContextId": 41 }))])
+                                .await;
+                        }
+                        Some("Runtime.callFunctionOn") => {
+                            played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "owner-ok" } }),
+                                )])
+                                .await;
+                        }
+                        other => panic!("unexpected CDP command: {other:?} {cmd}"),
+                    },
+                }
+            };
+            assert_eq!(value, Some(json!("owner-ok")));
+
+            // 2. `owner.guard_turn(...)` counts 1 C3 round trip and returns a usable Turn.
+            let turn = owner
+                .guard_turn("locator.click")
+                .await
+                .expect("live owner grants guard turn");
+            assert_eq!(work.read(Row::ActionOwnerRoundTrips), 1);
+            drop(turn);
+
+            // 3. Task panic propagates `engine_panicked` to both `reads()` and `guard_turn()`.
+            let _ = panic_tx.send(());
+            let panicked = owner.panicked().await;
+            assert_eq!(panicked.code(), "engine_panicked");
+
+            let read_err = owner
+                .reads()
+                .await
+                .err()
+                .expect("panicked owner must refuse reads");
+            assert_eq!(read_err.code(), "engine_panicked");
+            assert_eq!(
+                read_err.details().and_then(|d| d.get("id")),
+                Some(&json!("page-reads-grant"))
+            );
+
+            let turn_err = owner
+                .guard_turn("locator.click")
+                .await
+                .err()
+                .expect("panicked owner must refuse guard_turn");
+            assert_eq!(turn_err.code(), "engine_panicked");
+
+            root.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(live);
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+
+    // 4. Clean close propagates `closed` to both `reads()` and `guard_turn()`.
+    let closed_id = PageId("page-reads-closed".to_owned());
+    runtime().block_on(with_parts(&closed_id, async |parts| {
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            page_closed(&closed_id),
+            &Metrics::default(),
+        );
+        session.cancel();
+        let read_err = owner
+            .reads()
+            .await
+            .err()
+            .expect("closed owner must refuse reads");
+        assert_eq!(read_err.code(), "closed");
+        let turn_err = owner
+            .guard_turn("locator.click")
+            .await
+            .err()
+            .expect("closed owner must refuse guard_turn");
+        assert_eq!(turn_err.code(), "closed");
+        session.stop().await;
+    }));
+}
+
+/// Synchronous call-arrival arming and routed-request watch subscription work
+/// through `PageOwner` domain operations with zero raw sub-state getters (#5130).
+#[test]
+fn domain_operations_arm_synchronously_and_expose_routed_watch() {
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::events::PageEventName;
+    use goodfetch_protocol::page::route::UrlMatcher;
+
+    let page_id = PageId("page-domain-ops".to_owned());
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let page_parts = parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (page_parts, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+
+            // Synchronous call-arrival arming (no `.await` before registration).
+            let _listening = owner.listen_event(PageEventName::Request, false);
+            let _route = owner
+                .arm_route(
+                    &UrlMatcher::Glob {
+                        pattern: "https://example.test/*".to_owned(),
+                    },
+                    &live.client,
+                    &RequestId::Number(1),
+                )
+                .expect("route arms synchronously");
+            let _dialog = owner
+                .arm_dialog(&live.client, &RequestId::Number(2))
+                .expect("dialog handler arms synchronously");
+            let pending_init = owner.begin_init_script();
+            assert!(
+                owner.init_scripts_settling().is_some(),
+                "begin_init_script must make init_scripts_settling return Some immediately"
+            );
+            drop(pending_init);
+            assert!(owner.init_scripts_settling().is_none());
+
+            let deadline = owner
+                .wait_deadline(Some(None))
+                .expect("wait_deadline resolves synchronously");
+            let _wait_finished = owner.wait_for_request_finished(
+                None,
+                goodfetch_protocol::connection::Form::Catalog,
+                deadline,
+                false,
+            );
+
+            // Lock-free routed-request watch for #5107 Guard turn yields.
+            let routed = owner.routed_requests();
+            assert_eq!(*routed.borrow(), 0);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
         }
         drop(live);
         drop((driver, played));

@@ -773,6 +773,24 @@ CREATE TABLE tier_choices (
             unit TEXT NOT NULL,
             PRIMARY KEY (label, domain_key)
         ) STRICT;
+CREATE TABLE trace_meta (
+            id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+            trace_keep TEXT NOT NULL,
+            no_trace_mark TEXT,
+            no_trace_reason TEXT,
+            no_trace_folder TEXT,
+            no_trace_stopped_at TEXT
+        ) STRICT;
+INSERT INTO "trace_meta" VALUES(1,'when_needed',NULL,NULL,NULL,NULL);
+CREATE TABLE trace_segments (
+            segment_id INTEGER NOT NULL PRIMARY KEY,
+            filename TEXT NOT NULL,
+            first_seq INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL,
+            entry_count INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            closed INTEGER NOT NULL
+        ) STRICT;
 CREATE TABLE trap_link_suspected (
             work_item TEXT NOT NULL PRIMARY KEY,
             revealable INTEGER NOT NULL

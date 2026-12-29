@@ -3,6 +3,7 @@
 // tools) onto Vercel AI SDK `tool()` objects. Loads no AI provider or
 // Playwright on import (ADR 0071).
 import { isGoodfetchError, type RawParams } from "@goodfetch/foxhound";
+import { invokeAsModel, openModelCrawlRun } from "@goodfetch/collie-client/runtime";
 import {
   foxhoundMcpTools,
   type FoxhoundMcpProfile,
@@ -48,7 +49,10 @@ function createFoxhoundTool(
     execute: (input, options): Promise<FoxhoundToolOutput> =>
       executeToolCall(
         (operation, params, callOptions) =>
-          callFoxhoundOperation(connection, operation, params, callOptions),
+          callFoxhoundOperation(connection, operation, params, callOptions, {
+            invokeAsModel,
+            openModelCrawlRun,
+          }),
         spec.operation,
         input,
         isGoodfetchError,

@@ -36,6 +36,7 @@ mod quality_compare;
 mod report;
 mod resume;
 mod safe_point;
+mod scripted_browser;
 mod sent_from;
 mod sharded_model;
 mod staging;

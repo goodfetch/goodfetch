@@ -484,6 +484,11 @@ pub struct PeerRpcForwardParams {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub answers_as_a_person: bool,
+    /// Whether this forwarded call acts for a model, either from its
+    /// Connection surface or per-call `_meta.acting_for_model` (ADR 0092).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub acting_for_model: bool,
 }
 
 /// What the owning Group member answers to `group.rpc.forward`: the raw

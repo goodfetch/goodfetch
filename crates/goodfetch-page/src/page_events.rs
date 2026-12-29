@@ -80,7 +80,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use data_encoding::BASE64;
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AsyncMutex, Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -90,9 +90,9 @@ use goodfetch_engine::events::{Envelope, EventData};
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::rpc::send_events;
-use goodfetch_engine::run_files::RunFiles;
+use goodfetch_engine::run_files::{BodyEncodingHint, RunFiles, canonical_encoding};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::{RequestLog, RunTrace};
+use goodfetch_engine::run_trace::{NetworkTraceDetail, RequestLog, RunTrace, TimelineRecord};
 use goodfetch_engine::runs::Progress;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::secrets::RunSecrets;
@@ -111,10 +111,12 @@ use goodfetch_protocol::page::events::{
     WEB_SOCKET_CLOSE, WEB_SOCKET_FRAME_RECEIVED, WEB_SOCKET_FRAME_SENT, WebSocketClosed,
     WebSocketFrame,
 };
+use goodfetch_protocol::page::files::{FileChooserId, PAGE_FILE_CHOOSER, PageFileChooser};
 use goodfetch_protocol::page::{
     BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseRedirect,
     ResponseTruncatedDetails,
 };
+use goodfetch_protocol::run_trace::TimelineKind;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -133,8 +135,8 @@ use crate::cdp::driver::cdp_response::{
 };
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
-    CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, ResponseBody, SocketFrame,
-    TargetSession,
+    CdpPage, FollowedEvent, FollowedEvents, LatestFrame, LoadingFailed, RequestSent, ResponseBody,
+    SocketFrame, TargetSession, TraceCaptureStage,
 };
 use crate::errors::{Closed, closed, events_lost};
 use crate::page_children::{Child, ChildKind, OnChild};
@@ -319,6 +321,16 @@ pub(crate) struct RunPowers {
     pub(crate) progress: Option<Progress>,
 }
 
+/// Optional Session-owned hooks handed to [`PageEvents::start`]: a response
+/// observer and the Session's [`TraceCaptureStage`] (`None` when
+/// `trace.keep: never`, keeping `Console.enable` and periodic frame capture
+/// off with zero commands or allocations; ADR 0140).
+#[derive(Default)]
+pub(crate) struct PageEventsOptions {
+    pub(crate) observer: Option<Observer>,
+    pub(crate) trace_capture: Option<TraceCaptureStage>,
+}
+
 /// One open page's events and bodies, which its owner holds (ADR 0146);
 /// clones share them.
 #[derive(Clone)]
@@ -369,6 +381,13 @@ struct Shared {
     human_paused: watch::Sender<bool>,
     /// Maximum staged wire bytes budget for each request's response observer.
     observer_staged_limit: usize,
+    /// Serializes `Page.setInterceptFileChooserDialog` enable/disable toggles
+    /// so listener cancel/re-arm races never leave interception in the wrong
+    /// browser state.
+    file_chooser_ops: AsyncMutex<()>,
+    /// Shared Live view screencast frame slot reused by Timeline capture when
+    /// a viewer is watching this tab.
+    latest_frame: LatestFrame,
 }
 
 /// Bounded hand-off from the page's event readers to its single observer task:
@@ -484,6 +503,23 @@ const BATCH_LIMIT: usize = 256;
 /// line shows its call.
 const BODY_READ_TARGET: &str = "goodfetch::page::body_read";
 
+/// How many open file choosers a page remembers at most for
+/// `file_chooser.set_files`.
+const FILE_CHOOSER_LIMIT: usize = 64;
+
+/// One file chooser dialog opened by the page (`Page.fileChooserOpened`) and
+/// answered by `file_chooser.set_files` (ADR 0085).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingFileChooser {
+    /// Out-of-process frame session that emitted the event, or `None` for the
+    /// page's main session.
+    pub(crate) session: Option<TargetSession>,
+    /// CDP `backendNodeId` of the `<input type="file">` element.
+    pub(crate) backend_node_id: Option<i64>,
+    /// Whether the file chooser accepts multiple files.
+    pub(crate) is_multiple: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// The calls that listen to each event.
@@ -492,9 +528,25 @@ struct State {
     work: CountedWork,
     /// The number the next listener takes.
     next_listener: u64,
+    /// How many lazy domain-arming tasks (`Runtime.enable` or
+    /// `Page.setInterceptFileChooserDialog`) are currently in flight.
+    arming_count: usize,
     /// When the `Runtime` domain was asked for, in milliseconds since the
     /// epoch: what the browser replays from before is passed over.
     runtime_since: Option<f64>,
+    /// Whether `Page.setInterceptFileChooserDialog(enabled: true)` has been
+    /// requested for this page while a `file_chooser` listener is active.
+    file_chooser_intercepting: bool,
+    /// Whether `Page.setInterceptFileChooserDialog(enabled: true)` actually
+    /// succeeded on the browser and still needs disabling.
+    file_chooser_armed: bool,
+    /// Monotonic generation incremented on every file-chooser interception
+    /// state toggle so superseded arm/disarm tasks become no-ops.
+    file_chooser_generation: u64,
+    /// The sequence number for the next `FileChooserId`.
+    next_file_chooser: u64,
+    /// The latest file choosers opened on this page, keyed by `FileChooserId`.
+    file_choosers: Latest<PendingFileChooser, FILE_CHOOSER_LIMIT>,
     /// Whether the page started a download during the current request
     /// (ADR 0143: a page that started a download closes instead of becoming
     /// a Spare page).
@@ -559,6 +611,9 @@ struct Tracked {
     /// the browser holds its body; none for the page's own.
     session: Option<TargetSession>,
     response: Option<PageResponse>,
+    /// When the request was sent, on the Run's monotonic clock (for Timeline
+    /// and HAR duration accounting).
+    started_at: tokio::time::Instant,
     /// When its response arrived, on the Run's clock.
     answered_at: Option<SystemTime>,
     /// The bytes of its body that arrived, decoded.
@@ -669,14 +724,34 @@ pub(crate) struct Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let Some(mut state) = self.shared.state.lock_on_drop() else {
-            return;
-        };
-        if let Some(listeners) = state.listeners.get_mut(&self.event) {
-            listeners.retain(|listener| listener.id != self.id);
-            if listeners.is_empty() {
-                state.listeners.remove(&self.event);
+        let disarm = {
+            let Some(mut state) = self.shared.state.lock_on_drop() else {
+                return;
+            };
+            let mut became_empty = false;
+            if let Some(listeners) = state.listeners.get_mut(&self.event) {
+                listeners.retain(|listener| listener.id != self.id);
+                if listeners.is_empty() {
+                    state.listeners.remove(&self.event);
+                    became_empty = true;
+                }
             }
+            if self.event == PageEventName::FileChooser
+                && became_empty
+                && state.file_chooser_intercepting
+                && !*self.shared.closed.borrow()
+            {
+                state.file_chooser_intercepting = false;
+                state.file_chooser_generation += 1;
+                state.arming_count += 1;
+                self.shared.arming.send_replace(true);
+                Some(state.file_chooser_generation)
+            } else {
+                None
+            }
+        };
+        if let Some(generation) = disarm {
+            disarm_file_chooser(&self.shared, generation);
         }
     }
 }
@@ -735,14 +810,23 @@ impl Listening {
 /// task of the Run's, so a `page.on` cancelled meanwhile neither leaves it off
 /// nor keeps the page's calls waiting: the answer goes to the call that asked,
 /// if it is still there, and the page's calls wait no more.
-fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
-    /// Ends the arming however the task ends.
-    struct ArmingEnds(Arc<Shared>);
-    impl Drop for ArmingEnds {
-        fn drop(&mut self) {
+/// Ends one in-flight lazy arming task, clearing `shared.arming` only when no
+/// other arming task remains active.
+struct ArmingEnds(Arc<Shared>);
+
+impl Drop for ArmingEnds {
+    fn drop(&mut self) {
+        let Some(mut state) = self.0.state.lock_on_drop() else {
+            return;
+        };
+        state.arming_count = state.arming_count.saturating_sub(1);
+        if state.arming_count == 0 {
             self.0.arming.send_replace(false);
         }
     }
+}
+
+fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
     let (answer, answered) = oneshot::channel();
     let ending = ArmingEnds(Arc::clone(shared));
     let stopping = shared.run.identity.owner().child_token();
@@ -768,6 +852,116 @@ fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>>
     answered
 }
 
+/// Turns `Page.setInterceptFileChooserDialog` on, on the page and every
+/// attached out-of-process frame, as a task of the Run's so a subsequent click
+/// waits behind `shared.arming` until Chromium intercepts the chooser dialog
+/// (ADR 0085).
+fn arm_file_chooser(
+    shared: &Arc<Shared>,
+    generation: u64,
+) -> oneshot::Receiver<Result<(), CallError>> {
+    let (answer, answered) = oneshot::channel();
+    let ending = ArmingEnds(Arc::clone(shared));
+    let stopping = shared.run.identity.owner().child_token();
+    shared.spawn(async move {
+        let enabled = tokio::select! {
+            biased;
+            () = stopping.cancelled() => {
+                drop(ending);
+                return;
+            }
+            enabled = async {
+                let shared = &ending.0;
+                let _op = shared.file_chooser_ops.lock().await;
+                let still_wanted = {
+                    let state = lock(&shared.state);
+                    state.file_chooser_generation == generation && state.file_chooser_intercepting
+                };
+                if !still_wanted {
+                    return Ok(());
+                }
+                let enabled = shared.cdp.intercept_file_chooser_opening(true).await;
+                if enabled.is_ok() {
+                    if let Some(mut state) = shared.state.lock_if_live() {
+                        state.file_chooser_armed = true;
+                    }
+                    enable_file_chooser_on_frames(shared).await;
+                } else if let Some(mut state) = shared.state.lock_if_live()
+                    && state.file_chooser_generation == generation
+                {
+                    state.file_chooser_intercepting = false;
+                }
+                enabled
+            } => enabled,
+        };
+        drop(ending);
+        let _ = answer.send(enabled);
+    });
+    answered
+}
+
+/// Turns `Page.setInterceptFileChooserDialog` off on the page and every
+/// attached out-of-process frame once the last `page.on("file_chooser")`
+/// listener drops (ADR 0085).
+fn disarm_file_chooser(shared: &Arc<Shared>, generation: u64) {
+    let ending = ArmingEnds(Arc::clone(shared));
+    let stopping = shared.run.identity.owner().child_token();
+    shared.spawn(async move {
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            () = async {
+                let shared = &ending.0;
+                let _op = shared.file_chooser_ops.lock().await;
+                let frames: Vec<TargetSession> = {
+                    let Some(mut state) = shared.state.lock_if_live() else {
+                        return;
+                    };
+                    if state.file_chooser_generation != generation
+                        || state.file_chooser_intercepting
+                        || !state.file_chooser_armed
+                    {
+                        return;
+                    }
+                    state.file_chooser_armed = false;
+                    state.frames.retain(|(_, gone)| !gone.is_cancelled());
+                    state
+                        .frames
+                        .iter()
+                        .map(|(session, _)| session.clone())
+                        .collect()
+                };
+                let _ = shared.cdp.stop_file_chooser().await;
+                for session in &frames {
+                    let _ = shared.cdp.intercept_frame_file_chooser(session, false).await;
+                }
+            } => {}
+        }
+        drop(ending);
+    });
+}
+
+async fn enable_file_chooser_on_frames(shared: &Shared) {
+    let frames: Vec<TargetSession> = {
+        let mut state = lock(&shared.state);
+        state.frames.retain(|(_, gone)| !gone.is_cancelled());
+        state
+            .frames
+            .iter()
+            .map(|(session, _)| session.clone())
+            .collect()
+    };
+    for session in frames {
+        if let Err(error) = shared
+            .cdp
+            .intercept_frame_file_chooser_opening(&session, true)
+            .await
+        {
+            tracing::debug!(%error, "an out-of-process frame went before file chooser interception enabled");
+        }
+    }
+}
+
 /// Turns `Runtime` on in each of the page's out-of-process frames, once a
 /// call listens to `console` or `page_error`; a frame gone meanwhile has
 /// nothing more to report, and one that does not answer holds the page's
@@ -790,6 +984,19 @@ async fn enable_runtime_on_frames(shared: &Shared) {
 }
 
 impl PageEvents {
+    /// Shared latest-frame slot fed by Live view screencast frames for this
+    /// page so Timeline capture reuses them when watched.
+    pub(crate) fn latest_frame(&self) -> LatestFrame {
+        self.shared.latest_frame.clone()
+    }
+
+    /// Last known URL of the page's main frame, read purely from in-memory
+    /// state with zero CDP commands.
+    pub(crate) fn current_url(&self) -> Option<String> {
+        let url = lock(&self.shared.state).url.clone();
+        (!url.is_empty()).then_some(url)
+    }
+
     /// Returns a weak handle for the page's interception to check whether a
     /// request's response body is wanted and to stage wire bytes read at the
     /// response stage.
@@ -808,8 +1015,12 @@ impl PageEvents {
         events: Events,
         refusals: Refusals,
         wait: Deadline,
-        observer: Option<Observer>,
+        options: PageEventsOptions,
     ) -> Self {
+        let PageEventsOptions {
+            observer,
+            trace_capture,
+        } = options;
         let cdp = CdpPage::of(&driver);
         let followed = cdp.followed_events();
         let state_owner = run.identity.owner().state_owner();
@@ -818,6 +1029,11 @@ impl PageEvents {
                 .unwrap_or(usize::MAX);
         let observer_staged_limit = staged_byte_limit.min(u32::MAX as usize);
         let (observing, observer_task) = build_observing(observer, observer_staged_limit);
+        let latest_frame = if trace_capture.is_some() {
+            LatestFrame::new(run.identity.clock(), run.trace.clone())
+        } else {
+            LatestFrame::disabled()
+        };
         let shared = Arc::new(Shared {
             page_id,
             cdp,
@@ -846,12 +1062,14 @@ impl PageEvents {
             document: watch::Sender::new(Document::blank()),
             human_paused: watch::Sender::new(false),
             observer_staged_limit,
+            file_chooser_ops: AsyncMutex::owned((), run.identity.owner().state_owner()),
+            latest_frame,
             run,
         });
         if let Some(task) = observer_task {
             shared.spawn(run_observer(Arc::clone(&shared), task));
         }
-        shared.spawn(read(followed, Arc::clone(&shared)));
+        shared.spawn(read(followed, Arc::clone(&shared), trace_capture));
         shared.spawn(document::watch_idle(Arc::clone(&shared)));
         Self { shared }
     }
@@ -874,13 +1092,16 @@ impl PageEvents {
                 let events = shared.cdp.frame_events(&session);
                 // Listed before its console is asked for, so a call that
                 // listens from now turns it on here, or finds it on.
-                let console = if kind == ChildKind::Frame {
+                let (console, file_chooser) = if kind == ChildKind::Frame {
                     let mut state = lock(&shared.state);
                     state.frames.retain(|(_, gone)| !gone.is_cancelled());
                     state.frames.push((session.clone(), gone.clone()));
-                    state.runtime_since.is_some()
+                    (
+                        state.runtime_since.is_some(),
+                        state.file_chooser_intercepting,
+                    )
                 } else {
-                    false
+                    (false, false)
                 };
                 match shared.cdp.follow_frame_network(&session).await {
                     Ok(()) => {
@@ -888,6 +1109,14 @@ impl PageEvents {
                             && let Err(failure) = shared.cdp.follow_frame_console(&session).await
                         {
                             tracing::debug!(%failure, "an out-of-process frame went before its console was read");
+                        }
+                        if file_chooser
+                            && let Err(failure) = shared
+                                .cdp
+                                .intercept_frame_file_chooser(&session, true)
+                                .await
+                        {
+                            tracing::debug!(%failure, "an out-of-process frame went before file chooser interception enabled");
                         }
                         shared.spawn(read_frame(events, gone, session, Arc::clone(&shared)));
                     }
@@ -988,7 +1217,8 @@ impl PageEvents {
         let id = state.next_listener;
         state.next_listener += 1;
         // A page that went arms nothing: the call answers at once.
-        if !*self.shared.closed.borrow() {
+        let open = !*self.shared.closed.borrow();
+        if open {
             state.listeners.entry(event).or_default().push(Listener {
                 id,
                 for_model,
@@ -996,19 +1226,35 @@ impl PageEvents {
                 overflowed: Some(overflowed),
             });
         }
-        let runtime = needs_runtime && state.runtime_since.is_none();
+        let runtime = open && needs_runtime && state.runtime_since.is_none();
         if runtime {
             state.runtime_since = Some(millis_since_epoch(self.shared.clock.wall()));
+            state.arming_count += 1;
             self.shared.arming.send_replace(true);
         }
+        let file_chooser_gen =
+            if open && event == PageEventName::FileChooser && !state.file_chooser_intercepting {
+                state.file_chooser_intercepting = true;
+                state.file_chooser_generation += 1;
+                state.arming_count += 1;
+                self.shared.arming.send_replace(true);
+                Some(state.file_chooser_generation)
+            } else {
+                None
+            };
         drop(state);
+        let armed = if runtime {
+            Some(arm_runtime(&self.shared))
+        } else {
+            file_chooser_gen.map(|generation| arm_file_chooser(&self.shared, generation))
+        };
         Listening {
             shared: Arc::clone(&self.shared),
             event,
             id,
             events,
             overflowed: overflow,
-            armed: runtime.then(|| arm_runtime(&self.shared)),
+            armed,
         }
     }
 
@@ -1081,6 +1327,7 @@ impl PageEvents {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
         state.kept = Latest::default();
         state.requested = Latest::default();
         state.staged.clear();
@@ -1100,6 +1347,7 @@ impl PageEvents {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
         state.kept = Latest::default();
         state.requested = Latest::default();
         state.staged.clear();
@@ -1204,39 +1452,68 @@ impl PageEvents {
         lock(&self.shared.state).download_started
     }
 
-    /// Disables `Runtime` on the page and every attached out-of-process frame
-    /// if a `page.on` listener enabled it during this request, after waiting
-    /// for any in-flight arming to finish (owner decision 2026-11-10; #2182).
-    /// Returns `true` when `Runtime` was never enabled or every `Runtime.disable`
-    /// succeeded, and `false` if any disable failed so the page closes.
+    /// Looks up a previously opened file chooser by its [`FileChooserId`]
+    /// without consuming it (used for upfront validation before staging files).
+    pub(crate) fn file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        lock(&self.shared.state).file_choosers.get(&id.0).cloned()
+    }
+
+    /// Consumes a pending file chooser by its [`FileChooserId`] so each handle
+    /// can be answered at most once.
+    pub(crate) fn take_file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        lock(&self.shared.state).file_choosers.remove(&id.0)
+    }
+
+    /// Disables `Runtime` (and file chooser interception) on the page and
+    /// every attached out-of-process frame if a `page.on` listener enabled
+    /// them during this request, after waiting for any in-flight arming to
+    /// finish (owner decision 2026-11-10; #2182).
+    /// Returns `true` when neither was enabled or every disable succeeded,
+    /// and `false` if any disable failed so the page closes.
     pub(crate) async fn disable_runtime_for_release(&self) -> bool {
         if let Some(arming) = self.arming() {
             arming.await;
         }
-        let frames: Option<Vec<TargetSession>> = {
+        let (disable_runtime, disable_chooser, frames): (bool, bool, Vec<TargetSession>) = {
             let mut state = lock(&self.shared.state);
-            if state.runtime_since.take().is_none() {
-                None
-            } else {
-                state.frames.retain(|(_, gone)| !gone.is_cancelled());
-                Some(
-                    state
-                        .frames
-                        .iter()
-                        .map(|(session, _)| session.clone())
-                        .collect(),
-                )
+            let runtime = state.runtime_since.take().is_some();
+            let chooser = std::mem::take(&mut state.file_chooser_intercepting)
+                | std::mem::take(&mut state.file_chooser_armed);
+            if !runtime && !chooser {
+                return true;
             }
+            state.frames.retain(|(_, gone)| !gone.is_cancelled());
+            let frames = state
+                .frames
+                .iter()
+                .map(|(session, _)| session.clone())
+                .collect();
+            (runtime, chooser, frames)
         };
-        let Some(frames) = frames else {
-            return true;
-        };
-        if self.shared.cdp.stop_console().await.is_err() {
-            return false;
-        }
-        for session in frames {
-            if self.shared.cdp.stop_frame_console(&session).await.is_err() {
+        if disable_runtime {
+            if self.shared.cdp.stop_console().await.is_err() {
                 return false;
+            }
+            for session in &frames {
+                if self.shared.cdp.stop_frame_console(session).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        if disable_chooser {
+            if self.shared.cdp.stop_file_chooser().await.is_err() {
+                return false;
+            }
+            for session in &frames {
+                if self
+                    .shared
+                    .cdp
+                    .intercept_frame_file_chooser(session, false)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
         true
@@ -1297,6 +1574,26 @@ impl PageEvents {
         lock(&self.shared.state).requested.keep(request_id, body);
     }
 
+    /// Records a navigation document's `document.characterSet` on the tracked
+    /// request `request_id` and updates any already-kept [`BodyHandle`] in
+    /// place without re-reading disk (ADR 0119).
+    pub(crate) fn record_document_encoding(&self, request_id: &str, encoding: &str) {
+        let mut state = lock(&self.shared.state);
+        if let Some(tracked) = state
+            .requests
+            .get_mut(browser_id(request_id))
+            .filter(|tracked| tracked.request.request_id == request_id)
+            && let Some(response) = &mut tracked.response
+        {
+            response.encoding = Some(encoding.to_owned());
+        }
+        if let Some(canonical) = canonical_encoding(encoding)
+            && let Some(Ok(handle)) = state.kept.get_mut(request_id)
+        {
+            canonical.clone_into(&mut handle.encoding);
+        }
+    }
+
     /// The body the page keeps for the request `request_id`, a file in the
     /// Run's folder that reading needs no browser for: one a waiter or
     /// `page.request` kept, or the error it keeps instead.
@@ -1344,9 +1641,18 @@ impl PageEvents {
     /// The body of the response to the request `request_id`, once it
     /// ended, as [`body`](Self::body) answers it, with no deadline.
     async fn ended_body(&self, request_id: &str, form: Form) -> Result<BodyHandle, CallError> {
+        struct EndedRequest {
+            url: String,
+            ended: Ended,
+            received: u64,
+            expected: Option<u64>,
+            document_encoding: Option<String>,
+            content_type: Option<String>,
+        }
+
         let shared = &self.shared;
         let mut waits = false;
-        let (url, ended, received, expected) = loop {
+        let finished = loop {
             let changed = shared.changed.notified();
             {
                 let state = lock(&shared.state);
@@ -1364,15 +1670,16 @@ impl PageEvents {
                     return Err(unavailable("", request_id, form));
                 };
                 if let Some(ended) = &tracked.ended {
-                    break (
-                        tracked.request.url.clone(),
-                        ended.clone(),
-                        tracked.received,
-                        tracked
-                            .response
-                            .as_ref()
-                            .and_then(|response| declared_length(&response.headers)),
-                    );
+                    let response = tracked.response.as_ref();
+                    break EndedRequest {
+                        url: tracked.request.url.clone(),
+                        ended: ended.clone(),
+                        received: tracked.received,
+                        expected: response.and_then(|resp| declared_length(&resp.headers)),
+                        document_encoding: response.and_then(|resp| resp.encoding.clone()),
+                        content_type: response
+                            .and_then(|resp| resp.headers.get("content-type").cloned()),
+                    };
                 }
             }
             if *shared.gone.borrow() {
@@ -1394,20 +1701,51 @@ impl PageEvents {
             .requests
             .get(browser_id(request_id))
             .is_some_and(|tracked| tracked.response.is_some());
-        match ended {
-            Ended::Cut => Err(cut(&url, received, expected)),
+        match finished.ended {
+            Ended::Cut => Err(cut(&finished.url, finished.received, finished.expected)),
             Ended::Failed(error) if responded && cut_by(&error) => {
-                Err(cut(&url, received, expected))
+                Err(cut(&finished.url, finished.received, finished.expected))
             }
-            Ended::Failed(_) => Err(unavailable(&url, request_id, form)),
+            Ended::Failed(_) => Err(unavailable(&finished.url, request_id, form)),
             Ended::Finished => {
-                match read_body(shared, request_id, &url, (received, expected), None).await {
-                    Ok(handle) => Ok(handle),
+                let hint = BodyEncodingHint::new(
+                    finished.document_encoding.as_deref(),
+                    finished.content_type.as_deref(),
+                );
+                match read_body(
+                    shared,
+                    request_id,
+                    &finished.url,
+                    (finished.received, finished.expected),
+                    None,
+                    hint,
+                )
+                .await
+                {
+                    Ok(mut handle) => {
+                        reconcile_handle_encoding(&lock(&shared.state), request_id, &mut handle);
+                        Ok(handle)
+                    }
                     Err(Unread::PastLimit(exceeded)) => Err(exceeded),
-                    Err(Unread::Gone) => Err(unavailable(&url, request_id, form)),
+                    Err(Unread::Gone) => Err(unavailable(&finished.url, request_id, form)),
                 }
             }
         }
+    }
+}
+
+/// Reconciles `handle.encoding` against a navigation document encoding recorded
+/// on `request_id` while `read_body` was in flight (ADR 0119).
+fn reconcile_handle_encoding(state: &State, request_id: &str, handle: &mut BodyHandle) {
+    if let Some(canonical) = state
+        .requests
+        .get(browser_id(request_id))
+        .filter(|tracked| tracked.request.request_id == request_id)
+        .and_then(|tracked| tracked.response.as_ref())
+        .and_then(|response| response.encoding.as_deref())
+        .and_then(canonical_encoding)
+    {
+        canonical.clone_into(&mut handle.encoding);
     }
 }
 
@@ -1446,9 +1784,10 @@ async fn read_body(
     url: &str,
     counted: (u64, Option<u64>),
     preloaded: Option<StagedBody>,
+    hint: BodyEncodingHint<'_>,
 ) -> Result<BodyHandle, Unread> {
     let bytes = judged_body(shared, request_id, url, counted, preloaded, None).await?;
-    match shared.run.files.store_body(bytes).await {
+    match shared.run.files.store_body(bytes, hint).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             tracing::warn!(%error, "a response's body was not stored");
@@ -1791,6 +2130,7 @@ fn answer_every_waiter(shared: &Shared) {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
     }
     shared.gone.send_replace(true);
     shared.changed.notify_waiters();
@@ -1808,18 +2148,92 @@ fn millis_since_epoch(wall: SystemTime) -> f64 {
 /// lost events, its reader's having fallen behind: its waiters, body reads
 /// and listeners raise `page_events_lost`, as the page's close, which the
 /// Run trace records, makes every call on it do.
-async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
+async fn read(
+    mut followed: FollowedEvents,
+    shared: Arc<Shared>,
+    trace_capture: Option<TraceCaptureStage>,
+) {
     let mut closed = shared.closed.subscribe();
+    // Enable `Console` here (not during page opening -> `C7.opening_commands`
+    // unchanged, `C7.release_commands == 0`, zero `Runtime.enable`) only when
+    // the Session handed down an active `TraceCaptureStage`, and poll it
+    // concurrently with `followed.next()`.
+    let mut pending_console: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> =
+        if trace_capture.is_some() && shared.run.trace.is_timeline_active() {
+            let cdp = shared.cdp.clone();
+            Some(Box::pin(async move {
+                cdp.enable_console().await;
+            }))
+        } else {
+            None
+        };
+    // Periodic visual frame capture (`trace.frame_interval`) runs on this same
+    // reader task via a single-flight future so `C7.page_tasks` spawns zero
+    // extra tasks and `followed.next()` never stalls on a screenshot command.
+    let frame_stage = trace_capture.filter(|stage| !stage.frame_interval().is_zero());
+    let mut frame_ticker = frame_stage.as_ref().map(|stage| {
+        let period = stage.frame_interval();
+        let mut ticker = tokio::time::interval_at(shared.clock.now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker
+    });
+    let mut pending_frame: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+
     loop {
-        let event = tokio::select! {
+        let next_event = tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => break,
-            event = followed.next() => event,
+            () = async {
+                if let Some(fut) = pending_console.as_mut() {
+                    fut.await;
+                }
+            }, if pending_console.is_some() => {
+                pending_console = None;
+                None
+            }
+            () = async {
+                if let Some(fut) = pending_frame.as_mut() {
+                    fut.await;
+                }
+            }, if pending_frame.is_some() => {
+                pending_frame = None;
+                None
+            }
+            () = async {
+                if let Some(ticker) = frame_ticker.as_mut() {
+                    let _ = ticker.tick().await;
+                }
+            }, if frame_ticker.is_some() => {
+                if !shared.run.trace.is_timeline_active() {
+                    frame_ticker = None;
+                } else if pending_frame.is_none()
+                    && let Some(stage) = frame_stage.clone()
+                {
+                    let driver = shared.driver.clone();
+                    let latest = shared.latest_frame.clone();
+                    let page_id = shared.page_id();
+                    let url = {
+                        let current = lock(&shared.state).url.clone();
+                        (!current.is_empty()).then_some(current)
+                    };
+                    pending_frame = Some(Box::pin(async move {
+                        stage
+                            .record_periodic_frame(&driver, &latest, &page_id, url)
+                            .await;
+                    }));
+                }
+                None
+            }
+            event = followed.next() => {
+                let Some(event) = event else {
+                    break;
+                };
+                Some(event)
+            }
         };
-        let Some(event) = event else {
-            break;
-        };
-        take_in(&shared, event, None).await;
+        if let Some(event) = next_event {
+            take_in(&shared, event, None).await;
+        }
     }
     let _ = lock(&shared.state).observing.take();
     let lost = followed.fell_behind() && !*closed.borrow();
@@ -1956,11 +2370,34 @@ fn emit_with<T: serde::Serialize>(
 /// out-of-process frames on `session`, as it changes the page's state and
 /// sends the page's events it makes.
 async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&TargetSession>) {
+    if let FollowedEvent::ConsoleAdded(added) = event {
+        // Route `Console.messageAdded` directly to the Run trace Timeline
+        // without `emit_with` (`C1.page_events_no_listener == 0`) and skip
+        // formatting completely when Timeline recording is off.
+        if shared.run.trace.is_timeline_active() {
+            shared
+                .run
+                .trace
+                .timeline_enqueue(TimelineRecord {
+                    page_id: Some(shared.page_id().0),
+                    name: Some("console".to_owned()),
+                    url: added.url().map(str::to_owned),
+                    level: Some(added.level().to_owned()),
+                    message: Some(added.text().to_owned()),
+                    ..TimelineRecord::new(TimelineKind::Console)
+                })
+                .await;
+        }
+        return;
+    }
     let FollowedEvent::LoadingFailed(failed) = event else {
-        let job = {
+        let (job, trace_record) = {
             let mut guard = lock(&shared.state);
             take_in_locked(shared, &mut guard, event, session)
         };
+        if let Some(record) = trace_record {
+            shared.run.trace.timeline_enqueue(record).await;
+        }
         if let Some((observing, job)) = job {
             enqueue_observer(shared, observing, job).await;
         }
@@ -1980,17 +2417,21 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
 
 /// Takes in an event other than a request's failure, under the page's
 /// state's lock, returning any matching response queued for the page's
-/// observer so it can be sent after the lock drops.
+/// observer and any Timeline network record so both run after the lock drops.
 fn take_in_locked(
     shared: &Arc<Shared>,
     state: &mut State,
     event: FollowedEvent,
     session: Option<&TargetSession>,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     match event {
-        FollowedEvent::RequestSent(sent) => return sent_request(shared, state, sent, session),
+        FollowedEvent::RequestSent(sent) => {
+            return (sent_request(shared, state, sent, session), None);
+        }
         FollowedEvent::ResponseReceived(received) => {
-            let tracked = state.requests.get_mut(received.network_id())?;
+            let Some(tracked) = state.requests.get_mut(received.network_id()) else {
+                return (None, None);
+            };
             let mut response = received.response().of(&tracked.request.request_id);
             response.redirect_chain.clone_from(&tracked.redirect_hops);
             tracked.from_the_network = received.response().came_from_the_network();
@@ -2034,6 +2475,12 @@ fn take_in_locked(
         FollowedEvent::DownloadWillBegin => {
             state.download_started = true;
         }
+        FollowedEvent::FileChooserOpened {
+            multiple,
+            backend_node_id,
+        } => {
+            file_chooser_opened(shared, state, session, multiple, backend_node_id);
+        }
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }
         | FollowedEvent::Lifecycle { .. }) => {
@@ -2050,24 +2497,118 @@ fn take_in_locked(
                                 .get(id)
                                 .is_some_and(|tracked| tracked.ended.is_none())
                     });
+                    state.file_choosers = Latest::default();
                 }
                 document::take_in(shared, state, event);
             }
         }
         event => take_in_other(shared, state, event),
     }
-    None
+    (None, None)
+}
+
+/// Records and emits one `Page.fileChooserOpened` event under `state`'s lock.
+fn file_chooser_opened(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    session: Option<&TargetSession>,
+    multiple: bool,
+    backend_node_id: Option<i64>,
+) {
+    if let Some(permit) = will_emit(state, PageEventName::FileChooser) {
+        state.next_file_chooser += 1;
+        let page_id = shared.page_id();
+        let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
+        state.file_choosers.keep(
+            file_chooser_id.0.clone(),
+            PendingFileChooser {
+                session: session.cloned(),
+                backend_node_id,
+                is_multiple: multiple,
+            },
+        );
+        send_encoded(
+            state,
+            permit,
+            &PAGE_FILE_CHOOSER,
+            &PageFileChooser {
+                page_id,
+                file_chooser_id,
+                is_multiple: multiple,
+            },
+        );
+    }
+}
+
+/// Builds a [`TimelineRecord`] for a completed browser request directly from
+/// its tracked request and response metadata without touching `emit_with`.
+fn timeline_network_record(shared: &Shared, tracked: &Tracked) -> TimelineRecord {
+    let status = tracked.response.as_ref().map(|resp| resp.status);
+    let mime_type = tracked.response.as_ref().and_then(|resp| {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+    });
+    let request_headers = tracked
+        .request
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let response_headers = tracked
+        .response
+        .as_ref()
+        .map(|resp| {
+            resp.headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let duration_ms = u64::try_from(
+        shared
+            .clock
+            .now()
+            .saturating_duration_since(tracked.started_at)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let outcome = tracked
+        .response
+        .as_ref()
+        .map(|resp| resp.status_text.clone())
+        .filter(|text| !text.is_empty());
+    TimelineRecord {
+        page_id: Some(shared.page_id().0),
+        name: Some("network".to_owned()),
+        url: Some(tracked.request.url.clone()),
+        duration_ms: Some(duration_ms),
+        outcome,
+        status,
+        method: Some(tracked.request.method.clone()),
+        level: Some("browser".to_owned()),
+        network: Some(NetworkTraceDetail {
+            resource_type: Some(tracked.request.resource_type.clone()),
+            mime_type,
+            body_size: Some(tracked.received),
+            tier: Some("browser".to_owned()),
+            request_headers,
+            response_headers,
+        }),
+        ..TimelineRecord::new(TimelineKind::Network)
+    }
 }
 
 /// Records a request's completion (`Network.loadingFinished`), returning any
-/// matching response job to enqueue onto the page's observer after releasing
-/// `state`.
+/// matching response job to enqueue onto the page's observer and any Timeline
+/// network record to enqueue onto the Run trace after releasing `state`.
 fn finished_request(
     shared: &Arc<Shared>,
     state: &mut State,
     network_id: &str,
     encoded_length: f64,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     let cut_received = state.requests.get(network_id).and_then(|tracked| {
         tracked.response.as_ref().and_then(|response| {
             let staged_cut = match state.staged.get(network_id) {
@@ -2107,6 +2648,7 @@ fn finished_request(
         })
     });
     let mut job = None;
+    let mut trace_record = None;
     if let Some(staged_received) = cut_received {
         state.staged.remove(network_id);
         if let Some(tracked) = state.requests.get_mut(network_id) {
@@ -2115,6 +2657,9 @@ fn finished_request(
         }
     } else if let Some(tracked) = state.requests.get_mut(network_id) {
         tracked.ended = Some(Ended::Finished);
+        if shared.run.trace.is_timeline_active() {
+            trace_record = Some(timeline_network_record(shared, tracked));
+        }
         let has_response = tracked.response.is_some();
         let emit_finished = will_emit(state, PageEventName::RequestFinished);
         let needs_waiters_or_observer =
@@ -2155,7 +2700,7 @@ fn finished_request(
     ended(shared, state, network_id);
     document::ended(shared, state, network_id);
     shared.changed.notify_waiters();
-    job
+    (job, trace_record)
 }
 
 /// Records the redirected prior hop's response and finished events, returning
@@ -2280,6 +2825,7 @@ fn sent_request(
             redirect_hops,
             session: session.cloned(),
             response: None,
+            started_at: shared.clock.now(),
             answered_at: None,
             received: 0,
             from_the_network: false,
@@ -2494,6 +3040,10 @@ fn answer_waiters(
     let stopping = identity.owner().child_token();
     identity.spawn(async move {
         let request_id = request.request_id.clone();
+        let hint = BodyEncodingHint::new(
+            response.encoding.as_deref(),
+            response.headers.get("content-type").map(String::as_str),
+        );
         let kept = tokio::select! {
             biased;
             () = stopping.cancelled() => return,
@@ -2503,12 +3053,14 @@ fn answer_waiters(
                 &request.url,
                 (received, declared),
                 staged,
+                hint,
             ) => kept,
         };
         let gone = matches!(kept, Err(Unread::Gone));
         match kept {
-            Ok(handle) => {
+            Ok(mut handle) => {
                 let mut state = lock(&shared.state);
+                reconcile_handle_encoding(&state, &request_id, &mut handle);
                 state.kept.keep(request_id.clone(), Ok(handle));
                 state.staged.remove(browser_id(&request_id));
             }

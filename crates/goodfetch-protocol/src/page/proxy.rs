@@ -803,11 +803,11 @@ pub const PROXY_KIND: Setting = Setting {
 /// `proxy.country` (ADRs 0021 and 0092).
 pub const PROXY_COUNTRY: Setting = Setting {
     name: "proxy.country",
-    description: "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it (`setting_locked`).",
+    description: "The country, an ISO 3166-1 alpha-2 code such as `US`, a Session's proxy exit is in. None by default: any country the provider offers. A country the provider does not offer for the Session's proxy kind is refused with `setting_invalid` when the Session opens. A Recipe never sets it, and a Client acting for a model is refused with `setting_locked`.",
     kind: ValueKind::Shape(&COUNTRY_CODE_SHAPE),
     default: none,
     clearable: true,
-    authority: Authority::NotByRecipe,
+    authority: Authority::NotByRecipeOrModel,
     weakens: None,
     fixed_for_run: false,
     unbuilt: None,
@@ -815,14 +815,14 @@ pub const PROXY_COUNTRY: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `proxy.sticky_lifetime` (ADR 0021).
+/// `proxy.sticky_lifetime` (ADRs 0021 and 0092).
 pub const PROXY_STICKY_LIFETIME: Setting = Setting {
     name: "proxy.sticky_lifetime",
-    description: "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes.",
+    description: "How long, in milliseconds, a Session asks its provider to keep its proxy exit: the provider's longest when unset. A Session that outlives it is named by the Run report's `proxy_exit_may_change` warning; the engine never looks the exit up. A `list` server's exit never changes. A Recipe may set it; a Client acting for a model is refused with `setting_locked`.",
     kind: ValueKind::Duration,
     default: none,
     clearable: true,
-    authority: Authority::Every,
+    authority: Authority::NotByModel,
     weakens: None,
     fixed_for_run: false,
     unbuilt: None,

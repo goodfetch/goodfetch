@@ -20,12 +20,11 @@ import {
 } from "@goodfetch/collie-client";
 import {
   fromWire,
-  limitList,
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  registerModelCrawlRunOpener,
   startCallOptions,
-  timeoutOf,
   toWire,
   type ClientConnection,
   type PreparedRecording,
@@ -58,17 +57,13 @@ import {
   type RunCompareQualityResult,
   type Seed,
 } from "./generated/index.ts";
-import {
-  settingsOnWire,
-  warnDeprecatedSettings,
-  type CrawlSettings,
-  type FoxhoundSettings,
-} from "./generated/settings.ts";
+import type { CrawlSettings, FoxhoundSettings } from "./generated/settings.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
 import { mapSite, type MapOptions } from "./map.ts";
 import { readUrl, type ReadOptions } from "./read.ts";
+import { prepareRunInputs } from "./run-inputs.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
 /**
@@ -242,6 +237,12 @@ export class Foxhound extends BaseConnection<
         if (this.#crawlRuns.get(run.id()) === run) this.#crawlRuns.delete(run.id());
       },
     };
+    registerModelCrawlRunOpener(this, (runId) =>
+      this.#connection.openRunWith(
+        "openCrawlRun",
+        (host) => new CrawlRunView(host, runId, this.#crawlHost, true),
+      ),
+    );
     connection.serve("crawl_request.handle", async (params, signal) =>
       this.#handle(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the engine's requests are not validated beyond `hello`'s protocol version (STYLE.md): `crawl_request.handle` carries its params as the catalog types them, read in camelCase.
@@ -449,28 +450,16 @@ export class Foxhound extends BaseConnection<
       checkCrawlStartable(crawl, options.seeds);
       await checkSeedPayloads(crawl, options.seeds);
     }
-    const settings = settingsOnWire(options.settings);
-    const limits = limitList(options.limits);
-    const timeout = timeoutOf(options.timeout, "timeout.run");
-    const detached = options.detached === true;
-    const prepared = await this.#connection.prepareRecording(options.recording);
-    const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
+    const {
+      params: runInputs,
+      detached,
+      recordPath,
+    } = await prepareRunInputs(this.#connection, options);
     const callOptions = startCallOptions(options);
-    // The start carries the project file `connect()` read (ADR 0083).
-    const project = this.#connection.project();
     const params: CrawlStartParams = {
       ...crawlShape(target),
       seeds: [...options.seeds],
-      ...(options.runId === undefined ? {} : { runId: options.runId }),
-      ...(options.checkpoint === undefined ? {} : { checkpoint: options.checkpoint }),
-      ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
-      ...(limits.length === 0 ? {} : { limits }),
-      ...(timeout === undefined ? {} : { timeout }),
-      ...(settings === undefined ? {} : { settings }),
-      ...(prepared.recording === undefined ? {} : { recording: prepared.recording }),
-      ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
-      ...(project === undefined ? {} : { project }),
-      ...(detached ? { detached } : {}),
+      ...runInputs,
     };
     const pool =
       workerPlan !== undefined && workerTarget !== undefined
@@ -478,10 +467,7 @@ export class Foxhound extends BaseConnection<
         : undefined;
     const starting = this.#connection.startRun(
       "crawl.start",
-      () => {
-        warnDeprecatedSettings(params.settings);
-        return this.#crawlHost.calls.call("crawl.start", params, callOptions);
-      },
+      () => this.#crawlHost.calls.call("crawl.start", params, callOptions),
       (host, started) => {
         const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached, recordPath);
         this.#crawlRuns.set(run.id(), run);

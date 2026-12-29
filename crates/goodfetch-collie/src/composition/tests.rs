@@ -49,3 +49,29 @@ fn collies_engine_registers_a_provider_for_each_scheme_of_adr_0015s_list() {
 
     assert_eq!(missing, Vec::<&str>::new());
 }
+
+#[test]
+fn collies_composition_includes_document_convert() {
+    assert!(
+        composition()
+            .operations()
+            .any(|operation| operation == "document.convert"),
+        "Collie composition must register document.convert"
+    );
+}
+
+#[cfg(feature = "executable")]
+#[rstest::rstest]
+#[case::multi_session_no_raw_cdp(false, false)]
+#[case::single_session_with_raw_cdp(true, true)]
+fn browser_host_composition_excludes_document_convert(
+    #[case] single_session: bool,
+    #[case] allow_raw_cdp: bool,
+) {
+    assert!(
+        !super::browser_host_composition(single_session, allow_raw_cdp)
+            .operations()
+            .any(|operation| operation == "document.convert"),
+        "Browser host composition (single_session={single_session}, allow_raw_cdp={allow_raw_cdp}) must exclude document.convert (ADR 0096)"
+    );
+}

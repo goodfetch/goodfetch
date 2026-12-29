@@ -16,7 +16,10 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{Listening, PageEvents, Refusals, Requested, StagedBody, listener_fell_behind, lock};
+use super::{
+    Listening, PageEvents, PageEventsOptions, Refusals, Requested, StagedBody,
+    listener_fell_behind, lock,
+};
 use crate::access_mode::runtime_under_stealth;
 use crate::cdp::TargetSession;
 use crate::cdp::driver::PageDriver;
@@ -74,7 +77,7 @@ pub(crate) fn started(
             live.run.identity.settings().map(RunSettings::resolved),
             &TIMEOUT_WAIT,
         ),
-        None,
+        PageEventsOptions::default(),
     )
 }
 
@@ -162,7 +165,8 @@ fn each_listened_event_is_the_catalogs(
         PageEventName::DomContentLoaded,
         PageEventName::Crash,
         PageEventName::Close,
-        PageEventName::Popup
+        PageEventName::Popup,
+        PageEventName::FileChooser
     )]
     event: PageEventName,
 ) {
@@ -451,7 +455,10 @@ fn started_with_observer(
             live.run.identity.settings().map(RunSettings::resolved),
             &TIMEOUT_WAIT,
         ),
-        observer,
+        PageEventsOptions {
+            observer,
+            trace_capture: None,
+        },
     )
 }
 
@@ -2121,6 +2128,482 @@ fn unjudged_redirected_document_carries_its_redirect_chain() {
                     refresh: false,
                 }]
             );
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn oopif_file_chooser_child() -> Child {
+    Child {
+        kind: ChildKind::Frame,
+        parent: TargetSession(replay::SESSION.to_owned()),
+        session: TargetSession(IFRAME.to_owned()),
+        target: "iframe-fc".to_owned(),
+        url: "https://cross-origin.test/".to_owned(),
+        gone: CancellationToken::new(),
+    }
+}
+
+fn main_file_chooser_opened(backend_node_id: i64) -> Value {
+    event(
+        "Page.fileChooserOpened",
+        json!({
+            "frameId": replay::FRAME,
+            "mode": "selectSingle",
+            "backendNodeId": backend_node_id,
+        }),
+    )
+}
+
+/// An arm failure resets file-chooser interception state so a retry succeeds,
+/// out-of-process iframe `Page.fileChooserOpened` events reach `page.file_chooser`
+/// listeners with the OOPIF session attached, and `take_file_chooser` consumes a
+/// handle once.
+#[test]
+fn file_chooser_oopif_arm_failure_recovers_and_handle_is_single_use() {
+    use goodfetch_protocol::page::files::FileChooserId;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-fc".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let scenario = async {
+            let child = oopif_file_chooser_child();
+            let (held, ()) = tokio::join!((events.frames())(&child), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Network.enable");
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            });
+            assert!(held);
+
+            // 1. Arm failure resets `file_chooser_intercepting` so a subsequent listener retries.
+            let failed_listener = events.listen(PageEventName::FileChooser, false);
+            let fail_cmd = played.command().await;
+            assert_eq!(fail_cmd["method"], "Page.setInterceptFileChooserDialog");
+            assert_eq!(fail_cmd["params"]["enabled"], json!(true));
+            assert!(
+                played
+                    .send(&[json!({
+                        "id": fail_cmd["id"],
+                        "sessionId": fail_cmd["sessionId"],
+                        "error": { "code": -32000, "message": "temporary refusal" },
+                    })])
+                    .await
+            );
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+            drop(failed_listener);
+
+            // 2. Second listener retries arming on both main session and OOPIF.
+            let mut listener = events.listen(PageEventName::FileChooser, false);
+            let mut armed_commands = Vec::new();
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(true));
+                armed_commands.push(cmd["sessionId"].clone());
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            assert_eq!(armed_commands, vec![json!(replay::SESSION), json!(IFRAME)]);
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+
+            // 3. OOPIF `Page.fileChooserOpened` reaches `page.file_chooser` with OOPIF session.
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.fileChooserOpened",
+                        "sessionId": IFRAME,
+                        "params": {
+                            "frameId": "iframe-frame",
+                            "mode": "selectMultiple",
+                            "backendNodeId": 42,
+                        },
+                    })])
+                    .await
+            );
+            let heard = listener
+                .heard()
+                .await
+                .expect("OOPIF file_chooser event must be emitted");
+            assert_eq!(heard["is_multiple"], json!(true));
+            let oopif_id = FileChooserId(heard["file_chooser_id"].as_str().unwrap().to_owned());
+            let taken = events
+                .take_file_chooser(&oopif_id)
+                .expect("OOPIF chooser must be registered");
+            assert_eq!(taken.session, Some(TargetSession(IFRAME.to_owned())));
+            assert_eq!(taken.backend_node_id, Some(42));
+            assert!(taken.is_multiple);
+            assert!(events.take_file_chooser(&oopif_id).is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = scenario => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Main-frame navigation clears pending file choosers, and dropping the last
+/// `file_chooser` listener disarms interception on page and OOPIF and stops
+/// recording new choosers.
+#[test]
+fn file_chooser_oopif_clears_on_navigation_and_disarms_on_drop() {
+    use goodfetch_protocol::page::files::FileChooserId;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-fc".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let scenario = async {
+            let child = oopif_file_chooser_child();
+            let (held, ()) = tokio::join!((events.frames())(&child), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Network.enable");
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            });
+            assert!(held);
+
+            let mut listener = events.listen(PageEventName::FileChooser, false);
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(true));
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+
+            // 1. Main-frame navigation invalidates pending file choosers.
+            assert!(played.send(&[main_file_chooser_opened(99)]).await);
+            let before_nav = listener.heard().await.expect("main-frame file_chooser");
+            let stale_id =
+                FileChooserId(before_nav["file_chooser_id"].as_str().unwrap().to_owned());
+            assert!(events.file_chooser(&stale_id).is_some());
+
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let nav_events = [
+                frame_navigated_event(replay::FRAME, "loader-2", "https://login.test/next"),
+                event("Page.loadEventFired", json!({ "timestamp": 3.0 })),
+            ];
+            assert!(played.send(&nav_events).await);
+            assert!(loaded.heard().await.is_some());
+            assert!(events.file_chooser(&stale_id).is_none());
+
+            // 2. Dropping the last listener disarms main + OOPIF and stops recording.
+            drop(listener);
+            let mut disarmed = Vec::new();
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(false));
+                disarmed.push(cmd["sessionId"].clone());
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            assert_eq!(disarmed, vec![json!(replay::SESSION), json!(IFRAME)]);
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+            let after_disarm = [
+                main_file_chooser_opened(101),
+                event("Page.loadEventFired", json!({ "timestamp": 4.0 })),
+            ];
+            assert!(played.send(&after_disarm).await);
+            assert!(loaded.heard().await.is_some());
+            let ignored = FileChooserId("page-fc.file-chooser-2".to_owned());
+            assert!(events.file_chooser(&ignored).is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = scenario => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `record_document_encoding` updates both the tracked request's response
+/// encoding and any already-kept `BodyHandle` in place without re-reading disk,
+/// while ignoring unrecognized labels (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test removes the stored body file to prove record_document_encoding never re-reads disk"
+)]
+fn record_document_encoding_updates_tracked_request_and_kept_handle_without_rereading_disk() {
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let url = "https://site.test/unlabelled-sjis";
+            let waiter = events.wait_for_request_finished(
+                Some(UrlPattern::glob("**/unlabelled-sjis").expect("valid glob")),
+                Form::Catalog,
+                deadline(),
+                false,
+            );
+            events.bodies().stage(
+                "req-doc".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&SHIFT_JIS)),
+            );
+            assert!(
+                played
+                    .send(&network_events(
+                        "req-doc",
+                        url,
+                        &json!({ "Content-Type": "text/html" }),
+                        64.0,
+                    ))
+                    .await
+            );
+
+            let exchange = waiter.await.expect("waiter resolves");
+            let initial = events
+                .kept(&exchange.response.request_id)
+                .expect("waiter kept body")
+                .expect("body stored");
+            assert_eq!(initial.encoding, "UTF-8");
+
+            // Remove the body file from disk: reconciling the kept handle must
+            // update `encoding` in memory without re-reading or rewriting disk.
+            std::fs::remove_file(&initial.path).expect("remove stored body file");
+
+            // An unrecognized label must not overwrite the kept handle's encoding.
+            events.record_document_encoding(&exchange.response.request_id, "no-such-encoding");
+            let after_unknown = events
+                .kept(&exchange.response.request_id)
+                .expect("handle stays kept")
+                .expect("handle stays Ok");
+            assert_eq!(after_unknown.encoding, "UTF-8");
+
+            // A recognized alias normalizes to canonical WHATWG encoding in place.
+            events.record_document_encoding(&exchange.response.request_id, "sjis");
+            let reconciled = events
+                .body(&exchange.response.request_id, Form::Catalog, deadline())
+                .await
+                .expect("reconciled handle returned from state.kept");
+            assert_eq!(reconciled.encoding, "Shift_JIS");
+            assert_eq!(reconciled.path, initial.path);
+            assert_eq!(reconciled.body, initial.body);
+
+            let tracked_encoding = lock(&events.shared.state)
+                .requests
+                .get("req-doc")
+                .and_then(|tracked| tracked.response.as_ref())
+                .and_then(|response| response.encoding.clone());
+            assert_eq!(tracked_encoding.as_deref(), Some("sjis"));
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// When `record_document_encoding` runs while `wait_for_request_finished`'s
+/// `read_body` is still in flight awaiting `Network.getResponseBody`,
+/// `answer_waiters` reconciles `handle.encoding` against the tracked
+/// `document.characterSet` under the page state lock before storing into
+/// `state.kept` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn wait_for_request_finished_reconciles_in_flight_body_with_concurrent_document_encoding() {
+    use data_encoding::BASE64;
+
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let url = "https://site.test/in-flight-sjis";
+            let waiter = events.wait_for_request_finished(
+                Some(UrlPattern::glob("**/in-flight-sjis").expect("valid glob")),
+                Form::Catalog,
+                deadline(),
+                false,
+            );
+            assert!(
+                played
+                    .send(&network_events(
+                        "req-race",
+                        url,
+                        &json!({ "Content-Type": "text/html" }),
+                        64.0,
+                    ))
+                    .await
+            );
+
+            // Wait until `answer_waiters` has entered `read_body` and sent
+            // `Network.getResponseBody` to CDP, then record `document.characterSet`
+            // before answering CDP.
+            let command = played.command().await;
+            assert_eq!(command["method"], json!("Network.getResponseBody"));
+            events.record_document_encoding("req-race", "Shift_JIS");
+
+            assert!(
+                played
+                    .send(&[answer(
+                        &command,
+                        json!({
+                            "body": BASE64.encode(&SHIFT_JIS),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await
+            );
+
+            let exchange = waiter.await.expect("waiter resolves");
+            let handle = events
+                .body(&exchange.response.request_id, Form::Catalog, deadline())
+                .await
+                .expect("reconciled kept body handle");
+            assert_eq!(handle.encoding, "Shift_JIS");
+            assert_eq!(read_body_handle(&live, &handle).await, SHIFT_JIS);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `PageEvents::body` (`ended_body`) resolves canonical `BodyHandle.encoding`
+/// from `Content-Type` charsets, HTML `<meta>` prescans, and recorded
+/// `document.characterSet` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn ended_body_resolves_canonical_encoding_from_headers_meta_and_document_encoding() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            events.bodies().stage(
+                "req-header".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&[0x93, 0xFA])),
+            );
+            events.bodies().stage(
+                "req-meta".to_owned(),
+                StagedBody::Whole(Bytes::from_static(
+                    b"<!doctype html><meta charset=\"windows-1252\"><p>\xe9</p>",
+                )),
+            );
+            events.bodies().stage(
+                "req-ced".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&[0x93, 0xFA])),
+            );
+            let mut batch = Vec::new();
+            batch.extend(network_events(
+                "req-header",
+                "https://site.test/header",
+                &json!({ "Content-Type": "text/plain; charset=sjis" }),
+                2.0,
+            ));
+            batch.extend(network_events(
+                "req-meta",
+                "https://site.test/meta",
+                &json!({ "Content-Type": "text/html" }),
+                53.0,
+            ));
+            batch.extend(network_events(
+                "req-ced",
+                "https://site.test/ced",
+                &json!({ "Content-Type": "text/html; charset=utf-8" }),
+                2.0,
+            ));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            events.record_document_encoding("req-ced", "Shift_JIS");
+
+            let header_handle = events
+                .body("req-header", Form::Catalog, deadline())
+                .await
+                .expect("header body");
+            assert_eq!(header_handle.encoding, "Shift_JIS");
+
+            let meta_handle = events
+                .body("req-meta", Form::Catalog, deadline())
+                .await
+                .expect("meta body");
+            assert_eq!(meta_handle.encoding, "windows-1252");
+
+            let ced_handle = events
+                .body("req-ced", Form::Catalog, deadline())
+                .await
+                .expect("ced body");
+            assert_eq!(ced_handle.encoding, "Shift_JIS");
         };
 
         tokio::select! {

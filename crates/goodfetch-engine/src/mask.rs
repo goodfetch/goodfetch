@@ -383,6 +383,12 @@ impl Masks {
         }))
     }
 
+    /// Whether at least one value is currently masked in `scope`.
+    #[must_use]
+    pub(crate) fn has_masks(&self, scope: Scope) -> bool {
+        self.read().automaton(scope).is_some()
+    }
+
     /// `text` with every value `scope` masks replaced by its `%name%`.
     pub fn apply<'t>(&self, text: &'t str, scope: Scope) -> Cow<'t, str> {
         utf8(self.apply_bytes(text.as_bytes(), scope), text)

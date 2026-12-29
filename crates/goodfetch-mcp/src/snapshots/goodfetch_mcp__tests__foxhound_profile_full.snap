@@ -1156,6 +1156,27 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "allow_positional_selectors",
+        "expected_revision",
+        "max_depth",
+        "max_matches",
+        "max_node_text_bytes",
+        "max_nodes_visited",
+        "max_selector_candidates",
+        "max_selector_depth",
+        "page_id",
+        "query",
+        "scope"
+      ],
+      "name": "page_locate_text",
+      "operation": "page.locate_text"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false,
@@ -1291,6 +1312,26 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "page_reload",
       "operation": "page.reload"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "example",
+        "include_singleton",
+        "max_ancestor_depth",
+        "max_candidates_evaluated",
+        "max_members_per_suggestion",
+        "max_node_text_bytes",
+        "max_nodes_visited",
+        "max_suggestions",
+        "page_id",
+        "subtree_scope"
+      ],
+      "name": "page_suggest_related",
+      "operation": "page.suggest_related"
     },
     {
       "annotations": {
@@ -1736,6 +1777,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": true
       },
       "input_schema_keys": [
+        "after",
+        "kinds",
+        "limit",
+        "run_id"
+      ],
+      "name": "run_timeline",
+      "operation": "run.timeline"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
         "run_id"
       ],
       "name": "run_usage",
@@ -1996,5 +2051,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 249919
+  "tools_list_bytes": 246423
 }

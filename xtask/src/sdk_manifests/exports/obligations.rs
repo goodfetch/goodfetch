@@ -788,6 +788,7 @@ mod tests {
             doc: doc.to_owned(),
             markers: Vec::new(),
             bases: Vec::new(),
+            positional_variant: false,
         }
     }
 
@@ -808,6 +809,7 @@ mod tests {
             doc: String::new(),
             markers: Vec::new(),
             bases: bases.iter().map(|base| (*base).to_owned()).collect(),
+            positional_variant: false,
         }
     }
 

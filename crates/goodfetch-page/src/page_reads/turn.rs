@@ -65,6 +65,13 @@ impl Turn {
         }
     }
 
+    /// This turn with each CDP command it sends counted on `row` as well
+    /// (`C3.commands`, ADR 0140).
+    pub(crate) fn counting(mut self, row: Row) -> Self {
+        self.cdp = self.cdp.counting(row);
+        self
+    }
+
     /// Focuses follow-up calls on this turn onto the matched child frame
     /// `(session, frame_id, context)` until the next [`Self::check`].
     pub(crate) fn focus_child_frame(
@@ -342,6 +349,29 @@ impl Turn {
         delta: (f64, f64),
     ) -> Result<(), CallError> {
         self.cdp.pointer_wheel(anchor, delta, &self.call).await
+    }
+
+    /// Sets `files` (staged inside the Run's directory) on the
+    /// `<input type="file">` stashed by `check.js` in the active target
+    /// frame's guard world via `DOM.setFileInputFiles` (ADRs 0056 and 0085).
+    ///
+    /// Returns `Ok(true)` once the files are set, or `Ok(false)` when the
+    /// execution context or element went away so the guard loop retries.
+    pub(crate) async fn set_file_input_files(
+        &mut self,
+        files: &[String],
+    ) -> Result<bool, CallError> {
+        let (session, context) = match self.target_frame.clone() {
+            Some((session, _frame_id, context)) => (Some(session), context),
+            None => match self.guard_world().await {
+                Ok(context) => (None, context),
+                Err(Unanswered::WorldGone) => return Ok(false),
+                Err(Unanswered::Failed(error)) => return Err(error),
+            },
+        };
+        self.cdp
+            .set_guard_file_input_files(session.as_ref(), context, files, &self.call)
+            .await
     }
 
     /// The page's keyboard and mouse state held across gestures (ADR 0085).

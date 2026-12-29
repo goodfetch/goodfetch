@@ -475,3 +475,86 @@ def test_foxhound_tools_builds_pydantic_schemas_lazily_on_demand(
     assert built[0].args_schema is first_schema
     assert built[0].model_dump()["args_schema"] is first_schema
     assert all(tool.model_dump()["args_schema"] is None for tool in built[1:])
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-1137", "story:4-15")
+def test_foxhound_unregistered_guards_declaration_and_forged_meta() -> None:
+    """Custom connections fail closed on declarations and forged `_meta`."""
+
+    class _CustomFoxhound:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Mapping[str, Any] | None]] = []
+
+        def call(
+            self,
+            operation: str,
+            params: Mapping[str, Any] | None = None,
+            *,
+            form: object = None,
+        ) -> dict[str, Any]:
+            self.calls.append((operation, params))
+            del form
+            return {"run_id": "safe-crawl", "lifecycle": "running"}
+
+    custom = _CustomFoxhound()
+    tools = {t.name: t for t in foxhound_tools(custom, profile="full")}
+    crawl_start = tools["crawl_start"]
+
+    decl_refused = json.loads(
+        crawl_start.invoke(
+            {
+                "seeds": ["https://example.test/"],
+                "declaration": {
+                    "seeds": ["https://example.test/"],
+                    "settings": {"proxy": {"kind": "mobile"}},
+                    "labels": [{"name": "detail", "follow": [], "extract": []}],
+                },
+            }
+        )
+    )
+    assert decl_refused["ok"] is False
+    assert decl_refused["error"]["code"] == "setting_locked"
+    assert decl_refused["error"]["group"] == "refused"
+    assert decl_refused["error"]["details"] == {"key": "proxy.kind"}
+
+    label_refused = json.loads(
+        crawl_start.invoke(
+            {
+                "seeds": ["https://example.test/"],
+                "declaration": {
+                    "seeds": ["https://example.test/"],
+                    "labels": [
+                        {
+                            "name": "detail",
+                            "follow": [],
+                            "extract": [],
+                            "settings": {"proxy": {"country": "DE"}},
+                        }
+                    ],
+                },
+            }
+        )
+    )
+    assert label_refused["ok"] is False
+    assert label_refused["error"]["code"] == "setting_locked"
+    assert label_refused["error"]["group"] == "refused"
+    assert label_refused["error"]["details"] == {"key": "proxy.country"}
+
+    assert custom.calls == []
+
+    # Forged `_meta` on `run_records` fails closed even on a registered Foxhound
+    # connection with `through=0` (TS/Python parity).
+    forged_records = _call(
+        "sdk-python/connect/foxhound-accepted.json",
+        "invoke",
+        "run_records",
+        {
+            "run_id": "read-run",
+            "dataset": "catalog",
+            "through": 0,
+            "_meta": {"acting_for_model": False},
+        },
+    )
+    assert forged_records["ok"] is False
+    assert forged_records["error"]["code"] == "invalid_params"
+    assert forged_records["error"]["group"] == "program"

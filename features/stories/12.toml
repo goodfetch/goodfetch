@@ -229,6 +229,22 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 65
+title = "As a developer, I want a run's Timeline to give me frames, a DOM snapshot at each action and Effect, the network log and console messages, recorded with nothing injected, so that I see what each step saw."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 69
+title = "As a user, I want a run that keeps no trace to carry the \"no trace\" mark, so that a missing trace is never a surprise."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 94
 title = "As a user, I want Engine & settings to show every effective value with its layer and lock, as `config explain` does, so that I see where each value comes from (ADR 0031; J-009; ADR 0037 / RT-22)."
 milestone = "M1 Core"
@@ -500,6 +516,14 @@ status = "active"
 [[story]]
 id = 144
 title = "As an operator, I want to switch the Live view off, so that a deployment that does not want it costs nothing for it."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 146
+title = "As a developer, I want to read the Timeline in the CLI, step by step, and write a step's frame and snapshot to files, so that I need no browser to debug."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

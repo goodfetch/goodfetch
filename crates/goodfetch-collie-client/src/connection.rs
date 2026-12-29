@@ -35,12 +35,11 @@ use tokio_util::task::TaskTracker;
 
 pub(crate) use runtime::BlockingRuntime;
 pub use runtime::ConnectionRuntime;
-use runtime::{HandleTimerExt as _, Owned, joined, open_transport, timeout_on};
+use runtime::{Owned, enter_sleep_deadline, joined, open_transport, timeout_on};
 pub use save::SaveFile;
 use save::decode_chunk;
 
 use crate::call::{Call, Query};
-use crate::call_bounds::CallBounds;
 use crate::connect_timeout::{self, ConnectTimeout};
 use crate::error::Error;
 use crate::event_stream::EventStream;
@@ -55,6 +54,7 @@ use crate::rpc::{self, Outgoing, OutgoingParams, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
 use crate::transport::{Endpoint, Network};
+use goodfetch_rpc_client::call_bounds::CallBounds;
 
 /// The crate-internal core of a [`ClientConnection`]: holds the transport,
 /// runtime, tasks, subscriptions and file-saving machinery without referencing
@@ -155,7 +155,7 @@ impl ClientConnection {
             network,
             endpoint,
             hello,
-            ConnectTimeout::Off,
+            ConnectTimeout::off(),
             ListenerQueue::DEFAULT,
             None,
             None,
@@ -196,7 +196,8 @@ impl ClientConnection {
         trace_context_source: Option<Arc<dyn TraceContextSource>>,
     ) -> Result<(Self, HelloResult), Error> {
         timeout.check()?;
-        let bounds = CallBounds::of(&hello.settings)?;
+        let bounds = CallBounds::from_settings_map(&hello.settings)
+            .map_err(|err| Error::from_bounds_error(&err))?;
         let (handle, owned) = runtime.split();
         let tasks = TaskTracker::new();
         let (network, endpoint) = (network.clone(), endpoint.clone());
@@ -207,7 +208,7 @@ impl ClientConnection {
         // (ADR 0081).
         let expiry = deadline
             .as_ref()
-            .map(|(after, _)| handle.enter_sleep_deadline(*after));
+            .map(|deadline| enter_sleep_deadline(&handle, deadline.remaining));
         let opened = open_transport(
             &tasks,
             &handle,
@@ -271,7 +272,7 @@ impl ClientConnection {
                     hello,
                     log_level,
                     bounds,
-                    deadline.as_ref().map(|(after, _)| *after),
+                    deadline.as_ref().map(|deadline| deadline.configured),
                     &said,
                 );
                 Ok((connection, said))
@@ -279,10 +280,10 @@ impl ClientConnection {
             Err(error) => {
                 connection.close().await?;
                 Err(match (error, deadline) {
-                    (error, Some((after, limit)))
+                    (error, Some(deadline))
                         if !error.is_answer() && error.code() == ErrorCode::DEADLINE_EXCEEDED =>
                     {
-                        connect_timeout::exceeded(after, limit)
+                        connect_timeout::exceeded(deadline.configured, deadline.limit)
                     }
                     (error, _) => error,
                 })
@@ -448,6 +449,11 @@ impl ClientConnection {
     /// Whether the Connection's `close()` has ended.
     pub(crate) fn is_closed(&self) -> bool {
         self.0.is_closed()
+    }
+
+    /// Wraps a crate-internal [`Core`] back into a [`ClientConnection`] view.
+    pub(crate) fn from_core(core: Core) -> Self {
+        Self(core)
     }
 
     /// The crate-internal core shared with handles, views and copies.

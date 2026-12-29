@@ -29,17 +29,11 @@ pub(super) fn timeout_on<F: IntoFuture>(
     tokio::time::timeout_at(expiry, future.into_future())
 }
 
-/// Extension on `tokio::runtime::Handle` to compute a sleep deadline under
-/// `handle`'s reactor from any executor.
-pub(super) trait HandleTimerExt {
-    fn enter_sleep_deadline(&self, after: Duration) -> tokio::time::Instant;
-}
-
-impl HandleTimerExt for Handle {
-    fn enter_sleep_deadline(&self, after: Duration) -> tokio::time::Instant {
-        let _entered = self.enter();
-        tokio::time::sleep(after).deadline()
-    }
+/// Computes a sleep deadline `after` from now under `handle`'s reactor so it
+/// runs on any executor (ADR 0081).
+pub(super) fn enter_sleep_deadline(handle: &Handle, after: Duration) -> tokio::time::Instant {
+    let _entered = handle.enter();
+    tokio::time::sleep(after).deadline()
 }
 
 /// The runtime a Connection's tasks run on. Cloning it shares the runtime:
@@ -148,7 +142,7 @@ pub(super) async fn open_transport(
     network: &Network,
     endpoint: &Endpoint,
     expiry: Option<tokio::time::Instant>,
-    deadline: Option<&(Duration, goodfetch_protocol::settings::SettingLimit)>,
+    deadline: Option<&connect_timeout::ConnectDeadline>,
 ) -> Result<transport::Opened, Error> {
     let (opened_network, opened_endpoint) = (network.clone(), endpoint.clone());
     let deadline_owned = deadline.cloned();
@@ -156,9 +150,12 @@ pub(super) async fn open_transport(
         async move {
             let fut = transport::open(&opened_network, &opened_endpoint);
             match (expiry, deadline_owned) {
-                (Some(expiry), Some((after, limit))) => {
+                (Some(expiry), Some(deadline)) => {
                     let Ok(opened) = tokio::time::timeout_at(expiry, fut).await else {
-                        return Err(connect_timeout::exceeded(after, limit));
+                        return Err(connect_timeout::exceeded(
+                            deadline.configured,
+                            deadline.limit,
+                        ));
                     };
                     opened.map_err(Error::unreachable)
                 }

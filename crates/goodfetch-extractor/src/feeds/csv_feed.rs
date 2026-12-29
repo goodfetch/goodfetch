@@ -85,11 +85,7 @@ pub(super) fn parse_csv_bytes(
     let tables = if header_rows.is_empty() && body_rows.is_empty() {
         Vec::new()
     } else {
-        vec![Table {
-            caption: None,
-            header_rows,
-            body_rows,
-        }]
+        vec![Table::ordinary(None, header_rows, body_rows)]
     };
 
     Ok(FeedDocument {

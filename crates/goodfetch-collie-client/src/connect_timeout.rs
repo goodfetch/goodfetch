@@ -20,26 +20,115 @@ use crate::error::Error;
 /// What a refused connect `timeout` tells its program to give instead.
 const TIMEOUT_FIX: &str = "give at least 1 ms, or `.no_timeout()` for no timeout";
 
+/// Provenance of a bounded [`ConnectTimeout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provenance {
+    /// `timeout.connect`'s default, 30 s.
+    Default,
+    /// `timeout.connect` at the run layer, given as an argument.
+    Argument,
+    /// `timeout.connect` as the project file sets it (ADR 0083).
+    Project,
+}
+
+/// Internal state of [`ConnectTimeout`], separating the remaining wait duration
+/// of the current opening step from the original configured duration and
+/// `SettingLimit` provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// As long as it takes.
+    Off,
+    /// Bounded opening timeout.
+    Bounded {
+        provenance: Provenance,
+        configured: Duration,
+        remaining: Duration,
+    },
+}
+
+/// Resolved deadline data for a bounded opening step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectDeadline {
+    /// How long the current opening step may still wait.
+    pub(crate) remaining: Duration,
+    /// The original configured `timeout.connect` total duration.
+    pub(crate) configured: Duration,
+    /// Provenance of `configured` (`Default`, `ProjectConfiguration`, or `Run` argument).
+    pub(crate) limit: SettingLimit,
+}
+
 /// How long opening a Connection waits for the engine to answer `hello`
 /// (ADR 0080): `timeout.connect` when left as it is, its default or as the
 /// project file sets it, no deadline, or a duration of the connection's
 /// own, given as an argument.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConnectTimeout {
+///
+/// Multi-step openings (such as Daemon handover retries) narrow the remaining
+/// wait duration with [`ConnectTimeout::rest`] while preserving the original
+/// configured duration and `SettingLimit` provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectTimeout(State);
+
+impl Default for ConnectTimeout {
     /// `timeout.connect`'s default, 30 s.
-    #[default]
-    Default,
-    /// As long as it takes.
-    Off,
-    /// At most this long: `timeout.connect` at the run layer, given as an
-    /// argument.
-    After(Duration),
-    /// At most this long: `timeout.connect` as the project file sets it,
-    /// the one layer that sets it (ADR 0083).
-    Project(Duration),
+    fn default() -> Self {
+        let configured = default_duration();
+        Self(State::Bounded {
+            provenance: Provenance::Default,
+            configured,
+            remaining: configured,
+        })
+    }
 }
 
 impl ConnectTimeout {
+    /// Waits for the engine to answer `hello` as long as it takes.
+    ///
+    /// ```
+    /// use goodfetch_collie_client::ConnectTimeout;
+    ///
+    /// assert!(ConnectTimeout::off().exceeded().is_none());
+    /// ```
+    #[must_use]
+    pub const fn off() -> Self {
+        Self(State::Off)
+    }
+
+    /// Waits at most `after`: `timeout.connect` at the run layer, given as an
+    /// argument.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use goodfetch_collie_client::ConnectTimeout;
+    ///
+    /// assert!(ConnectTimeout::after(Duration::from_secs(5)).check().is_ok());
+    /// ```
+    #[must_use]
+    pub const fn after(after: Duration) -> Self {
+        Self(State::Bounded {
+            provenance: Provenance::Argument,
+            configured: after,
+            remaining: after,
+        })
+    }
+
+    /// Waits at most `after`: `timeout.connect` as the project file sets it,
+    /// the one layer that sets it (ADR 0083).
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use goodfetch_collie_client::ConnectTimeout;
+    ///
+    /// assert!(ConnectTimeout::project(Duration::from_secs(10)).exceeded().is_some());
+    /// ```
+    #[must_use]
+    pub const fn project(after: Duration) -> Self {
+        Self(State::Bounded {
+            provenance: Provenance::Project,
+            configured: after,
+            remaining: after,
+        })
+    }
+
     /// Refuses a deadline that would end the opening at once, before
     /// anything starts.
     ///
@@ -49,7 +138,14 @@ impl ConnectTimeout {
     /// `limit` naming `timeout.connect` at the run layer, given as an
     /// argument, and its `fix` the form with no timeout.
     pub fn check(self) -> Result<(), Error> {
-        if self != Self::After(Duration::ZERO) {
+        if !matches!(
+            self.0,
+            State::Bounded {
+                provenance: Provenance::Argument,
+                configured,
+                ..
+            } if configured.is_zero()
+        ) {
             return Ok(());
         }
         let reason = "a timeout of 0 ms would end the opening at once";
@@ -88,39 +184,57 @@ impl ConnectTimeout {
             Some(millis) => Ok(Duration::from_millis(millis)),
             None => Err("it is no whole number of milliseconds"),
         };
-        match (after, self) {
-            (Ok(after), Self::Default) => Ok(Self::Project(after)),
-            (Ok(_), kept) => Ok(kept),
+        match (after, self.0) {
+            (
+                Ok(after),
+                State::Bounded {
+                    provenance: Provenance::Default,
+                    ..
+                },
+            ) => Ok(Self::project(after)),
+            (Ok(_), _) => Ok(self),
             (Err(reason), _) => Err(project_refused(value, reason)),
         }
     }
 
     /// What is left of it once `elapsed` of an opening has passed, which a
     /// later step of the same opening waits within, such as a second
-    /// engine's `hello` (ADR 0098).
+    /// engine's `hello` (ADR 0098). Shrinks only the remaining wait duration
+    /// while preserving the original configured duration and `SettingLimit`
+    /// provenance.
     ///
     /// # Errors
     ///
     /// `deadline_exceeded` when nothing is left, its `limit` naming
-    /// `timeout.connect` and the layer that set it, as
-    /// [`ConnectTimeout::exceeded`] gives it.
+    /// `timeout.connect`, its original total duration, and the layer that set
+    /// it, as [`ConnectTimeout::exceeded`] gives it.
     pub fn rest(self, elapsed: Duration) -> Result<Self, Error> {
-        let Some((after, limit)) = self.deadline() else {
+        let State::Bounded {
+            provenance,
+            configured,
+            remaining,
+        } = self.0
+        else {
             return Ok(self);
         };
-        match after.checked_sub(elapsed) {
-            Some(rest) if !rest.is_zero() => Ok(Self::After(rest)),
-            _ => Err(exceeded(after, limit)),
+        match remaining.checked_sub(elapsed) {
+            Some(rest) if !rest.is_zero() => Ok(Self(State::Bounded {
+                provenance,
+                configured,
+                remaining: rest,
+            })),
+            _ => Err(exceeded(configured, setting_limit(provenance, configured))),
         }
     }
 
     /// The `deadline_exceeded` an opening fails with once it has passed:
     /// its `limit` names `timeout.connect` and the layer that set it, and
-    /// its `waited_for` `hello`. `None` for [`ConnectTimeout::Off`], which
+    /// its `waited_for` `hello`. `None` for [`ConnectTimeout::off`], which
     /// never passes.
     #[must_use]
     pub fn exceeded(self) -> Option<Error> {
-        self.deadline().map(|(after, limit)| exceeded(after, limit))
+        self.deadline()
+            .map(|deadline| exceeded(deadline.configured, deadline.limit))
     }
 
     /// [`ConnectTimeout::exceeded`] for a step of an opening that passed
@@ -129,48 +243,59 @@ impl ConnectTimeout {
     /// names what it waited for, and its `fix` is `fix`.
     #[must_use]
     pub fn exceeded_awaiting(self, awaited: &str, fix: impl Into<String>) -> Option<Error> {
-        self.deadline().map(|(after, limit)| {
+        self.deadline().map(|deadline| {
             let message = format!(
                 "`{}` ({} ms) passed before {awaited}.",
-                limit.key, limit.value
+                deadline.limit.key, deadline.limit.value
             );
-            deadline_exceeded(after, limit, message).with_fix(fix)
+            deadline_exceeded(deadline.configured, deadline.limit, message).with_fix(fix)
         })
     }
 
-    /// The deadline of `hello`'s answer and the setting that set it; none
-    /// for [`ConnectTimeout::Off`].
-    pub(crate) fn deadline(self) -> Option<(Duration, SettingLimit)> {
-        match self {
-            Self::Default => {
-                let value = (TIMEOUT_CONNECT.default)();
-                let after = Duration::from_millis(
-                    value
-                        .as_u64()
-                        .expect("invariant: `timeout.connect`'s default is whole milliseconds"),
-                );
-                Some((
-                    after,
-                    SettingLimit {
-                        key: TIMEOUT_CONNECT.name.to_owned(),
-                        value,
-                        layer: SettingsLayer::Default,
-                        origin: None,
-                    },
-                ))
-            }
-            Self::Off => None,
-            Self::After(after) => Some((after, argument(after))),
-            Self::Project(after) => Some((
-                after,
-                SettingLimit {
-                    key: TIMEOUT_CONNECT.name.to_owned(),
-                    value: Value::from(wire_millis(after)),
-                    layer: SettingsLayer::ProjectConfiguration,
-                    origin: None,
-                },
-            )),
+    /// The deadline of `hello`'s answer, its configured total duration, and
+    /// the setting that set it; none for [`ConnectTimeout::off`].
+    pub(crate) fn deadline(self) -> Option<ConnectDeadline> {
+        match self.0 {
+            State::Off => None,
+            State::Bounded {
+                provenance,
+                configured,
+                remaining,
+            } => Some(ConnectDeadline {
+                remaining,
+                configured,
+                limit: setting_limit(provenance, configured),
+            }),
         }
+    }
+}
+
+/// `timeout.connect`'s default duration from the catalog.
+fn default_duration() -> Duration {
+    let value = (TIMEOUT_CONNECT.default)();
+    Duration::from_millis(
+        value
+            .as_u64()
+            .expect("invariant: `timeout.connect`'s default is whole milliseconds"),
+    )
+}
+
+/// Builds the [`SettingLimit`] for `provenance` and `configured`.
+fn setting_limit(provenance: Provenance, configured: Duration) -> SettingLimit {
+    match provenance {
+        Provenance::Default => SettingLimit {
+            key: TIMEOUT_CONNECT.name.to_owned(),
+            value: Value::from(wire_millis(configured)),
+            layer: SettingsLayer::Default,
+            origin: None,
+        },
+        Provenance::Argument => argument(configured),
+        Provenance::Project => SettingLimit {
+            key: TIMEOUT_CONNECT.name.to_owned(),
+            value: Value::from(wire_millis(configured)),
+            layer: SettingsLayer::ProjectConfiguration,
+            origin: None,
+        },
     }
 }
 
@@ -247,4 +372,115 @@ fn failed(code: &ErrorCodeDefinition, message: String, details: &impl Serialize)
             details,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_preserves_default_provenance_and_configured_total_across_steps() {
+        let step1 = ConnectTimeout::default()
+            .rest(Duration::from_secs(5))
+            .unwrap();
+        let step2 = step1.rest(Duration::from_secs(10)).unwrap();
+        let deadline = step2.deadline().unwrap();
+        assert_eq!(deadline.remaining, Duration::from_secs(15));
+        assert_eq!(deadline.configured, Duration::from_secs(30));
+        assert_eq!(deadline.limit.layer, SettingsLayer::Default);
+        assert_eq!(deadline.limit.origin, None);
+
+        let exceeded = step2.rest(Duration::from_secs(15)).unwrap_err();
+        let details: DeadlineExceededDetails = exceeded.details().unwrap();
+        assert_eq!(details.waited_for, WaitedFor::HELLO);
+        assert_eq!(details.elapsed, 30_000);
+        assert_eq!(
+            details.limit,
+            SettingLimit {
+                key: TIMEOUT_CONNECT.name.to_owned(),
+                value: Value::from(30_000_u64),
+                layer: SettingsLayer::Default,
+                origin: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rest_preserves_project_provenance_and_configured_total_across_steps() {
+        let project = ConnectTimeout::default()
+            .with_project(Some(&Value::from(12_000_u64)))
+            .unwrap();
+        assert_eq!(project, ConnectTimeout::project(Duration::from_secs(12)));
+        let step1 = project.rest(Duration::from_secs(3)).unwrap();
+        let step2 = step1.rest(Duration::from_secs(4)).unwrap();
+        let deadline = step2.deadline().unwrap();
+        assert_eq!(deadline.remaining, Duration::from_secs(5));
+        assert_eq!(deadline.configured, Duration::from_secs(12));
+        assert_eq!(deadline.limit.layer, SettingsLayer::ProjectConfiguration);
+        assert_eq!(deadline.limit.origin, None);
+
+        let exceeded = step2.rest(Duration::from_secs(5)).unwrap_err();
+        let details: DeadlineExceededDetails = exceeded.details().unwrap();
+        assert_eq!(details.waited_for, WaitedFor::HELLO);
+        assert_eq!(details.elapsed, 12_000);
+        assert_eq!(
+            details.limit,
+            SettingLimit {
+                key: TIMEOUT_CONNECT.name.to_owned(),
+                value: Value::from(12_000_u64),
+                layer: SettingsLayer::ProjectConfiguration,
+                origin: None,
+            }
+        );
+
+        let awaiting = step2
+            .exceeded_awaiting("the replacement Daemon", "check daemon logs")
+            .unwrap();
+        let awaiting_details: DeadlineExceededDetails = awaiting.details().unwrap();
+        assert_eq!(awaiting_details.elapsed, 12_000);
+        assert_eq!(
+            awaiting_details.limit.layer,
+            SettingsLayer::ProjectConfiguration
+        );
+        assert_eq!(awaiting_details.limit.value, Value::from(12_000_u64));
+        assert_eq!(awaiting.fix(), Some("check daemon logs"));
+    }
+
+    #[test]
+    fn rest_preserves_argument_provenance_and_configured_total() {
+        let step1 = ConnectTimeout::after(Duration::from_secs(8))
+            .rest(Duration::from_secs(3))
+            .unwrap();
+        let deadline = step1.deadline().unwrap();
+        assert_eq!(deadline.remaining, Duration::from_secs(5));
+        assert_eq!(deadline.configured, Duration::from_secs(8));
+        assert_eq!(deadline.limit.layer, SettingsLayer::Run);
+        assert_eq!(deadline.limit.origin, Some(RunOrigin::Argument));
+
+        let exceeded = step1.rest(Duration::from_secs(6)).unwrap_err();
+        let details: DeadlineExceededDetails = exceeded.details().unwrap();
+        assert_eq!(details.elapsed, 8_000);
+        assert_eq!(
+            details.limit,
+            SettingLimit {
+                key: TIMEOUT_CONNECT.name.to_owned(),
+                value: Value::from(8_000_u64),
+                layer: SettingsLayer::Run,
+                origin: Some(RunOrigin::Argument),
+            }
+        );
+    }
+
+    #[test]
+    fn off_stays_unbounded_across_rest_and_project_settings() {
+        let off = ConnectTimeout::off()
+            .with_project(Some(&Value::from(5_000_u64)))
+            .unwrap()
+            .rest(Duration::from_secs(999))
+            .unwrap();
+        assert_eq!(off, ConnectTimeout::off());
+        assert!(off.deadline().is_none());
+        assert!(off.exceeded().is_none());
+        assert!(off.exceeded_awaiting("anything", "fix").is_none());
+    }
 }

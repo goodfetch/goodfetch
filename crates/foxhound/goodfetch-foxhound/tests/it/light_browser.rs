@@ -1267,3 +1267,381 @@ fn light_browser_gates_redirects_and_recovers_its_page_slot_after_lease_cancella
         "retry must reuse the same Lightpanda Session without deadlocking its 1-permit slot"
     );
 }
+
+/// Multiplexes JSON-RPC replies on one [`Attached`] engine while servicing
+/// incoming `crawl_request.handle` requests whose handler issues nested calls
+/// such as `page.formats`, buffering any outer reply that arrives first.
+struct LightClient<'a> {
+    engine: &'a mut Attached,
+    pending: std::collections::HashMap<String, Value>,
+}
+
+impl<'a> LightClient<'a> {
+    fn new(engine: &'a mut Attached) -> Self {
+        Self {
+            engine,
+            pending: std::collections::HashMap::new(),
+        }
+    }
+
+    fn call_nested(&mut self, id: &str, method: &str, params: &Value) -> Value {
+        self.engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            if let Some(reply) = self.pending.remove(id) {
+                return reply;
+            }
+            let message = self
+                .engine
+                .next()
+                .expect("the engine closed before replying to nested call");
+            if message.get("method").is_none()
+                && let Some(reply_id) = message["id"].as_str()
+            {
+                if reply_id == id {
+                    return message;
+                }
+                self.pending.insert(reply_id.to_owned(), message);
+            } else if message["method"] == "crawl_request.handle" {
+                panic!("unexpected nested crawl_request.handle while awaiting `{id}`: {message}");
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: &Value,
+        handler: &mut impl FnMut(&mut Self, &Value) -> Value,
+    ) -> Value {
+        self.engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            if let Some(reply) = self.pending.remove(id) {
+                return reply;
+            }
+            let message = self
+                .engine
+                .next()
+                .expect("the engine closed before replying to call");
+            if message["method"] == "crawl_request.handle" {
+                let mut reply = handler(self, &message["params"]);
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = message["id"].clone();
+                self.engine.send(&reply);
+            } else if message.get("method").is_none()
+                && let Some(reply_id) = message["id"].as_str()
+            {
+                if reply_id == id {
+                    return message;
+                }
+                self.pending.insert(reply_id.to_owned(), message);
+            }
+        }
+    }
+
+    fn is_quiet_for(&mut self, duration: std::time::Duration) -> bool {
+        self.engine.is_quiet_for(duration)
+    }
+}
+
+/// Persisted `revisits` row fields inspected after a real Lightpanda Continuous
+/// crawl ends.
+#[derive(Debug, PartialEq, Eq)]
+struct LightRevisitRow {
+    last_tier: Option<String>,
+    has_signature: bool,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    visits: i64,
+    changes: i64,
+    consecutive_gone: i64,
+    next_visit_at: Option<i64>,
+}
+
+/// End-to-end Continuous crawl Revisit proof against real Lightpanda and the
+/// Proving ground (Spec #5154, #5172; ADR 0139): persists
+/// `last_tier = "light_browser"`, computes real rendered-DOM `Page signature`
+/// and skips unchanged Revisits with zero handler execution on pass 2, strips
+/// validators while emitting `revisit_browser_signature`, and ends `gone` on
+/// HTTP 404 and HTTP 410 Revisits without invoking the handler.
+///
+/// Covers: `story:5-120`, `setting:fetch.light_browser`
+#[test]
+fn light_browser_continuous_revisit_persists_last_tier_skips_unchanged_and_ends_gone_on_404_and_410()
+ {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let run_id = "light-continuous-revisit";
+
+    let blog_url = proving_ground.url(HOST, "/blog/1");
+    let gone_404_url = proving_ground.url("statuses.test", "/errors/404");
+    let gone_410_url = proving_ground.url("statuses.test", "/errors/410");
+
+    let mut handled: Vec<(String, Value, usize)> = Vec::new();
+    let mut format_calls = 0_u32;
+    let mut on_handle = |client: &mut LightClient<'_>, handle: &Value| {
+        let path = path_of(handle["crawl_request"]["url"].as_str().unwrap_or_default());
+        let item_count = if path == "/blog/1" {
+            format_calls += 1;
+            let reply = client.call_nested(
+                &format!("formats-{format_calls}"),
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "html": { "kind": "raw" } } }),
+            );
+            let html = reply["result"]["html"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no HTML: {reply}"));
+            texts(html, "<li class=\"item\">").len()
+        } else {
+            0
+        };
+        handled.push((path, handle["tier"].clone(), item_count));
+        json!({ "result": {} })
+    };
+
+    let (report, outcomes) = {
+        let mut client = LightClient::new(&mut engine);
+        let started = client.call(
+            "start",
+            "crawl.start",
+            &json!({
+                "run_id": run_id,
+                "seeds": [
+                    { "url": blog_url, "label": "listing" },
+                    { "url": gone_404_url, "label": "gone_page" },
+                    { "url": gone_410_url, "label": "gone_page" },
+                ],
+                "labels": {
+                    "listing": {},
+                    "gone_page": {},
+                },
+                "settings": settings(&proving_ground, &json!({
+                    "crawl": {
+                        "continuous": { "enabled": true },
+                        "handle_statuses": [404, 410],
+                        "handler": { "concurrency": 1 },
+                    },
+                    "fetch": { "tier": "light_browser", "light_browser": true },
+                    "consent": { "handling": "off" },
+                    "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+                    "site_preferences": { "respect_robots_txt": false },
+                    "revisit": {
+                        "policy": { "kind": "every", "interval": 1_000 },
+                        "change_check": "conditional+signature",
+                        "on_unchanged": "skip",
+                        "gone_after": 1,
+                    },
+                })),
+            }),
+            &mut on_handle,
+        );
+        assert!(started.get("result").is_some(), "{started}");
+
+        let mut settled = false;
+        let mut last_progress = Value::Null;
+        for poll in 1..=400_u64 {
+            let progress = client.call(
+                &format!("progress-{poll}"),
+                "run.progress",
+                &json!({ "run_id": run_id }),
+                &mut on_handle,
+            );
+            let idle = progress["result"]["idle"].as_bool().unwrap_or(false);
+            let unchanged = progress["result"]["requests"]["unchanged"]
+                .as_u64()
+                .unwrap_or(0);
+            let gone = progress["result"]["requests"]["gone"].as_u64().unwrap_or(0);
+            if idle && unchanged >= 1 && gone >= 2 {
+                settled = true;
+                break;
+            }
+            last_progress = progress;
+            let _ = client.is_quiet_for(std::time::Duration::from_millis(150));
+        }
+        assert!(
+            settled,
+            "timed out waiting for real Lightpanda revisits to settle (handled={handled:?}, progress={last_progress})"
+        );
+
+        let report = client.call(
+            "finish",
+            "run.finish",
+            &json!({ "run_id": run_id }),
+            &mut on_handle,
+        );
+        let outcomes = client.call(
+            "outcomes",
+            "run.outcomes",
+            &json!({ "run_id": run_id }),
+            &mut on_handle,
+        );
+        (report, outcomes)
+    };
+    let received = proving_ground.received_requests().unwrap();
+    assert!(engine.finished());
+
+    // Handler ran exactly once per URL (pass 1 only): zero handler calls on
+    // pass-2 unchanged /blog/1 revisit or on 404/410 revisits.
+    handled.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        handled,
+        vec![
+            ("/blog/1".to_owned(), json!("light_browser"), 3),
+            ("/errors/404".to_owned(), json!("light_browser"), 0),
+            ("/errors/410".to_owned(), json!("light_browser"), 0),
+        ],
+        "pass-2 unchanged revisit and 404/410 revisits must not re-invoke the handler"
+    );
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        report["result"]["requests"]["unchanged"],
+        json!(1),
+        "{report}"
+    );
+    assert!(
+        report["result"]["freshness"]["unchanged"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "expected freshness.unchanged >= 1 in report: {report}"
+    );
+    let warnings = report["result"]["warnings"]
+        .as_array()
+        .expect("report warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "revisit_browser_signature"),
+        "expected revisit_browser_signature warning in report: {warnings:?}"
+    );
+
+    let outcome_kinds: std::collections::BTreeMap<String, Value> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            let path = path_of(outcome["request"]["url"].as_str().unwrap_or_default());
+            (path, outcome["kind"].clone())
+        })
+        .collect();
+    assert_eq!(
+        outcome_kinds,
+        std::collections::BTreeMap::from([
+            ("/blog/1".to_owned(), json!("unchanged")),
+            ("/errors/404".to_owned(), json!("gone")),
+            ("/errors/410".to_owned(), json!("gone")),
+        ]),
+        "{outcomes}"
+    );
+
+    // Inspect persisted `revisits` rows in run.sqlite.
+    let conn = crate::run_file(&env, run_id);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT identity, last_tier, signature, etag, last_modified, visits, changes, consecutive_gone, next_visit_at FROM revisits",
+        )
+        .unwrap();
+    let rows: std::collections::BTreeMap<String, LightRevisitRow> = stmt
+        .query_map([], |row| {
+            let identity: String = row.get(0)?;
+            let signature: Option<String> = row.get(2)?;
+            Ok((
+                path_of(&identity),
+                LightRevisitRow {
+                    last_tier: row.get(1)?,
+                    has_signature: signature.as_deref().is_some_and(|s| !s.is_empty()),
+                    etag: row.get(3)?,
+                    last_modified: row.get(4)?,
+                    visits: row.get(5)?,
+                    changes: row.get(6)?,
+                    consecutive_gone: row.get(7)?,
+                    next_visit_at: row.get(8)?,
+                },
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let blog = &rows["/blog/1"];
+    assert_eq!(blog.last_tier.as_deref(), Some("light_browser"), "{blog:?}");
+    assert!(
+        blog.has_signature,
+        "expected persisted Page signature: {blog:?}"
+    );
+    assert!(
+        blog.etag.is_none() && blog.last_modified.is_none(),
+        "light_browser must not persist HTTP validators: {blog:?}"
+    );
+    assert!(
+        blog.visits >= 2,
+        "expected at least 2 visits on /blog/1: {blog:?}"
+    );
+    assert_eq!(
+        blog.changes, 1,
+        "unchanged revisit must keep changes = 1: {blog:?}"
+    );
+
+    let gone_404 = &rows["/errors/404"];
+    assert_eq!(
+        gone_404.last_tier.as_deref(),
+        Some("light_browser"),
+        "{gone_404:?}"
+    );
+    assert_eq!(gone_404.consecutive_gone, 1, "{gone_404:?}");
+    assert!(
+        gone_404.next_visit_at.is_none(),
+        "gone 404 URL must stop scheduling revisits: {gone_404:?}"
+    );
+
+    let gone_410 = &rows["/errors/410"];
+    assert_eq!(
+        gone_410.last_tier.as_deref(),
+        Some("light_browser"),
+        "{gone_410:?}"
+    );
+    assert_eq!(gone_410.consecutive_gone, 1, "{gone_410:?}");
+    assert!(
+        gone_410.next_visit_at.is_none(),
+        "gone 410 URL must stop scheduling revisits: {gone_410:?}"
+    );
+
+    // Verify real Lightpanda served every pass against the Proving ground.
+    let lightpanda_hits = |target: &str| {
+        received
+            .of_the_case()
+            .filter(|req| {
+                req.target == target
+                    && req
+                        .header("user-agent")
+                        .is_some_and(|ua| ua.contains("Lightpanda/"))
+            })
+            .count()
+    };
+    assert!(
+        lightpanda_hits("/blog/1") >= 2,
+        "expected >= 2 Lightpanda requests to /blog/1, saw {}",
+        lightpanda_hits("/blog/1")
+    );
+    assert_eq!(
+        lightpanda_hits("/errors/404"),
+        2,
+        "expected initial + gone revisit from Lightpanda to /errors/404"
+    );
+    assert_eq!(
+        lightpanda_hits("/errors/410"),
+        2,
+        "expected initial + gone revisit from Lightpanda to /errors/410"
+    );
+}

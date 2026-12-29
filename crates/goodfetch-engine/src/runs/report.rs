@@ -6,27 +6,22 @@
 //! Verdict `needs_review` when a part left an Effect uncertain, all in
 //! the transaction that writes its end, so that the report read back later
 //! is the one answered. A live Run's owners record its warnings and why it
-//! did nothing through [`ReportWarnings`], the value a function takes in
-//! place of the Run's handle (ADR 0145).
-//!
-//! Size: one concern, Run report assembly, live report snapshots, warnings,
-//! and redone/usage/masking helpers reading the Run's tables on one connection.
+//! did nothing through [`crate::run_warnings::ReportWarnings`], the value a
+//! function takes in place of the Run's handle (ADR 0145).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use futures_util::future::BoxFuture;
 use goodfetch_protocol::page::proxy::ProxyKind;
 use goodfetch_protocol::plugin::approvals::Origin;
 use goodfetch_protocol::run::completeness::{FAILED, STOPPED};
 use goodfetch_protocol::run::warning::{NO_TRACE, PLUGIN_FIGURES};
 use goodfetch_protocol::run::{
     AppliedLimit, AxisReason, Checkpoint, Completeness, EndingError, KindUsage, Lifecycle,
-    NothingDone, PluginConfinement, PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage,
-    PluginUsage, ProxyKindBytes, RedoneReport, RunId, RunKind, RunReport, RunUsage, RunWarning,
-    StopReason, UNCERTAIN_EFFECTS, UsageAmount, Verdict,
+    PluginConfinement, PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage, PluginUsage,
+    ProxyKindBytes, RunId, RunKind, RunReport, RunUsage, RunWarning, StopReason, UNCERTAIN_EFFECTS,
+    UsageAmount, Verdict,
 };
 use goodfetch_protocol::settings::{ExplainedSetting, WeakenedSetting};
 use goodfetch_protocol::usage::{
@@ -36,8 +31,8 @@ use goodfetch_protocol::usage::{
 use rusqlite::{Connection, OptionalExtension as _};
 
 use super::CompletenessReason;
-use crate::mask::{Mask, Masks, Scope};
-use crate::run_state::{RunState, RunStateError, Syncing};
+use crate::mask::{Masks, Scope};
+use crate::run_warnings::{mask_warning_if_live, nothing_done, redone, warn, warnings};
 use crate::sqlite_store::{has_column, has_table};
 
 /// The Usage kind of Paid fetches, which only Foxhound charges (ADR 0045),
@@ -158,6 +153,10 @@ pub(super) fn no_trace_warning(info: &crate::run_trace::TraceStopped) -> RunWarn
     let message = match info.reason.as_str() {
         "write_failed" => format!(
             "The Run trace in `{}` stopped after a diagnostic write failed (no trace).",
+            info.folder
+        ),
+        "never" => format!(
+            "The Run kept no trace (`trace.keep: never`) in `{}` (no trace).",
             info.folder
         ),
         _ => format!(
@@ -803,39 +802,6 @@ pub(super) fn count(
     Ok(())
 }
 
-/// Masks `warning`'s `message`, `path`, and `details` in place as `Scope::Kept`,
-/// returning `false` without panicking if an earlier panic interrupted `masks`
-/// (ADR 0148).
-pub(super) fn mask_warning_if_live(warning: &mut RunWarning, masks: &Masks) -> bool {
-    if masks.is_interrupted() {
-        return false;
-    }
-    let Some(message) = masks.apply_if_live(&warning.message, Scope::Kept) else {
-        return false;
-    };
-    if let Cow::Owned(message) = message {
-        warning.message = message;
-    }
-    if let Some(path) = &mut warning.path {
-        let Some(masked) = masks.apply_if_live(path, Scope::Kept) else {
-            return false;
-        };
-        if let Cow::Owned(masked) = masked {
-            *path = masked;
-        }
-    }
-    if let Some(details) = &mut warning.details {
-        let mut value = serde_json::Value::Object(std::mem::take(details));
-        if !masks.apply_value_if_live(&mut value, Scope::Kept) {
-            return false;
-        }
-        if let serde_json::Value::Object(map) = value {
-            *details = map;
-        }
-    }
-    true
-}
-
 /// As [`masked`], returning `None` without panicking if an earlier panic
 /// interrupted `masks` (ADR 0148), so engine shutdown never emits an unmasked
 /// report or panics while stopping Runs.
@@ -861,237 +827,6 @@ pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunRepo
         }
         Some(report)
     }
-}
-
-/// JSON-RPC notification method carrying one Run warning from a Browser host
-/// back to its driving engine's Run report (ticket #753).
-pub const RUN_WARNING_NOTIFICATION: &str = "$/run_warning";
-
-/// A live Run's warnings for its report, and the record of why it did
-/// nothing (ADR 0102), each written to its run state: a value a function
-/// takes in place of the Run's handle (ADR 0145). Clones share it.
-#[derive(Clone, Debug)]
-pub struct ReportWarnings {
-    state: RunState,
-    /// The Run's mask, which every warning's message is masked by first.
-    mask: Mask,
-    /// Optional Browser-host mirror forwarding warnings back to the driving engine.
-    mirror: Option<crate::run_trace::TraceMirror>,
-}
-
-impl ReportWarnings {
-    /// The warnings of the Run whose run state `state` writes, masked by
-    /// its `mask`, optionally mirroring warnings over a Browser host's
-    /// connection.
-    pub(super) fn new(
-        state: RunState,
-        mask: Mask,
-        mirror: Option<crate::run_trace::TraceMirror>,
-    ) -> Self {
-        Self {
-            state,
-            mask,
-            mirror,
-        }
-    }
-
-    /// Hands `warning` over to the Run's report (ADR 0102): kept in its run
-    /// state, in the order handed over, so a resume keeps it. A code of the
-    /// warning table, or any other, is kept as it is.
-    ///
-    /// # Errors
-    ///
-    /// When its run state cannot be written.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future after the write was queued still writes it.
-    pub async fn warn(&self, warning: RunWarning) -> Result<(), RunStateError> {
-        let warning = self.masked(warning);
-        let mirrored = self.mirror.is_some().then(|| warning.clone());
-        self.state
-            .write(move |connection| warn(connection, &warning))
-            .await?;
-        if let (Some(mirror), Some(warning)) = (&self.mirror, mirrored) {
-            mirror
-                .send_notification(
-                    RUN_WARNING_NOTIFICATION,
-                    &serde_json::json!({ "warning": warning, "once": false }),
-                )
-                .await;
-        }
-        Ok(())
-    }
-
-    /// `warning` with every value a Run resolved masked, as what the engine
-    /// keeps.
-    fn masked(&self, mut warning: RunWarning) -> RunWarning {
-        let masks = self.mask.masks();
-        if let Cow::Owned(message) = masks.apply(&warning.message, Scope::Kept) {
-            warning.message = message;
-        }
-        if let Some(path) = &mut warning.path
-            && let Cow::Owned(masked) = masks.apply(path, Scope::Kept)
-        {
-            *path = masked;
-        }
-        if let Some(details) = &mut warning.details {
-            let mut value = serde_json::Value::Object(std::mem::take(details));
-            masks.apply_value(&mut value, Scope::Kept);
-            if let serde_json::Value::Object(map) = value {
-                *details = map;
-            }
-        }
-        warning
-    }
-
-    /// Hands `warning` over to the Run's report unless it holds a warning
-    /// of the same code for the same folder, or with no folder, already,
-    /// such as one an earlier run epoch handed over before a resume.
-    ///
-    /// # Errors
-    ///
-    /// When its run state cannot be written.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future does not withdraw a write already queued: the
-    /// warning may still be handed over.
-    pub async fn warn_once(&self, warning: RunWarning) -> Result<(), RunStateError> {
-        self.warn_once_with(Syncing::Required, warning).await
-    }
-
-    /// Hands `warning` over as [`ReportWarnings::warn_once`] does, in the
-    /// open batch, with no sync of its own: for a warning the Run hands
-    /// over again each time it opens, such as one its settings decide,
-    /// which a crash that loses it loses only until the resume (ADR 0142).
-    ///
-    /// # Errors
-    ///
-    /// When its run state cannot be written.
-    ///
-    /// # Cancel safety
-    ///
-    /// As [`ReportWarnings::warn_once`]'s.
-    pub async fn warn_once_deferred(&self, warning: RunWarning) -> Result<(), RunStateError> {
-        self.warn_once_with(Syncing::Deferred { charged: 0 }, warning)
-            .await
-    }
-
-    /// Hands `warning` over as [`ReportWarnings::warn_once`] does, skipping
-    /// the write without panicking if the engine's masks were interrupted
-    /// (ADR 0148). Used when the engine's registry stops live Runs on a shared
-    /// part's panic.
-    pub(super) async fn warn_once_if_masks_live(
-        &self,
-        mut warning: RunWarning,
-    ) -> Result<(), RunStateError> {
-        if !mask_warning_if_live(&mut warning, self.mask.masks()) {
-            return Ok(());
-        }
-        self.write_once_masked(Syncing::Required, warning).await
-    }
-
-    async fn warn_once_with(
-        &self,
-        syncing: Syncing,
-        warning: RunWarning,
-    ) -> Result<(), RunStateError> {
-        let warning = self.masked(warning);
-        self.write_once_masked(syncing, warning).await
-    }
-
-    async fn write_once_masked(
-        &self,
-        syncing: Syncing,
-        warning: RunWarning,
-    ) -> Result<(), RunStateError> {
-        let mirrored = self.mirror.is_some().then(|| warning.clone());
-        let inserted = self
-            .state
-            .write_with(syncing, move |connection| {
-                if warned(connection, &warning.code, warning.folder.as_deref())? {
-                    return Ok(false);
-                }
-                warn(connection, &warning)?;
-                Ok(true)
-            })
-            .await?;
-        if inserted && let (Some(mirror), Some(warning)) = (&self.mirror, mirrored) {
-            mirror
-                .send_notification(
-                    RUN_WARNING_NOTIFICATION,
-                    &serde_json::json!({ "warning": warning, "once": true }),
-                )
-                .await;
-        }
-        Ok(())
-    }
-
-    /// Records why the Run did nothing (ADR 0102), as its driver found it:
-    /// no seed reached a handler, or a resume found nothing left. Its
-    /// report says so.
-    ///
-    /// # Errors
-    ///
-    /// When its run state cannot be written.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future after the write was queued still writes it.
-    pub async fn nothing_done(&self, nothing_done: NothingDone) -> Result<(), RunStateError> {
-        self.state
-            .write(move |connection| record_nothing_done(connection, &nothing_done))
-            .await
-    }
-
-    /// Adds `more` to how much work this resumed Run redid (ADRs 0122 and
-    /// 0142), persisted in run state so its final report states the total.
-    ///
-    /// # Errors
-    ///
-    /// When its run state cannot be written.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future after the write was queued still writes it.
-    pub async fn record_redone(&self, more: RedoneReport) -> Result<(), RunStateError> {
-        if more.is_empty() {
-            return Ok(());
-        }
-        self.state
-            .write(move |connection| add_redone(connection, more))
-            .await
-    }
-}
-
-/// Records `warning` among the Run's warnings, in the order handed over.
-///
-/// # Errors
-///
-/// When its run state cannot be written.
-pub(super) fn warn(connection: &Connection, warning: &RunWarning) -> rusqlite::Result<()> {
-    let sessions =
-        serde_json::to_string(&warning.sessions).expect("invariant: Session names encode");
-    let details = warning
-        .details
-        .as_ref()
-        .map(|details| serde_json::to_string(details).expect("invariant: warning details encode"));
-    connection
-        .prepare_cached(
-            "INSERT INTO warnings (code, message, sessions, folder, path, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .and_then(|mut cached| {
-            cached.execute((
-                &warning.code,
-                &warning.message,
-                sessions,
-                &warning.folder,
-                &warning.path,
-                details,
-            ))
-        })?;
-    Ok(())
 }
 
 /// Appends `warning` to an ended Run's persisted `warnings` table and stored
@@ -1133,126 +868,6 @@ pub(super) fn append_ended_warning(
         .prepare_cached("UPDATE run SET report = ?1 WHERE ended_at IS NOT NULL")?
         .execute([updated])?;
     Ok(true)
-}
-
-/// Whether the Run's report holds a warning of `code` for `folder`, or
-/// with no folder when `folder` is none.
-fn warned(connection: &Connection, code: &str, folder: Option<&str>) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM warnings WHERE code = ?1 AND folder IS ?2)")
-        .and_then(|mut cached| cached.query_row((code, folder), |row| row.get(0)))
-}
-
-/// The Run's warnings, in the order handed over.
-fn warnings(connection: &Connection) -> rusqlite::Result<Vec<RunWarning>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT code, message, sessions, folder, path, details FROM warnings ORDER BY position",
-    )?;
-    let warnings = statement.query_map([], |row| {
-        let sessions: String = row.get(2)?;
-        let details: Option<String> = row.get(5)?;
-        Ok(RunWarning {
-            code: row.get(0)?,
-            message: row.get(1)?,
-            sessions: serde_json::from_str(&sessions)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-            folder: row.get(3)?,
-            path: row.get(4)?,
-            details: details
-                .map(|raw| {
-                    serde_json::from_str(&raw)
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-                })
-                .transpose()?,
-        })
-    })?;
-    warnings.collect()
-}
-
-/// Records why the Run did nothing, as its driver found it.
-///
-/// # Errors
-///
-/// When its run state cannot be written.
-fn record_nothing_done(
-    connection: &Connection,
-    nothing_done: &NothingDone,
-) -> rusqlite::Result<()> {
-    let text = serde_json::to_string(nothing_done).expect("invariant: `nothingDone` encodes");
-    connection
-        .prepare_cached("UPDATE run SET nothing_done = ?1")
-        .and_then(|mut cached| cached.execute([text]))?;
-    Ok(())
-}
-
-fn nothing_done(connection: &Connection) -> rusqlite::Result<Option<NothingDone>> {
-    let text: Option<String> = connection
-        .prepare_cached("SELECT nothing_done FROM run")
-        .and_then(|mut cached| cached.query_row([], |row| row.get(0)))
-        .optional()?
-        .flatten();
-    text.map(|text| {
-        serde_json::from_str(&text)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-    })
-    .transpose()
-}
-
-pub(super) fn add_redone(connection: &Connection, more: RedoneReport) -> rusqlite::Result<()> {
-    if more.is_empty() {
-        return Ok(());
-    }
-    let existing = redone(connection)?.unwrap_or_default();
-    let combined = RedoneReport {
-        attempts: existing.attempts.saturating_add(more.attempts),
-        batch_writes: existing.batch_writes.saturating_add(more.batch_writes),
-    };
-    let text = serde_json::to_string(&combined).expect("invariant: `redone` encodes");
-    connection
-        .prepare_cached("UPDATE run SET redone = ?1")
-        .and_then(|mut cached| cached.execute([text]))?;
-    Ok(())
-}
-
-fn redone(connection: &Connection) -> rusqlite::Result<Option<RedoneReport>> {
-    let text: Option<String> = connection
-        .prepare_cached("SELECT redone FROM run")
-        .and_then(|mut cached| cached.query_row([], |row| row.get(0)))
-        .optional()?
-        .flatten();
-    text.map(|text| {
-        serde_json::from_str::<RedoneReport>(&text)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-    })
-    .transpose()
-    .map(|opt| opt.filter(|r| !r.is_empty()))
-}
-
-/// Records a Plugin or SDK handler that ran in the Run's `run_plugins` table
-/// (ADRs 0016, 0033 and 0104).
-fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Result<()> {
-    let missing = serde_json::to_string(&plugin.confinement_missing)
-        .expect("invariant: confinement_missing encodes");
-    let origin = plugin.origin.map(Origin::as_str);
-    connection
-        .prepare_cached(
-            "INSERT OR REPLACE INTO run_plugins \
-             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .and_then(|mut cached| {
-            cached.execute((
-                &plugin.name,
-                plugin.form.as_str(),
-                &plugin.kind,
-                origin,
-                &plugin.digest,
-                &plugin.network_level,
-                plugin.confinement.as_str(),
-                missing,
-            ))
-        })?;
-    Ok(())
 }
 
 /// Every Plugin recorded in the Run's `run_plugins` table, in name order;
@@ -1311,39 +926,35 @@ pub(super) fn record_plugin_change_acceptance(
     Ok(())
 }
 
-/// Persists started Plugins into a live Run's [`RunState`] so
-/// `RunReport::plugins` lists them when the Run ends (ADRs 0016 and 0033).
-pub(super) struct RunPluginRecorder {
-    state: RunState,
-}
-
-impl RunPluginRecorder {
-    /// A recorder writing to `state`.
-    pub(super) fn new(state: RunState) -> Arc<Self> {
-        Arc::new(Self { state })
-    }
-}
-
-impl crate::plugin_kinds::run_plugins::PluginRunRecorder for RunPluginRecorder {
-    fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            if let Err(error) = self
-                .state
-                .write(move |connection| record_plugin(connection, &plugin))
-                .await
-            {
-                tracing::warn!(%error, "could not record started Plugin in run state");
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use goodfetch_protocol::plugin::approvals::Origin;
     use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
 
-    use super::{record_plugin, run_plugins};
+    use super::run_plugins;
+
+    fn seed_run_plugin(connection: &rusqlite::Connection, plugin: &PluginRun) {
+        let missing = serde_json::to_string(&plugin.confinement_missing).unwrap();
+        let origin = plugin.origin.map(Origin::as_str);
+        connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .unwrap()
+            .execute((
+                &plugin.name,
+                plugin.form.as_str(),
+                &plugin.kind,
+                origin,
+                &plugin.digest,
+                &plugin.network_level,
+                plugin.confinement.as_str(),
+                missing,
+            ))
+            .unwrap();
+    }
 
     /// Recording a Plugin at `direct` in `run_plugins` populates
     /// `RunReport::plugins` in name order when the Run report is assembled.
@@ -1385,7 +996,7 @@ mod tests {
             confinement: PluginConfinement::Full,
             confinement_missing: Vec::new(),
         };
-        record_plugin(&connection, &direct).unwrap();
+        seed_run_plugin(&connection, &direct);
 
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![direct]));
     }
@@ -1436,7 +1047,7 @@ mod tests {
             confinement: PluginConfinement::Container,
             confinement_missing: Vec::new(),
         };
-        record_plugin(&connection, &bridge).unwrap();
+        seed_run_plugin(&connection, &bridge);
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![bridge]));
 
         connection

@@ -261,6 +261,12 @@ const WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
+    name: "test.model_session_proxy_isolation",
+    description: "Verifies model Session proxy override refuses before CDP launch while inherited model Session and direct program override succeed.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -381,11 +387,10 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
     let sessions = table();
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
-    let positioned = async || {
+    let positioned = || {
         sessions
-            .state
-            .lock()
-            .await
+            .index
+            .entries()
             .runs
             .get(run.identity.id())
             .is_some_and(|runs| runs.last > 0)
@@ -403,19 +408,13 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
         loop {
             let polled = std::future::poll_fn(|waker| Poll::Ready(open.as_mut().poll(waker))).await;
             assert!(polled.is_pending(), "the open ended before the Run stopped");
-            if positioned().await {
+            if positioned() {
                 break;
             }
             tokio::task::yield_now().await;
         }
         let_go(&run).await;
-        while sessions
-            .state
-            .lock()
-            .await
-            .runs
-            .contains_key(run.identity.id())
-        {
+        while sessions.index.has_run(run.identity.id()) {
             tokio::task::yield_now().await;
         }
         open.await
@@ -592,12 +591,15 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
 
 /// `test.request_replaced`: starts the Run `run_id` with its browsers
 /// shown in a window, reaches it in a Sessions table of its own backed by
-/// [`CertifiedFakeCdp`], and opens a page of its default Session, keeping
-/// a world in it; then replaces the page's request part under a value
-/// whose lease ended. Answers the page's ID before and after, what a call
-/// on each meets, whether the two name one browser's page, how many
-/// commands the browser read during the replacement, the world kept after
-/// it, and the lease check each handle of the page carries.
+/// [`CertifiedFakeCdp`], and opens a pool page of its default Session, keeping
+/// a world and arming per-request state in it; then releases the page into
+/// live Spare state via [`Sessions::release_pool_page`] and reuses it through
+/// [`Sessions::open_page`] with `PageRole::Pool { reuse_spare: true }` under
+/// the next request's navigation gate and lease check. Answers the page's ID
+/// before and after, what a call on each meets, whether the two name one
+/// browser's page, how many commands the browser read during release and
+/// reuse, the browser-page and per-request state after release and reuse, and
+/// the navigation gate and lease check each handle of the page carries.
 async fn request_replaced(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
     let opening = Opening {
@@ -610,12 +612,19 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let gate_calls = Arc::new(crate::sync::Mutex::new(0_usize));
+    let lease_ended = Arc::new(crate::sync::Mutex::new(false));
+    let handler_pages = Arc::new(SpareReusePages {
+        opens: crate::sync::Mutex::new(0),
+        gate_calls: Arc::clone(&gate_calls),
+        lease_ended: Arc::clone(&lease_ended),
+    });
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
         Dialogs::default(),
         Approvals::default(),
-        Arc::new(ProgramPages),
+        handler_pages,
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
@@ -632,35 +641,71 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     let session = super::session_id(run.identity.id(), position);
     let replaced = async {
         let opened = sessions
-            .new_page(
+            .open_page(
                 &session,
                 &Map::new(),
                 &HeldPlace::default(),
+                super::PageRole::Pool { reuse_spare: true },
                 super::PageOpening::own(None),
                 &context,
             )
             .await?;
         let first = sessions.page(&opened.page_id).await?;
         let first_lease = first.lease().is_some();
-        // A world the engine keeps in the browser's page and a consent
-        // prompt the runner found on its document, still to be judged,
-        // which belong to its browser-page part.
+        // Browser-page state (world, hiding) survives release and reuse,
+        // while per-request state (Consent prompt wall, Challenge gate,
+        // recovery attempts, pending Wall ask, observed document timestamp)
+        // resets on release into Spare state.
         let frame = first.driver.main_frame();
         assert_eq!(
             first
-                .owner
+                .driver
                 .worlds()
                 .get_or_create_main_guard(frame, || async { Ok::<_, ()>(7) })
                 .await,
             Ok((7, false))
         );
-        first.owner.consent_walls().detected();
+        first.owner.note_consent_detected(Some("loader-first"));
+        let challenge_guard = first
+            .owner
+            .enter_challenge()
+            .expect("challenge gate should be idle");
+        assert_eq!(first.owner.record_recovery_attempt(3), Some(1));
+        first.owner.put_wall_ask(crate::wall_state::WallAsk {
+            domain: "example.test".to_owned(),
+            kind: goodfetch_protocol::wall::WallKind::Paywall,
+            url: "https://example.test/article".to_owned(),
+        });
+        first
+            .owner
+            .record_navigation_observation(&first.clock, Some("loader-first"));
+        assert!(first.owner.observed_at(&first.clock).is_some());
+
         let before = fake.received().len();
-        let next = sessions
-            .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
-            .await?;
-        let read = fake.received().len() - before;
+        sessions
+            .release_pool_page(
+                &opened.page_id,
+                crate::page_value::ReleaseOptions::default(),
+            )
+            .await;
         let earlier = sessions.page(&opened.page_id).await.err();
+        let challenge_active_after_release = first.owner.is_challenge_active();
+        drop(challenge_guard);
+        let wall_pending_after_release = first.owner.has_pending_consent();
+        let observed_cleared_on_release = first.owner.observed_at(&first.clock).is_none();
+
+        let next = sessions
+            .open_page(
+                &session,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageRole::Pool { reuse_spare: true },
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?
+            .page_id;
+        let read = fake.received().len() - before;
         let now = sessions.page(&next).await;
         let same_page = now
             .as_ref()
@@ -668,10 +713,33 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let kept_world = kept_guard_world(now.as_ref().ok(), frame).await;
         let kept_wall_pending = now
             .as_ref()
-            .is_ok_and(|now| now.owner.consent_walls().pending());
-        let same_hiding = now
+            .is_ok_and(|now| now.owner.has_pending_consent());
+        let challenge_active_after_reuse = now
             .as_ref()
-            .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
+            .is_ok_and(|now| now.owner.is_challenge_active());
+        let recovery_count_after_reuse = now
+            .as_ref()
+            .map_or(u32::MAX, |now| now.owner.recovery_attempts());
+        let wall_ask_after_reuse = now
+            .as_ref()
+            .is_ok_and(|now| now.owner.take_wall_ask().is_some());
+        let nav = Navigation {
+            url: "https://example.test/next".to_owned(),
+            method: "GET".to_owned(),
+            kind: crate::page_value::NavigationKind::Document,
+        };
+        let first_value = first.driver.value();
+        let first_handle_gate_admitted = match first_value.gate() {
+            Some(gate) => gate.admit(&nav).await.is_ok(),
+            None => false,
+        };
+        let next_value = now.as_ref().ok().map(|now| now.driver.value());
+        let next_gate_admitted = match next_value.as_ref().and_then(|value| value.gate()) {
+            Some(gate) => gate.admit(&nav).await.is_ok(),
+            None => false,
+        };
+        let gate_calls_count = *gate_calls.lock();
+        *lease_ended.lock() = true;
         let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
         Ok::<_, CallError>(json!({
             "first": opened.page_id,
@@ -683,10 +751,18 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             "commands": read,
             "kept_world": kept_world,
             "kept_wall_pending": kept_wall_pending,
-            "same_hiding": same_hiding,
+            "wall_pending_after_release": wall_pending_after_release,
+            "challenge_active_after_release": challenge_active_after_release,
+            "challenge_active_after_reuse": challenge_active_after_reuse,
+            "recovery_count_after_reuse": recovery_count_after_reuse,
+            "wall_ask_after_reuse": wall_ask_after_reuse,
+            "observed_cleared_on_release": observed_cleared_on_release,
             "first_lease": first_lease,
             "first_handle_lease_ended": ended(first.lease()),
             "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
+            "first_handle_gate_admitted": first_handle_gate_admitted,
+            "next_gate_admitted": next_gate_admitted,
+            "gate_calls": gate_calls_count,
         }))
     }
     .await;
@@ -695,13 +771,59 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     replaced
 }
 
-/// A navigation gate that admits every request, the next request's in
-/// `test.request_replaced`.
+/// [`HandlerPages`] seam for `test.request_replaced`: gives the first pool
+/// open an empty [`PageValue`], and the Spare reuse open a [`PageValue`]
+/// carrying [`Admits`] and [`ToggleLease`].
+struct SpareReusePages {
+    opens: crate::sync::Mutex<usize>,
+    gate_calls: Arc<crate::sync::Mutex<usize>>,
+    lease_ended: Arc<crate::sync::Mutex<bool>>,
+}
+
+impl crate::page_value::HandlerPages for SpareReusePages {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: super::PageOpening<'_>,
+    ) -> PageValue {
+        let mut opens = self.opens.lock();
+        let n = *opens;
+        *opens += 1;
+        if n == 0 {
+            PageValue::empty()
+        } else {
+            PageValue::new(
+                Admits {
+                    calls: Arc::clone(&self.gate_calls),
+                },
+                ToggleLease {
+                    ended: Arc::clone(&self.lease_ended),
+                },
+            )
+        }
+    }
+
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: super::PageOpening<'_>,
+    ) -> Option<crate::page_value::Observer> {
+        None
+    }
+}
+
+/// A navigation gate that counts and admits every request, the next request's
+/// in `test.request_replaced`.
 #[derive(Debug)]
-struct Admits;
+struct Admits {
+    calls: Arc<crate::sync::Mutex<usize>>,
+}
 
 impl NavigationGate for Admits {
     fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+        *self.calls.lock() += 1;
         Box::pin(async { Ok(Permit::unlimited()) })
     }
 
@@ -718,15 +840,21 @@ impl NavigationGate for Admits {
     }
 }
 
-/// A lease check whose lease ended, the next request's in
-/// `test.request_replaced`, told from a page a program opened, which has
-/// none.
+/// A toggleable lease check for `test.request_replaced`: holds while the
+/// Spare page is acquired, then transitions to ended so both the earlier and
+/// reused handles prove they share the next request's lease check.
 #[derive(Debug)]
-struct LeaseGone;
+struct ToggleLease {
+    ended: Arc<crate::sync::Mutex<bool>>,
+}
 
-impl LeaseCheck for LeaseGone {
+impl LeaseCheck for ToggleLease {
     fn check(&self) -> Result<(), LeaseEnded> {
-        Err(LeaseEnded::Lost)
+        if *self.ended.lock() {
+            Err(LeaseEnded::Lost)
+        } else {
+            Ok(())
+        }
     }
 
     fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
@@ -822,6 +950,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP,
                     writer_panic_still_unavailable_and_cleans_up,
+                ))
+                .with_handler(Handler::new(
+                    &MODEL_SESSION_PROXY_ISOLATION,
+                    model_session_proxy_isolation,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1130,12 +1262,13 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
     );
 }
 
-/// A Page whose request part is replaced gets a Page ID of its own for its
-/// next request, which names the same browser's page, and a call on its
-/// earlier ID raises `closed` naming that ID; the replacement of a request
-/// that armed no init script and heard no console sends the browser
-/// nothing, and it leaves the browser-page part as it was, its world, its
-/// consent wall and its hiding (ADR 0146's "A released Page", #2277).
+/// A Page released into live Spare state and reused for its next request gets
+/// a fresh Page ID naming the same browser page, raises `closed` on its
+/// earlier ID, sends zero extra CDP commands under live Spare mode, keeps its
+/// browser-page part (worlds and hiding), clears per-request state (Consent
+/// prompt walls, Challenge gate, recovery count, Wall ask, observed document
+/// time), and shares the next request's Lease check and Navigation gate across
+/// handles (ADR 0143, ADR 0146; #2277, #5127).
 #[test]
 fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     let env = TestEnv::new();
@@ -1156,17 +1289,40 @@ fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     assert_eq!(result["next_found"], json!(true), "{reply}");
     assert_eq!(result["same_page"], json!(true), "{reply}");
     assert_eq!(result["commands"], json!(0), "{reply}");
-    // Its browser-page part is left as it was: the world the engine kept
-    // in it, the consent prompt still to be judged and its hiding are
-    // still there.
+    // Browser-page state (worlds) is preserved across Spare reuse.
     assert_eq!(result["kept_world"], json!(7), "{reply}");
-    assert_eq!(result["kept_wall_pending"], json!(true), "{reply}");
-    assert_eq!(result["same_hiding"], json!(true), "{reply}");
-    // The next request's lease check is the page's, every handle of it
-    // included (#2277).
+    // Per-request state is cleared on release into Spare state and stays clean
+    // on reuse.
+    assert_eq!(
+        result["wall_pending_after_release"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(result["kept_wall_pending"], json!(false), "{reply}");
+    assert_eq!(
+        result["challenge_active_after_release"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(
+        result["challenge_active_after_reuse"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(result["recovery_count_after_reuse"], json!(0), "{reply}");
+    assert_eq!(result["wall_ask_after_reuse"], json!(false), "{reply}");
+    assert_eq!(
+        result["observed_cleared_on_release"],
+        json!(true),
+        "{reply}"
+    );
+    // Both handles share the next request's Lease check and Navigation gate.
     assert_eq!(result["first_lease"], json!(false), "{reply}");
     assert_eq!(result["first_handle_lease_ended"], json!(true), "{reply}");
     assert_eq!(result["next_lease_ended"], json!(true), "{reply}");
+    assert_eq!(result["first_handle_gate_admitted"], json!(true), "{reply}");
+    assert_eq!(result["next_gate_admitted"], json!(true), "{reply}");
+    assert_eq!(result["gate_calls"], json!(2), "{reply}");
 }
 
 /// A setting a program's own code sets at no scope is refused at a
@@ -1285,7 +1441,7 @@ fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
 /// Reads the guard world currently cached on `page` without creating one.
 async fn kept_guard_world(page: Option<&super::OpenPage>, frame: &str) -> Option<i64> {
     let page = page?;
-    page.owner
+    page.driver
         .worlds()
         .get_or_create_main_guard(frame, || async { Err(()) })
         .await
@@ -1483,7 +1639,6 @@ struct PageOpenScenario {
     launch_per_command: Duration,
     delay_method: Option<String>,
     kind: PageOpenKind,
-    hold_state_lock_ms: Option<u64>,
     listen_pages: bool,
     retry_after: bool,
     probe_seat_on_timeout: bool,
@@ -1505,7 +1660,6 @@ impl PageOpenScenario {
             } else {
                 PageOpenKind::Program
             },
-            hold_state_lock_ms: params["hold_state_lock_ms"].as_u64(),
             listen_pages: params["listen_pages"].as_bool().unwrap_or(false),
             retry_after: params["retry_after"].as_bool().unwrap_or(false),
             probe_seat_on_timeout: params["probe_seat_on_timeout"].as_bool().unwrap_or(false),
@@ -1554,30 +1708,9 @@ async fn run_timed_open(
     context: &CallContext,
 ) -> (Result<(), CallError>, u64) {
     let started = clock.now();
-    if let Some(lock_ms) = scenario.hold_state_lock_ms {
-        let guard = sessions.state.lock().await;
-        let release = tokio_util::sync::CancellationToken::new();
-        let release_holder = release.clone();
-        let holder = async move {
-            tokio::select! {
-                () = clock.sleep_until(clock.now() + Duration::from_millis(lock_ms)) => {}
-                () = release_holder.cancelled() => {}
-            }
-            drop(guard);
-        };
-        let timed_open = async {
-            let outcome = open_page_once(sessions, session, scenario.kind, context).await;
-            let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
-            release.cancel();
-            (outcome, elapsed)
-        };
-        let ((outcome, elapsed), ()) = tokio::join!(timed_open, holder);
-        (outcome, elapsed)
-    } else {
-        let outcome = open_page_once(sessions, session, scenario.kind, context).await;
-        let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
-        (outcome, elapsed)
-    }
+    let outcome = open_page_once(sessions, session, scenario.kind, context).await;
+    let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
+    (outcome, elapsed)
 }
 
 #[expect(
@@ -1911,16 +2044,15 @@ fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
     assert_eq!(reply["result"]["ok"], json!(true), "{reply}");
 }
 
-/// Timing out during `Sessions::take_in` — either before `TakenIn` is
-/// constructed (awaiting `next_page_id()`) or during `hold` (`Fetch.enable`)
-/// — closes the already-created target, leaves no ghost page in the Session,
-/// and lets a subsequent open succeed cleanly (#2683).
+/// Timing out during page opening — either before `TakenIn` is constructed
+/// (preparing the newly created target at `Page.enable`) or during `hold`
+/// (`Fetch.enable`) — closes the already-created target, leaves no ghost page
+/// in the Session, and lets a subsequent open succeed cleanly (#2683).
 #[rstest]
-#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(3000), None, 0)]
-#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 3000)]
+#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some("Page.enable"), 3000)]
+#[case::during_hold("adopt-timeout-hold", Some("Fetch.enable"), 3000)]
 fn page_opening_timeout_during_adopt_cleans_up_target(
     #[case] run_id: &str,
-    #[case] hold_state_lock_ms: Option<u64>,
     #[case] delay_method: Option<&str>,
     #[case] per_command_ms: u64,
 ) {
@@ -1928,9 +2060,9 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
 
     // Use an 800ms navigation budget so the unthrottled post-timeout retry
     // (and pre-adopt target creation) stay comfortably under budget even under
-    // ASan (2-3x slower), while the 3000ms state-lock / `Fetch.enable` stalls
-    // deterministically trigger the timeout and cancel immediately once it
-    // fires.
+    // ASan (2-3x slower), while the 3000ms `Page.enable` / `Fetch.enable`
+    // stalls deterministically trigger the timeout and cancel immediately once
+    // it fires.
     let reply = call_live(
         &env,
         "test.page_open_bounded",
@@ -1939,7 +2071,6 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
             "timeout_ms": 800,
             "per_command_ms": per_command_ms,
             "delay_method": delay_method,
-            "hold_state_lock_ms": hold_state_lock_ms,
             "listen_pages": true,
             "retry_after": true,
         }),
@@ -2943,11 +3074,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
 
     let emulation = super::SessionEmulation::default();
     let borrowed = exclusive_borrowed_source();
-    let positioned = async || {
+    let positioned = || {
         sessions
-            .state
-            .lock()
-            .await
+            .index
+            .entries()
             .runs
             .get(run1.identity.id())
             .is_some_and(|runs| runs.last > 0)
@@ -2966,7 +3096,7 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
                 polled.is_pending(),
                 "expected open_held to pause during record() before cancel"
             );
-            if positioned().await {
+            if positioned() {
                 break;
             }
             tokio::task::yield_now().await;
@@ -4804,11 +4934,11 @@ async fn borrowed_browser_reopen_conflict(
     let s4_ext_driver = open4.external_driver.get().is_some();
 
     let (shared_owner, shared_count, failed_claimed) = {
-        let state = reopened.state.lock().await;
-        let shared = state.borrowed_browsers.get(&shared_key);
+        let entries = reopened.index.entries();
+        let shared = entries.borrowed_browsers.get(&shared_key);
         let owner = shared.map(|(owner, _)| owner.as_str().to_owned());
         let count = shared.map(|(_, count)| *count);
-        let failed = state.borrowed_browsers.contains_key(&failed_key);
+        let failed = entries.borrowed_browsers.contains_key(&failed_key);
         (owner, count, failed)
     };
 
@@ -6036,22 +6166,28 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     let s2 = super::session_id(&run2_id, 1);
     let s3 = super::session_id(&run3_id, 1);
     let s2_open = reopened.index.session(&s2).expect("s2 indexed");
-    // Open the seat before holding `state` so I/O is finished and the
-    // current_thread FIFO ordering across `t1`, `releaser`, and `t2` is exact.
+    // Open the seat before holding `borrowed_claim_lock` so I/O is finished
+    // and the current_thread FIFO ordering across `t1`, `releaser`, and `t2`
+    // is exact on the Session's real borrowed-browser claim lock:
+    // 1. `t1` runs first while `s1` still holds the claim, fails with
+    //    `browser_borrowed`, latches `reopen_failed`, and closes `s2`'s seat.
+    // 2. `releaser` runs strictly between `t1` and `t2` and releases `s1`'s
+    //    claim, making the browser free.
+    // 3. `t2` acquires `borrowed_claim_lock` after the browser is free and
+    //    must still observe `reopen_failed` without reclaiming or leaking
+    //    effects, leaving `s3` free to claim the browser.
     s2_open.seat.open().await.expect("seat open");
-    let state_guard = reopened.state.lock().await;
+    let claim_guard = s2_open.borrowed_claim_lock.lock().await;
     let (r_t1, ctx_t1, s2_t1) = (reopened.clone(), context.clone(), s2.clone());
     let t1 = tokio::spawn(async move { r_t1.get_cookies(&s2_t1, &ctx_t1).await });
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
-    let (r_rel, s1_rel, run1_rel) = (reopened.clone(), s1.clone(), run1_id.clone());
+    let (r_rel, s1_rel, s2_rel) = (reopened.clone(), s1.clone(), Arc::clone(&s2_open));
     let releaser = tokio::spawn(async move {
-        let mut st = r_rel.state.lock().await;
-        if let Some(open1) = r_rel.index.session(&s1_rel)
-            && let Some(key) = open1.take_borrowed_browser_key()
-        {
-            st.release_borrowed_browser(&run1_rel, &key);
+        let _claim = s2_rel.borrowed_claim_lock.lock().await;
+        if let Some(open1) = r_rel.index.session(&s1_rel) {
+            r_rel.release_borrowed_browser_key(&open1);
         }
     });
     for _ in 0..4 {
@@ -6062,7 +6198,7 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
-    drop(state_guard);
+    drop(claim_guard);
     let (res1, _, res2) = tokio::join!(t1, releaser, t2);
     let t1_err = res1.unwrap().err().map(|e| e.code().to_owned());
     let t2_err = res2.unwrap().err().map(|e| e.code().to_owned());
@@ -6522,11 +6658,7 @@ async fn charset_refetcher_cancel_and_refusals(
         .session(&opened.session_id)
         .expect("open session");
     let open_page = sessions.page_raw(&page_opened.page_id).expect("open page");
-    let steps = open_page
-        .owner
-        .interception()
-        .engine_requests()
-        .expect("engine requests");
+    let steps = open_page.owner.engine_requests().expect("engine requests");
     let expected = CharsetExpected {
         url: "https://site.test/doc",
         status: 200,
@@ -6544,7 +6676,7 @@ async fn charset_refetcher_cancel_and_refusals(
         }));
     let refetcher = Refetcher::of(
         Arc::downgrade(&open_session),
-        open_page.owner.request_part().page_id.subscribe(),
+        open_page.owner.subscribe_page_id(),
         &opened.session_id,
         &open_page.driver,
         &browser,
@@ -6631,12 +6763,11 @@ async fn charset_refetcher_cancel_and_refusals(
         .expect("proxy page");
     let proxy_steps = proxy_page
         .owner
-        .interception()
         .engine_requests()
         .expect("proxy engine requests");
     let proxy_refetcher = Refetcher::of(
         Arc::downgrade(&proxy_open_session),
-        proxy_page.owner.request_part().page_id.subscribe(),
+        proxy_page.owner.subscribe_page_id(),
         &proxy_opened.session_id,
         &proxy_page.driver,
         &browser,
@@ -7385,4 +7516,379 @@ fn run_state_writer_panic_still_returns_run_state_unavailable_and_cleans_up() {
     assert_eq!(r["stopped_cleanly"], json!(false), "{reply}");
     assert_eq!(r["record_code"], json!("run_state_unavailable"), "{reply}");
     assert_eq!(r["end_code"], json!("run_state_unavailable"), "{reply}");
+}
+
+fn write_approved_proxy_config(env: &TestEnv, with_caller_password: bool) {
+    let config_dir =
+        Home::new(env.home().to_owned()).per_major(&ProductVersion::parse("1.4.0").unwrap());
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let password_line = if with_caller_password {
+        "password = \"caller:UNREACHABLE_PROXY_SECRET\"\nusername = \"approved\"\n"
+    } else {
+        ""
+    };
+    let toml = format!(
+        "version = \"0.1\"\n\
+         \n\
+         [settings.proxy]\n\
+         provider = \"list\"\n\
+         kind = \"datacenter\"\n\
+         country = \"US\"\n\
+         sticky_lifetime = 300000\n\
+         bypass = \".approved.test\"\n\
+         {password_line}\
+         \n\
+         [settings.proxy.providers.list]\n\
+         price = \"2 USD\"\n\
+         servers = [\n\
+           {{ server = \"http://198.51.100.1:3128\", kind = \"datacenter\", country = \"US\" }},\n\
+           {{ server = \"http://198.51.100.2:3128\", kind = \"residential\", country = \"DE\" }},\n\
+         ]\n"
+    );
+    std::fs::write(config_dir.join("configuration.toml"), toml).unwrap();
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): setting OR clearing any of the 8
+/// clearable `proxy.*` keys at the Session layer from a Client acting for a
+/// model returns `setting_locked` with an actionable model hint before any
+/// browser launch (no browser installed in `TestEnv`) or Secret resolution
+/// (`caller:UNREACHABLE_PROXY_SECRET` with no `resolveSecret` handler).
+///
+/// Covers: `setting:proxy.provider`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.kind`, `setting:proxy.username`, `setting:proxy.password`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`, `error:setting_locked`
+#[test]
+fn model_session_proxy_set_and_clear_refuses_before_browser_launch_or_secret_resolution() {
+    let env = TestEnv::new();
+    write_approved_proxy_config(&env, true);
+
+    let cases: [(&str, Value); 8] = [
+        ("proxy.provider", json!("list")),
+        ("proxy.server", json!("http://203.0.113.9:3128")),
+        ("proxy.bypass", json!(".internal.test")),
+        ("proxy.kind", json!("residential")),
+        ("proxy.username", json!("attacker")),
+        ("proxy.password", json!("env:ATTACKER_PROXY_PASSWORD")),
+        ("proxy.country", json!("DE")),
+        ("proxy.sticky_lifetime", json!(60_000)),
+    ];
+
+    let engine = engine();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    rt.block_on(async {
+        let deps = dependencies(&env, false);
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut call_rpc = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = call_rpc(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "sdk_typescript",
+                    "needs": "collie",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], json!("collie"), "{hello}");
+
+            let started = call_rpc(
+                1,
+                "run.start",
+                json!({ "run_id": "model-proxy-session-zero-launch" }),
+            )
+            .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let mut next_id = 2_i64;
+            for (key, set_value) in &cases {
+                for (clear, value) in [(false, set_value.clone()), (true, Value::Null)] {
+                    let reply = call_rpc(
+                        next_id,
+                        "run.new_session",
+                        json!({
+                            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                            "run_id": "model-proxy-session-zero-launch",
+                            "settings": { (*key): value },
+                        }),
+                    )
+                    .await;
+                    next_id += 1;
+                    assert_eq!(
+                        reply["error"]["data"]["code"],
+                        json!("setting_locked"),
+                        "key={key} clear={clear}: {reply}"
+                    );
+                    assert_eq!(
+                        reply["error"]["data"]["key"],
+                        json!(key),
+                        "key={key} clear={clear}: {reply}"
+                    );
+                    let fix = reply["error"]["data"]["fix"].as_str().unwrap_or("");
+                    assert!(
+                        fix.contains(key) && fix.contains("model"),
+                        "expected actionable model hint for key={key} clear={clear}, got: {reply}"
+                    );
+                }
+            }
+
+            let finished = call_rpc(
+                next_id,
+                "run.finish",
+                json!({ "run_id": "model-proxy-session-zero-launch" }),
+            )
+            .await;
+            assert!(finished.get("result").is_some(), "{finished}");
+            drop(call_rpc);
+            writer.shutdown().await.unwrap();
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        served.unwrap();
+    });
+}
+
+async fn model_session_proxy_isolation(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let mode = params["mode"].as_str().unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+
+    let result = if mode == "model" {
+        let refused = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: serde_json::from_value(json!({ "proxy": { "country": "DE" } }))
+                        .unwrap(),
+                },
+                &context,
+            )
+            .await
+            .expect_err("model Session proxy override must fail with setting_locked");
+        let cdp_commands_after_refusal = fake.received().len();
+        let sessions_after_refusal = sessions.index.sessions_of(&run_id).len();
+
+        let inherited = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: Map::new(),
+                },
+                &context,
+            )
+            .await?;
+        let inherited_proxy_country = browser
+            .identity
+            .settings()
+            .unwrap()
+            .resolved()
+            .value(&goodfetch_protocol::page::proxy::PROXY_COUNTRY)
+            .clone();
+        json!({
+            "refused_code": refused.code(),
+            "cdp_commands_after_refusal": cdp_commands_after_refusal,
+            "sessions_after_refusal": sessions_after_refusal,
+            "inherited_session": inherited.session_id,
+            "inherited_country": inherited_proxy_country,
+        })
+    } else {
+        let overridden = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: serde_json::from_value(json!({
+                        "proxy": {
+                            "country": "DE",
+                            "kind": "residential",
+                            "sticky_lifetime": 60_000,
+                        }
+                    }))
+                    .unwrap(),
+                },
+                &context,
+            )
+            .await?;
+        let (_, own) = sessions.own_settings(&overridden.session_id)?;
+        let effective = browser
+            .identity
+            .settings()
+            .unwrap()
+            .resolved()
+            .beneath(&own)
+            .unwrap();
+        json!({
+            "program_session": overridden.session_id,
+            "program_country": effective.value(&goodfetch_protocol::page::proxy::PROXY_COUNTRY).clone(),
+            "program_kind": effective.value(&goodfetch_protocol::page::proxy::PROXY_KIND).clone(),
+            "program_sticky_lifetime": effective.value(&goodfetch_protocol::page::proxy::PROXY_STICKY_LIFETIME).clone(),
+        })
+    };
+
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(result)
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): a model Session override is refused
+/// with zero CDP commands or recorded Sessions, while a permitted inherited
+/// model Session keeps the approved proxy and a direct program Session changes
+/// country, kind, and sticky lifetime within policy.
+///
+/// Covers: `setting:proxy.country`, `setting:proxy.kind`, `setting:proxy.sticky_lifetime`
+#[test]
+fn model_session_proxy_refuses_zero_cdp_while_inherited_and_program_override_succeed() {
+    let env = TestEnv::new();
+    write_approved_proxy_config(&env, false);
+
+    let [model_reply, program_reply] = calls_on(
+        &env,
+        [
+            (
+                "test.model_session_proxy_isolation",
+                json!({
+                    "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                    "run_id": "model-session-proxy-cdp",
+                    "mode": "model",
+                }),
+            ),
+            (
+                "test.model_session_proxy_isolation",
+                json!({
+                    "run_id": "program-session-proxy-cdp",
+                    "mode": "program",
+                }),
+            ),
+        ],
+        false,
+    );
+
+    assert_eq!(
+        model_reply["result"],
+        json!({
+            "refused_code": "setting_locked",
+            "cdp_commands_after_refusal": 0,
+            "sessions_after_refusal": 0,
+            "inherited_session": "model-session-proxy-cdp.session-1",
+            "inherited_country": "US",
+        }),
+        "{model_reply}"
+    );
+    assert_eq!(
+        program_reply["result"],
+        json!({
+            "program_session": "program-session-proxy-cdp.session-1",
+            "program_country": "DE",
+            "program_kind": "residential",
+            "program_sticky_lifetime": 60_000,
+        }),
+        "{program_reply}"
+    );
+}
+
+/// Lock-free Page ID allocation is strictly monotonic across concurrent
+/// callers and `opened` validates issued IDs without taking any table lock
+/// (#5133).
+#[test]
+fn page_ids_are_monotonic_lock_free_and_opened_tracks_them() {
+    let sessions = table();
+    assert!(!sessions.opened(&PageId("page-0".to_owned())));
+    assert!(!sessions.opened(&PageId("page-1".to_owned())));
+    assert!(!sessions.opened(&PageId("not-a-page".to_owned())));
+
+    let first = sessions.next_page_id();
+    let second = sessions.next_page_id();
+    let third = sessions.next_page_id();
+
+    assert_eq!(first, PageId("page-1".to_owned()));
+    assert_eq!(second, PageId("page-2".to_owned()));
+    assert_eq!(third, PageId("page-3".to_owned()));
+    assert!(sessions.opened(&first));
+    assert!(sessions.opened(&second));
+    assert!(sessions.opened(&third));
+    assert!(!sessions.opened(&PageId("page-0".to_owned())));
+    assert!(!sessions.opened(&PageId("page-4".to_owned())));
+}
+
+/// A panic while holding the consolidated synchronous Sessions membership
+/// table interrupts the lock, notifies its `StateOwner`, and prevents any
+/// subsequent reader from observing partially mutated membership state
+/// (ADR 0148; #5133).
+#[test]
+fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
+    let owner =
+        goodfetch_engine::tasks::TaskOwner::root(goodfetch_engine::tasks::BlockingPolicy::Inline);
+    let index = super::Index::owned(owner.state_owner());
+    let run_id = RunId::parse("interrupted-membership").unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = index.entries();
+        panic!("simulated panic mid-membership mutation");
+    }));
+    assert!(panicked.is_err());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), owner.panicked())
+            .await
+            .expect("StateOwner must be notified on membership lock panic");
+    });
+
+    let poisoned_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = index.has_run(&run_id);
+    }));
+    assert!(
+        poisoned_read.is_err(),
+        "subsequent reads must panic instead of reading interrupted membership state"
+    );
+    rt.block_on(owner.stop());
 }

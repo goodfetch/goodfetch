@@ -72,6 +72,8 @@ impl EngineConnector for ScriptedBenchConnector {
                         .expect("invariant: valid semver"),
                     token: None,
                     live_view_base_url: None,
+                    redirect_dialer: None,
+                    connect_timeout: None,
                 },
             )
             .await?;

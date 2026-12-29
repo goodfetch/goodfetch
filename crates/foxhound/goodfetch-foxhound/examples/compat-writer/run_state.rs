@@ -1461,6 +1461,21 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ..RunStateOptions::default()
     };
     let writer = RunState::open(path.to_owned(), &options, Vec::new(), 1, &owner).await?;
+    writer
+        .write(|connection| {
+            goodfetch_engine::run_trace::index::write_run_end_index(
+                connection,
+                &[],
+                goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
+                Some(&goodfetch_protocol::run_trace::NoTraceMark {
+                    mark: "no_trace".to_owned(),
+                    reason: "storage_critical".to_owned(),
+                    folder: Some("runs/unclean/trace".to_owned()),
+                    stopped_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                }),
+            )
+        })
+        .await?;
     drop(writer);
     owner.wait().await;
     Ok(())

@@ -3,8 +3,10 @@
 // instances usable with both LangChain and LangGraph. Loads no AI provider or
 // Playwright on import (ADR 0071).
 import { isGoodfetchError, type Connection } from "@goodfetch/collie";
+import { invokeAsModel } from "@goodfetch/collie-client/runtime";
 import {
   executeToolCall,
+  invokeModelToolConnection,
   toRawParams,
   toolMetadataOf,
   type ToolError as CollieToolError,
@@ -33,7 +35,8 @@ function createCollieTool(
   return tool(
     async (input: unknown, config): Promise<string> => {
       const payload = await executeToolCall(
-        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        (operation, params, callOptions) =>
+          invokeModelToolConnection(connection, invokeAsModel, operation, params, callOptions),
         spec.operation,
         toRawParams(input),
         isGoodfetchError,

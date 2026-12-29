@@ -141,6 +141,36 @@ pub struct Probe {
     /// holds from this copy of the Run; a Dataset it holds none of is
     /// missing.
     pub delivered: BTreeMap<String, u64>,
+    /// Set when the destination already holds a higher run epoch for this Run
+    /// and refused this copy as a zombie (ADR 0003).
+    pub superseded_by: Option<u64>,
+}
+
+/// Outcome of probing or reprobing a Sink: either the destination proved a
+/// Guarantee class and is ready for delivery, or a newer copy of the Run
+/// already holds the destination fence (ADR 0026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The destination is ready and proved this Guarantee class.
+    Ready(GuaranteeClass),
+    /// A later copy of the Run holds the destination fence at `run_epoch`;
+    /// this copy is a zombie and stops without recording a failure.
+    Superseded {
+        /// The later copy's run epoch.
+        run_epoch: u64,
+    },
+}
+
+impl Probe {
+    /// Reduces this probe to its [`ProbeOutcome`], prioritizing supersession
+    /// over the destination's guarantee class.
+    #[must_use]
+    pub const fn outcome(&self) -> ProbeOutcome {
+        match self.superseded_by {
+            Some(run_epoch) => ProbeOutcome::Superseded { run_epoch },
+            None => ProbeOutcome::Ready(self.class),
+        }
+    }
 }
 
 /// What a write did.
@@ -386,16 +416,16 @@ pub trait Primitives {
     /// The destination's, when it cannot be reached or readied.
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error>;
 
-    /// Checks destination reachability and guarantee class during a periodic
-    /// Continuous-crawl reprobe (`sink.reprobe_interval`, ADR 0139) without
-    /// discarding healthy unflushed buffers. Destinations without in-memory
-    /// part buffers default to [`Self::probe`].
+    /// Checks destination reachability, guarantee class, and Run-epoch fence
+    /// during a periodic Continuous-crawl reprobe (`sink.reprobe_interval`,
+    /// ADR 0139) without discarding healthy unflushed buffers. Destinations
+    /// without in-memory part buffers default to [`Self::probe`].
     ///
     /// # Errors
     ///
     /// The destination's, when it cannot be reached or readied.
-    fn reprobe(&mut self, run: &RunCopy) -> Result<GuaranteeClass, Self::Error> {
-        self.probe(run).map(|probe| probe.class)
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
+        self.probe(run).map(|probe| probe.outcome())
     }
 
     /// First Record number still buffered in memory and not yet durably

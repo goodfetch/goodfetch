@@ -1,52 +1,27 @@
-//! What the delivery loop does with what the end of a batch moved of the
+//! What the delivery driver does with what the end of a batch moved of the
 //! crawl's pending requests (#2169): the rules the Frontier learned there
 //! merged some and gave others back.
 
-use std::collections::BTreeSet;
+use super::{Driver, wall_ms};
+use crate::run_state::StateError;
+use crate::run_state::teacher::Moved;
 
-use goodfetch_engine::admission::Admission;
-
-use super::{fill, journal, show_counted};
-use crate::crawl_run::CrawlRun;
-use crate::progress::SharedInFlight;
-use crate::run_state::teacher::{Move, Moved};
-use crate::run_state::{RunState, StateError};
-
-/// Takes what the end of a batch `moved` of the crawl's pending requests
-/// (#2169): counts what it changed of the crawl's requests by state and
-/// shows it, takes out of their queues the requests a rule it taught
-/// merged, keeps pending those a rule it stopped made pending again, and
-/// fills those queues again, which also puts the latter back, then
-/// journals what the queues changed.
-pub(super) async fn merged(
-    run: &CrawlRun,
-    (admission, state): (&mut Admission, &mut RunState),
-    in_flight: &SharedInFlight,
-    (moved, changed): Moved,
-) -> Result<(), StateError> {
-    let mut keys = BTreeSet::new();
-    // Each change is in a batch a read may not see yet (ADR 0142).
-    for (moving, commits) in moved {
-        match moving {
-            Move::Merged(id, key) => {
-                admission.withdraw(&key, &id);
-                state.gone([(id, commits)]);
-                keys.insert(key);
-            }
-            Move::Given(leased) => {
-                for waiting in state.added(vec![*leased], commits) {
-                    if !waiting.key.is_empty() {
-                        keys.insert(waiting.key);
-                    }
-                }
-            }
-        }
+impl Driver {
+    /// Takes what the end of a batch `moved` of the crawl's pending requests
+    /// (#2169): withdraws merged requests, keeps newly pending requests,
+    /// updates tally, refills affected queues via
+    /// [`RunState::apply_taught_moves`], shows updated counts, and journals
+    /// queue changes.
+    pub(super) async fn merged(&mut self, moved: Moved) -> Result<(), StateError> {
+        self.state
+            .apply_taught_moves(
+                moved,
+                wall_ms(self.run.identity()),
+                !self.run.is_let_finish(),
+            )
+            .await?;
+        self.show_counted([]).await;
+        self.journal().await;
+        Ok(())
     }
-    state.changed(changed);
-    show_counted(run, state, in_flight, []).await;
-    for key in keys {
-        fill(run, state, admission, Some(&key)).await?;
-    }
-    journal(run, state, admission).await;
-    Ok(())
 }

@@ -249,6 +249,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "hasObjectSchema": true,
+      "name": "page_locate_text",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up \`click_count\` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "hasObjectSchema": true,
       "name": "page_mouse_click",
@@ -310,6 +317,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_reload",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "hasObjectSchema": true,
+      "name": "page_suggest_related",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -629,6 +643,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "hasObjectSchema": true,
+      "name": "page_locate_text",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up \`click_count\` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "hasObjectSchema": true,
       "name": "page_mouse_click",
@@ -690,6 +711,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_reload",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "hasObjectSchema": true,
+      "name": "page_suggest_related",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -1031,6 +1059,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "hasObjectSchema": true,
+      "name": "page_locate_text",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up \`click_count\` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "hasObjectSchema": true,
       "name": "page_mouse_click",
@@ -1092,6 +1127,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_reload",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "hasObjectSchema": true,
+      "name": "page_suggest_related",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -1861,6 +1903,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Locates deepest literal or regex text matches on one immutable page snapshot with round-trip verified unique CSS selectors.",
+      "hasObjectSchema": true,
+      "name": "page_locate_text",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up \`click_count\` times. Marked unguarded in Provenance: no element is checked (ADR 0085).",
       "hasObjectSchema": true,
       "name": "page_mouse_click",
@@ -1922,6 +1971,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_reload",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Suggests reproducible CSS selectors for nodes related to one pinned example within a bounded subtree on one page snapshot.",
+      "hasObjectSchema": true,
+      "name": "page_suggest_related",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).",
@@ -2125,6 +2181,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "run_stop",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads paged Run trace Timeline steps.",
+      "hasObjectSchema": true,
+      "name": "run_timeline",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",
@@ -2358,6 +2421,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "run_stop",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads paged Run trace Timeline steps.",
+      "hasObjectSchema": true,
+      "name": "run_timeline",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",

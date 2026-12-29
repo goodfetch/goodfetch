@@ -68,13 +68,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result, bail};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::super::handles::{
     Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, Parameters, Read,
 };
 use super::super::layer::{Layer, Stability};
 use super::super::naming::{pascal, snake};
+use super::super::open_values::OpenValues;
 use super::super::settings_tree::{SETTINGS, scope_settings};
 use super::settings::{
     DEPRECATED_SETTINGS, SETTINGS_ON_WIRE, SETTINGS_ON_WIRE_MODULE, WARN_DEPRECATED_SETTINGS,
@@ -166,7 +167,8 @@ struct Imports {
     collections_abc: BTreeSet<&'static str>,
     /// The names it imports from `typing`, besides `Self`.
     typing: BTreeSet<&'static str>,
-    models: bool,
+    /// Sibling generated modules referenced (`"models"`, `"open_values"`).
+    generated: BTreeSet<&'static str>,
     deprecated: bool,
     /// Whether it names pydantic's `BaseModel`, as a listener's map of
     /// payloads does.
@@ -198,8 +200,20 @@ impl Imports {
     /// TypeScript's handles reach `types`, so a model named as a handle,
     /// such as `Locator`, never shadows the handle's class.
     fn model(&mut self, name: &str) -> String {
-        self.models = true;
+        self.generated.insert("models");
         format!("models.{name}")
+    }
+
+    /// The definition `name` as the module spells it: through `open_values`
+    /// when `name` is an open enumeration (`open_values.py`, ADR 0079), or
+    /// through `models` otherwise.
+    fn definition(&mut self, definitions: &Map<String, Value>, name: &str) -> String {
+        if definitions.get(name).and_then(OpenValues::of).is_some() {
+            self.generated.insert("open_values");
+            format!("open_values.{name}")
+        } else {
+            self.model(name)
+        }
     }
 }
 
@@ -301,7 +315,11 @@ const ANNOTATIONS: [&str; 9] = [
 
 /// A parameter's annotation, read from its schema, or `None` for a schema
 /// it cannot spell.
-fn annotation(schema: &Value, imports: &mut Imports) -> Option<String> {
+fn annotation(
+    schema: &Value,
+    definitions: &Map<String, Value>,
+    imports: &mut Imports,
+) -> Option<String> {
     let object = schema.as_object()?;
     // A schema that only describes its value, such as a JSON argument's,
     // admits any JSON.
@@ -314,16 +332,20 @@ fn annotation(schema: &Value, imports: &mut Imports) -> Option<String> {
     }
     if let Some(name) = schema["$ref"].as_str() {
         let name = name.strip_prefix("#/$defs/")?;
-        return Some(imports.model(name));
+        return Some(imports.definition(definitions, name));
     }
     if let Some(variants) = schema["anyOf"].as_array() {
-        return union(variants.iter().map(|variant| annotation(variant, imports)));
+        return union(
+            variants
+                .iter()
+                .map(|variant| annotation(variant, definitions, imports)),
+        );
     }
     match &schema["type"] {
         Value::Array(types) => union(types.iter().map(|kind| {
             let mut single = schema.clone();
             single["type"] = kind.clone();
-            annotation(&single, imports)
+            annotation(&single, definitions, imports)
         })),
         Value::String(kind) => {
             if schema.get("enum").is_some() || schema.get("const").is_some() {
@@ -339,7 +361,10 @@ fn annotation(schema: &Value, imports: &mut Imports) -> Option<String> {
                         imports.typing.insert("Any");
                         Some("list[Any]".to_owned())
                     }
-                    Some(items) => Some(format!("list[{}]", annotation(items, imports)?)),
+                    Some(items) => Some(format!(
+                        "list[{}]",
+                        annotation(items, definitions, imports)?
+                    )),
                 },
                 "object" if schema.get("properties").is_none() => {
                     match schema.get("additionalProperties") {
@@ -347,9 +372,10 @@ fn annotation(schema: &Value, imports: &mut Imports) -> Option<String> {
                             imports.typing.insert("Any");
                             Some("dict[str, Any]".to_owned())
                         }
-                        Some(values @ Value::Object(_)) => {
-                            Some(format!("dict[str, {}]", annotation(values, imports)?))
-                        }
+                        Some(values @ Value::Object(_)) => Some(format!(
+                            "dict[str, {}]",
+                            annotation(values, definitions, imports)?
+                        )),
                         Some(_) => None,
                     }
                 }
@@ -447,7 +473,7 @@ fn spell_parameter(
     if let Some(value) = setting_value(property, layer, imports)? {
         return Ok(value.spell(name, imports));
     }
-    let Some(spelled) = annotation(property, imports) else {
+    let Some(spelled) = annotation(property, &layer.definitions, imports) else {
         bail!(
             "operation `{owner}`: the Python handles cannot spell the type of its parameter `{name}`: give it a type of its own in the bundle (ADR 0099)"
         );
@@ -878,7 +904,7 @@ fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<super::
         .get(&operation.result.0)
         .map(|result| &result["properties"][&read.property])
         .with_context(|| format!("operation `{}` has no result type", operation.name))?;
-    let Some(returns) = annotation(property, imports) else {
+    let Some(returns) = annotation(property, &layer.definitions, imports) else {
         bail!(
             "operation `{}`: no Python annotation for its result's `{}`",
             operation.name,
@@ -1189,8 +1215,11 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         text.push_str("from datetime import timedelta\n");
     }
     imports.typing.insert("Self");
-    if imports.models {
+    let uses_models = imports.generated.contains("models");
+    if uses_models {
         imports.typing.insert("Any");
+    }
+    if !imports.generated.is_empty() {
         imports.typing.insert("TYPE_CHECKING");
     }
     let typing: Vec<&str> = imports.typing.iter().copied().collect();
@@ -1206,7 +1235,7 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     }
     push_client_imports(&mut text, &imports);
     let events = imports.markers.contains(WARN_ENTRY);
-    if imports.models || events || !imports.settings.is_empty() {
+    if !imports.generated.is_empty() || events || !imports.settings.is_empty() {
         text.push('\n');
     }
     if events {
@@ -1223,8 +1252,8 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         let names: Vec<&str> = deprecated.into_iter().chain(types).collect();
         let _ = writeln!(text, "from .settings import {}", names.join(", "));
     }
-    if imports.models {
-        push_lazy_models(&mut text);
+    if !imports.generated.is_empty() {
+        push_generated_imports(&mut text, &imports.generated);
     }
     text.push_str(&body);
     Ok(text)
@@ -1269,15 +1298,19 @@ fn push_client_imports(text: &mut String, imports: &Imports) {
     }
 }
 
-fn push_lazy_models(text: &mut String) {
-    text.push_str(
-        "\nif TYPE_CHECKING:\n    from . import models\nelse:\n    class _LazyModels:\n        \"\"\"Defers importing `.models` until an attribute is accessed at runtime.\"\"\"\n\n        def __getattr__(self, name: str) -> Any:\n            from importlib import import_module\n\n            loaded = import_module(\".models\", __package__)\n            globals()[\"models\"] = loaded\n            return getattr(loaded, name)\n\n    models = _LazyModels()\n",
-    );
+fn push_generated_imports(text: &mut String, modules: &BTreeSet<&'static str>) {
+    let joined = modules.iter().copied().collect::<Vec<_>>().join(", ");
+    let _ = writeln!(text, "\nif TYPE_CHECKING:\n    from . import {joined}");
+    if modules.contains("models") {
+        text.push_str(
+            "else:\n    class _LazyModels:\n        \"\"\"Defers importing `.models` until an attribute is accessed at runtime.\"\"\"\n\n        def __getattr__(self, name: str) -> Any:\n            from importlib import import_module\n\n            loaded = import_module(\".models\", __package__)\n            globals()[\"models\"] = loaded\n            return getattr(loaded, name)\n\n    models = _LazyModels()\n",
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Map, json};
 
     use super::{Imports, annotation};
 
@@ -1289,6 +1322,36 @@ mod tests {
     fn annotation_accepts_personal_data_keyword() {
         let mut imports = Imports::default();
         let schema = json!({ "description": "personal field", "x-goodfetch-personal": true });
-        assert_eq!(annotation(&schema, &mut imports).as_deref(), Some("Any"));
+        assert_eq!(
+            annotation(&schema, &Map::new(), &mut imports).as_deref(),
+            Some("Any")
+        );
+    }
+
+    /// An open enumeration `$ref` in a handle parameter (such as
+    /// `list[TimelineKind]`) spells `open_values.<Name>` instead of
+    /// `models.<Name>` so pyright's `reportPrivateImportUsage` stays clean
+    /// (ADR 0079, ticket 1026).
+    #[test]
+    fn annotation_routes_open_values_to_open_values_module() {
+        let mut imports = Imports::default();
+        let mut definitions = Map::new();
+        definitions.insert(
+            "TimelineKind".to_owned(),
+            json!({
+                "open": true,
+                "oneOf": [{ "const": "action", "description": "An action." }]
+            }),
+        );
+        let schema = json!({
+            "type": "array",
+            "items": { "$ref": "#/$defs/TimelineKind" }
+        });
+        assert_eq!(
+            annotation(&schema, &definitions, &mut imports).as_deref(),
+            Some("list[open_values.TimelineKind]")
+        );
+        assert!(imports.generated.contains("open_values"));
+        assert!(!imports.generated.contains("models"));
     }
 }

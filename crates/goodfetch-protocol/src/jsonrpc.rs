@@ -113,10 +113,19 @@ pub struct RequestMeta {
     pub raw: bool,
     /// Optional per-call naming form override (ADR 0099): a Framework adapter
     /// riding on an SDK's Connection sends `tool` here so the engine renders
-    /// names in error messages and `fix` hints in tool form.
+    /// names in error messages and `fix` hints in tool form. Strictly cosmetic:
+    /// naming form confers no authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub form: Option<crate::catalog::Form>,
+    /// Whether this invocation acts for a model on a shared SDK Connection
+    /// (ADR 0092): a Framework adapter's runtime sets this per call so the
+    /// engine enforces model permissions for this invocation alone without
+    /// changing the Connection's own role. Strictly monotonic: `false` never
+    /// relaxes a restricted surface (`mcp`, `worker`, `http_listener`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub acting_for_model: bool,
 }
 
 impl RequestMeta {

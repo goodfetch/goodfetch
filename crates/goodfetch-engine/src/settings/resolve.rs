@@ -38,6 +38,7 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::TIMEOUT_SECRET;
+use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     ExplainedSetting, Exposure, RunOrigin, SESSION_SOURCE, SettingLimit, SettingPreset,
@@ -111,14 +112,66 @@ pub struct RunRecipe {
     pub product: Product,
 }
 
-/// A Recipe's layer: the settings it declares, locked unless exposed, and
-/// those it exposes, with their bounds (ADR 0028).
+/// A Recipe's layer: the settings it declares, locked unless exposed, those it
+/// exposes with their bounds (ADR 0028), and the Secret placeholder names it
+/// declares without binding (ADR 0092).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recipe {
     name: String,
     product: Product,
     declared: Values,
     expose: BTreeMap<&'static str, Exposure>,
+    declared_placeholders: BTreeSet<String>,
+}
+
+/// Whether `exposure` carries no bounds (`minimum`, `maximum`, or `one_of`).
+fn is_empty_exposure(exposure: &Exposure) -> bool {
+    exposure.minimum.is_none() && exposure.maximum.is_none() && exposure.one_of.is_empty()
+}
+
+/// Validates a Recipe `expose` entry declaring a Secret placeholder name
+/// (`secrets.placeholders.<name>`) without binding or bounds (ADR 0092).
+fn read_declared_placeholder(
+    name: &str,
+    placeholder: &str,
+    exposure: &Exposure,
+    manifest_product: Product,
+    engine: Product,
+) -> Result<String, SettingsError> {
+    if placeholder.trim().is_empty() {
+        return Err(SettingsError::Invalid {
+            key: name.to_owned(),
+            layer: Some(SettingsLayer::Recipe),
+            reason:
+                "a Recipe placeholder declaration must name a placeholder after `secrets.placeholders.`"
+                    .to_owned(),
+        });
+    }
+    if !is_empty_exposure(exposure) {
+        return Err(SettingsError::Invalid {
+            key: name.to_owned(),
+            layer: Some(SettingsLayer::Recipe),
+            reason: "a Recipe declares a Secret placeholder without bounds or bindings; leave its exposure table empty"
+                .to_owned(),
+        });
+    }
+    let key = keys::find(SECRETS_PLACEHOLDERS.name)
+        .expect("invariant: `secrets.placeholders` is in the catalog");
+    if !engine.contains(key.product) {
+        return Err(SettingsError::NotInProduct {
+            key: name.to_owned(),
+            needs: key.product,
+        });
+    }
+    if !manifest_product.contains(key.product) {
+        return Err(not_applicable_for_product(
+            name,
+            SettingsLayer::Recipe,
+            key.product,
+            manifest_product,
+        ));
+    }
+    Ok(placeholder.to_owned())
 }
 
 impl Recipe {
@@ -137,7 +190,27 @@ impl Recipe {
         }
         let declared = Values::read(SettingsLayer::Recipe, &manifest.settings, engine)?;
         let mut expose = BTreeMap::new();
+        let mut declared_placeholders = BTreeSet::new();
         for (name, exposure) in &manifest.expose {
+            if let Some(placeholder) = name.strip_prefix("secrets.placeholders.") {
+                let declared_name = read_declared_placeholder(
+                    name,
+                    placeholder,
+                    exposure,
+                    manifest.product,
+                    engine,
+                )?;
+                declared_placeholders.insert(declared_name);
+                continue;
+            }
+            if name == SECRETS_PLACEHOLDERS.name && !is_empty_exposure(exposure) {
+                return Err(SettingsError::Invalid {
+                    key: name.clone(),
+                    layer: Some(SettingsLayer::Recipe),
+                    reason: "a Recipe exposes `secrets.placeholders` without bounds or bindings; leave its exposure table empty"
+                        .to_owned(),
+                });
+            }
             let key = keys::find(name).ok_or_else(|| SettingsError::Unknown {
                 key: name.clone(),
                 layer: Some(SettingsLayer::Recipe),
@@ -172,6 +245,7 @@ impl Recipe {
             product: manifest.product,
             declared,
             expose,
+            declared_placeholders,
         })
     }
 
@@ -196,6 +270,7 @@ impl Recipe {
             product: identity.product,
             declared: Values::default(),
             expose: BTreeMap::new(),
+            declared_placeholders: BTreeSet::new(),
         })
     }
 
@@ -207,6 +282,21 @@ impl Recipe {
     /// The Product the Recipe's manifest names (ADR 0096).
     pub fn product(&self) -> Product {
         self.product
+    }
+
+    /// Marks this Recipe's declared settings as supplied by a Client acting
+    /// for a model (ADR 0092), so inline Recipe manifests cannot widen a
+    /// model's authority beyond the run layer.
+    #[must_use]
+    pub(crate) fn for_model(mut self) -> Self {
+        self.declared = self.declared.from_model();
+        self
+    }
+
+    /// The Secret placeholder names this Recipe declares without binding
+    /// (ADR 0092).
+    pub fn declared_placeholders(&self) -> &BTreeSet<String> {
+        &self.declared_placeholders
     }
 }
 
@@ -268,6 +358,10 @@ pub struct Layers {
     /// of ADR 0083). Every value of `run` replaces one; configuration does
     /// not, and a lock wins over one with no refusal.
     pub registered: Values,
+    /// The Connection's own settings at the run layer, resolved beneath `run`
+    /// with the Connection's own authority so a per-call model invocation on a
+    /// shared SDK Connection inherits trusted Connection settings (ADR 0092).
+    pub connection: Values,
     /// The run itself.
     pub run: Values,
 }
@@ -551,36 +645,79 @@ impl Resolved {
         Ok(beneath)
     }
 
+    /// Validates `own`, a nearer scope's values at the run layer, against
+    /// locks, caps, authority, Product applicability, and unbuilt features
+    /// without cloning the resolved settings map.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Resolved::beneath`].
+    pub fn check_beneath(&self, own: &Values) -> Result<(), SettingsError> {
+        let mut unbuilt_updates = Vec::new();
+        for (name, value) in own.applied() {
+            let effective = self.resolve_run_value(name, value, own.given())?;
+            if keys::unbuilt().any(|(setting, _)| setting.name == name) {
+                unbuilt_updates.push((name, effective));
+            }
+        }
+        for (setting, feature) in keys::unbuilt() {
+            let effective = unbuilt_updates
+                .iter()
+                .find(|(name, _)| *name == setting.name)
+                .map(|(_, effective)| effective)
+                .or_else(|| self.settings.get(setting.name));
+            let Some(effective) = effective else {
+                continue;
+            };
+            let default = (setting.default)();
+            if effective.layer == SettingsLayer::Default || effective.value == default {
+                continue;
+            }
+            return Err(SettingsError::Unavailable {
+                key: setting.name.to_owned(),
+                layer: effective.layer,
+                feature: feature.to_owned(),
+                fix: format!("`{}: {default}`", setting.name),
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolves a single run-layer setting `name` = `value` over `self`.
+    fn resolve_run_value(
+        &self,
+        name: &'static str,
+        value: &Value,
+        given: Given,
+    ) -> Result<Effective, SettingsError> {
+        let (Some(key), Some(effective)) = (keys::find(name), self.settings.get(name)) else {
+            return Err(SettingsError::NotApplicable {
+                key: name.to_owned(),
+                layer: SettingsLayer::Run,
+                fix: format!("`{name}` does not apply to this Run's Product; leave it out"),
+            });
+        };
+        let mut state = State {
+            effective: effective.clone(),
+            locked: effective
+                .locked_by
+                .map(|layer| limit(name, &effective.value, layer)),
+            cap: effective
+                .cap
+                .as_ref()
+                .map(|cap| limit(name, cap, SettingsLayer::OperatorPolicy)),
+            exposure: None,
+        };
+        take(&mut state, key, SettingsLayer::Run, value, Some(given))?;
+        Ok(state.effective)
+    }
+
     /// Enforce current authority, locks and caps for both a nearer scope and
     /// settings inherited from a Run file or Checkpoint.
     pub(super) fn apply_run_values(&mut self, own: &Values) -> Result<(), SettingsError> {
         for (name, value) in own.applied() {
-            let (Some(key), Some(effective)) = (keys::find(name), self.settings.get(name)) else {
-                return Err(SettingsError::NotApplicable {
-                    key: (*name).to_owned(),
-                    layer: SettingsLayer::Run,
-                    fix: format!("`{name}` does not apply to this Run's Product; leave it out"),
-                });
-            };
-            let mut state = State {
-                effective: effective.clone(),
-                locked: effective
-                    .locked_by
-                    .map(|layer| limit(name, &effective.value, layer)),
-                cap: effective
-                    .cap
-                    .as_ref()
-                    .map(|cap| limit(name, cap, SettingsLayer::OperatorPolicy)),
-                exposure: None,
-            };
-            take(
-                &mut state,
-                key,
-                SettingsLayer::Run,
-                value,
-                Some(own.given()),
-            )?;
-            self.settings.insert(name, state.effective);
+            let effective = self.resolve_run_value(name, value, own.given())?;
+            self.settings.insert(name, effective);
         }
         self.refuse_unbuilt()
     }
@@ -1205,13 +1342,14 @@ fn refuse_unbounded_memory(
     })
 }
 
-/// The layers whose values are explicit for the Run: the Recipe's and the
-/// run's.
+/// The layers whose values are explicit for the Run: the Recipe's, the
+/// Connection's, and the run's.
 fn explicit_layers(layers: &Layers) -> Vec<(SettingsLayer, &Values)> {
     let mut explicit = Vec::new();
     if let Some(recipe) = &layers.recipe {
         explicit.push((SettingsLayer::Recipe, &recipe.declared));
     }
+    explicit.push((SettingsLayer::Run, &layers.connection));
     explicit.push((SettingsLayer::Run, &layers.run));
     explicit
 }
@@ -1412,14 +1550,16 @@ fn resolve_key(
         };
         take(&mut state, key, SettingsLayer::Run, value, Some(registered))?;
     }
-    if let Some(value) = layers.run.get(name) {
-        take(
-            &mut state,
-            key,
-            SettingsLayer::Run,
-            value,
-            Some(layers.run.given()),
-        )?;
+    for run_values in [&layers.connection, &layers.run] {
+        if let Some(value) = run_values.get(name) {
+            take(
+                &mut state,
+                key,
+                SettingsLayer::Run,
+                value,
+                Some(run_values.given()),
+            )?;
+        }
     }
     if let Some(cap) = &state.cap
         && state.effective.layer == SettingsLayer::Default
@@ -1507,8 +1647,11 @@ fn from_recipe(
     let name = key.setting.name;
     unfold(state, key, unfolded, SettingsLayer::Recipe)?;
     if let Some(value) = recipe.declared.get(name) {
-        recipe_may_set(policy, key.setting, &state.effective)?;
-        take(state, key, SettingsLayer::Recipe, value, None)?;
+        let given = recipe.declared.given();
+        if !given.for_model {
+            recipe_may_set(policy, key.setting, &state.effective)?;
+        }
+        take(state, key, SettingsLayer::Recipe, value, Some(given))?;
     }
     let declared =
         recipe.declared.get(name).is_some() || Unfolded::locks_at(unfolded, SettingsLayer::Recipe);
@@ -1779,48 +1922,40 @@ fn authority(
         check_plugin_entries(value, layer)?;
     }
     let for_model = given.for_model;
-    let above_configuration =
-        given.run_authority || matches!(layer, SettingsLayer::Recipe | SettingsLayer::Run);
+    let above_configuration = above_configuration(layer, given);
     let recipe_or_model = layer == SettingsLayer::Recipe || for_model;
     let exposed = sent_to_an_exposed_daemon(layer, given);
-    let configuration_only = || refused(current.clone(), configuration_only(name, exposed));
+    let lock = |fix: String| Err(refused(current.clone(), fix));
+    let configuration_only = || lock(configuration_only(name, exposed, for_model));
     match key.setting.authority {
-        Authority::Fixed => Err(refused(
-            current.clone(),
-            format!("`{name}` is an honesty guarantee no layer changes"),
-        )),
+        Authority::Fixed => lock(format!("`{name}` is an honesty guarantee no layer changes")),
         Authority::Machine
         | Authority::OperatorPolicyAlone
         | Authority::ProjectFileAlone
         | Authority::ConnectionAlone => only_in(key.setting, layer),
-        Authority::OperatorPolicy if layer != SettingsLayer::OperatorPolicy => Err(refused(
-            current.clone(),
-            format!("`{name}` is set only in an Operator policy"),
-        )),
+        Authority::OperatorPolicy if layer != SettingsLayer::OperatorPolicy => {
+            lock(format!("`{name}` is set only in an Operator policy"))
+        }
         Authority::Configuration | Authority::ConfigurationProjectLimited(_)
             if above_configuration =>
         {
-            Err(configuration_only())
+            configuration_only()
         }
         Authority::ConfigurationExcept(allowed) if above_configuration && !allowed(value) => {
-            Err(configuration_only())
+            configuration_only()
         }
         Authority::ConfigurationProjectLimited(allowed)
             if layer == SettingsLayer::ProjectConfiguration && !allowed(value) =>
         {
-            Err(refused(
-                current.clone(),
-                format!(
-                    "a project's configuration gives `{name}` without what only the machine's own layers set, such as a Proxy provider's `price`, which a currency Limit trusts: set the provider's entry, its `price` included, in user configuration or an Operator policy"
-                ),
+            lock(format!(
+                "a project's configuration gives `{name}` without what only the machine's own layers set, such as a Proxy provider's `price`, which a currency Limit trusts: set the provider's entry, its `price` included, in user configuration or an Operator policy"
             ))
         }
         Authority::NotByRecipe | Authority::NotByRecipeOrModel
             if layer == SettingsLayer::Recipe =>
         {
-            Err(refused(
-                current.clone(),
-                format!("a Recipe never sets `{name}`; it may only expose it"),
+            lock(format!(
+                "a Recipe never sets `{name}`; it may only expose it"
             ))
         }
         Authority::NotByRecipeOrModel
@@ -1828,24 +1963,18 @@ fn authority(
         | Authority::NotByModelRecipeAllowedBy(_)
             if for_model =>
         {
-            Err(refused(
-                current.clone(),
-                format!(
-                    "a Client acting for a model never sets `{name}`: set it in the program's own code, in configuration or in an Operator policy"
-                ),
+            lock(format!(
+                "a Client acting for a model never sets `{name}`: set it in the program's own code, in configuration or in an Operator policy"
             ))
         }
         Authority::Narrowed if above_configuration && !narrows(key, value, &current.value) => {
-            Err(refused(current.clone(), only_narrowed(name, exposed)))
+            lock(only_narrowed(name, exposed, for_model))
         }
         Authority::HostsNarrowedByRecipeOrModel(list)
             if recipe_or_model && !hosts::narrows(list, value, &current.value) =>
         {
-            Err(refused(
-                current.clone(),
-                format!(
-                    "a Recipe or a Client acting for a model only narrows `{name}`: list no host the layers below do not cover in `egress.allowed_domains`, and leave none they list uncovered in `egress.blocked_domains`; widen it in the program's own code, in configuration or in an Operator policy"
-                ),
+            lock(format!(
+                "a Recipe or a Client acting for a model only narrows `{name}`: list no host the layers below do not cover in `egress.allowed_domains`, and leave none they list uncovered in `egress.blocked_domains`; widen it in the program's own code, in configuration or in an Operator policy"
             ))
         }
         Authority::NotWeakenedByRecipeOrModel if recipe_or_model => {
@@ -1870,6 +1999,15 @@ fn authority(
     }
 }
 
+/// Whether `layer`, as `given` says, has only the authority of layers above
+/// trusted configuration (a Recipe, a Run, a project file sent to an Exposed
+/// Daemon, or project configuration supplied by a model-acting Client).
+fn above_configuration(layer: SettingsLayer, given: Given) -> bool {
+    given.run_authority
+        || (given.for_model && layer == SettingsLayer::ProjectConfiguration)
+        || matches!(layer, SettingsLayer::Recipe | SettingsLayer::Run)
+}
+
 /// Whether a value at `layer`, as `given` says, is a project
 /// configuration sent to an Exposed Daemon, held to the run layer's
 /// authority there (ADR 0083).
@@ -1878,10 +2016,18 @@ fn sent_to_an_exposed_daemon(layer: SettingsLayer, given: Given) -> bool {
 }
 
 /// The `fix` of `name`, which only configuration and an Operator policy
-/// set, refused at a layer above them, or from a project file `exposed`
-/// to a Daemon.
-fn configuration_only(name: &str, exposed: bool) -> String {
-    if exposed {
+/// set, refused at a layer above them, from a model-acting Client, or from
+/// a project file `exposed` to a Daemon.
+fn configuration_only(name: &str, exposed: bool, for_model: bool) -> String {
+    if for_model && exposed {
+        format!(
+            "a Client acting for a model cannot set `{name}` through project configuration sent to an Exposed Daemon: set it in the Daemon's own Operator policy or configuration, on its machine"
+        )
+    } else if for_model {
+        format!(
+            "a Client acting for a model never sets `{name}`: set it in user configuration, an Operator policy, or non-model project configuration"
+        )
+    } else if exposed {
         format!(
             "a project file sent to an Exposed Daemon has only the run layer's authority there: set `{name}` in the Daemon's own Operator policy or configuration, on its machine"
         )
@@ -1891,10 +2037,18 @@ fn configuration_only(name: &str, exposed: bool) -> String {
 }
 
 /// The `fix` of `name`, which a Recipe and a run only narrow, widened at
-/// a layer above configuration, or from a project file `exposed` to a
-/// Daemon.
-fn only_narrowed(name: &str, exposed: bool) -> String {
-    if exposed {
+/// a layer above configuration, from a model-acting Client, or from a
+/// project file `exposed` to a Daemon.
+fn only_narrowed(name: &str, exposed: bool, for_model: bool) -> String {
+    if for_model && exposed {
+        format!(
+            "a Client acting for a model only narrows `{name}` through project configuration sent to an Exposed Daemon: widen it in the Daemon's own Operator policy or configuration, on its machine"
+        )
+    } else if for_model {
+        format!(
+            "a Client acting for a model only narrows `{name}`: widen it in user configuration, an Operator policy, or non-model project configuration"
+        )
+    } else if exposed {
         format!(
             "a project file sent to an Exposed Daemon has only the run layer's authority there, which only narrows `{name}`: widen it in the Daemon's own Operator policy or configuration, on its machine"
         )

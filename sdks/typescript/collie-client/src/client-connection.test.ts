@@ -1,14 +1,19 @@
 // Cold-start Trace context loading (ADR 0132) must not delay `hello` or its
 // `timeout.connect` deadline arming before the first `await` of `open()`.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { isRecord } from "./framing.ts";
 import {
+  CallCancelledError,
   collieErrorClasses,
   collieOperationClasses,
   collieOperationNames,
 } from "./generated/index.ts";
+import { resumable } from "./resumed-stream.ts";
 import type { Transport } from "./rpc.ts";
 
 /** An in-memory transport whose engine side accepts writes and never answers. */
@@ -393,5 +398,207 @@ describe("ClientConnection reconnect caps and rawCall deadlines", () => {
     expect(lost).toMatchObject({ code: "connection_lost", operation: "run.new_page" });
     expect(third.written.some((message) => message["method"] === "run.new_page")).toBe(false);
     third.end();
+  });
+
+  test(
+    "openModelStream preserves _meta.acting_for_model and _meta.form across resumable reconnect",
+    { tags: ["story:4-15"] },
+    async () => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const links = [second];
+      const opening = ClientConnection.open({
+        transport: first.transport,
+        needs: "collie",
+        errorClasses: collieErrorClasses,
+        operationNames: collieOperationNames,
+        reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+        reconnect: {
+          operationClasses: { ...collieOperationClasses, "run.records": "read" },
+          reopen: () => {
+            const next = links.shift();
+            return next === undefined
+              ? Promise.reject(new Error("no link"))
+              : Promise.resolve(next.transport);
+          },
+        },
+      });
+      await answerGreeting(first);
+      const connection = await opening;
+      onTestFinished(async () => {
+        first.end();
+        second.end();
+        await connection.close().catch(() => undefined);
+      });
+
+      const received: number[] = [];
+      const sending = { run_id: "r-1", dataset: "catalog", fresh: true };
+      const stream = resumable<number>(
+        (sent) => connection.openModelStream("run.records", sending, sent),
+        {
+          notified: (method, noteParams) => {
+            if (
+              method === "$/record" &&
+              isRecord(noteParams) &&
+              isRecord(noteParams["record"]) &&
+              typeof noteParams["record"]["number"] === "number"
+            ) {
+              received.push(noteParams["record"]["number"]);
+            }
+          },
+        },
+        {
+          read: (method, noteParams) => {
+            if (
+              method === "$/record" &&
+              isRecord(noteParams) &&
+              isRecord(noteParams["record"]) &&
+              typeof noteParams["record"]["number"] === "number"
+            ) {
+              return { count: 1, last: noteParams["record"]["number"] };
+            }
+            return undefined;
+          },
+          params: (last) => {
+            if (last === undefined) {
+              return sending;
+            }
+            const { fresh: _fresh, ...continuing } = sending;
+            return { ...continuing, after: last };
+          },
+        },
+      );
+      stream.grant(4);
+
+      const initialRequest = await first.next();
+      expect(initialRequest["method"]).toBe("run.records");
+      expect(paramsOf(initialRequest)).toMatchObject({
+        run_id: "r-1",
+        dataset: "catalog",
+        fresh: true,
+        _meta: { form: "tool", acting_for_model: true },
+      });
+
+      // Deliver one record on link 1, then drop the link so Channel invokes `resume()`.
+      first.send({
+        method: "$/record",
+        params: { id: initialRequest["id"], record: { number: 1, value: { title: "a" } } },
+      });
+      await settled();
+      expect(received).toEqual([1]);
+
+      first.end();
+      await vi.advanceTimersByTimeAsync(250);
+      await answerGreeting(second);
+      await settled();
+
+      const resumedRequest = second.written.find((message) => message["method"] === "run.records");
+      expect(resumedRequest).toBeDefined();
+      expect(paramsOf(resumedRequest ?? {})).toMatchObject({
+        run_id: "r-1",
+        dataset: "catalog",
+        after: 1,
+        _meta: { form: "tool", acting_for_model: true },
+      });
+      expect(paramsOf(resumedRequest ?? {})["fresh"]).toBeUndefined();
+
+      const regranted = second.written.find((message) => message["method"] === "$/credit");
+      expect(paramsOf(regranted ?? {})).toMatchObject({
+        id: resumedRequest?.["id"],
+        credits: 3,
+      });
+
+      second.send({ id: resumedRequest?.["id"], result: { done: true } });
+      await expect(stream.result).resolves.toEqual({ done: true });
+    },
+  );
+});
+
+describe("Run raw handle abort signal forwarding", () => {
+  test("forwards AbortSignal from run.call(run.finish) into Daemon recording settlement", async () => {
+    const work = mkdtempSync(join(tmpdir(), "gf-raw-signal-"));
+    const engine = playedEngine();
+    onTestFinished(() => {
+      engine.end();
+      rmSync(work, { recursive: true, force: true });
+    });
+
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      reached: { kind: "daemon", home: null, url: null },
+    });
+    await answerGreeting(engine);
+    const connection = await opening;
+    onTestFinished(async () => {
+      await connection.close().catch(() => undefined);
+    });
+
+    const recordPath = join(work, "raw-signal.warc");
+    const starting = connection.start({
+      recording: { mode: "record", path: recordPath },
+    });
+    const startReq = await engine.next();
+    expect(startReq["method"]).toBe("run.start");
+    engine.send({
+      id: startReq["id"],
+      result: {
+        run_id: "run-raw-signal",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      },
+    });
+    const run = await starting;
+
+    const controller = new AbortController();
+    const cancelReason = new CallCancelledError("cancelled during raw recording settlement");
+    const finishing = failure(run.call("run.finish", {}, { signal: controller.signal }));
+
+    const finishReq = await engine.next();
+    expect(finishReq["method"]).toBe("run.finish");
+    engine.send({
+      id: finishReq["id"],
+      result: {
+        run_id: "run-raw-signal",
+        kind: "collie",
+        lifecycle: "finished",
+        verdict: "verified",
+        completeness: "complete",
+        started_at: "2026-10-22T06:00:00Z",
+        ended_at: "2026-10-22T06:00:01Z",
+        usage: {
+          model: {
+            calls: 0,
+            tokens: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            price: null,
+          },
+          browser_time: 0,
+          proxy_bytes: 0,
+          requests: 0,
+        },
+      },
+    });
+
+    // Wait for Daemon recording settlement (`recording.save_as`) to begin, then abort the signal.
+    const saveReq = await engine.next();
+    expect(saveReq["method"]).toBe("recording.save_as");
+    controller.abort(cancelReason);
+
+    const err = await finishing;
+    expect(err).toBe(cancelReason);
+    // Drain the initial $/credit notification if sent before $/cancel.
+    let nextMsg = await engine.next();
+    if (nextMsg["method"] === "$/credit") {
+      nextMsg = await engine.next();
+    }
+    expect(nextMsg["method"]).toBe("$/cancel");
+    expect(paramsOf(nextMsg)["id"]).toBe(saveReq["id"]);
   });
 });

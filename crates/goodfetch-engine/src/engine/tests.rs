@@ -42,6 +42,7 @@ mod opening;
 mod ops;
 mod panics;
 mod pauses;
+mod per_call_caller;
 mod person_only;
 mod plugin_approvals;
 mod plugin_effects;
@@ -152,7 +153,7 @@ fn test_operations() -> Contribution {
             |_: Value, context: CallContext| async move {
                 Ok::<Value, CallError>(json!({
                     "surface": context.surface().as_str(),
-                    "acts_for_model": context.surface().acts_for_model(),
+                    "acts_for_model": context.acts_for_model(),
                     "behind_gateway": context.behind_gateway(),
                 }))
             },

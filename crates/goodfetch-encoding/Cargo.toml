@@ -1,6 +1,6 @@
 [package]
 name = "goodfetch-encoding"
-description = "The Encoding a document's own bytes declare, read as Chrome reads it (ADR 0119): a `Content-Type` value's essence and charset, Chrome's `<meta>` prescan and the XML declaration, which Foxhound's fetch tiers and Collie's client crate both read."
+description = "The Encoding a document's own bytes declare, read as Chrome reads it (ADR 0119): a `Content-Type` value's essence and charset, Chrome's `<meta>` prescan and the XML declaration, shared by `goodfetch-engine`, `goodfetch-extractor`, and Foxhound's `goodfetch-fetch-tier`."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

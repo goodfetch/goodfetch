@@ -27,7 +27,15 @@
     {
       "expect": {
         "method": "run.start",
-        "params": { "_meta": { "raw": true, "form": "tool" }, "timeout": null, "project": null }
+        "params": {
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          },
+          "timeout": null,
+          "project": null
+        }
       }
     },
     {

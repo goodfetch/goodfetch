@@ -937,7 +937,8 @@ fn stream_reply_outcome(
 fn inject_meta(span: &tracing::Span, params: &mut Value) {
     let sent = trace::sent(span);
     let raw = trace::in_raw_call();
-    if (raw || sent.is_some())
+    let acting_for_model = trace::in_model_call();
+    if (raw || acting_for_model || sent.is_some())
         && let Value::Object(members) = params
     {
         let TraceContext {
@@ -949,6 +950,7 @@ fn inject_meta(span: &tracing::Span, params: &mut Value) {
             tracestate,
             raw,
             form: None,
+            acting_for_model,
         };
         members.insert(
             META.to_owned(),

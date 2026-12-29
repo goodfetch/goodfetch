@@ -51,6 +51,7 @@ use goodfetch_protocol::page::cdp_session::{
 };
 use goodfetch_protocol::page::dialog::{DIALOG_ACCEPT, DIALOG_DISMISS, PAGE_ON_DIALOG};
 use goodfetch_protocol::page::events::{PAGE_ON, PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY};
+use goodfetch_protocol::page::files::{FILE_CHOOSER_SET_FILES, RUN_UPLOAD_FILE};
 use goodfetch_protocol::page::functions::{
     LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
 };
@@ -68,6 +69,7 @@ use goodfetch_protocol::page::route::{
     PAGE_ROUTE, ROUTE_ABORT, ROUTE_CONTINUE, ROUTE_FALLBACK, ROUTE_FETCH, ROUTE_FULFILL,
     SESSION_ROUTE,
 };
+use goodfetch_protocol::page::selectors::{PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED};
 use goodfetch_protocol::page::session::{
     RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY,
 };
@@ -87,10 +89,12 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 96] = [
+const ROWS: [(&Operation, Row); 100] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
+    (&PAGE_LOCATE_TEXT, Row::Read),
+    (&PAGE_SUGGEST_RELATED, Row::Read),
     (&LOCATOR_IS_VISIBLE, Row::Question),
     (&LOCATOR_IS_HIDDEN, Row::Question),
     (&LOCATOR_COUNT, Row::Question),
@@ -135,6 +139,7 @@ const ROWS: [(&Operation, Row); 96] = [
     (&LOCATOR_SELECT_OPTION, Row::Gesture),
     (&LOCATOR_SELECT_TEXT, Row::Gesture),
     (&LOCATOR_SET_INPUT_FILES, Row::Gesture),
+    (&FILE_CHOOSER_SET_FILES, Row::Gesture),
     (&LOCATOR_FOCUS, Row::Gesture),
     (&LOCATOR_BLUR, Row::Gesture),
     (&LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED, Row::Gesture),
@@ -187,6 +192,7 @@ const ROWS: [(&Operation, Row); 96] = [
     (&SESSION_CLOSE, Row::Lifecycle),
     (&SESSION_PAGES, Row::Lifecycle),
     (&RUN_NEW_SESSION, Row::Lifecycle),
+    (&RUN_UPLOAD_FILE, Row::Lifecycle),
 ];
 
 /// A row of the table: calls a tier serves alike.

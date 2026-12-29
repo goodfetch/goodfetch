@@ -1376,3 +1376,629 @@ fn http_credentials_requires_https_masks_basic_header_and_skips_fetch_when_unset
         );
     }
 }
+
+/// Spawns a local loopback HTTP server serving `/login`, `/iframe-form`,
+/// `/with-iframe` (cross-origin iframe pointing at `orig.test`), `/redirect`
+/// (302 to `orig.test/landed`), and `/landed`, recording every request.
+async fn spawn_secret_routing_server() -> (
+    u16,
+    Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_task = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen_task);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let (host, path, headers) = parse_http_head(&raw);
+                seen.lock().unwrap().push(RecordedHttpRequest {
+                    host,
+                    path: path.clone(),
+                    headers,
+                });
+                let resp = match path.as_str() {
+                    "/redirect" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://orig.test:{port}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/with-iframe" => {
+                        let body = format!(
+                            "<html><body><iframe id=\"child\" src=\"http://orig.test:{port}/iframe-form\"></iframe></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/iframe-form" => {
+                        let body =
+                            "<html><body><input id=\"iframe-pw\" type=\"password\"></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/login" => {
+                        let body = "<html><body><input id=\"pw\" type=\"password\"></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        let body = "<html><body>landed</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (port, seen, task)
+}
+
+/// Navigates `page_id` to `url`, fills `#pw` using `secret: placeholder`, and
+/// asserts that real Chromium received `expected_secret` while RPC output masks
+/// it as `%<placeholder>%`.
+async fn assert_fill_secret_on_page(
+    client: &mut RealRpcClient,
+    page_id: &str,
+    url: &str,
+    placeholder: &str,
+    expected_secret: &str,
+) -> Value {
+    client
+        .call("page.goto", &json!({ "page_id": page_id, "url": url }))
+        .await;
+    let filled = client
+        .call(
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "#pw" },
+                "value": "",
+                "secret": placeholder,
+            }),
+        )
+        .await;
+    let typed = client
+        .call(
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": "() => ({ raw: document.getElementById('pw').value, codes: Array.from(document.getElementById('pw').value).map(c => c.charCodeAt(0)) })"
+            }),
+        )
+        .await;
+    assert_eq!(typed["value"]["raw"], json!(format!("%{placeholder}%")));
+    let expected_codes: Vec<u16> = expected_secret.encode_utf16().collect();
+    assert_eq!(typed["value"]["codes"], json!(expected_codes));
+    filled
+}
+
+/// Drives a routed navigation to `redirect_url` attaching `secret_headers` for
+/// `site_pw`, verifying the replacement domain receives the resolved header and
+/// the 302 redirect hop to `orig.test` drops it.
+async fn assert_route_redirect_drops_secret(
+    client: &mut RealRpcClient,
+    page_id: &str,
+    redirect_url: &str,
+    seen: &Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    expected_token: &str,
+) {
+    let _route_sub = client
+        .start(
+            "page.route",
+            &json!({
+                "page_id": page_id,
+                "url": { "kind": "glob", "pattern": "**/redirect" }
+            }),
+        )
+        .await;
+    let goto_id = client
+        .start(
+            "page.goto",
+            &json!({ "page_id": page_id, "url": redirect_url }),
+        )
+        .await;
+    let route_req = client.next_request("route.handle").await;
+    let route_id = route_req["params"]["route_id"].as_str().unwrap().to_owned();
+    client
+        .call(
+            "route.continue",
+            &json!({
+                "route_id": route_id,
+                "secret_headers": {
+                    "X-Site-Token": {
+                        "form": "value",
+                        "placeholder": "site_pw",
+                        "prefix": "Bearer "
+                    }
+                }
+            }),
+        )
+        .await;
+    client.reply(&route_req["id"], json!({})).await;
+    let went = client.answer(goto_id).await;
+    assert!(went.get("result").is_some(), "redirect goto failed: {went}");
+
+    let recorded = seen.lock().unwrap().clone();
+    let first = recorded
+        .iter()
+        .find(|r| r.host == "repl.test" && r.path == "/redirect")
+        .unwrap_or_else(|| panic!("missing /redirect request: {recorded:?}"));
+    assert_eq!(
+        first.header("x-site-token"),
+        Some(format!("Bearer {expected_token}").as_str()),
+        "expected X-Site-Token on replacement domain: {first:?}"
+    );
+    let redirected = recorded
+        .iter()
+        .find(|r| r.host == "orig.test" && r.path == "/landed")
+        .unwrap_or_else(|| panic!("missing /landed request: {recorded:?}"));
+    assert!(
+        redirected.header("x-site-token").is_none(),
+        "X-Site-Token must drop on redirect to orig.test: {redirected:?}"
+    );
+}
+
+/// Checks per-field Secret rules on `page_id` at `form_url`: combining
+/// non-empty `value` + `secret` returns `-32602`, and literal `%site_pw%` in
+/// `value` types verbatim without resolution.
+async fn assert_per_field_secret_rules(client: &mut RealRpcClient, page_id: &str, form_url: &str) {
+    client
+        .call("page.goto", &json!({ "page_id": page_id, "url": form_url }))
+        .await;
+    let both = client
+        .ask(
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "#pw" },
+                "value": "plain",
+                "secret": "site_pw",
+            }),
+        )
+        .await;
+    assert_eq!(both["error"]["code"], json!(-32602), "{both}");
+    client
+        .call(
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "#pw" },
+                "value": "%site_pw%",
+            }),
+        )
+        .await;
+    let literal = client
+        .call(
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": "() => document.getElementById('pw').value"
+            }),
+        )
+        .await;
+    assert_eq!(literal["value"], json!("%site_pw%"));
+}
+
+/// Builds Run settings mapping `orig.test`, `repl.test`, and `sibling.test` to
+/// loopback with initial placeholder bindings for `site_pw` and `by_reference`.
+fn narrowed_secret_run_settings() -> Value {
+    json!({
+        "egress": {
+            "allowed_domains": ["orig.test", "repl.test", "sibling.test"],
+            "private_ranges": ["orig.test", "repl.test", "sibling.test"],
+        },
+        "network": {
+            "resolve": {
+                "orig.test": ["127.0.0.1"],
+                "repl.test": ["127.0.0.1"],
+                "sibling.test": ["127.0.0.1"],
+            }
+        },
+        "secrets": {
+            "placeholders": {
+                "site_pw": { "reference": "env:ORIG_PW", "domains": ["orig.test"] },
+                "by_reference": { "reference": "env:BY_REF_PW", "domains": ["sibling.test"] },
+            }
+        }
+    })
+}
+
+/// Checks that `site_pw` is refused with `secret_domain_not_allowed` on the
+/// removed original domain `orig.test/login` and inside a cross-origin `<iframe>`
+/// served by `orig.test` within a `repl.test` main frame.
+async fn assert_refused_orig_and_iframe(
+    client: &mut RealRpcClient,
+    page_id: &str,
+    port: u16,
+) -> String {
+    client
+        .call(
+            "page.goto",
+            &json!({ "page_id": page_id, "url": format!("http://orig.test:{port}/login") }),
+        )
+        .await;
+    let refused_orig = client
+        .ask(
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "#pw" },
+                "value": "",
+                "secret": "site_pw",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused_orig["error"]["data"]["code"],
+        json!("secret_domain_not_allowed"),
+        "{refused_orig}"
+    );
+    let orig_val = client
+        .call(
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": "() => document.getElementById('pw').value"
+            }),
+        )
+        .await;
+    assert_eq!(orig_val["value"], json!(""));
+
+    client
+        .call(
+            "page.goto",
+            &json!({ "page_id": page_id, "url": format!("http://repl.test:{port}/with-iframe") }),
+        )
+        .await;
+    let refused_iframe = client
+        .ask(
+            "locator.fill",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "#iframe-pw" },
+                "value": "",
+                "secret": "site_pw",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused_iframe["error"]["data"]["code"],
+        json!("secret_domain_not_allowed"),
+        "{refused_iframe}"
+    );
+    assert_eq!(
+        refused_iframe["error"]["data"]["domain"],
+        json!("orig.test"),
+        "{refused_iframe}"
+    );
+    format!("{refused_orig}{refused_iframe}")
+}
+
+/// Spec #4875 / #4937 (ADR 0092): a Session whole-entry override narrows
+/// `site_pw` from `orig.test` to `repl.test` while sibling `by_reference`
+/// continues to inherit `sibling.test`; original destination, cross-origin
+/// `<iframe>`, and redirect hop are refused/stripped with zero canary leak, and
+/// per-field Secret rules (`value`+`secret`, literal `%NAME%`) stay intact.
+///
+/// Covers: `story:4-51`, `story:5-84`, `operation:locator.fill`, `operation:route.continue`, `error:secret_domain_not_allowed`, `setting:secrets.placeholders`
+#[test]
+fn narrowed_session_binding_checks_replacement_iframe_redirect_and_sibling() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let mut canaries = Canaries::new(env.seed());
+    let orig_pw = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let repl_pw = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let by_ref_pw = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let engine = real_collie_engine(RecordingGate::new());
+
+    let (transcript, orig_headers) = real_runtime().block_on(async {
+        let (port, seen, server) = spawn_secret_routing_server().await;
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "run.start",
+                    &json!({ "run_id": RUN, "settings": narrowed_secret_run_settings() }),
+                )
+                .await;
+            let session = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "secrets": {
+                                "placeholders": {
+                                    "site_pw": { "reference": "env:REPL_PW", "domains": ["repl.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let page = client
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = page["page_id"].as_str().unwrap().to_owned();
+
+            let refused = assert_refused_orig_and_iframe(&mut client, &page_id, port).await;
+            let filled_repl = assert_fill_secret_on_page(
+                &mut client,
+                &page_id,
+                &format!("http://repl.test:{port}/login"),
+                "site_pw",
+                &repl_pw,
+            )
+            .await;
+            assert_route_redirect_drops_secret(
+                &mut client,
+                &page_id,
+                &format!("http://repl.test:{port}/redirect"),
+                &seen,
+                &repl_pw,
+            )
+            .await;
+            let filled_sibling = assert_fill_secret_on_page(
+                &mut client,
+                &page_id,
+                &format!("http://sibling.test:{port}/login"),
+                "by_reference",
+                &by_ref_pw,
+            )
+            .await;
+            assert_per_field_secret_rules(
+                &mut client,
+                &page_id,
+                &format!("http://repl.test:{port}/login"),
+            )
+            .await;
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+            format!("{refused}{filled_repl}{filled_sibling}").into_bytes()
+        };
+        let mut deps = dependencies(env.home(), &cache, Clock::system());
+        deps.environment.insert("ORIG_PW".into(), orig_pw.into());
+        deps.environment
+            .insert("REPL_PW".into(), repl_pw.clone().into());
+        deps.environment
+            .insert("BY_REF_PW".into(), by_ref_pw.clone().into());
+        let (ended, transcript) =
+            tokio::join!(engine.run_attached(Network::InMemory(network), deps), driver);
+        ended.unwrap();
+        server.abort();
+        let orig_headers: Vec<u8> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.host == "orig.test")
+            .map(|r| format!("{r:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        (transcript, orig_headers)
+    });
+
+    let leaks = canaries
+        .leaks(&[
+            Output::Read {
+                name: "rpc_transcript",
+                bytes: &transcript,
+            },
+            Output::Read {
+                name: "denied_receiver_requests",
+                bytes: &orig_headers,
+            },
+            Output::Path(env.home()),
+        ])
+        .unwrap();
+    assert!(leaks.is_empty(), "canary leaked: {leaks:?}");
+}
+
+/// Checks model-acting `setting_locked` refusals for `secrets.placeholders`
+/// and `session.http_credentials` on `run.new_session`, plus Run-scope
+/// `egress.{allowed,blocked}_domains` and project-level `secrets.placeholders`
+/// on `run.start`.
+async fn assert_model_secret_and_egress_refusals(client: &mut RealRpcClient, tool_meta: &Value) {
+    let session_refusals = [
+        (
+            "secrets.placeholders",
+            json!({
+                "secrets": {
+                    "placeholders": {
+                        "site_pw": {
+                            "reference": "caller:never_resolved",
+                            "domains": ["orig.test", "repl.test"],
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "session.http_credentials",
+            json!({
+                "session.http_credentials": [{
+                    "username": "alice",
+                    "password": "caller:never_resolved",
+                    "domains": ["repl.test"],
+                }]
+            }),
+        ),
+    ];
+    for (expected_key, settings) in session_refusals {
+        let refused = client
+            .ask(
+                "run.new_session",
+                &json!({ "_meta": tool_meta, "run_id": RUN, "settings": settings }),
+            )
+            .await;
+        assert_eq!(
+            (
+                &refused["error"]["data"]["code"],
+                &refused["error"]["data"]["key"],
+            ),
+            (&json!("setting_locked"), &json!(expected_key)),
+            "expected setting_locked on {expected_key}: {refused}"
+        );
+    }
+    let run_refusals = [
+        (
+            "model-egress-allowed",
+            "egress.allowed_domains",
+            json!({ "egress.allowed_domains": ["repl.test", "sibling.test", "orig.test"] }),
+        ),
+        (
+            "model-egress-blocked",
+            "egress.blocked_domains",
+            json!({ "egress.blocked_domains": [] }),
+        ),
+    ];
+    for (run_id, expected_key, settings) in run_refusals {
+        let refused = client
+            .ask(
+                "run.start",
+                &json!({ "_meta": tool_meta, "run_id": run_id, "settings": settings }),
+            )
+            .await;
+        assert_eq!(
+            (
+                &refused["error"]["data"]["code"],
+                &refused["error"]["data"]["key"],
+            ),
+            (&json!("setting_locked"), &json!(expected_key)),
+            "expected setting_locked on {expected_key}: {refused}"
+        );
+    }
+    let project_refused = client
+        .ask(
+            "run.start",
+            &json!({
+                "_meta": tool_meta,
+                "run_id": "model-project-secret",
+                "project": {
+                    "path": "goodfetch.toml",
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "site_pw": { "reference": "caller:never_resolved", "domains": ["orig.test"] }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        (
+            &project_refused["error"]["data"]["code"],
+            &project_refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_locked"), &json!("secrets.placeholders")),
+        "{project_refused}"
+    );
+}
+
+/// Spec #4875 / #4937 (ADR 0092): on a shared `sdk_typescript` Connection,
+/// model-acting attempts to restore a removed placeholder domain, supply
+/// `session.http_credentials`, or widen `egress.{allowed,blocked}_domains` are
+/// refused with `setting_locked` before any Secret resolution or browser/network
+/// traffic, while the program's own direct call retains authority.
+///
+/// Covers: `story:4-55`, `story:5-86`, `setting:secrets.placeholders`, `setting:session.http_credentials`, `setting:egress.allowed_domains`, `setting:egress.blocked_domains`, `error:setting_locked`
+#[test]
+fn model_locked_secret_and_egress_overrides_refuse_before_resolution_or_traffic() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let engine = real_collie_engine(RecordingGate::new());
+
+    real_runtime().block_on(async {
+        let (_port, seen, server) = spawn_secret_routing_server().await;
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect_with_hello(
+                &dialer,
+                "sdk_typescript",
+                json!({
+                    "egress": {
+                        "allowed_domains": ["repl.test", "sibling.test"],
+                        "blocked_domains": ["blocked.test"],
+                        "private_ranges": ["orig.test", "repl.test", "sibling.test"],
+                    },
+                    "network": {
+                        "resolve": {
+                            "orig.test": ["127.0.0.1"],
+                            "repl.test": ["127.0.0.1"],
+                            "sibling.test": ["127.0.0.1"],
+                        }
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "site_pw": { "reference": "env:REPL_PW", "domains": ["repl.test"] },
+                            "by_reference": { "reference": "env:BY_REF_PW", "domains": ["sibling.test"] },
+                        }
+                    }
+                }),
+            )
+            .await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .await;
+
+            let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+            assert_model_secret_and_egress_refusals(&mut client, &tool_meta).await;
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "refused model overrides must generate zero HTTP traffic"
+            );
+            assert!(
+                !client
+                    .events
+                    .iter()
+                    .any(|e| e.get("method").and_then(Value::as_str) == Some("secrets.resolve")),
+                "refused model overrides must trigger zero Secret resolution requests"
+            );
+
+            let direct = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "secrets": {
+                                "placeholders": {
+                                    "site_pw": { "reference": "env:REPL_PW", "domains": ["repl.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(direct["session_id"].is_string(), "{direct}");
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) =
+            tokio::join!(engine.run_attached(Network::InMemory(network), deps), driver);
+        ended.unwrap();
+        server.abort();
+    });
+}

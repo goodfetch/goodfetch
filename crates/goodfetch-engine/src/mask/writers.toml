@@ -138,7 +138,7 @@ how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFO
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
-how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; its delivery log `_goodfetch_deliveries` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch and a number"
+how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch, delivery ID and record number"
 
 [[writer]]
 path = "crates/foxhound/sinks/goodfetch-plugin-sink-mongodb/src/main.rs"
@@ -369,6 +369,14 @@ path = "crates/goodfetch-engine/src/run_trace.rs"
 how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/run_trace/index.rs"
+how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths and closed flags; `trace_meta` holds only `trace.keep` policy and optional `no_trace` mark, bounded reason (`never`, `storage_critical`, `write_failed`), folder path and UTC timestamp, never a resolved Secret value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_trace/segments.rs"
+how = "masked: `SegmentWriter::append` opens `trace/segment-NNNNNN.jsonl` and writes only JSONL lines already masked by `RunTrace::encode_timeline_record` through the Run's `Mask` at `Scope::KeptOutput`"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/run_trace/warc.rs"
 how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk; rollback and cut-back opens only truncate uncommitted tails"
 
@@ -457,6 +465,10 @@ path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
 how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
 
 [[writer]]
+path = "crates/goodfetch-page/src/uploads/fs.rs"
+how = "holds no value: caller-supplied upload bytes staged verbatim in `<run_folder>/uploads/` for Chromium `DOM.setFileInputFiles`, never engine-resolved Secret values, and removed when the Run ends"
+
+[[writer]]
 path = "crates/goodfetch-saved-file/src/folder.rs"
 how = "masked: `PartialFolder` stages and atomically switches ADR 0116 whole-folder exports from `GFSE` framed bundles (`goodfetch-crawl::static_export` builds bundles from committed WARC/recorded captures already masked at `Scope::Kept`; `goodfetch-collie-client::file_saving` unpacks bundles streamed from a Daemon, already masked at `Scope::Returned`)"
 
@@ -489,5 +501,5 @@ path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, transferred Partition domain state metadata, pending moves and activation receipts (crawl and target Run IDs, domain key, source member and Partition, map epoch)"
 
 [[writer]]
-path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder.rs"
+path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder/outbox/store.rs"
 how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardedLink` entries (URLs, Labels, domain keys, scheduling flags, and the program's own Payloads and request bodies — never `headers`, `secret_headers`, resolved Secret values, or handler failure text), matching `work_items.rs` and `payload.rs`"

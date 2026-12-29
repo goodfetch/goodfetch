@@ -602,6 +602,93 @@ fn feed_hub_update(
     }
 }
 
+/// Resolved visited URL context passed to a Standing source's claim evaluator.
+struct ClaimCandidate<'a, T> {
+    entry: T,
+    host: &'a str,
+    label: &'a str,
+    last_fetched_at: u64,
+}
+
+/// Outcome of evaluating one Standing source entry's freshness claim for an
+/// already-visited URL (ADR 0139).
+struct ClaimDecision {
+    kind: ClaimKind,
+    bring_forward: bool,
+}
+
+/// Evaluates freshness claims for candidate entries of a Standing source
+/// (sitemap or syndication feed), opening claims and bringing trusted revisits
+/// forward in the same Run-state batch transaction (ADR 0139, ADR 0140 F2/F3).
+fn apply_standing_source_claims<'a, T, I, F>(
+    connection: &Connection,
+    plan: &SourceRevisitPlan,
+    lastmod_cfg: &LastmodClaimConfig,
+    entries: I,
+    mut decide: F,
+) -> rusqlite::Result<Vec<ScheduledRevisit>>
+where
+    I: IntoIterator<Item = (&'a str, T)>,
+    F: FnMut(ClaimCandidate<'_, T>) -> rusqlite::Result<Option<ClaimDecision>>,
+{
+    let base = goodfetch_frontier::Url::parse(&plan.url).ok();
+    let mut brought_forward = Vec::new();
+    for (raw_url, entry) in entries {
+        let resolved = match &base {
+            Some(base) => base.join(raw_url).ok(),
+            None => goodfetch_frontier::Url::parse(raw_url).ok(),
+        };
+        let Some(url) = resolved else {
+            continue;
+        };
+        let Some(host) = url.host_str().filter(|host| !host.is_empty()) else {
+            continue;
+        };
+        let Some((mut scheduled, label)) = revisit::get_by_identity(connection, url.as_str())?
+        else {
+            continue;
+        };
+        let row = &mut scheduled.row;
+        let Some(last_fetched_at) = row.last_fetched_at else {
+            continue;
+        };
+        let Some(decision) = decide(ClaimCandidate {
+            entry,
+            host,
+            label: &label,
+            last_fetched_at,
+        })?
+        else {
+            continue;
+        };
+        lastmod_trust::open_claim(
+            connection,
+            &row.work_item,
+            host,
+            &row.domain_key,
+            decision.kind,
+            plan.now_ms,
+        )?;
+        if decision.bring_forward {
+            let policy = lastmod_cfg
+                .labels
+                .revisit_policy(&label, &lastmod_cfg.run_policy);
+            if let Some(due) = lastmod_trust::brought_forward_due(
+                plan.now_ms,
+                last_fetched_at,
+                row.floor_at_ms,
+                policy,
+            ) && row.next_visit_at.is_some_and(|cur| due < cur)
+            {
+                row.next_visit_at = Some(due);
+                revisit::upsert(connection, row)?;
+                brought_forward.push(scheduled);
+            }
+        }
+    }
+    Ok(brought_forward)
+}
+
 /// Evaluates `<lastmod>` and `<news:publication_date>` claims on already-visited
 /// URLs in a sitemap urlset, opening claims and bringing trusted revisits
 /// forward in the same Run-state batch transaction (ADR 0139, spec #1836).
@@ -617,80 +704,48 @@ fn apply_sitemap_lastmod_claims(
         return Ok((Vec::new(), false));
     };
     let stamped = lastmod_trust::is_stamped_sitemap(entries);
-    let base = goodfetch_frontier::Url::parse(&plan.url).ok();
-    let mut brought_forward = Vec::new();
-    for entry in entries {
+    let candidates = entries.iter().filter_map(|entry| {
         if entry.news_publication_date.is_none() && (stamped || entry.lastmod.is_none()) {
-            continue;
+            return None;
         }
-        let resolved = match &base {
-            Some(base) => base.join(&entry.loc).ok(),
-            None => goodfetch_frontier::Url::parse(&entry.loc).ok(),
-        };
-        let Some(url) = resolved else {
-            continue;
-        };
-        let Some((mut scheduled, label)) = revisit::get_by_identity(connection, url.as_str())?
-        else {
-            continue;
-        };
-        let row = &mut scheduled.row;
-        let Some(last_fetched) = row.last_fetched_at else {
-            continue;
-        };
-        let policy = lastmod_cfg
-            .labels
-            .revisit_policy(&label, &lastmod_cfg.run_policy);
-        let hint = lastmod_cfg
-            .labels
-            .revisit_site_hints_lastmod(&label, lastmod_cfg.run_hint);
-        let host = url.host_str().unwrap_or("");
-        if host.is_empty() {
-            continue;
-        }
-        let bring = if let Some(news_date) = entry.news_publication_date
-            && lastmod_trust::is_claim_later(news_date, last_fetched, plan.now_ms)
-        {
-            lastmod_trust::open_claim(
-                connection,
-                &row.work_item,
-                host,
-                &row.domain_key,
-                ClaimKind::News,
-                plan.now_ms,
-            )?;
-            true
-        } else if !stamped
-            && let Some(lastmod_date) = entry.lastmod
-            && hint != LastmodHint::Off
-            && lastmod_trust::is_claim_later(lastmod_date, last_fetched, plan.now_ms)
-        {
-            lastmod_trust::open_claim(
-                connection,
-                &row.work_item,
-                host,
-                &row.domain_key,
-                ClaimKind::Lastmod,
-                plan.now_ms,
-            )?;
-            hint == LastmodHint::Always || lastmod_trust::is_host_trusted(connection, host)?
-        } else {
-            false
-        };
-        if bring
-            && let Some(due) = lastmod_trust::brought_forward_due(
-                plan.now_ms,
-                last_fetched,
-                row.floor_at_ms,
-                policy,
-            )
-            && row.next_visit_at.is_some_and(|cur| due < cur)
-        {
-            row.next_visit_at = Some(due);
-            revisit::upsert(connection, row)?;
-            brought_forward.push(scheduled);
-        }
-    }
+        Some((entry.loc.as_str(), entry))
+    });
+    let brought_forward =
+        apply_standing_source_claims(connection, plan, lastmod_cfg, candidates, |candidate| {
+            let entry = candidate.entry;
+            if let Some(news_date) = entry.news_publication_date
+                && lastmod_trust::is_claim_later(news_date, candidate.last_fetched_at, plan.now_ms)
+            {
+                return Ok(Some(ClaimDecision {
+                    kind: ClaimKind::News,
+                    bring_forward: true,
+                }));
+            }
+            if stamped {
+                return Ok(None);
+            }
+            let Some(lastmod_date) = entry.lastmod else {
+                return Ok(None);
+            };
+            let hint = lastmod_cfg
+                .labels
+                .revisit_site_hints_lastmod(candidate.label, lastmod_cfg.run_hint);
+            if hint == LastmodHint::Off
+                || !lastmod_trust::is_claim_later(
+                    lastmod_date,
+                    candidate.last_fetched_at,
+                    plan.now_ms,
+                )
+            {
+                return Ok(None);
+            }
+            let bring_forward = hint == LastmodHint::Always
+                || lastmod_trust::is_host_trusted(connection, candidate.host)?;
+            Ok(Some(ClaimDecision {
+                kind: ClaimKind::Lastmod,
+                bring_forward,
+            }))
+        })?;
     Ok((brought_forward, stamped))
 }
 
@@ -705,55 +760,20 @@ fn apply_syndication_update_claims(
     let Some(lastmod_cfg) = plan.lastmod.as_deref() else {
         return Ok(Vec::new());
     };
-    let base = goodfetch_frontier::Url::parse(&plan.url).ok();
-    let mut brought_forward = Vec::new();
-    for entry in &document.entries {
-        let Some(updated) = entry.updated_at else {
-            continue;
-        };
-        let resolved = match &base {
-            Some(base) => base.join(&entry.link).ok(),
-            None => goodfetch_frontier::Url::parse(&entry.link).ok(),
-        };
-        let Some(url) = resolved else {
-            continue;
-        };
-        let Some((mut scheduled, label)) = revisit::get_by_identity(connection, url.as_str())?
-        else {
-            continue;
-        };
-        let row = &mut scheduled.row;
-        let Some(last_fetched) = row.last_fetched_at else {
-            continue;
-        };
-        if !lastmod_trust::is_claim_later(updated, last_fetched, plan.now_ms) {
-            continue;
-        }
-        let host = url.host_str().unwrap_or("");
-        if host.is_empty() {
-            continue;
-        }
-        let policy = lastmod_cfg
-            .labels
-            .revisit_policy(&label, &lastmod_cfg.run_policy);
-        lastmod_trust::open_claim(
-            connection,
-            &row.work_item,
-            host,
-            &row.domain_key,
-            ClaimKind::News,
-            plan.now_ms,
-        )?;
-        if let Some(due) =
-            lastmod_trust::brought_forward_due(plan.now_ms, last_fetched, row.floor_at_ms, policy)
-            && row.next_visit_at.is_some_and(|cur| due < cur)
-        {
-            row.next_visit_at = Some(due);
-            revisit::upsert(connection, row)?;
-            brought_forward.push(scheduled);
-        }
-    }
-    Ok(brought_forward)
+    let candidates = document.entries.iter().filter_map(|entry| {
+        entry
+            .updated_at
+            .map(|updated| (entry.link.as_str(), updated))
+    });
+    apply_standing_source_claims(connection, plan, lastmod_cfg, candidates, |candidate| {
+        Ok(
+            lastmod_trust::is_claim_later(candidate.entry, candidate.last_fetched_at, plan.now_ms)
+                .then_some(ClaimDecision {
+                    kind: ClaimKind::News,
+                    bring_forward: true,
+                }),
+        )
+    })
 }
 
 #[expect(

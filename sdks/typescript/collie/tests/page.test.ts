@@ -493,6 +493,92 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
   );
 
   test(
+    "decodes a browser-detected document charset through goto and waitForRequestFinished",
+    {
+      tags: [
+        "attached",
+        "story:11-85",
+        "operation:page.goto",
+        "operation:page.wait_for_request_finished",
+        "operation:response.body",
+      ],
+    },
+    async ({ env, provingGround }) => {
+      const undeclared = provingGroundUrl(
+        provingGround,
+        "1.encodings.test",
+        "/pages/undeclared-legacy",
+      );
+      const then = await taskStartUrl(provingGround, "actionability/20");
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const page = await run.newPage();
+
+      const plain = await page.goto(undeclared);
+      if (plain === null) {
+        throw new Error("a document has a response");
+      }
+      const plainEncoding = plain.encoding();
+      const plainText = await plain.text();
+      await page.goto(then);
+
+      const [finished, went] = await Promise.all([
+        page.waitForRequestFinished({
+          url: { kind: "glob", pattern: "**/pages/undeclared-legacy" },
+        }),
+        page.goto(undeclared),
+      ]);
+      if (went === null) {
+        throw new Error("a document has a response");
+      }
+      const wentEncoding = went.encoding();
+      await page.goto(then);
+      const keptText = await went.text();
+
+      expect(plainEncoding).toBe("Shift_JIS");
+      expect(plainText).toContain("日本語");
+      expect(wentEncoding).toBe("Shift_JIS");
+      expect([finished.request.url, finished.response.status, finished.response.requestId]).toEqual(
+        [undeclared, 200, went.requestId()],
+      );
+      expect(keptText).toContain("日本語");
+      expect(keptText).toBe(plainText);
+    },
+  );
+
+  test(
+    "decodes HTML meta prescan and XML declarations on page.request through the engine",
+    {
+      tags: ["attached", "story:11-85", "operation:page.request", "operation:response.body"],
+    },
+    async ({ env, provingGround }) => {
+      const lateMeta = provingGroundUrl(
+        provingGround,
+        "1.encodings.test",
+        "/pages/late-meta-in-head",
+      );
+      const xhtml = provingGroundUrl(provingGround, "1.encodings.test", "/xhtml/declared");
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const page = await run.newPage();
+
+      const metaResponse = await page.request(lateMeta);
+      const metaEncoding = metaResponse.encoding();
+      const metaText = await metaResponse.text();
+
+      const xmlResponse = await page.request(xhtml);
+      const xmlEncoding = xmlResponse.encoding();
+      const xmlText = await xmlResponse.text();
+
+      expect(metaEncoding).toBeNull();
+      expect(metaText).toContain("Русский язык");
+      expect(xmlEncoding).toBeNull();
+      expect(xmlText).toContain("Русский язык");
+      expect(xmlText).toContain("Москва — столица России.");
+    },
+  );
+
+  test(
     "raises response_truncated for a cut body from body, text and json",
     { tags: ["attached", "story:11-85", "operation:response.body", "error:response_truncated"] },
     async ({ env, provingGround }) => {

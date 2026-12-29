@@ -18,27 +18,22 @@ use goodfetch_protocol::run::warning::BLOCK_CLASSIFICATION_OFF;
 use goodfetch_protocol::run::{AxisReason, RunKind, RunReport, RunWarning};
 
 use crate::blocks::Block;
-use crate::consent_walls::Walls;
 use crate::errors;
-use crate::page_events::PageEvents;
+use crate::page_owner::PageOwner;
 
 /// `blocked` with `consent_required` for the consent wall the Consent
-/// prompt runner left in a page's `walls`, the page whose events are
-/// `events`, taken so it is raised once; none when it left none in the
-/// document the main frame holds now (ADR 0048).
-pub(super) fn consent_wall(walls: &Walls, events: &PageEvents) -> Option<CallError> {
-    let wall = walls.take()?;
-    let (loader, response, received) = events.document()?;
-    (loader == wall.loader).then(|| {
-        blocked(
-            Block {
-                cause: BlockCause::ConsentRequired,
-                rule: wall.rule,
-            },
-            &response,
-            received,
-        )
-    })
+/// prompt runner left in `owner`'s main document, taken so it is raised once;
+/// none when it left none in the document the main frame holds now (ADR 0048).
+pub(super) fn consent_wall(owner: &PageOwner) -> Option<CallError> {
+    let (wall, response, received) = owner.take_current_consent_wall()?;
+    Some(blocked(
+        Block {
+            cause: BlockCause::ConsentRequired,
+            rule: wall.rule,
+        },
+        &response,
+        received,
+    ))
 }
 
 /// `blocked` for `block` on the document `response` answered, received at

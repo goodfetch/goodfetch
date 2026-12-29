@@ -531,7 +531,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     );
 
     let owner = page.owner.clone();
-    owner.tasks().spawn(async move {
+    owner.spawn_task(async move {
         let mut ended_connection = None;
         let mut ended_by_page = false;
         let mut lease_ended_before_accept = None;
@@ -541,7 +541,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let accept = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.tasks().owner().cancelled() => break,
+                () = page.owner.cancelled() => break,
                 reason = lease_guard.ended() => {
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
@@ -601,7 +601,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let upgraded = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.tasks().owner().cancelled() => break,
+                () = page.owner.cancelled() => break,
                 reason = lease_guard.ended() => {
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
@@ -795,7 +795,7 @@ where
                 let _ = send_ws_close(&mut ws_tx, reason).await;
                 break AttachCutReason::from(reason);
             }
-            () = page.owner.tasks().owner().cancelled() => {
+            () = page.owner.cancelled() => {
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
                 if let Some(attach_reason) = attach_end_reason(reason) {
                     let _ = send_ws_close(&mut ws_tx, attach_reason).await;
@@ -2522,7 +2522,7 @@ fn spawn_session_forwarder(
 ) {
     let mut subscription = driver.subscribe_raw_cdp(RawCdpTarget::Session(&session_id));
     let owner = page.owner.clone();
-    owner.tasks().spawn(async move {
+    owner.spawn_task(async move {
         loop {
             let event = tokio::select! {
                 biased;

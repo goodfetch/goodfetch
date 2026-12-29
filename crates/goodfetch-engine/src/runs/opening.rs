@@ -2,7 +2,7 @@
 //! disk work of a start or a resume, from the read of its run file or
 //! Checkpoint to its lock and its next run epoch, runs in a task of its
 //! own, which owns what it reads. The registry's loop keeps every
-//! decision: the task hands each to it through [`OpeningHost`], so only the
+//! decision: the task hands each to it through [`Decisions`], so only the
 //! loop reads the Lifecycle's table and changes what the registry keeps, and
 //! it answers the calls on every other Run meanwhile.
 //!
@@ -12,9 +12,7 @@
 //! goes back to the loop at the same seam.
 
 use std::fs::File;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -33,10 +31,10 @@ use super::lifecycle::{self, RunEvent};
 use super::slices::Limits;
 use super::writer::{retried, try_lock};
 use super::{
-    Behind, ConnectionId, EndedBy, FromCheckpoint, Gone, Keys, ReopenCheck, ReopenRedeclared,
-    Resume, Resumed, RunError, RunParts, Start, StartError, Started, StorageExhausted,
-    UncleanDiscard, Unlocked, applied, critical_among, discard, durability_of,
-    ledger_read_interval, usage_thresholds,
+    Behind, ConnectionId, Decisions, EndedBy, FromCheckpoint, Keys, ReopenCheck, ReopenRedeclared,
+    Resume, Resumed, RunError, Start, StartError, Started, StorageExhausted, UncleanDiscard,
+    Unlocked, applied, critical_among, discard, durability_of, ledger_read_interval,
+    usage_thresholds,
 };
 use crate::audit::{AuditLog, Origin};
 use crate::checkpoint;
@@ -44,7 +42,6 @@ use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::governor::{Filesystem, Governor};
 use crate::ledger::{Charging, Refusal};
-use crate::plugin_kinds::SdkHandlers;
 use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
 use crate::run_state::install::InstallDatabase;
@@ -54,9 +51,6 @@ use crate::run_state::{
 use crate::secrets::RunSecrets;
 use crate::settings::RunSettings;
 use crate::tasks::TaskOwner;
-
-/// The future an [`OpeningHost`] method answers.
-pub(super) type OpeningFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What the registry's loop checks to decide whether a Run may resume.
 pub(super) struct MayResumeRequest {
@@ -118,59 +112,6 @@ pub(super) struct ResumedActivation {
     pub(super) detached: bool,
     pub(super) timeout: Option<Duration>,
     pub(super) checkpoint_interval: Option<Duration>,
-}
-
-/// What a Run's opening beside the registry asks the registry's loop to decide
-/// or activate, without depending on the registry or its command channel.
-pub(super) trait OpeningHost: Send + Sync {
-    /// Forgets any remembered end of `run_id` after its crashed state was discarded.
-    fn forget(&self, run_id: RunId) -> OpeningFuture<'_, Result<(), Gone>>;
-
-    /// Compares a Run found on disk against what the start declared, recording
-    /// a finished match in the registry.
-    fn check_found(
-        &self,
-        run_id: RunId,
-        declared: Declared,
-        found: Found,
-    ) -> OpeningFuture<'_, Result<FoundRun, StartError>>;
-
-    /// Whether the interrupted Run `run_id` was stopped by a Limit.
-    fn was_stopped_by_limit(&self, run_id: RunId) -> OpeningFuture<'_, Result<bool, StartError>>;
-
-    /// The machine's identity, read once by the loop (ADR 0056).
-    fn machine(&self) -> OpeningFuture<'_, Result<String, RunError>>;
-
-    /// Decides in the loop whether this engine may resume the Run.
-    fn may_resume(
-        &self,
-        request: MayResumeRequest,
-    ) -> OpeningFuture<'_, Result<(Option<Lifecycle>, checkpoint::Held), RunError>>;
-
-    /// The SDK handlers registered on `connection`, if any.
-    fn sdk_handlers(
-        &self,
-        connection: Option<ConnectionId>,
-    ) -> OpeningFuture<'_, Result<Option<SdkHandlers>, Gone>>;
-
-    /// The kind's reopen check registered for `kind`, if any.
-    fn reopen_check(&self, kind: RunKind) -> OpeningFuture<'_, Result<Option<ReopenCheck>, Gone>>;
-
-    /// Forgets remembered ended/unrecorded state for `run_id` and returns any
-    /// unrecorded redone report to carry into the resumed Run.
-    fn forget_ended(&self, run_id: RunId) -> OpeningFuture<'_, Result<Option<RedoneReport>, Gone>>;
-
-    /// Makes a newly started Run live in the registry and returns its [`RunParts`].
-    fn activate_started(
-        &self,
-        activation: StartedActivation,
-    ) -> OpeningFuture<'_, Result<RunParts, Gone>>;
-
-    /// Makes a reopened Run live in the registry and returns its [`RunParts`].
-    fn activate_resumed(
-        &self,
-        activation: ResumedActivation,
-    ) -> OpeningFuture<'_, Result<RunParts, Gone>>;
 }
 
 /// Inputs that build a [`Disk`].
@@ -754,7 +695,7 @@ pub(super) struct OpeningParts {
     pub(super) folder: PathBuf,
     pub(super) disk: Disk,
     pub(super) entropy: Entropy,
-    pub(super) host: Arc<dyn OpeningHost>,
+    pub(super) host: Decisions,
     pub(super) connection: Option<ConnectionId>,
     pub(super) behind_gateway: bool,
     pub(super) limits: Arc<Limits>,
@@ -776,7 +717,7 @@ pub(super) struct Opening {
     /// Drawn from by a retry of its lock or its discard's, and once per new
     /// Run for its immutable 128-bit instance ID.
     entropy: Entropy,
-    host: Arc<dyn OpeningHost>,
+    host: Decisions,
     connection: Option<ConnectionId>,
     behind_gateway: bool,
     limits: Arc<Limits>,
@@ -1264,7 +1205,7 @@ impl Opening {
     ) -> Result<(), RunError> {
         if let Some(redone) = self.forget_ended(run_id).await? {
             state
-                .write(move |connection| super::report::add_redone(connection, redone))
+                .write(move |connection| crate::run_warnings::add_redone(connection, redone))
                 .await
                 .map_err(|error| RunError::of_state(run_id, folder, error))?;
         }

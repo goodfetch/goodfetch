@@ -26,7 +26,7 @@ use tracing::Instrument as _;
 use super::life::Ending;
 use super::lifecycle::PageEffect;
 use super::spare_store::{SparePage, close_spare_parts};
-use super::{EvictingGuard, Mutex, OpenPage, Session, State, is_memory_pressure};
+use super::{EvictingGuard, OpenPage, Session, is_memory_pressure};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::counted_as_releasing;
 use crate::page_value::{
@@ -161,8 +161,8 @@ impl NavigationGate for SpareNavigationGate {
 }
 
 /// Closes a popped [`SparePage`] if `try_take_spare_page` is cancelled while
-/// awaiting its release task or `Sessions.state`, preventing target and
-/// `PageOwner` leaks.
+/// awaiting its release task or deferred `Fetch` enablement, preventing target
+/// and `PageOwner` leaks.
 struct PendingSpareTake<'a> {
     open: &'a Arc<Session>,
     spare: Option<SparePage>,
@@ -206,7 +206,9 @@ pub(super) fn park_spare_page(
             page.driver.replace_value(PageValue::empty());
         }
     }
-    page.owner.clear_for_release();
+    // `Sessions::release_pool_page` already ran `page.owner.clear_for_release()`
+    // before draining and pruning navigation Provenance so Consent walls are
+    // fenced once in the right order (ADR 0143, ADR 0146).
     let order = next_spare_order();
     let cancel = CancellationToken::new();
     let (ready_tx, ready_rx) = watch::channel(None);
@@ -264,8 +266,9 @@ pub(super) fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> 
 }
 
 /// Pops the newest healthy Spare page from `open.spares`, awaits its release
-/// cleanup and optional `Fetch` enablement, allocates its next [`PageId`] from
-/// `state`, and transitions its lifecycle out of `Spare` (ADR 0143).
+/// cleanup and optional `Fetch` enablement, allocates its next [`PageId`]
+/// lock-free from `page_ids_given`, and transitions its lifecycle out of
+/// `Spare` (ADR 0143).
 ///
 /// # Cancel safety
 ///
@@ -273,7 +276,7 @@ pub(super) fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> 
 /// [`SparePage`] via [`PendingSpareTake`].
 pub(super) async fn take_ready_spare(
     open: &Arc<Session>,
-    state: &Mutex<State>,
+    page_ids_given: &crate::sync::AtomicU64,
     needs_fetch: bool,
 ) -> Option<(SparePage, PageId)> {
     while let Some(spare) = open.spares.take_newest() {
@@ -310,24 +313,14 @@ pub(super) async fn take_ready_spare(
             close_spare_page(open, spare, reason, None);
             continue;
         }
-        if needs_fetch
-            && spare_ref
-                .page
-                .owner
-                .interception()
-                .ensure_fetch()
-                .await
-                .is_err()
-        {
+        if needs_fetch && spare_ref.page.owner.ensure_fetch().await.is_err() {
             let spare = pending.spare.take().expect("invariant: spare held");
             close_spare_page(open, spare, None, None);
             continue;
         }
-        let next = {
-            let mut state = state.lock().await;
-            super::session_pages::next_page_id(&mut state)
-        };
-        // Past the last `.await`: disarm the cancel-safety drop guard.
+        // Past the last `.await`: mint the next Page ID lock-free and disarm
+        // the cancel-safety drop guard.
+        let next = super::session_pages::mint_page_id(page_ids_given);
         let spare = pending.spare.take().expect("invariant: spare held");
         if spare.page.life.reuse_from_spare().is_err() {
             close_spare_page(open, spare, None, None);
@@ -416,16 +409,16 @@ fn spawn_spare_release_task(
     // Capture the document generation BEFORE spawning and BEFORE
     // `counted_as_releasing` so a non-Fetch main-frame commit during release
     // cleanup is never missed on a `live` Spare page (ADR 0143).
-    let doc_baseline = page.owner.events().document_generation();
-    page.owner.tasks().spawn(async move {
+    let doc_baseline = page.owner.document_generation();
+    page.owner.spawn_task(async move {
         if !pruned.is_empty() {
             crate::recovery::emit_pruned_page_provenance(&open_session.run, pruned).await;
         }
         let cleaned = counted_as_releasing(async {
-            if !release_owner.init_scripts().remove_for_release().await {
+            if !release_owner.remove_init_scripts_for_release().await {
                 return false;
             }
-            if !release_owner.events().disable_runtime_for_release().await {
+            if !release_owner.disable_runtime_for_release().await {
                 return false;
             }
             if options.spare_page == SparePageMode::Blank
@@ -437,7 +430,7 @@ fn spawn_spare_release_task(
         })
         .await;
         let doc_changed = options.spare_page == SparePageMode::Live
-            && release_owner.events().document_generation() > doc_baseline;
+            && release_owner.document_generation() > doc_baseline;
         let self_navigated = self_nav_tripped.load(Ordering::Acquire) || doc_changed;
         let recycled = release_in_browser.is_recycled();
         if !cleaned || self_navigated || recycled || release_driver.is_lost() {
@@ -467,7 +460,7 @@ fn spawn_spare_release_task(
             }
             tokio::select! {
                 () = self_nav.notified() => {}
-                () = release_owner.events().wait_for_document_change_since(doc_baseline) => {}
+                () = release_owner.wait_for_document_change_since(doc_baseline) => {}
             }
         };
         let reason = tokio::select! {

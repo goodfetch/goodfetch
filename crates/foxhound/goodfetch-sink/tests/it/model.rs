@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use goodfetch_sink::{
-    Batch, DeliveryId, Driver, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    SqliteSink, Status, Written, require,
+    Batch, DeliveryId, Driver, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
+    ProbeOutcome, RunCopy, SqliteSink, Status, Written, require,
 };
 use goodfetch_test_support::{
     CrashKind, CrashVfs, Fault, ObservationLog, Operation, Record, TestEnv, ValueDigest,
@@ -132,6 +132,7 @@ impl Primitives for Logged {
                 Ok(Probe {
                     class: *class,
                     delivered,
+                    superseded_by: None,
                 })
             }
         }
@@ -361,10 +362,13 @@ fn a_probe_reports_its_class_and_a_fenced_minimum_refuses_a_weaker_one(
 
     let proved = probing.probe().unwrap();
 
-    assert_eq!(proved, class);
+    assert_eq!(proved, ProbeOutcome::Ready(class));
     assert_eq!(probing.class(), Some(class));
-    assert!(require(Some(class), SINK, Ok(proved)).is_ok());
-    let under_fenced = require(Some(GuaranteeClass::Fenced), SINK, Ok(proved));
+    let ProbeOutcome::Ready(proved_class) = proved else {
+        panic!("expected Ready, got {proved:?}");
+    };
+    assert!(require(Some(class), SINK, Ok(proved_class)).is_ok());
+    let under_fenced = require(Some(GuaranteeClass::Fenced), SINK, Ok(proved_class));
     if class == GuaranteeClass::Fenced {
         assert!(under_fenced.is_ok());
     } else {

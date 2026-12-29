@@ -30,7 +30,6 @@ mod ai_work;
 mod answer;
 pub mod blocking;
 mod call;
-mod call_bounds;
 mod connect_timeout;
 mod connection;
 mod connection_type;
@@ -47,7 +46,6 @@ mod host;
 mod identities;
 mod key_value_store;
 mod limits;
-mod line;
 mod listener_queue;
 mod locator;
 pub mod logging;
@@ -73,7 +71,6 @@ pub mod testing;
 mod trace_context;
 pub mod transport;
 mod webhook;
-mod write_queue;
 
 pub use ai_work::{AiWorkResult, Ended, PartialOutput};
 pub use answer::Answer;
@@ -103,9 +100,26 @@ pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };
 pub use goodfetch_protocol::page::route::UrlMatcher;
+pub use goodfetch_protocol::page::selectors::{
+    AmbiguityReason, ExampleLocator, ExampleTarget, LocateTextLimits, LocateTextParams,
+    LocateTextResult, MatchSelector, RelatedNode, RelatedSuggestion, SearchTruncation,
+    SnapshotStaleDetails, SuggestRelatedLimits, SuggestRelatedParams, SuggestRelatedResult,
+    SuggestTruncation, SuggestionAmbiguity, SuggestionExampleInvalidDetails,
+    SuggestionExampleInvalidReason, TextLocationMatch, TextPatternInvalidDetails, TextQuery,
+    UniqueSelectorFailureReason,
+};
+pub use goodfetch_protocol::page::tables::{
+    GridOverflowPolicy, GridPosition, TableAnomaly, TableCellKind, TableCellScope, TableGrid,
+    TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef, TableSection,
+    TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
+    TablesFormat, TablesOptions,
+};
 pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
 pub use goodfetch_protocol::run::{HumanPause, RecordingSaved};
-pub use goodfetch_protocol::run_trace::TraceSaved;
+pub use goodfetch_protocol::run_trace::{
+    NoTraceMark, RunTimelineParams, RunTimelineResult, TimelineArtifact, TimelineKind,
+    TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+};
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;
 pub use identities::Identities;
@@ -125,11 +139,12 @@ pub use schema::{Schema, SchemaError, to_json};
 pub use schemars;
 pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
 pub use selection::{
-    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
-    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore, SelectionReview,
-    StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
-    StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error, inspect_runs,
-    new_planned_run_id, sort_needs_you_items, stop_runs, verify_review_header,
+    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedEntry, PlannedRun,
+    RunSelection, SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore,
+    SelectionReview, StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions,
+    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error,
+    dispatch_planned_starts, inspect_runs, new_planned_run_id, sort_needs_you_items, stop_runs,
+    verify_review_header,
 };
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

@@ -25,6 +25,8 @@ use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, ProtocolFailure, Request, RequestId, Response, Version,
 };
 use goodfetch_protocol::settings::SettingInvalidDetails;
+use goodfetch_rpc_client::wire::encode_line;
+use goodfetch_rpc_client::write_queue::{WeakWriteQueue, WriteQueue};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
@@ -32,12 +34,10 @@ use tokio::sync::{mpsc, watch};
 use unavailable::kind_unavailable_error;
 
 use crate::error::{BoxError, Error};
-use crate::line;
 use crate::logging;
 use crate::opening_process::OpeningProcess;
 use crate::sync::{Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContext, TraceContextSource};
-use crate::write_queue::{WeakWriteQueue, WriteQueue};
 
 /// A slot for a named Plugin-kind SDK handler stream.
 #[derive(Debug)]
@@ -440,12 +440,12 @@ impl Streams {
         };
         let _ = cancel_tx.send(true);
         let error = cancelled_call(CancelledBy::Client, "the engine cancelled its request");
-        if let Ok(line) = line::encode(&ErrorResponse {
+        if let Ok(line) = encode_line(&ErrorResponse {
             jsonrpc: Version,
             id: Some(id.clone()),
             error,
         }) {
-            let _closed = lines.send(line);
+            let _closed = lines.send_control(line);
         }
         true
     }
@@ -828,9 +828,9 @@ impl HandlerCall {
     fn send(&mut self, answer: &impl Serialize) -> Result<(), Error> {
         self.answered = true;
         self.opener.ensure_current()?;
-        let line = line::encode(answer).map_err(Error::shape)?;
+        let line = encode_line(answer).map_err(Error::from_wire_error)?;
         let lines = self.lines.upgrade().ok_or_else(Error::closed)?;
-        lines.send(line).map_err(|_closed| Error::closed())
+        lines.send_control(line).map_err(|_frame| Error::closed())
     }
 }
 

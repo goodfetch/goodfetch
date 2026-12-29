@@ -3,6 +3,7 @@
 // tools) onto LangChain.js `DynamicStructuredTool` instances usable with both
 // LangChain and LangGraph. Loads no AI provider or Playwright on import.
 import { isGoodfetchError } from "@goodfetch/foxhound";
+import { invokeAsModel, openModelCrawlRun } from "@goodfetch/collie-client/runtime";
 import {
   foxhoundMcpTools,
   type FoxhoundMcpProfile,
@@ -46,7 +47,10 @@ function createFoxhoundTool(
     async (input: unknown, config): Promise<string> => {
       const payload = await executeToolCall(
         (operation, params, callOptions) =>
-          callFoxhoundOperation(connection, operation, params, callOptions),
+          callFoxhoundOperation(connection, operation, params, callOptions, {
+            invokeAsModel,
+            openModelCrawlRun,
+          }),
         spec.operation,
         toRawParams(input),
         isGoodfetchError,

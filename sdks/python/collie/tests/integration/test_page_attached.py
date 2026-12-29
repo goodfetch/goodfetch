@@ -17,10 +17,12 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urljoin
 
+import anyio
 import anyio.to_thread
 import pytest
 from collie_calls import failure, locator_on, open_collie, response_on
 from goodfetch_collie import (
+    AsyncResponse,
     BodyUnavailableError,
     ClosedError,
     ResponseNotJSONError,
@@ -33,8 +35,10 @@ from goodfetch_collie import (
 )
 from goodfetch_collie_client.generated.models import (
     FormatsRequest,
+    PageExchange,
     PageField,
     SelectOption,
+    UrlMatcher,
 )
 from goodfetch_test_support import ClientCaseRecord, ProvingGround, Way, three_ways
 
@@ -352,6 +356,95 @@ async def test_text_honours_a_legacy_charset_and_json_ignores_a_bom(
     assert (japanese, parsed) == ("日本語", {"bom": True})
     assert isinstance(not_json, ResponseNotJSONError)
     assert not_json.url == shift_jis
+
+
+@pytest.mark.covers(
+    "story:11-85",
+    "operation:page.goto",
+    "operation:page.wait_for_request_finished",
+    "operation:response.body",
+)
+@three_ways
+async def test_navigation_and_finished_waiter_decode_browser_detected_document_charset(
+    way: Way, env: Mapping[str, str], proving_ground: ProvingGround
+) -> None:
+    """Browser-detected `document.characterSet` propagates to `BodyHandle.encoding`."""
+    undeclared = proving_ground.url("1.encodings.test", "/pages/undeclared-legacy")
+    then = await start_url(proving_ground, "actionability/20")
+    collie = await open_collie(way, env)
+    run = await collie.start()
+    page = await run.new_page()
+
+    plain = await page.goto(undeclared)
+    assert plain is not None, "a document has a response"
+    plain_response = response_on(way, plain)
+    plain_encoding = plain_response.encoding
+    plain_text = await plain_response.text()
+    await page.goto(then)
+
+    finished: list[PageExchange] = []
+    navigated: list[AsyncResponse | None] = []
+    matcher = UrlMatcher.model_validate(
+        {"kind": "glob", "pattern": "**/pages/undeclared-legacy"}
+    )
+
+    async def wait_finished() -> None:
+        finished.append(await page.wait_for_request_finished(url=matcher))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(wait_finished)
+        await anyio.wait_all_tasks_blocked()
+        navigated.append(await page.goto(undeclared))
+
+    [exchange] = finished
+    [went] = navigated
+    assert went is not None, "a document has a response"
+    went_response = response_on(way, went)
+    went_encoding = went_response.encoding
+    await page.goto(then)
+    kept_text = await went_response.text()
+    await run.finish()
+    await collie.close()
+
+    assert plain_encoding == "Shift_JIS"
+    assert "日本語" in plain_text
+    assert went_encoding == "Shift_JIS"
+    assert (
+        exchange.request.url,
+        exchange.response.status,
+        exchange.response.request_id,
+    ) == (undeclared, 200, went_response.request_id)
+    assert "日本語" in kept_text
+    assert kept_text == plain_text
+
+
+@pytest.mark.covers("story:11-85", "operation:page.request", "operation:response.body")
+@three_ways
+async def test_page_request_decodes_html_meta_and_xml_declaration(
+    way: Way, env: Mapping[str, str], proving_ground: ProvingGround
+) -> None:
+    """Late HTML `<meta>` and XML declarations decode from `BodyHandle.encoding`."""
+    late_meta = proving_ground.url("1.encodings.test", "/pages/late-meta-in-head")
+    xhtml = proving_ground.url("1.encodings.test", "/xhtml/declared")
+    collie = await open_collie(way, env)
+    run = await collie.start()
+    page = await run.new_page()
+
+    meta_response = response_on(way, await page.request(late_meta))
+    meta_encoding = meta_response.encoding
+    meta_text = await meta_response.text()
+
+    xml_response = response_on(way, await page.request(xhtml))
+    xml_encoding = xml_response.encoding
+    xml_text = await xml_response.text()
+    await run.finish()
+    await collie.close()
+
+    assert meta_encoding is None
+    assert "Русский язык" in meta_text
+    assert xml_encoding is None
+    assert "Русский язык" in xml_text
+    assert "Москва — столица России." in xml_text
 
 
 @pytest.mark.covers(

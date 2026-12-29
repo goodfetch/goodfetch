@@ -2,7 +2,8 @@
 //! names a real hand-written public member its packages export (never a missing
 //! or generated one), every listed catalog-operation member carries its entry's
 //! doc text and `experimental`/`deprecated` markers, no public export leaks
-//! `_meta`, every catalog operation reaches a public member of every SDK (or an
+//! `_meta` or generator-internal positional variant classes, every catalog
+//! operation reaches a public member of every SDK (or an
 //! `[[unreached]]` line says why), and every doc obligation of
 //! `sdks/doc-obligations.toml` holds ([`obligations`]). Language-idiomatic
 //! non-operation exports (helpers, types, constructors, base-class methods) do
@@ -70,6 +71,10 @@ struct Exported {
     /// type rows (`(module)`).
     #[serde(default)]
     bases: Vec<String>,
+    /// Whether this export is a generator-internal numbered union variant class
+    /// (such as Python `datamodel-code-generator`'s `*1`/`*2` classes).
+    #[serde(default)]
+    positional_variant: bool,
 }
 
 /// The marker of a member serving a deprecated entry, in every language,
@@ -96,6 +101,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         let manifest = super::read(root, path)?;
         compare(path, &manifest.members, &exported, &mut findings);
         naming_meta(path, &exported, &mut findings);
+        positional_variants(path, &exported, &mut findings);
         carried(
             path,
             language,
@@ -163,6 +169,30 @@ fn naming_meta(manifest: &str, exported: &[Exported], findings: &mut Vec<Finding
             format!("{manifest} {}.{}", member.receiver, member.member),
             format!(
                 "`{}` names `_meta`, which only the SDK's runtime writes; rename it, or leave it out of every entry (ADR 0132)",
+                member.member
+            ),
+        ));
+    }
+}
+
+/// Fails each public export that leaks a generator-internal numbered union
+/// variant class (such as Python `datamodel-code-generator`'s `*1`/`*2`
+/// classes) into a non-generated entry's public surface; a declaration several
+/// entries export fails once.
+fn positional_variants(manifest: &str, exported: &[Exported], findings: &mut Vec<Finding>) {
+    let mut seen = BTreeSet::new();
+    for member in exported
+        .iter()
+        .filter(|member| !member.library && member.positional_variant)
+    {
+        if !seen.insert(member.id.as_str()) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "generated-positional-variant",
+            format!("{manifest} {}.{}", member.receiver, member.member),
+            format!(
+                "`{}` is a generator-internal numbered union variant class; export the union type instead of positional `*1`/`*2` classes (STYLE.md, ADR 0099)",
                 member.member
             ),
         ));

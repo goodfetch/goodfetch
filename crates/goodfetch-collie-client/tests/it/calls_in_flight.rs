@@ -2838,6 +2838,8 @@ fn empty_wheel_resets_past_delay_queue_horizon_and_across_relink_hold() {
 fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
     let (network, incoming) = scripted();
     let rt = goodfetch_test_support::runtime();
+    let blocker_arrived = Arc::new(tokio::sync::Notify::new());
+    let peer_blocker_arrived = Arc::clone(&blocker_arrived);
     let (connection, peer_task) = rt.block_on(async {
         let peer_task = tokio::spawn(async move {
             let (mut lines, mut writer) = incoming.accept().await;
@@ -2851,6 +2853,7 @@ fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
             let first = lines.next_line().await.unwrap().unwrap();
             let first_json: Value = serde_json::from_str(&first).unwrap();
             assert_eq!(first_json["params"]["step"], "blocker");
+            peer_blocker_arrived.notify_one();
 
             // Wait for the client to close without replying to blocker.
             let rest = lines.next_line().await.unwrap();
@@ -2869,21 +2872,23 @@ fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
         )
         .await
         .unwrap();
+        (connection, peer_task)
+    });
 
-        // Occupy the single in-flight slot.
-        let mut blocker = connection
+    // Occupy the single in-flight slot and keep `blocker` alive in a local binding
+    // until after `connection.close()` so it neither cancels early nor leaks.
+    let mut blocker = Box::pin(
+        connection
             .call::<Value>(ENGINE_INFO.name, &json!({ "step": "blocker" }))
-            .into_future();
+            .into_future(),
+    );
+    rt.block_on(async {
         std::future::poll_fn(|cx| {
             assert!(blocker.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })
         .await;
-        // Let the actor dispatch `blocker` so the single slot is held.
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        std::mem::forget(blocker);
-        (connection, peer_task)
+        blocker_arrived.notified().await;
     });
 
     // Submit a timed call from a plain OS thread (NOT inside any Tokio runtime!).
@@ -2912,6 +2917,7 @@ fn timed_call_submitted_from_non_tokio_thread_stamps_without_panicking() {
         peer_task.await.unwrap();
         err
     });
+    drop(blocker);
 
     let details: DeadlineExceededDetails = err.details().unwrap();
     assert_eq!(err.code(), ErrorCode::DEADLINE_EXCEEDED);

@@ -516,7 +516,6 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
 
     use goodfetch_collie_client::logging::engine_log_level;
@@ -781,7 +780,7 @@ mod tests {
         let review = selection.review();
         let cancel = SelectionCancel::new();
         let third_authorized = Arc::new(Notify::new());
-        let auth_count = Arc::new(AtomicUsize::new(0));
+        let auth_count = Arc::new(Mutex::new(0usize));
 
         let cancel_trigger = cancel.clone();
         let wait_second = Arc::clone(&second_arrived);
@@ -801,7 +800,11 @@ mod tests {
                 .max_concurrency(2)
                 .cancel(cancel)
                 .authorize(move |_| {
-                    if auth_count.fetch_add(1, Ordering::AcqRel) == 2 {
+                    let mut count = auth_count.lock();
+                    let seen = *count;
+                    *count += 1;
+                    drop(count);
+                    if seen == 2 {
                         notify_on_third.notify_one();
                     }
                     DispatchDecision::allow()

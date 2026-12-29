@@ -389,7 +389,7 @@ pub(super) fn run(
             }
         };
 
-    let connect_timeout = match resolve_connect_timeout(settings, std::env::current_dir()) {
+    let connect_timeout = match resolve_connect_timeout(std::env::current_dir()) {
         Ok(timeout) => timeout,
         Err(error) => return Failure::of(error.to_error_object()).report(),
     };
@@ -475,7 +475,14 @@ fn run_stdio(
                     };
                 }
                 Err(error) => {
-                    if let Err(failure) = handle_mcp_daemon_open_error(choice, error) {
+                    if let Err(failure) = handle_mcp_daemon_open_error(
+                        choice,
+                        error,
+                        &daemon_context,
+                        &Handle::current(),
+                    )
+                    .await
+                    {
                         return McpServeOutcome::Failure(failure);
                     }
                 }
@@ -597,12 +604,73 @@ async fn probe_daemon_for_http(
     let Some(discovered) = daemon else {
         return Ok(None);
     };
-    match open_verified_daemon_link(discovered, context, &Handle::current()).await {
+    let handle = Handle::current();
+    match open_verified_daemon_link(discovered, context, &handle).await {
         Ok((link, resolved)) => Ok(Some((link, resolved))),
         Err(error) => {
-            handle_mcp_daemon_open_error(choice, error)?;
+            handle_mcp_daemon_open_error(choice, error, context, &handle).await?;
             Ok(None)
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches the Streamable HTTP MCP server onto either a verified Daemon or an in-process engine"
+)]
+async fn serve_http_probed_engine(
+    choice: Choice,
+    daemon: Option<DiscoveredMcpDaemon>,
+    daemon_context: McpDaemonContext,
+    bind: SocketAddr,
+    auth: HttpAuth,
+    tls: HttpTls,
+    startup_token: Option<String>,
+    server_options: ServerOptions,
+    engine: &Engine,
+    dependencies: Dependencies,
+    product: Product,
+    product_version: ProductVersion,
+    refusal_recorder: SharedRefusalRecorder,
+    shutdown: CancellationToken,
+) -> McpServeOutcome {
+    match probe_daemon_for_http(choice, daemon, &daemon_context).await {
+        Err(failure) => McpServeOutcome::Failure(failure),
+        Ok(Some((verified_link, resolved_daemon))) => match serve_http_on_daemon(
+            bind,
+            auth,
+            tls,
+            startup_token,
+            verified_link,
+            resolved_daemon,
+            daemon_context,
+            server_options,
+            refusal_recorder,
+            shutdown,
+        )
+        .await
+        {
+            Ok(()) => McpServeOutcome::Ok,
+            Err(err) => McpServeOutcome::Error(err),
+        },
+        Ok(None) => match Box::pin(serve_http_in_process(
+            bind,
+            auth,
+            tls,
+            startup_token,
+            server_options,
+            engine,
+            dependencies,
+            product,
+            product_version,
+            refusal_recorder,
+            shutdown,
+        ))
+        .await
+        {
+            Ok(()) => McpServeOutcome::Ok,
+            Err(err) => McpServeOutcome::Error(err),
+        },
     }
 }
 
@@ -674,44 +742,23 @@ fn run_http(
             signal_ct.cancel();
         });
 
-        let result = match probe_daemon_for_http(choice, daemon, &daemon_context).await {
-            Err(failure) => McpServeOutcome::Failure(failure),
-            Ok(Some((verified_link, resolved_daemon))) => match serve_http_on_daemon(
-                bind,
-                auth,
-                tls,
-                startup_token,
-                verified_link,
-                resolved_daemon,
-                daemon_context,
-                server_options,
-                refusal_recorder,
-                shutdown.clone(),
-            )
-            .await
-            {
-                Ok(()) => McpServeOutcome::Ok,
-                Err(err) => McpServeOutcome::Error(err),
-            },
-            Ok(None) => match Box::pin(serve_http_in_process(
-                bind,
-                auth,
-                tls,
-                startup_token,
-                server_options,
-                engine,
-                dependencies,
-                product,
-                product_version,
-                refusal_recorder,
-                shutdown.clone(),
-            ))
-            .await
-            {
-                Ok(()) => McpServeOutcome::Ok,
-                Err(err) => McpServeOutcome::Error(err),
-            },
-        };
+        let result = serve_http_probed_engine(
+            choice,
+            daemon,
+            daemon_context,
+            bind,
+            auth,
+            tls,
+            startup_token,
+            server_options,
+            engine,
+            dependencies,
+            product,
+            product_version,
+            refusal_recorder,
+            shutdown.clone(),
+        )
+        .await;
 
         shutdown.cancel();
         audit_owner.stop().await;
@@ -752,7 +799,7 @@ async fn serve_http_on_daemon(
         Some(verified_link),
     );
     let connector = SharedEngineConnector::new(daemon_connector);
-    let bound = BoundHttpServer::bind(
+    let bound = match BoundHttpServer::bind(
         HttpServerConfig {
             bind,
             auth,
@@ -764,7 +811,15 @@ async fn serve_http_on_daemon(
         connector,
     )
     .await
-    .map_err(|err| err.to_string())?;
+    {
+        Ok(bound) => bound,
+        Err(err) => {
+            if let Some(unused) = initial_link.lock().take() {
+                unused.close().await;
+            }
+            return Err(err.to_string());
+        }
+    };
     output::json(&HttpStartupRecord {
         address: bound.url().to_owned(),
         token: startup_token,

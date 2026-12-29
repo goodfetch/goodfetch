@@ -4,9 +4,10 @@
 //! (ADRs 0024, 0038, 0049, 0080, 0083, and 0098).
 //!
 //! Surface differences are parameterized explicitly rather than duplicated:
-//! - Auto-start policy: the linked Rust SDK never auto-starts a Daemon
-//!   ([`AutoStartPolicy::Forbidden`]), whereas CLI and MCP may auto-start the
-//!   major's pick when requested ([`AutoStartPolicy::StartIfMissing`]).
+//! - Auto-start policy: the linked Rust SDK and existing-only executable paths
+//!   use [`discover_existing`] (never auto-starting a Daemon), whereas CLI
+//!   `--daemon` / `Lifetime::Lasting` and MCP `--daemon` use
+//!   [`discover_or_start`] to start the major's pick when none runs.
 //! - Refusal `fix` formatting: linked SDK programs format with
 //!   [`RefusalSurface::Linked`] and installed executables (CLI and MCP) format
 //!   with [`RefusalSurface::Executable`].
@@ -17,8 +18,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
-#[cfg(feature = "executable")]
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,8 +30,6 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
-#[cfg(feature = "executable")]
-use goodfetch_engine::settings::{Resolved, get_or_default};
 use goodfetch_engine::settings::{
     SettingsError, deployment_variable, find_project, nested, project_settings,
 };
@@ -78,34 +75,7 @@ pub(crate) const ERROR_ACCESS_DENIED: i32 = 5;
 #[cfg(any(windows, test))]
 pub(crate) const ERROR_SHARING_VIOLATION: i32 = 32;
 
-/// Whether a Rust surface may auto-start the major's Daemon pick when no local
-/// Daemon runs (ADR 0098).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AutoStartPolicy {
-    /// Linked Rust SDK: never auto-starts a Daemon.
-    Forbidden,
-    /// Executable surface (`Auto` without lasting lifetime): connects only to
-    /// an already-running Daemon.
-    #[cfg(any(feature = "executable", test))]
-    ExistingOnly,
-    /// Executable surface (`--daemon` or CLI `Lifetime::Lasting` under `Auto`):
-    /// starts the major's pick (or connects to the socket-activated service)
-    /// when none runs.
-    #[cfg(any(feature = "executable", test))]
-    StartIfMissing,
-}
-
-/// Parameterized Daemon discovery policy shared by SDK, CLI, and MCP.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DiscoveryPolicy {
-    /// Whether discovery may auto-start the major's Daemon when none runs.
-    pub(crate) auto_start: AutoStartPolicy,
-    /// Whether `GOODFETCH_URL` / `GOODFETCH_TOKEN` take precedence over local
-    /// Daemon lookup (`false` for explicit SDK `Daemon` or `daemon` subcommands).
-    pub(crate) check_remote_env: bool,
-}
-
-/// The Daemon located by [`discover_with_policy`].
+/// The Daemon located by [`discover_existing`] or [`discover_or_start`].
 #[derive(Debug)]
 pub(crate) enum DiscoveredDaemon<L> {
     /// A configured remote Daemon (`GOODFETCH_URL`), which never auto-starts,
@@ -154,9 +124,6 @@ pub(crate) enum RemoteValidationError {
     },
     /// `GOODFETCH_URL` was set without a non-empty `GOODFETCH_TOKEN`.
     MissingToken,
-    /// Plain `ws://` host could not be parsed as an IP address for raw TCP.
-    #[cfg(feature = "executable")]
-    InvalidPlainHost { url: String },
 }
 
 impl RemoteValidationError {
@@ -202,21 +169,6 @@ impl RemoteValidationError {
                     )),
                 },
             ),
-            #[cfg(feature = "executable")]
-            Self::InvalidPlainHost { url } => Error::setting_invalid(
-                format!(
-                    "{URL_VARIABLE} {url} has no IP address or `localhost` with a port, such as `ws://127.0.0.1:7878`"
-                ),
-                &SettingInvalidDetails {
-                    key: URL_VARIABLE.to_owned(),
-                    layer: None,
-                    reason: format!(
-                        "`{url}` has no IP address or `localhost` with a port, such as `ws://127.0.0.1:7878`"
-                    ),
-                    limit: None,
-                    fix: None,
-                },
-            ),
         }
     }
 
@@ -242,12 +194,6 @@ impl RemoteValidationError {
                 TOKEN_VARIABLE,
                 format!(
                     "`{URL_VARIABLE}` names a Daemon, and `{TOKEN_VARIABLE}` holds no token for it: set it to the token that Daemon takes"
-                ),
-            ),
-            Self::InvalidPlainHost { url } => (
-                URL_VARIABLE,
-                format!(
-                    "`{url}` has no IP address or `localhost` with a port, such as `ws://127.0.0.1:7878`"
                 ),
             ),
         };
@@ -320,54 +266,42 @@ impl ValidatedRemote {
     pub(crate) fn endpoint(&self) -> Endpoint {
         Endpoint::Exposed(self.exposed.clone())
     }
-
-    /// Parses the host of a plain-TCP (`ws://`) remote Daemon into a
-    /// [`SocketAddr`] for the CLI/MCP transport (ADR 0049).
-    #[cfg(feature = "executable")]
-    pub(crate) fn plain_tcp_addr(&self) -> Result<SocketAddr, RemoteValidationError> {
-        let ip: IpAddr =
-            self.exposed
-                .host
-                .parse()
-                .map_err(|_| RemoteValidationError::InvalidPlainHost {
-                    url: self.url.clone(),
-                })?;
-        Ok(SocketAddr::new(ip, self.exposed.port))
-    }
 }
 
-/// Runs the shared Daemon discovery decision under `policy`: checks
-/// `GOODFETCH_URL` / `GOODFETCH_TOKEN` first when enabled, else checks for a
-/// running local Daemon, and invokes `start_local` ONLY under
-/// [`AutoStartPolicy::StartIfMissing`].
-pub(crate) fn discover_with_policy<L, E>(
-    policy: DiscoveryPolicy,
+/// Discovers an existing Daemon without auto-starting one: checks
+/// `GOODFETCH_URL` / `GOODFETCH_TOKEN` first when `check_remote_env` is true,
+/// else checks for a running local Daemon via `find_local`.
+pub(crate) fn discover_existing<L, E>(
+    check_remote_env: bool,
     environment: &BTreeMap<OsString, OsString>,
     map_remote_err: impl FnOnce(RemoteValidationError) -> E,
     find_local: impl FnOnce() -> Result<Option<L>, E>,
-    start_local: impl FnOnce() -> Result<L, E>,
 ) -> Result<Option<DiscoveredDaemon<L>>, E> {
-    if policy.check_remote_env
+    if check_remote_env
         && let Some(remote) =
             ValidatedRemote::from_environment(environment).map_err(map_remote_err)?
     {
         return Ok(Some(DiscoveredDaemon::Remote(remote)));
     }
-    if let Some(local) = find_local()? {
-        return Ok(Some(DiscoveredDaemon::Local(local)));
+    Ok(find_local()?.map(DiscoveredDaemon::Local))
+}
+
+/// Discovers an existing Daemon via [`discover_existing`], or invokes
+/// `start_local` when none runs (ADR 0098).
+#[cfg(any(feature = "executable", test))]
+pub(crate) fn discover_or_start<L, E>(
+    check_remote_env: bool,
+    environment: &BTreeMap<OsString, OsString>,
+    map_remote_err: impl FnOnce(RemoteValidationError) -> E,
+    find_local: impl FnOnce() -> Result<Option<L>, E>,
+    start_local: impl FnOnce() -> Result<L, E>,
+) -> Result<DiscoveredDaemon<L>, E> {
+    if let Some(found) =
+        discover_existing(check_remote_env, environment, map_remote_err, find_local)?
+    {
+        return Ok(found);
     }
-    match policy.auto_start {
-        AutoStartPolicy::Forbidden => {
-            let _ = start_local;
-            Ok(None)
-        }
-        #[cfg(any(feature = "executable", test))]
-        AutoStartPolicy::ExistingOnly => Ok(None),
-        #[cfg(any(feature = "executable", test))]
-        AutoStartPolicy::StartIfMissing => {
-            start_local().map(|local| Some(DiscoveredDaemon::Local(local)))
-        }
-    }
+    start_local().map(DiscoveredDaemon::Local)
 }
 
 /// Whether `error` is one of Windows' transient file-sharing or pending-delete
@@ -527,30 +461,16 @@ pub(crate) fn resolve_connect_timeout_with_project(
 }
 
 /// Resolves and strictly validates `timeout.connect` for MCP startup from
-/// `goodfetch.toml` upward from `cwd`, falling back to machine `settings` or
-/// the 30-second protocol default when no `goodfetch.toml` sets it (ADRs 0080
-/// and 0083).
+/// `goodfetch.toml` upward from `cwd`, falling back to the 30-second protocol
+/// default when no `goodfetch.toml` sets it (ADRs 0080 and 0083).
+/// `timeout.connect` has `Authority::ProjectFileAlone`, so machine settings
+/// never override it.
 #[cfg(feature = "executable")]
 pub(crate) fn resolve_mcp_connect_timeout(
-    settings: Option<&Resolved>,
     cwd: io::Result<PathBuf>,
 ) -> Result<ConnectTimeout, Error> {
     let project = read_project_from_dir(cwd)?;
-    let validated =
-        resolve_connect_timeout_with_project(ConnectTimeout::default(), project.as_ref())?;
-    if project
-        .as_ref()
-        .and_then(ProjectFile::connect_timeout)
-        .is_some()
-    {
-        return Ok(validated);
-    }
-    let fallback: Duration = get_or_default(settings, &TIMEOUT_CONNECT);
-    if validated.remaining() == Some(fallback) {
-        Ok(validated)
-    } else {
-        Ok(ConnectTimeout::after(fallback))
-    }
+    resolve_connect_timeout_with_project(ConnectTimeout::default(), project.as_ref())
 }
 
 fn no_working_directory(error: &io::Error) -> Error {
@@ -773,7 +693,7 @@ pub(crate) fn rest(
 pub(crate) async fn wait_for_handover_pick(
     home: &Home,
     version: &ProductVersion,
-    handed_over: Option<u32>,
+    handed_over: u32,
     started: Instant,
     timeout: ConnectTimeout,
     clock: Clock,
@@ -795,7 +715,7 @@ pub(crate) async fn wait_for_handover_pick(
         let pick = read
             .await
             .unwrap_or_else(|_| Err(Error::closed()))?
-            .filter(|pick| handed_over.is_none_or(|old| pick.pid != old));
+            .filter(|pick| pick.pid != handed_over);
         if let Some(pick) = pick {
             return Ok(pick);
         }

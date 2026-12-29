@@ -33,10 +33,7 @@ use goodfetch_protocol::connection::{DaemonEndpoint, ProductVersion};
 use goodfetch_protocol::daemon::DaemonToken;
 use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};
 
-use crate::discovery::{
-    self, AutoStartPolicy, DiscoveredDaemon, DiscoveryPolicy, RemoteValidationError,
-    ValidatedRemote,
-};
+use crate::discovery::{self, DiscoveredDaemon, RemoteValidationError, ValidatedRemote};
 
 /// The engine a connection reaches, which
 /// [`ConnectOptions::engine`](crate::ConnectOptions::engine) sets.
@@ -325,37 +322,20 @@ pub(crate) fn reach(
                         .to_owned(),
                 ));
             };
-            let found = discovery::discover_with_policy(
-                DiscoveryPolicy {
-                    auto_start: AutoStartPolicy::Forbidden,
-                    check_remote_env: false,
-                },
-                environment,
-                RemoteValidationError::into_sdk_error,
-                || running(home, version),
-                || unreachable!("invariant: linked SDK never auto-starts a Daemon"),
-            )?;
-            match found {
-                Some(DiscoveredDaemon::Local(daemon)) => Ok(Reach::Daemon(daemon)),
-                Some(DiscoveredDaemon::Remote(remote)) => {
-                    Ok(Reach::Daemon(DaemonReach::from_remote(remote)))
-                }
+            match running(home, version)? {
+                Some(daemon) => Ok(Reach::Daemon(daemon)),
                 None => Err(none_running(home, product, version)),
             }
         }
         EngineChoice::Auto => {
-            let found = discovery::discover_with_policy(
-                DiscoveryPolicy {
-                    auto_start: AutoStartPolicy::Forbidden,
-                    check_remote_env: true,
-                },
+            let found = discovery::discover_existing(
+                true,
                 environment,
                 RemoteValidationError::into_sdk_error,
                 || match home {
                     Some(home) => running(home, version),
                     None => Ok(None),
                 },
-                || unreachable!("invariant: linked SDK never auto-starts a Daemon"),
             )?;
             Ok(match found {
                 Some(DiscoveredDaemon::Remote(remote)) => {

@@ -254,6 +254,17 @@ impl ConnectTimeout {
 
     /// How long the current opening step may still wait; `None` for
     /// [`ConnectTimeout::off`].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use goodfetch_collie_client::ConnectTimeout;
+    ///
+    /// assert_eq!(ConnectTimeout::off().remaining(), None);
+    /// assert_eq!(
+    ///     ConnectTimeout::after(Duration::from_secs(5)).remaining(),
+    ///     Some(Duration::from_secs(5))
+    /// );
+    /// ```
     #[must_use]
     pub const fn remaining(self) -> Option<Duration> {
         match self.0 {

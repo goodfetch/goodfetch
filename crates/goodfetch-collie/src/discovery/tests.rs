@@ -74,34 +74,22 @@ fn validated_remote_from_environment_validates_url_token_and_ssl_cert_file() {
     );
     assert_eq!(remote.token.expose(), "secret-tok");
     assert!(matches!(remote.endpoint(), Endpoint::Exposed(ref e) if e.tls && e.port == 8443));
-
-    #[cfg(feature = "executable")]
-    {
-        let plain_env = env_of(&[
-            (URL_VARIABLE, "ws://127.0.0.1:7878"),
-            (TOKEN_VARIABLE, "secret-tok"),
-        ]);
-        let plain = ValidatedRemote::from_environment(&plain_env)
-            .unwrap()
-            .expect("loopback plain remote");
-        assert_eq!(
-            plain.plain_tcp_addr().unwrap(),
-            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 7878)
-        );
-    }
 }
 
 #[test]
-fn discover_with_policy_enforces_surface_auto_start_and_remote_precedence() {
+fn discover_existing_and_discover_or_start_enforce_auto_start_and_remote_precedence() {
     let empty = env_of(&[]);
 
-    // Linked SDK (Forbidden) never invokes auto-start.
+    // Existing-only discovery returns None when no Daemon runs.
+    let found =
+        discover_existing::<&str, String>(true, &empty, |err| format!("{err:?}"), || Ok(None))
+            .unwrap();
+    assert!(found.is_none());
+
+    // Start-if-missing discovery invokes start_local when none runs.
     let mut started = false;
-    let found = discover_with_policy::<&str, String>(
-        DiscoveryPolicy {
-            auto_start: AutoStartPolicy::Forbidden,
-            check_remote_env: true,
-        },
+    let found = discover_or_start::<&str, String>(
+        true,
         &empty,
         |err| format!("{err:?}"),
         || Ok(None),
@@ -111,43 +99,7 @@ fn discover_with_policy_enforces_surface_auto_start_and_remote_precedence() {
         },
     )
     .unwrap();
-    assert!(found.is_none());
-    assert!(!started);
-
-    // Executable ExistingOnly never invokes auto-start.
-    let found = discover_with_policy::<&str, String>(
-        DiscoveryPolicy {
-            auto_start: AutoStartPolicy::ExistingOnly,
-            check_remote_env: true,
-        },
-        &empty,
-        |err| format!("{err:?}"),
-        || Ok(None),
-        || {
-            started = true;
-            Ok("started")
-        },
-    )
-    .unwrap();
-    assert!(found.is_none());
-    assert!(!started);
-
-    // Executable StartIfMissing starts local Daemon when none runs.
-    let found = discover_with_policy::<&str, String>(
-        DiscoveryPolicy {
-            auto_start: AutoStartPolicy::StartIfMissing,
-            check_remote_env: true,
-        },
-        &empty,
-        |err| format!("{err:?}"),
-        || Ok(None),
-        || {
-            started = true;
-            Ok("started")
-        },
-    )
-    .unwrap();
-    assert!(matches!(found, Some(DiscoveredDaemon::Local("started"))));
+    assert!(matches!(found, DiscoveredDaemon::Local("started")));
     assert!(started);
 
     // Configured remote Daemon wins and never invokes local lookup or start.
@@ -157,11 +109,8 @@ fn discover_with_policy_enforces_surface_auto_start_and_remote_precedence() {
     ]);
     let mut find_called = false;
     let mut start_called = false;
-    let found = discover_with_policy::<&str, String>(
-        DiscoveryPolicy {
-            auto_start: AutoStartPolicy::StartIfMissing,
-            check_remote_env: true,
-        },
+    let found = discover_or_start::<&str, String>(
+        true,
         &remote_env,
         |err| format!("{err:?}"),
         || {
@@ -174,7 +123,7 @@ fn discover_with_policy_enforces_surface_auto_start_and_remote_precedence() {
         },
     )
     .unwrap();
-    assert!(matches!(found, Some(DiscoveredDaemon::Remote(_))));
+    assert!(matches!(found, DiscoveredDaemon::Remote(_)));
     assert!(!find_called && !start_called);
 }
 
@@ -302,7 +251,7 @@ fn refusal_classification_and_surface_fix_enrichment_match_adr_0098() {
 #[test]
 fn resolve_mcp_connect_timeout_defaults_and_reads_project() {
     let dir = tempfile::tempdir().unwrap();
-    let default_timeout = resolve_mcp_connect_timeout(None, Ok(dir.path().to_path_buf())).unwrap();
+    let default_timeout = resolve_mcp_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(default_timeout.remaining(), Some(Duration::from_secs(30)));
 
     std::fs::write(
@@ -310,7 +259,7 @@ fn resolve_mcp_connect_timeout_defaults_and_reads_project() {
         "version = \"0.1\"\n\n[settings.timeout]\nconnect = 450\n",
     )
     .unwrap();
-    let project_timeout = resolve_mcp_connect_timeout(None, Ok(dir.path().to_path_buf())).unwrap();
+    let project_timeout = resolve_mcp_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(
         project_timeout,
         ConnectTimeout::project(Duration::from_millis(450))

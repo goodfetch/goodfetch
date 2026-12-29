@@ -79,7 +79,7 @@ use super::link::{Interrupt, Interrupts, Link, Opening, connection_lost_at, hell
 use super::output::{self, Human};
 #[cfg(any(windows, test))]
 pub(super) use crate::discovery::read_with_transient_retry;
-use crate::discovery::{self, AutoStartPolicy, DiscoveredDaemon, DiscoveryPolicy, RefusalSurface};
+use crate::discovery::{self, DiscoveredDaemon, RefusalSurface};
 
 mod for_attached;
 mod foreground;
@@ -756,25 +756,26 @@ impl Machine<'_> {
     /// start one, the pick this starts; `None` when none runs and none is
     /// to be started.
     fn find(&self, wanted: &Wanted) -> Result<Option<FoundDaemon>, Failure> {
-        let policy = DiscoveryPolicy {
-            auto_start: if wanted.start {
-                AutoStartPolicy::StartIfMissing
-            } else {
-                AutoStartPolicy::ExistingOnly
-            },
-            check_remote_env: wanted.remote,
+        let found = if wanted.start {
+            Some(discovery::discover_or_start(
+                wanted.remote,
+                self.environment,
+                |err| Failure::of(err.into_cli_error(self.identity)),
+                || Ok(self.running_file()?.map(FoundDaemon::from)),
+                || self.running_or_started(false).map(|(found, _)| found),
+            )?)
+        } else {
+            discovery::discover_existing(
+                wanted.remote,
+                self.environment,
+                |err| Failure::of(err.into_cli_error(self.identity)),
+                || Ok(self.running_file()?.map(FoundDaemon::from)),
+            )?
         };
-        let found = discovery::discover_with_policy(
-            policy,
-            self.environment,
-            |err| Failure::of(err.into_cli_error(self.identity)),
-            || Ok(self.running_file()?.map(FoundDaemon::from)),
-            || self.running_or_started(false).map(|(found, _)| found),
-        )?;
         match found {
             Some(DiscoveredDaemon::Remote(remote)) => {
-                let target = remote::daemon_target_of(&remote)
-                    .map_err(|err| Failure::of(err.into_cli_error(self.identity)))?;
+                let target =
+                    remote::daemon_target_of(&remote, self.identity).map_err(Failure::of)?;
                 Ok(Some(FoundDaemon {
                     reach: Reach {
                         target,

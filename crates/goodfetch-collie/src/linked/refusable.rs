@@ -28,7 +28,7 @@ pub(super) async fn pick_of(
     discovery::wait_for_handover_pick(
         home,
         &version(),
-        Some(handed_over),
+        handed_over,
         started,
         timeout,
         clock,

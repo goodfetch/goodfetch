@@ -1355,10 +1355,10 @@ mod tests {
                 )
                 .unwrap();
 
-            // Let actor drain inbox into Actor.queued while saturated.
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            // Let the paused-clock current_thread runtime poll the actor task to idle
+            // (draining inbox into Actor.queued and arming id_expire's 100 ms timer)
+            // before advancing virtual time by 1 ms.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 
             // Cancel id_cancel while queued in Actor.queued (must not write a frame or $/cancel).
             admission.cancel(id_cancel, CancelReply::AwaitTerminal);

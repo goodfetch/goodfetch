@@ -107,6 +107,7 @@ pub(crate) struct OpenedCrawl {
     pub(crate) choices: TierChoices,
     pub(crate) code_free: Option<CodeFree>,
     pub(crate) hooks: std::sync::Arc<Hooks>,
+    pub(crate) untouched: Untouched,
     pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
@@ -138,7 +139,6 @@ pub(crate) async fn drive(launch: Launch, crawl: OpenedCrawl) {
         in_flight: 0,
         gone: false,
     }];
-    let untouched = Untouched::of(&launch.run, &crawl.labels, crawl.code_free.as_ref());
     let wall_test =
         forced_wall_test(resolved, &launch.tiers, &launch.run, &servers[0].context).await;
     let (run_kept_responses, label_kept_responses) =
@@ -170,7 +170,7 @@ pub(crate) async fn drive(launch: Launch, crawl: OpenedCrawl) {
             state_owner,
         )),
         paused,
-        untouched,
+        untouched: crawl.untouched,
         code_free: crawl.code_free.map(std::sync::Arc::new),
         hooks: crawl.hooks,
         asking: crawl.arrivals.asking.clone(),
@@ -491,6 +491,9 @@ pub(crate) async fn resume(
         labels.hook_timeouts(),
         launch.run.identity().metrics().counted_work(),
     ));
+    // Compile the Run's untouched-page and served-call selectors once, as the
+    // Run opens, before any page or replay begins (ADRs 0138 and 0140).
+    let untouched = Untouched::of(&launch.run, &labels, code_free.as_ref());
     opening.finish();
     Box::pin(drive(
         launch,
@@ -500,6 +503,7 @@ pub(crate) async fn resume(
             choices: recovered.choices,
             code_free,
             hooks,
+            untouched,
             yield_policy: recovered.yield_policy,
         },
     ))

@@ -2383,6 +2383,9 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         labels.hook_timeouts(),
         run.identity().metrics().counted_work(),
     ));
+    // Compile the Run's untouched-page and served-call selectors once, as the
+    // Run opens, before any page or replay begins (ADRs 0138 and 0140).
+    let untouched = delivery::Untouched::of(&run, &labels, code_free.as_ref());
     let yield_policy = crate::yield_check::YieldPolicy::from_resolved(Some(settings.resolved()));
     let arrivals = crawls
         .open_with_held(&run, egress, serving, opening, initial_held_domains)
@@ -2402,6 +2405,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
             choices: TierChoices::default(),
             code_free,
             hooks,
+            untouched,
             yield_policy,
         },
     ));

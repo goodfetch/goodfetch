@@ -120,6 +120,7 @@ pub(crate) use attempt::{
     unexpected_ending_failure, validate_before_request_headers,
 };
 pub(crate) use failure::{AttemptFailure, reported_block};
+pub(crate) use fetching::Untouched;
 pub(crate) use open::{Launch, OpenedCrawl, drive, resume};
 pub(crate) use websub::check_websub_listener;
 

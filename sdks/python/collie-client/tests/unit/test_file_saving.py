@@ -1758,14 +1758,37 @@ async def test_plan_json_bytes_publication_leaves_intervening_writer_untouched(
         write_only.chmod(0o700)
 
 
-def test_is_unsupported_dir_sync_errno_handles_apple_enodev_only_on_darwin() -> None:
+@pytest.mark.parametrize(
+    ("err_num", "platform", "expected"),
+    [
+        pytest.param(errno.ENODEV, "darwin", True, id="enodev_darwin"),
+        pytest.param(errno.ENODEV, "linux", False, id="enodev_linux"),
+        pytest.param(errno.ENODEV, "freebsd", False, id="enodev_freebsd"),
+        pytest.param(errno.EINVAL, "darwin", True, id="einval_darwin"),
+        pytest.param(errno.EINVAL, "linux", True, id="einval_linux"),
+        pytest.param(errno.ENOTSUP, "darwin", True, id="enotsup_darwin"),
+        pytest.param(errno.ENOTSUP, "linux", True, id="enotsup_linux"),
+        pytest.param(errno.EOPNOTSUPP, "darwin", True, id="eopnotsupp_darwin"),
+        pytest.param(errno.EOPNOTSUPP, "linux", True, id="eopnotsupp_linux"),
+        pytest.param(errno.ENOSYS, "darwin", True, id="enosys_darwin"),
+        pytest.param(errno.ENOSYS, "linux", True, id="enosys_linux"),
+        pytest.param(errno.EIO, "darwin", False, id="eio_darwin"),
+        pytest.param(errno.EIO, "linux", False, id="eio_linux"),
+        pytest.param(errno.ENOSPC, "darwin", False, id="enospc_darwin"),
+        pytest.param(errno.ENOSPC, "linux", False, id="enospc_linux"),
+        pytest.param(errno.EACCES, "darwin", False, id="eacces_darwin"),
+        pytest.param(errno.EACCES, "linux", False, id="eacces_linux"),
+        pytest.param(errno.EBADF, "darwin", False, id="ebadf_darwin"),
+        pytest.param(errno.EBADF, "linux", False, id="ebadf_linux"),
+        pytest.param(errno.EROFS, "darwin", False, id="erofs_darwin"),
+        pytest.param(errno.EROFS, "linux", False, id="erofs_linux"),
+    ],
+)
+def test_is_unsupported_dir_sync_errno_handles_apple_enodev_only_on_darwin(
+    err_num: int, platform: str, expected: bool
+) -> None:
     """ADR 0116 (2026-12-21): ENODEV is an unsupported dir-sync no-op on darwin only."""
-    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="darwin") is True
-    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="linux") is False
-    assert is_unsupported_dir_sync_errno(errno.ENODEV, platform="freebsd") is False
-    assert is_unsupported_dir_sync_errno(errno.EINVAL, platform="linux") is True
-    assert is_unsupported_dir_sync_errno(errno.EINVAL, platform="darwin") is True
-    assert is_unsupported_dir_sync_errno(errno.EIO, platform="darwin") is False
+    assert is_unsupported_dir_sync_errno(err_num, platform=platform) is expected
 
 
 def test_generated_saved_file_tables_hold_canonical_adr_0116_parity() -> None:

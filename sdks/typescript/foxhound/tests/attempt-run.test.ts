@@ -42,10 +42,10 @@ function sees(number: number, found: unknown[]): unknown {
 async function findRunSqlite(home: string, runId: string): Promise<string> {
   const entries = await readdir(home);
   for (const entry of entries) {
-    const runs = await readdir(join(home, entry, "runs")).catch(() => [] as string[]);
+    const runs = await readdir(join(home, entry, "runs")).catch((): string[] => []);
     if (runs.includes(runId)) return join(home, entry, "runs", runId, "run.sqlite");
   }
-  const directRuns = await readdir(join(home, "runs")).catch(() => [] as string[]);
+  const directRuns = await readdir(join(home, "runs")).catch((): string[] => []);
   if (directRuns.includes(runId)) return join(home, "runs", runId, "run.sqlite");
   throw new Error(`run.sqlite for ${runId} not found under ${home}`);
 }

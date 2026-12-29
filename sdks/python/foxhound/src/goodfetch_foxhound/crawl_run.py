@@ -732,7 +732,7 @@ class AsyncCrawlRun(AsyncRun):
 
         return self._open_sequence(
             "run.records",
-            lambda connection, order: CommittedRecordsReading(
+            lambda connection, order: _CommittedRecordsReading(
                 connection, page_params, record_params, item_of, order
             ),
         )
@@ -1486,7 +1486,7 @@ class CrawlRun(Run):
         return cast("Sequence[CrawlRunProgress]", super().progress())
 
 
-class CommittedRecordsReading(Generic[R]):
+class _CommittedRecordsReading(Generic[R]):
     """Committed-bound `run.records` stream opened through `AsyncRun._open_sequence`.
 
     Holds the Run's call order until `dataset.page` (empty columns, limit 1)
@@ -1505,6 +1505,7 @@ class CommittedRecordsReading(Generic[R]):
         item_of: Callable[[str, object], DatasetRecord[R] | None],
         order: Order,
     ) -> None:
+        """Takes the connection, snapshot/record params, item parser, and Run order."""
         self._connection = connection
         self._page_params = page_params
         self._record_params = record_params

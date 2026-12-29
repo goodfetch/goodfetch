@@ -298,21 +298,63 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn dir_sync_classifier_handles_apple_and_non_apple_enodev_deterministically() {
-        let enodev = io::Error::from_raw_os_error(libc::ENODEV);
-        assert!(is_unsupported_dir_sync_for(&enodev, true));
-        assert!(!is_unsupported_dir_sync_for(&enodev, false));
+    #[rstest]
+    #[case::enodev_apple(libc::ENODEV, true, true)]
+    #[case::enodev_non_apple(libc::ENODEV, false, false)]
+    #[case::einval_apple(libc::EINVAL, true, true)]
+    #[case::einval_non_apple(libc::EINVAL, false, true)]
+    #[case::enotsup_apple(libc::ENOTSUP, true, true)]
+    #[case::enotsup_non_apple(libc::ENOTSUP, false, true)]
+    #[case::eopnotsupp_apple(libc::EOPNOTSUPP, true, true)]
+    #[case::eopnotsupp_non_apple(libc::EOPNOTSUPP, false, true)]
+    #[case::enosys_apple(libc::ENOSYS, true, true)]
+    #[case::enosys_non_apple(libc::ENOSYS, false, true)]
+    #[case::eio_apple(libc::EIO, true, false)]
+    #[case::eio_non_apple(libc::EIO, false, false)]
+    #[case::enospc_apple(libc::ENOSPC, true, false)]
+    #[case::enospc_non_apple(libc::ENOSPC, false, false)]
+    #[case::eacces_apple(libc::EACCES, true, false)]
+    #[case::eacces_non_apple(libc::EACCES, false, false)]
+    #[case::ebadf_apple(libc::EBADF, true, false)]
+    #[case::ebadf_non_apple(libc::EBADF, false, false)]
+    fn dir_sync_classifier_handles_apple_and_non_apple_enodev_deterministically(
+        #[case] raw: i32,
+        #[case] is_apple: bool,
+        #[case] expected: bool,
+    ) {
+        let err = io::Error::from_raw_os_error(raw);
+        assert_eq!(is_unsupported_dir_sync_for(&err, is_apple), expected);
+    }
 
-        for raw in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+    #[cfg(unix)]
+    #[test]
+    fn dir_sync_errno_name_covers_every_protocol_unsupported_code() {
+        let map_name = |name: &str| match name {
+            "EINVAL" => libc::EINVAL,
+            "ENOTSUP" => libc::ENOTSUP,
+            "EOPNOTSUPP" => libc::EOPNOTSUPP,
+            "ENOSYS" => libc::ENOSYS,
+            "ENODEV" => libc::ENODEV,
+            other => panic!(
+                "protocol unsupported dir-sync code `{other}` is missing from Rust `dir_sync_errno_name`"
+            ),
+        };
+        for name in saved_file::UNSUPPORTED_DIR_SYNC_POSIX_CODES {
+            let raw = map_name(name);
+            assert!(
+                dir_sync_errno_name(raw).is_some(),
+                "portable code `{name}` (errno {raw}) must map in `dir_sync_errno_name`"
+            );
             let err = io::Error::from_raw_os_error(raw);
-            assert!(is_unsupported_dir_sync_for(&err, true), "raw={raw}");
-            assert!(is_unsupported_dir_sync_for(&err, false), "raw={raw}");
+            assert!(is_unsupported_dir_sync_for(&err, false));
+            assert!(is_unsupported_dir_sync_for(&err, true));
         }
-        for raw in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EBADF] {
+        for name in saved_file::UNSUPPORTED_DIR_SYNC_APPLE_CODES {
+            let raw = map_name(name);
+            assert_eq!(dir_sync_errno_name(raw), Some(name));
             let err = io::Error::from_raw_os_error(raw);
-            assert!(!is_unsupported_dir_sync_for(&err, true), "raw={raw}");
-            assert!(!is_unsupported_dir_sync_for(&err, false), "raw={raw}");
+            assert!(is_unsupported_dir_sync_for(&err, true));
+            assert!(!is_unsupported_dir_sync_for(&err, false));
         }
     }
 

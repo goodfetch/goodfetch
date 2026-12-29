@@ -257,7 +257,7 @@ def _replaced_error_of(
     """Error for a folder-sync failure after rename already replaced `path` (ADR 0116).
 
     Always raises nonretryable `file_write_failed` with `side: "program"`,
-    `replaced: True`, and `durability: "uncertain"`, bypassing `_PATH_REASONS`
+    `replaced: True`, and `durability: "uncertain"`, bypassing `PATH_REASONS`
     even on `EACCES`.
     """
     parent = "parent folder" if kind == "folder" else "folder"

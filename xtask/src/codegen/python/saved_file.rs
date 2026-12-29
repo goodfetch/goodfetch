@@ -253,28 +253,9 @@ fn write_path_fix_dict(
 }
 
 /// Formats `value` as a double-quoted Python string literal, escaping
-/// non-ASCII characters as `\uXXXX` so generated files stay pure ASCII.
+/// non-ASCII characters as `\uXXXX` / `\UXXXXXXXX` so generated files stay pure ASCII.
 fn py_str(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            c if c.is_ascii() && !c.is_ascii_control() => escaped.push(c),
-            c => {
-                let code = u32::from(c);
-                if code <= 0xFFFF {
-                    let _ = write!(escaped, "\\u{code:04x}");
-                } else {
-                    let _ = write!(escaped, "\\U{code:08x}");
-                }
-            }
-        }
-    }
-    escaped.push('"');
-    escaped
+    crate::codegen::ascii_quoted_string(value, |out, code| {
+        let _ = write!(out, "\\U{code:08x}");
+    })
 }

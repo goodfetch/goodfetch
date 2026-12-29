@@ -8,17 +8,18 @@ import {
   ProgramError,
   Run,
 } from "@goodfetch/collie-client";
-import {
-  alsoInNamespace,
-  openOver,
-  type ClientConnection,
-  type Transport,
-} from "@goodfetch/collie-client/runtime";
-import { describe, expect, test } from "vitest";
+import { alsoInNamespace, openOver, type Transport } from "@goodfetch/collie-client/runtime";
+import { describe, expect, test, vi } from "vitest";
 import { z } from "zod";
+import { ClientConnection } from "../../collie-client/src/client-connection.ts";
+import {
+  playedEngine,
+  type PlayedEngine,
+} from "../../collie-client/tests/helpers/played-engine.ts";
 import { ActiveAttempts, AttemptRunner } from "./attempt.ts";
-import { Crawl } from "./crawl.ts";
-import { crawlRunHost, readCrawlRecords, type CrawlReadHost } from "./crawl-reads.ts";
+import { Crawl, seed } from "./crawl.ts";
+import { crawlRunHost, type CrawlReadHost } from "./crawl-reads.ts";
+import { connectOver } from "./foxhound.ts";
 import {
   AttemptEndedError,
   HandlerFailedError,
@@ -80,6 +81,21 @@ function expectInstance<T extends object>(
 function endedReason(error: unknown): string | undefined {
   if (!(error instanceof AttemptEndedError)) return undefined;
   return typeof error.details?.reason === "string" ? error.details.reason : undefined;
+}
+
+async function answerFoxhoundHello(engine: PlayedEngine): Promise<void> {
+  const hello = await engine.next();
+  expect(hello["method"]).toBe("hello");
+  engine.send({
+    jsonrpc: "2.0",
+    id: hello["id"],
+    result: {
+      protocol_version: "0.1",
+      product: "foxhound",
+      product_version: "0.0.0",
+      engine_instance: "01J0000000000000000000000",
+    },
+  });
 }
 
 function makeInMemoryTransport(
@@ -437,116 +453,185 @@ describe("crawl handler attempts", () => {
 
   test("forwards explicit through unchanged on follows reads without snapshotting dataset.page", async () => {
     const crawl = new Crawl();
+    const page = crawl.label("page");
+    crawl.handle(page, async () => undefined);
     const items = crawl.dataset("items");
-    const harness = await openAttemptHarness(crawl, {
-      onRequest: (method) =>
-        method === "run.records" ? { kind: "reply", result: { count: 0 } } : undefined,
+    const { transport, messages } = makeInMemoryTransport((method) => {
+      if (method === "crawl.start") {
+        return {
+          kind: "reply",
+          result: {
+            run_id: "run-direct",
+            started_as: "new",
+            lifecycle: "running",
+            needs: "foxhound",
+            seeds: [],
+          },
+        };
+      }
+      if (method === "run.records") {
+        return { kind: "reply", result: { count: 0 } };
+      }
+      return undefined;
     });
+    const client = await connectOver(transport);
     try {
-      const crawlHost: CrawlReadHost = {
-        connection: harness.connection,
-        calls: harness.connection.caller<FoxhoundOperationTypes>(foxhoundWire),
-      };
+      const run = await client.startCrawl(crawl, {
+        seeds: [seed("https://shop.test/start", page)],
+      });
       const collected: number[] = [];
-      for await (const record of readCrawlRecords(
-        crawlHost,
-        "run-direct",
-        () => undefined,
-        items,
-        { through: 10 },
-        "follows",
-      )) {
+      for await (const record of run.records(items, { through: 10 })) {
         collected.push(record.number);
       }
       expect(collected).toEqual([]);
 
-      expect(harness.messages.map((message) => message.method)).toEqual([
-        "run.records",
-        "$/credit",
-      ]);
-      expect(harness.messages[0]?.params).toEqual({
+      const readMessages = messages.filter((message) => message.method !== "crawl.start");
+      expect(readMessages.map((message) => message.method)).toEqual(["run.records", "$/credit"]);
+      expect(readMessages[0]?.params).toEqual({
         run_id: "run-direct",
         dataset: "items",
         through: 10,
       });
     } finally {
-      await harness.close();
+      await client.close();
     }
   });
 
   test("preserves clamped through on committed reconnect params before and after Record 1", async () => {
     const crawl = new Crawl();
+    const page = crawl.label("page");
     const items = crawl.dataset("items");
-    let capturedResume: (() => { readonly params: unknown; readonly credits: number }) | undefined;
-    let capturedNotified: ((method: string, params: unknown) => void) | undefined;
-    const harness = await openAttemptHarness(crawl, {
-      onRequest: (method) =>
-        method === "dataset.page"
-          ? { kind: "reply", result: { records: [], through: 3 } }
-          : undefined,
+    const collected: number[] = [];
+    let markRecord1Seen: (() => void) | undefined;
+    const record1Seen = new Promise<void>((resolve) => {
+      markRecord1Seen = resolve;
     });
-    try {
-      const baseConnection = harness.connection;
-      const wrappedStream: ClientConnection["stream"] = (method, params, options) => {
-        if (method === "run.records") {
-          capturedResume = options.resume;
-          capturedNotified = options.notified;
-          return {
-            result: Promise.resolve({ count: 0 }),
-            grant: () => undefined,
-          };
-        }
-        return baseConnection.stream(method, params, options);
-      };
-      const wrappedConnection = new Proxy(baseConnection, {
-        get(target, prop, receiver) {
-          if (prop === "stream") return wrappedStream;
-          const value: unknown = Reflect.get(target, prop, receiver);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      });
-      const crawlHost: CrawlReadHost = {
-        connection: wrappedConnection,
-        calls: baseConnection.caller<FoxhoundOperationTypes>(foxhoundWire),
-      };
-      const collected: number[] = [];
-      for await (const record of readCrawlRecords(
-        crawlHost,
-        "run-direct",
-        () => undefined,
-        items,
-        { through: 10, fresh: true },
-        "committed",
-      )) {
+    crawl.handle(page, async (ctx) => {
+      for await (const record of ctx.run.records(items, { through: 10, fresh: true })) {
         collected.push(record.number);
+        if (record.number === 1) markRecord1Seen?.();
       }
-      expect(collected).toEqual([]);
+    });
 
-      expect(capturedResume).toBeDefined();
-      expect(capturedResume?.().params).toEqual({
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const [first, second, third] = [playedEngine(), playedEngine(), playedEngine()];
+    const nextLinks = [second, third];
+    const opening = ClientConnection.open({
+      transport: first.transport,
+      needs: foxhound.needs,
+      errorClasses: foxhound.errorClasses,
+      operationNames: foxhound.operationNames,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+      reconnect: {
+        operationClasses: foxhound.operationClasses,
+        reopen: () => {
+          const next = nextLinks.shift();
+          return next === undefined
+            ? Promise.reject(new Error("no link"))
+            : Promise.resolve(next.transport);
+        },
+      },
+    });
+    let connection: ClientConnection | undefined;
+    try {
+      await answerFoxhoundHello(first);
+      connection = await opening;
+      const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
+      const crawlHost: CrawlReadHost = { connection, calls };
+      const run = new Run(
+        crawlRunHost(connection.runHost()),
+        { runId: "run-direct", lifecycle: "running", startedAs: "new", needs: "foxhound" },
+        true,
+      );
+      alsoInNamespace(run, "crawl");
+      const runner = new AttemptRunner({
+        runId: "run-direct",
+        crawl,
+        crawlHost,
+        run,
+        attempts: new ActiveAttempts(),
+      });
+
+      const handled = runner.handleRequest(makeHandlerRequest(), new AbortController().signal);
+
+      // Link 1: snapshot committed `through = 3`, start `run.records`, then drop before Record 1.
+      const pageCall = await first.next();
+      expect(pageCall["method"]).toBe("dataset.page");
+      first.send({
+        jsonrpc: "2.0",
+        id: pageCall["id"],
+        result: { records: [], through: 3 },
+      });
+      const firstRecords = await first.next();
+      expect(firstRecords["method"]).toBe("run.records");
+      expect(firstRecords["params"]).toEqual({
         run_id: "run-direct",
         dataset: "items",
         through: 3,
         fresh: true,
       });
-      capturedNotified?.("$/record", {
-        record: {
-          number: 1,
-          value: {},
-          crawl_request_id: "req-1",
-          url: "https://shop.test/1",
-          committed_at: "2026-12-28T00:00:00Z",
-          wall: false,
+      const firstCredit = await first.next();
+      expect(firstCredit["method"]).toBe("$/credit");
+      first.end();
+
+      // Link 2: automatic reconnect resends clamped `through: 3` with `fresh: true` before Record 1.
+      await vi.advanceTimersByTimeAsync(250);
+      await answerFoxhoundHello(second);
+      const secondRecords = await second.next();
+      expect(secondRecords["method"]).toBe("run.records");
+      expect(secondRecords["params"]).toEqual({
+        run_id: "run-direct",
+        dataset: "items",
+        through: 3,
+        fresh: true,
+      });
+      const secondCredit = await second.next();
+      expect(secondCredit["method"]).toBe("$/credit");
+      second.send({
+        jsonrpc: "2.0",
+        method: "$/record",
+        params: {
+          id: secondRecords["id"],
+          record: {
+            number: 1,
+            value: { id: "p-1" },
+            request_id: "req-1",
+            url: "https://shop.test/1",
+            committed_at: "2026-12-28T00:00:00Z",
+            provenance: { request_id: "req-1" },
+          },
         },
       });
-      expect(capturedResume?.().params).toEqual({
+      await record1Seen;
+      second.end();
+
+      // Link 3: automatic reconnect resends clamped `through: 3` with `after: 1` and without `fresh`.
+      await vi.advanceTimersByTimeAsync(250);
+      await answerFoxhoundHello(third);
+      const thirdRecords = await third.next();
+      expect(thirdRecords["method"]).toBe("run.records");
+      expect(thirdRecords["params"]).toEqual({
         run_id: "run-direct",
         dataset: "items",
         through: 3,
         after: 1,
       });
+      const thirdCredit = await third.next();
+      expect(thirdCredit["method"]).toBe("$/credit");
+      third.send({
+        jsonrpc: "2.0",
+        id: thirdRecords["id"],
+        result: { count: 1 },
+      });
+
+      await handled;
+      expect(collected).toEqual([1]);
     } finally {
-      await harness.close();
+      first.end();
+      second.end();
+      third.end();
+      await connection?.close().catch(() => undefined);
+      vi.useRealTimers();
     }
   });
 

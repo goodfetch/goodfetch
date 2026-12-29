@@ -345,6 +345,8 @@ pub fn render_call_path_fix(kind: SaveTargetKind, call: &str, reason: &str) -> S
 mod tests {
     use std::collections::BTreeSet;
 
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
@@ -372,18 +374,35 @@ mod tests {
         assert_eq!(win_codes.len(), WINDOWS_ERRORS.len());
     }
 
-    #[test]
-    fn unsupported_dir_sync_separates_portable_posix_and_apple_enodev() {
-        for code in ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"] {
-            assert!(is_unsupported_dir_sync_code(code, false), "{code}");
-            assert!(is_unsupported_dir_sync_code(code, true), "{code}");
-        }
-        assert!(is_unsupported_dir_sync_code("ENODEV", true));
-        assert!(!is_unsupported_dir_sync_code("ENODEV", false));
-        for real_err in ["EIO", "ENOSPC", "EACCES", "EBADF", "EROFS", "ENOENT"] {
-            assert!(!is_unsupported_dir_sync_code(real_err, false), "{real_err}");
-            assert!(!is_unsupported_dir_sync_code(real_err, true), "{real_err}");
-        }
+    #[rstest]
+    #[case::einval_non_apple("EINVAL", false, true)]
+    #[case::einval_apple("EINVAL", true, true)]
+    #[case::enotsup_non_apple("ENOTSUP", false, true)]
+    #[case::enotsup_apple("ENOTSUP", true, true)]
+    #[case::eopnotsupp_non_apple("EOPNOTSUPP", false, true)]
+    #[case::eopnotsupp_apple("EOPNOTSUPP", true, true)]
+    #[case::enosys_non_apple("ENOSYS", false, true)]
+    #[case::enosys_apple("ENOSYS", true, true)]
+    #[case::enodev_apple("ENODEV", true, true)]
+    #[case::enodev_non_apple("ENODEV", false, false)]
+    #[case::eio_non_apple("EIO", false, false)]
+    #[case::eio_apple("EIO", true, false)]
+    #[case::enospc_non_apple("ENOSPC", false, false)]
+    #[case::enospc_apple("ENOSPC", true, false)]
+    #[case::eacces_non_apple("EACCES", false, false)]
+    #[case::eacces_apple("EACCES", true, false)]
+    #[case::ebadf_non_apple("EBADF", false, false)]
+    #[case::ebadf_apple("EBADF", true, false)]
+    #[case::erofs_non_apple("EROFS", false, false)]
+    #[case::erofs_apple("EROFS", true, false)]
+    #[case::enoent_non_apple("ENOENT", false, false)]
+    #[case::enoent_apple("ENOENT", true, false)]
+    fn unsupported_dir_sync_separates_portable_posix_and_apple_enodev(
+        #[case] code: &str,
+        #[case] is_apple: bool,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_unsupported_dir_sync_code(code, is_apple), expected);
     }
 
     #[test]

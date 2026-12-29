@@ -866,19 +866,34 @@ describe("saveFile", () => {
     expect(isUnsupportedDirSyncCode(code)).toBe(expected);
   });
 
-  test("classifies ENODEV as unsupported dir-sync no-op only on Apple darwin (ADR 0116)", () => {
-    expect(isUnsupportedDirSyncCode("ENODEV", "darwin")).toBe(true);
-    expect(isUnsupportedDirSyncCode("ENODEV", "linux")).toBe(false);
-    expect(isUnsupportedDirSyncCode("ENODEV", "freebsd")).toBe(false);
-    for (const portable of ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]) {
-      expect(isUnsupportedDirSyncCode(portable, "darwin")).toBe(true);
-      expect(isUnsupportedDirSyncCode(portable, "linux")).toBe(true);
-    }
-    for (const realErr of ["EIO", "ENOSPC", "EACCES", "EBADF", "EROFS"]) {
-      expect(isUnsupportedDirSyncCode(realErr, "darwin")).toBe(false);
-      expect(isUnsupportedDirSyncCode(realErr, "linux")).toBe(false);
-    }
-  });
+  test.for([
+    ["ENODEV", "darwin", true],
+    ["ENODEV", "linux", false],
+    ["ENODEV", "freebsd", false],
+    ["EINVAL", "darwin", true],
+    ["EINVAL", "linux", true],
+    ["ENOTSUP", "darwin", true],
+    ["ENOTSUP", "linux", true],
+    ["EOPNOTSUPP", "darwin", true],
+    ["EOPNOTSUPP", "linux", true],
+    ["ENOSYS", "darwin", true],
+    ["ENOSYS", "linux", true],
+    ["EIO", "darwin", false],
+    ["EIO", "linux", false],
+    ["ENOSPC", "darwin", false],
+    ["ENOSPC", "linux", false],
+    ["EACCES", "darwin", false],
+    ["EACCES", "linux", false],
+    ["EBADF", "darwin", false],
+    ["EBADF", "linux", false],
+    ["EROFS", "darwin", false],
+    ["EROFS", "linux", false],
+  ] as const)(
+    "classifies dir-sync code %s on platform %s as unsupported=%s (ADR 0116)",
+    ([code, platform, expected]) => {
+      expect(isUnsupportedDirSyncCode(code, platform)).toBe(expected);
+    },
+  );
 
   test("imports canonical ADR 0116 generated Saved-file tables with full cross-language parity", () => {
     expect([...PATH_REASONS]).toEqual([

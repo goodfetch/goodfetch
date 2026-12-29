@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, cast
 import anyio
 import pytest
 from anyio.abc import ByteStream
+from goodfetch_collie_client._relink import Reconnect
+from goodfetch_collie_client.connection import ClientConnection, Reached
 from goodfetch_collie_client.generated.errors import PatternUnsupportedError
-from goodfetch_collie_client.generated.models import UrlMatcher
+from goodfetch_collie_client.generated.models import Product, UrlMatcher
 from goodfetch_foxhound import (
     AfterResponseContext,
     AsyncAfterResponseContext,
@@ -19,6 +21,7 @@ from goodfetch_foxhound import (
     AsyncBeforeRequestContext,
     AsyncCrawl,
     AsyncCrawlContext,
+    AsyncFoxhound,
     AsyncPageHookContext,
     BeforeRecordCommitContext,
     BeforeRequestContext,
@@ -30,6 +33,7 @@ from goodfetch_foxhound import (
     seed,
 )
 from goodfetch_foxhound.crawl import crawl_hooks, crawl_origin
+from goodfetch_foxhound.foxhound import product_package
 from goodfetch_foxhound.generated.errors import (
     DatasetGapError,
     LabelUnknownError,
@@ -39,8 +43,8 @@ from goodfetch_foxhound.testing import async_connect_over, connect_over
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.json_values import JSONObject
+    from goodfetch_foxhound.crawl import AsyncAttemptRun
     from goodfetch_foxhound.generated.models import MatchedLink
 
 
@@ -808,10 +812,10 @@ class _CommittedRecordsEngine(_CoreParityEngine):
         return {
             "number": number,
             "value": value,
-            "crawl_request_id": f"req-{number}",
+            "request_id": f"req-{number}",
             "url": f"https://shop.test/item/{number}",
             "committed_at": "2026-12-28T00:00:00Z",
-            "wall": False,
+            "provenance": {"request_id": f"req-{number}"},
         }
 
     async def _dispatch(self, frame: dict[str, object]) -> None:
@@ -1019,19 +1023,21 @@ async def test_attempt_run_records_streams_committed_with_gap_and_fresh() -> Non
 
 
 @pytest.mark.anyio
-async def test_attempt_run_records_invalid_order_cancel_and_reconnect() -> None:
-    """Leading Records precede `RecordInvalidError`, close cancels, reconnect bounds."""
+async def test_attempt_run_records_delivers_leading_records_before_record_invalid() -> (
+    None
+):
+    """Valid leading Records are yielded before a schema-invalid Record raises."""
     invalid_engine = _CommittedRecordsEngine(through=2, invalid_second=True)
-    crawl_a = AsyncCrawl()
-    item_a = crawl_a.label("item", payload=_PagePayload)
-    products_a = crawl_a.dataset("products", schema=_ProductRecord, key=["id"])
+    crawl = AsyncCrawl()
+    item = crawl.label("item", payload=_PagePayload)
+    products = crawl.dataset("products", schema=_ProductRecord, key=["id"])
     leading: list[tuple[int, str]] = []
     caught: list[int | None] = []
 
-    @crawl_a.handle(item_a)
+    @crawl.handle(item)
     async def handle_invalid(ctx: AsyncCrawlContext[_PagePayload]) -> None:
         try:
-            async with ctx.run.records(products_a) as stream:
+            async with ctx.run.records(products) as stream:
                 first = await anext(stream)
                 leading.append((first.number, first.value.id))
                 await anext(stream)
@@ -1041,8 +1047,8 @@ async def test_attempt_run_records_invalid_order_cancel_and_reconnect() -> None:
 
     async with async_connect_over(invalid_engine) as fh:
         run = await fh.start_crawl(
-            crawl_a,
-            seeds=[seed("https://shop.test/start", item_a, _PagePayload(rank=1))],
+            crawl,
+            seeds=[seed("https://shop.test/start", item, _PagePayload(rank=1))],
         )
         await run.finish()
 
@@ -1051,23 +1057,27 @@ async def test_attempt_run_records_invalid_order_cancel_and_reconnect() -> None:
     assert leading == [(1, "p-1")]
     assert caught == [2]
 
+
+@pytest.mark.anyio
+async def test_attempt_run_records_early_break_sends_cancel() -> None:
+    """Breaking early from `ctx.run.records` immediately sends `$/cancel`."""
     cancel_engine = _CommittedRecordsEngine(through=5, hold_after_first=True)
-    crawl_b = AsyncCrawl()
-    item_b = crawl_b.label("item", payload=_PagePayload)
-    products_b = crawl_b.dataset("products", schema=_ProductRecord, key=["id"])
+    crawl = AsyncCrawl()
+    item = crawl.label("item", payload=_PagePayload)
+    products = crawl.dataset("products", schema=_ProductRecord, key=["id"])
     first_only: list[int] = []
 
-    @crawl_b.handle(item_b)
+    @crawl.handle(item)
     async def handle_cancel(ctx: AsyncCrawlContext[_PagePayload]) -> None:
-        async with ctx.run.records(products_b) as stream:
+        async with ctx.run.records(products) as stream:
             async for rec in stream:
                 first_only.append(rec.number)
                 break
 
     async with async_connect_over(cancel_engine) as fh:
         run = await fh.start_crawl(
-            crawl_b,
-            seeds=[seed("https://shop.test/start", item_b, _PagePayload(rank=1))],
+            crawl,
+            seeds=[seed("https://shop.test/start", item, _PagePayload(rank=1))],
         )
         await run.finish()
 
@@ -1076,68 +1086,279 @@ async def test_attempt_run_records_invalid_order_cancel_and_reconnect() -> None:
     assert first_only == [1]
     assert len(cancel_engine.cancelled_ids) == 1
 
-    import goodfetch_foxhound.crawl_run as crawl_run_mod
-    from goodfetch_collie_client.listeners import Order
 
-    assert not hasattr(crawl_run_mod, "_CommittedPage")
-    assert not hasattr(crawl_run_mod, "_CommittedRecords")
+class _PlayedLink(ByteStream):
+    """Minimal in-memory JSON-RPC transport for `ClientConnection` reconnect tests."""
 
-    captured_resume: list[ResumableStream] = []
+    def __init__(self) -> None:
+        self._to_client_send, self._to_client = anyio.create_memory_object_stream[
+            bytes
+        ](max_buffer_size=128)
+        self._from_client_send, self._from_client = anyio.create_memory_object_stream[
+            bytes
+        ](max_buffer_size=128)
+        self._pending = b""
 
-    class _FakeStreams:
-        async def stream(
-            self,
-            method: str,
-            params: object,
-            notified: object,
-            *,
-            sent: object = None,
-            resume: ResumableStream | None = None,
-        ) -> object:
-            del params, notified
-            if callable(sent):
-                sent(1 if method == "dataset.page" else 2)
-            if method == "dataset.page":
-                return {"records": [], "through": 4}
-            if resume is not None:
-                captured_resume.append(resume)
-            return {"count": 0}
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._to_client.receive()
 
-        async def notify(self, method: str, params: object) -> None:
-            del method, params
+    async def send(self, item: bytes) -> None:
+        await self._from_client_send.send(item)
 
-    reading: crawl_run_mod.CommittedRecordsReading[object] = (
-        crawl_run_mod.CommittedRecordsReading(
-            _FakeStreams(),
-            {"run_id": "parity-run", "dataset": "products", "columns": [], "limit": 1},
-            {"run_id": "parity-run", "dataset": "products", "fresh": True},
-            lambda _m, _p: None,
-            Order(),
+    async def send_eof(self) -> None:
+        await self._from_client_send.aclose()
+        await self._to_client_send.aclose()
+
+    async def aclose(self) -> None:
+        await self.send_eof()
+
+    async def next(self) -> dict[str, object]:
+        while b"\n" not in self._pending:
+            self._pending += await self._from_client.receive()
+        line, self._pending = self._pending.split(b"\n", 1)
+        return cast("dict[str, object]", json.loads(line.decode("utf-8")))
+
+    async def play(self, payload: dict[str, object]) -> None:
+        await self._to_client_send.send(
+            (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode("utf-8")
         )
-    )
-    await reading.run()
-    assert len(captured_resume) == 1
-    resumer = captured_resume[0]
-    resumer.granted(64)
-    assert resumer.resumed() == (
-        {
-            "run_id": "parity-run",
-            "dataset": "products",
-            "fresh": True,
-            "through": 4,
-        },
-        64,
-    )
-    resumer.notified(
-        "$/record",
-        {"record": {"number": 1}},
-    )
-    assert resumer.resumed() == (
-        {
-            "run_id": "parity-run",
-            "dataset": "products",
-            "through": 4,
-            "after": 1,
-        },
-        63,
-    )
+
+
+@pytest.mark.anyio
+async def test_attempt_run_records_reconnect_preserves_clamped_through() -> None:
+    """Reconnect keeps committed `through` with `fresh` then `after`."""
+    first, second, third = _PlayedLink(), _PlayedLink(), _PlayedLink()
+    pending_links = [second, third]
+    foxhound_pkg = product_package()
+
+    async def reopen() -> ByteStream:
+        return pending_links.pop(0)
+
+    async def answer_hello(link: _PlayedLink) -> None:
+        hello = await link.next()
+        assert hello.get("method") == "hello"
+        await link.play(
+            {
+                "id": hello["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "foxhound",
+                    "product_version": "0.0.0",
+                    "engine_instance": "01J0000000000000000000051",
+                    "resolved_settings": [],
+                },
+            }
+        )
+
+    connection: ClientConnection | None = None
+
+    async def open_client() -> None:
+        nonlocal connection
+        connection = await ClientConnection.open(
+            first,
+            needs=Product.foxhound,
+            error_classes=foxhound_pkg.error_classes,
+            reached=Reached("remote", None, "https://daemon.example/rpc"),
+            reconnect=Reconnect(
+                operation_classes=foxhound_pkg.operation_classes,
+                reopen=reopen,
+            ),
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(open_client)
+        await answer_hello(first)
+    assert connection is not None
+
+    crawl = AsyncCrawl()
+    item = crawl.label("item", payload=_PagePayload)
+    products = crawl.dataset("products", schema=_ProductRecord, key=["id"])
+    collected: list[tuple[int, str, int]] = []
+    record1_seen = anyio.Event()
+    attempt_run_ready = anyio.Event()
+    attempt_run_box: list[object] = []
+
+    @crawl.handle(item)
+    async def handle_reconnect(ctx: AsyncCrawlContext[_PagePayload]) -> None:
+        attempt_run_box.append(ctx.run)
+        attempt_run_ready.set()
+
+    fh = AsyncFoxhound(connection)
+    second_params: dict[str, object] = {}
+    third_params: dict[str, object] = {}
+    handler_reply: dict[str, object] | None = None
+
+    async def drive_engine() -> None:
+        nonlocal second_params, third_params, handler_reply
+        # Link 1: start crawl, handle request, answer dataset.page, then drop.
+        start_msg = await first.next()
+        assert start_msg.get("method") == "crawl.start"
+        await first.play(
+            {
+                "id": start_msg["id"],
+                "result": {
+                    "run_id": "parity-run",
+                    "started_as": "new",
+                    "lifecycle": "running",
+                    "needs": "foxhound",
+                    "seeds": [],
+                },
+            }
+        )
+        await first.play(
+            {
+                "id": "srv-1",
+                "method": "crawl_request.handle",
+                "params": {
+                    "run_id": "parity-run",
+                    "crawl_request": {
+                        "id": "req-1",
+                        "url": "https://shop.test/start",
+                        "label": "item",
+                        "method": "GET",
+                        "payload": {"rank": 1},
+                        "depth": 0,
+                    },
+                    "attempt": 1,
+                    "lease_epoch": 1,
+                    "page_id": "page-1",
+                    "session": {
+                        "id": "session-1",
+                        "proxy_tier": "none",
+                        "revalidate": False,
+                    },
+                    "tier": "http",
+                    "response": {
+                        "request_id": "resp-main",
+                        "url": "https://shop.test/start",
+                        "status": 200,
+                        "status_text": "OK",
+                        "headers": {"content-type": "text/html"},
+                        "from_service_worker": False,
+                    },
+                },
+            }
+        )
+        while True:
+            msg = await first.next()
+            method = msg.get("method")
+            if method is None and msg.get("id") == "srv-1":
+                handler_reply = msg
+                continue
+            if method == "dataset.page":
+                await first.play(
+                    {"id": msg["id"], "result": {"records": [], "through": 4}}
+                )
+                continue
+            if method == "run.records":
+                assert msg.get("params") == {
+                    "run_id": "parity-run",
+                    "dataset": "products",
+                    "fresh": True,
+                    "through": 4,
+                }
+                credit = await first.next()
+                assert credit.get("method") == "$/credit"
+                await first.aclose()
+                break
+
+        # Link 2: reconnect resends `through: 4, fresh: True`; emit Record 1, drop.
+        await answer_hello(second)
+        rec2_id: object | None = None
+        while rec2_id is None:
+            msg = await second.next()
+            if msg.get("method") == "run.records":
+                second_params = cast("dict[str, object]", msg["params"])
+                rec2_id = msg["id"]
+        credit2 = await second.next()
+        assert credit2.get("method") == "$/credit"
+        await second.play(
+            {
+                "method": "$/record",
+                "params": {
+                    "id": rec2_id,
+                    "record": {
+                        "number": 1,
+                        "value": {"id": "p-1", "price": 10},
+                        "request_id": "req-1",
+                        "url": "https://shop.test/item/1",
+                        "committed_at": "2026-12-28T00:00:00Z",
+                        "provenance": {"request_id": "req-1"},
+                    },
+                },
+            }
+        )
+        await record1_seen.wait()
+        await second.aclose()
+
+        # Link 3: reconnect resends `through: 4, after: 1` (no `fresh`); complete.
+        await answer_hello(third)
+        rec3_id: object | None = None
+        while rec3_id is None:
+            msg = await third.next()
+            if msg.get("method") == "run.records":
+                third_params = cast("dict[str, object]", msg["params"])
+                rec3_id = msg["id"]
+        credit3 = await third.next()
+        assert credit3.get("method") == "$/credit"
+        await third.play({"id": rec3_id, "result": {"count": 1}})
+
+        # Drain finish and optional bye until client closes the transport.
+        try:
+            while True:
+                msg = await third.next()
+                method = msg.get("method")
+                if method == "run.finish":
+                    await third.play(
+                        {
+                            "id": msg["id"],
+                            "result": {
+                                "run_id": "parity-run",
+                                "lifecycle": "finished",
+                                "started_at": "2026-12-28T00:00:00Z",
+                                "ended_at": "2026-12-28T00:00:01Z",
+                                "needs": "foxhound",
+                                "completeness": "complete",
+                            },
+                        }
+                    )
+                    continue
+                if method == "bye":
+                    await third.play({"id": msg["id"], "result": {}})
+                    await third.aclose()
+                    break
+        except anyio.EndOfStream:
+            pass
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_engine)
+        async with fh:
+            run = await fh.start_crawl(
+                crawl,
+                seeds=[seed("https://shop.test/start", item, _PagePayload(rank=1))],
+            )
+            await attempt_run_ready.wait()
+            attempt_run = cast("AsyncAttemptRun", attempt_run_box[0])
+            async with attempt_run.records(products, fresh=True) as stream:
+                async for rec in stream:
+                    collected.append((rec.number, rec.value.id, rec.value.price))
+                    if rec.number == 1:
+                        record1_seen.set()
+            await run.finish()
+
+    assert handler_reply is not None
+    assert "error" not in handler_reply, handler_reply
+    assert collected == [(1, "p-1", 10)]
+    assert second_params == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "fresh": True,
+        "through": 4,
+    }
+    assert third_params == {
+        "run_id": "parity-run",
+        "dataset": "products",
+        "through": 4,
+        "after": 1,
+    }

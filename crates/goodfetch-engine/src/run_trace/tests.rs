@@ -1541,3 +1541,309 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
     assert_eq!(got1, local_bytes);
     assert_eq!(got2, mirrored_bytes);
 }
+
+#[test]
+fn timeline_records_all_1032_kinds_masks_new_fields_and_merges_service_worker_requests() {
+    use goodfetch_protocol::catalog::Form;
+    use goodfetch_protocol::connection::{CallCancelledDetails, CancelledBy, ClosedValue};
+    use goodfetch_protocol::page::ServiceWorkerRequest;
+    use goodfetch_protocol::run_trace::{TimelineException, TimelineKind, TimelinePauseEnded};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let trace = trace(&owner, &env, Redaction::On, &work);
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_setting_changed("timeout.action", SettingsLayer::Run, 2)
+            .await
+            .unwrap();
+        trace
+            .record_hook_call(super::HookTimelineEntry {
+                stage: "before_navigation".to_owned(),
+                name: "auth-guard".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                url: Some("https://example.test/login".to_owned()),
+                duration_ms: Some(12),
+                outcome: "hook_failed".to_owned(),
+                exception: Some(TimelineException {
+                    exception_type: "AuthError".to_owned(),
+                    message: "secret=pa ss\"w/rd>?9~".to_owned(),
+                }),
+                message: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .record_handler_failure(super::HandlerFailureEntry {
+                name: Some("route:**/api".to_owned()),
+                operation: Some("route.handle".to_owned()),
+                page_id: Some("page-1".to_owned()),
+                url: Some("https://example.test/api".to_owned()),
+                outcome: "page_handler_failed".to_owned(),
+                exception: TimelineException {
+                    exception_type: "TypeError".to_owned(),
+                    message: "Cannot read properties of undefined".to_owned(),
+                },
+                message: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .record_agent_tool_failure(
+                "lookup_order",
+                Some("page-1".to_owned()),
+                Some("https://example.test/orders".to_owned()),
+                TimelineException {
+                    exception_type: "ValueError".to_owned(),
+                    message: "order id invalid".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        trace
+            .record_success_check_failure(
+                Some("order_confirmed".to_owned()),
+                Some("page-1".to_owned()),
+                Some("https://example.test/orders".to_owned()),
+                TimelineException {
+                    exception_type: "AssertionError".to_owned(),
+                    message: "missing receipt".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        trace
+            .record_consent_decision(super::ConsentDecisionEntry {
+                provider: "policy-provider".to_owned(),
+                domain: "example.test".to_owned(),
+                action: "reject".to_owned(),
+                reason: Some("deny marketing for pa ss\"w/rd>?9~".to_owned()),
+                page_id: Some("page-1".to_owned()),
+                url: Some("https://example.test/".to_owned()),
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("page-1".to_owned()),
+                name: Some("page.pause".to_owned()),
+                operation: Some("page.pause".to_owned()),
+                client_form: Some(Form::Typescript),
+                pause_ended: Some(TimelinePauseEnded::CallCancelled),
+                call_cancelled: Some(CallCancelledDetails {
+                    by: CancelledBy::Person,
+                    closed: Some(ClosedValue::Page),
+                    person: Some("pa ss\"w/rd>?9~".to_owned()),
+                }),
+                outcome: Some("call_cancelled".to_owned()),
+                ..super::TimelineRecord::new(TimelineKind::HumanPause)
+            })
+            .await
+            .unwrap();
+        RequestLog::new(&trace).service_worker_request(&ServiceWorkerRequest {
+            session_id: goodfetch_protocol::page::SessionId("sess-sw".to_owned()),
+            url: "https://example.test/sw-sync".to_owned(),
+            method: "POST".to_owned(),
+            resource_type: "fetch".to_owned(),
+            failure: None,
+        });
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+    });
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.steps.len(), 8, "{:?}", timeline.steps);
+    assert_eq!(timeline.steps[0].kind, TimelineKind::SettingChanged);
+    assert_eq!(timeline.steps[0].layer, Some(SettingsLayer::Run));
+    assert_eq!(timeline.steps[0].name.as_deref(), Some("timeout.action"));
+
+    assert_eq!(timeline.steps[1].kind, TimelineKind::Hook);
+    assert_eq!(
+        timeline.steps[1].stage.as_deref(),
+        Some("before_navigation")
+    );
+    assert_eq!(timeline.steps[1].name.as_deref(), Some("auth-guard"));
+    let hook_exc = timeline.steps[1].exception.as_ref().unwrap();
+    assert_eq!(hook_exc.exception_type, "AuthError");
+    assert!(
+        !hook_exc.message.contains("pa ss\"w/rd>?9~"),
+        "secret must be masked in exception.message: {}",
+        hook_exc.message
+    );
+
+    assert_eq!(timeline.steps[2].kind, TimelineKind::Handler);
+    assert_eq!(
+        timeline.steps[2]
+            .exception
+            .as_ref()
+            .map(|e| e.exception_type.as_str()),
+        Some("TypeError")
+    );
+    assert_eq!(timeline.steps[3].kind, TimelineKind::AgentTool);
+    assert_eq!(
+        timeline.steps[3]
+            .exception
+            .as_ref()
+            .map(|e| e.exception_type.as_str()),
+        Some("ValueError")
+    );
+    assert_eq!(timeline.steps[4].kind, TimelineKind::SuccessCheck);
+    assert_eq!(
+        timeline.steps[4]
+            .exception
+            .as_ref()
+            .map(|e| e.exception_type.as_str()),
+        Some("AssertionError")
+    );
+
+    assert_eq!(timeline.steps[5].kind, TimelineKind::Consent);
+    assert_eq!(timeline.steps[5].actor.as_deref(), Some("policy-provider"));
+    assert!(
+        !timeline.steps[5]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("pa ss\"w/rd>?9~"),
+        "secret must be masked in reason"
+    );
+
+    assert_eq!(timeline.steps[6].kind, TimelineKind::HumanPause);
+    assert_eq!(
+        timeline.steps[6].pause_ended,
+        Some(TimelinePauseEnded::CallCancelled)
+    );
+    let cc = timeline.steps[6].call_cancelled.as_ref().unwrap();
+    assert_eq!(cc.by, CancelledBy::Person);
+    assert_eq!(cc.closed, Some(ClosedValue::Page));
+    assert!(
+        !cc.person.as_deref().unwrap().contains("pa ss\"w/rd>?9~"),
+        "secret must be masked in call_cancelled.person"
+    );
+
+    assert_eq!(timeline.steps[7].kind, TimelineKind::Network);
+    assert_eq!(timeline.steps[7].service_worker, Some(true));
+    assert_eq!(timeline.steps[7].session_id.as_deref(), Some("sess-sw"));
+    assert_eq!(
+        timeline.steps[7].url.as_deref(),
+        Some("https://example.test/sw-sync")
+    );
+
+    // Every segment entry wrote through the single segment handle with zero per-entry opens/spawns.
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceFormattingOff), 0);
+}
+
+#[test]
+fn timeline_new_helpers_format_nothing_when_trace_keep_never() {
+    use goodfetch_protocol::run_trace::{TimelineException, TraceKeep};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let trace = super::RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: Masks::new().for_run(Redaction::On),
+        work: work.clone(),
+        logs_provenance: false,
+        trace_keep: TraceKeep::Never,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_setting_changed("timeout.action", SettingsLayer::Run, 2)
+            .await
+            .unwrap();
+        trace
+            .record_hook_call(super::HookTimelineEntry {
+                stage: "before_request".to_owned(),
+                name: "h".to_owned(),
+                page_id: None,
+                url: None,
+                duration_ms: None,
+                outcome: "ok".to_owned(),
+                exception: None,
+                message: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .record_handler_failure(super::HandlerFailureEntry {
+                name: None,
+                operation: None,
+                page_id: None,
+                url: None,
+                outcome: "handler_failed".to_owned(),
+                exception: TimelineException {
+                    exception_type: "RuntimeError".to_owned(),
+                    message: "boom".to_owned(),
+                },
+                message: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .record_agent_tool_failure(
+                "tool",
+                None,
+                None,
+                TimelineException {
+                    exception_type: "Error".to_owned(),
+                    message: "fail".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        trace
+            .record_success_check_failure(
+                None,
+                None,
+                None,
+                TimelineException {
+                    exception_type: "Error".to_owned(),
+                    message: "fail".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        trace
+            .record_consent_decision(super::ConsentDecisionEntry {
+                provider: "p".to_owned(),
+                domain: "example.test".to_owned(),
+                action: "reject".to_owned(),
+                reason: None,
+                page_id: None,
+                url: None,
+            })
+            .await
+            .unwrap();
+        owner.stop().await;
+    });
+
+    assert_eq!(work.read(Row::RunTraceRunFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceRunSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceFormattingOff), 0);
+    assert!(!env.folder().join("trace").exists());
+}

@@ -9,6 +9,7 @@ use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::home::{RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
+use goodfetch_protocol::page::SERVICE_WORKER_REQUEST;
 use goodfetch_protocol::run_trace::{
     NoTraceMark, RunTimelineResult, TIMELINE_PAGE_DEFAULT, TIMELINE_PAGE_MAX, TimelineKind,
     TimelineStep,
@@ -31,8 +32,10 @@ pub(super) struct ParsedRequestLogEntry {
     pub(super) url: Option<String>,
     pub(super) method: Option<String>,
     pub(super) page_id: Option<String>,
+    pub(super) session_id: Option<String>,
     pub(super) failure: Option<String>,
     pub(super) is_failure: bool,
+    pub(super) is_service_worker: bool,
 }
 
 impl ParsedRequestLogEntry {
@@ -46,12 +49,26 @@ impl ParsedRequestLogEntry {
             timestamp: self.timestamp,
             page_id: self.page_id,
             name: Some(self.event),
+            operation: None,
+            client_form: None,
+            session_id: self.session_id,
             url: self.url,
             duration_ms: None,
             outcome,
+            cancelled: None,
+            call_cancelled: None,
+            pause_ended: None,
+            exception: None,
+            stage: None,
+            layer: None,
+            reason: None,
+            actor: None,
+            navigated_to: None,
+            ungated: None,
+            service_worker: self.is_service_worker.then_some(true),
             status: None,
             method: self.method,
-            level: None,
+            level: self.is_service_worker.then(|| "service_worker".to_owned()),
             message: None,
             frame: None,
             dom_snapshot: None,
@@ -87,6 +104,10 @@ pub(super) fn parse_request_log_value(value: &Value) -> Option<ParsedRequestLogE
         .get("page_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let session_id = data
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let failure = data
         .pointer("/failure/error/code")
         .and_then(Value::as_str)
@@ -95,6 +116,7 @@ pub(super) fn parse_request_log_value(value: &Value) -> Option<ParsedRequestLogE
         .or_else(|| data.get("reason").and_then(Value::as_str))
         .map(str::to_owned);
     let is_failure = event == "page.request_failed" || failure.is_some();
+    let is_service_worker = event == SERVICE_WORKER_REQUEST;
     Some(ParsedRequestLogEntry {
         seq,
         timestamp,
@@ -102,8 +124,10 @@ pub(super) fn parse_request_log_value(value: &Value) -> Option<ParsedRequestLogE
         url,
         method,
         page_id,
+        session_id,
         failure,
         is_failure,
+        is_service_worker,
     })
 }
 

@@ -28,6 +28,7 @@ use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU32 as Ato
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::run_trace::{RunTrace, TimelineRecord, extract_exception_from_details};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::dialog::{
@@ -35,6 +36,7 @@ use goodfetch_protocol::page::dialog::{
     DialogHandled, DialogId, DialogType, DialogsEnded,
 };
 use goodfetch_protocol::page::route::{PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails};
+use goodfetch_protocol::run_trace::{TimelineException, TimelineKind};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cdp::{CdpPage, DialogEvent, DialogEvents, OpenedDialog};
@@ -91,6 +93,7 @@ struct OfPage {
     /// Number of dialogs currently open on this page (ADR 0143 health check).
     open_dialogs: AtomicU32,
     closed: watch::Sender<bool>,
+    trace: Option<RunTrace>,
 }
 
 /// One dialog handler: the Client that answers and the call whose
@@ -187,7 +190,38 @@ impl PageDialogs {
 
     /// `handler` failed on a dialog of the document at `url`: it goes, its
     /// subscription ends, and its failure waits for the page's next call.
-    fn handler_failed(&self, handler: &Arc<Handler>, url: &str, message: &str) {
+    fn handler_failed(
+        &self,
+        handler: &Arc<Handler>,
+        url: &str,
+        code: &str,
+        message: &str,
+        details: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        if let Some(trace) = &self.page.trace
+            && trace.is_timeline_active()
+        {
+            let exception = extract_exception_from_details(details, message).unwrap_or_else(|| {
+                TimelineException {
+                    exception_type: if code == PAGE_HANDLER_FAILED.name || code == "handler_failed"
+                    {
+                        "Error".to_owned()
+                    } else {
+                        code.to_owned()
+                    },
+                    message: message.to_owned(),
+                }
+            });
+            trace.timeline_try_enqueue(TimelineRecord {
+                page_id: Some(self.page.page_id().0),
+                name: Some("dialog".to_owned()),
+                operation: Some(DIALOG_HANDLE.name.to_owned()),
+                url: Some(url.to_owned()),
+                outcome: Some(PAGE_HANDLER_FAILED.name.to_owned()),
+                exception: Some(exception),
+                ..TimelineRecord::new(TimelineKind::Handler)
+            });
+        }
         handler.fail(handler_failed(url, message));
         self.remove(handler);
         lock(&self.page.failure).get_or_insert(handler_failed(url, message));
@@ -258,6 +292,7 @@ impl Dialogs {
         page_id: watch::Receiver<PageId>,
         cdp: CdpPage,
         run: &RunIdentity,
+        trace: Option<RunTrace>,
     ) -> PageDialogs {
         let state_owner = run.owner().state_owner();
         let dialogs = PageDialogs {
@@ -267,6 +302,7 @@ impl Dialogs {
                 failure: Mutex::owned(None, state_owner),
                 open_dialogs: AtomicU32::new(0),
                 closed: watch::Sender::new(false),
+                trace,
             }),
         };
         let events = cdp.dialog_events();
@@ -423,8 +459,14 @@ impl Reader {
                 }
                 ended = sent.answer() => {
                     return match ended {
-                        Err(ClientRequestError::Failed { message, .. }) => {
-                            self.dialogs.handler_failed(handler, &opened.url, &message);
+                        Err(ClientRequestError::Failed {
+                            code,
+                            message,
+                            details,
+                            ..
+                        }) => {
+                            self.dialogs
+                                .handler_failed(handler, &opened.url, &code, &message, &details);
                             Asked::Failed
                         }
                         Err(ClientRequestError::Gone) => {
@@ -454,8 +496,14 @@ impl Reader {
     fn watch(&self, handler: &Arc<Handler>, url: &str, mut sent: Sent<DialogHandled>) {
         let (handler, dialogs, url) = (Arc::clone(handler), self.dialogs.clone(), url.to_owned());
         self.run.spawn(async move {
-            if let Err(ClientRequestError::Failed { message, .. }) = sent.answer().await {
-                dialogs.handler_failed(&handler, &url, &message);
+            if let Err(ClientRequestError::Failed {
+                code,
+                message,
+                details,
+                ..
+            }) = sent.answer().await
+            {
+                dialogs.handler_failed(&handler, &url, &code, &message, &details);
             }
         });
     }

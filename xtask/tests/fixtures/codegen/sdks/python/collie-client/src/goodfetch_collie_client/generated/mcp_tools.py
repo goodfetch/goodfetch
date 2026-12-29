@@ -1270,7 +1270,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         idempotent=False,
         open_world=False,
         cancellable=True,
-        input_schema={"additionalProperties": False, "properties": {"after": {"description": "Start after this step position.", "minimum": 0, "type": ["integer", "null"]}, "kinds": {"description": "Optional step kind filter.", "items": {"enum": ["action", "effect", "frame", "network", "console"], "type": "string"}, "type": ["array", "null"]}, "limit": {"description": "Maximum steps to return.", "minimum": 0, "type": ["integer", "null"]}, "run_id": {"description": "Run ID to read.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}}, "required": ["run_id"], "type": "object"},
+        input_schema={"additionalProperties": False, "properties": {"after": {"description": "Start after this step position.", "minimum": 0, "type": ["integer", "null"]}, "kinds": {"description": "Optional step kind filter.", "items": {"enum": ["action", "effect", "frame", "network", "console", "call", "human_pause", "hook", "handler", "agent_tool", "success_check", "consent", "setting_changed", "lent_page", "refused_command", "navigation"], "type": "string"}, "type": ["array", "null"]}, "limit": {"description": "Maximum steps to return.", "minimum": 0, "type": ["integer", "null"]}, "run_id": {"description": "Run ID to read.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}}, "required": ["run_id"], "type": "object"},
     ),
     "run_usage": McpToolSpec(
         name="run_usage",

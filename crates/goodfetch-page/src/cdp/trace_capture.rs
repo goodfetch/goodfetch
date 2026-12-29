@@ -15,8 +15,10 @@ use goodfetch_cdp::generated::{console, dom_snapshot, page};
 use goodfetch_engine::CapturedTracePage;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_trace::{RunTrace, StoredArtifact, TimelineRecord};
-use goodfetch_protocol::connection::{CALL_CANCELLED, DEADLINE_EXCEEDED};
+use goodfetch_protocol::catalog::Form;
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, DEADLINE_EXCEEDED};
 use goodfetch_protocol::effect::EFFECT_UNCERTAIN;
+use goodfetch_protocol::naming;
 use goodfetch_protocol::page::{PAGE_CRASHED, PageId};
 use goodfetch_protocol::run_trace::TimelineKind;
 use tokio::time::Instant;
@@ -168,12 +170,16 @@ pub(crate) struct ActionTrace<'a> {
     pub(crate) page_id: &'a PageId,
     /// Canonical operation name (e.g. `locator.click`, `page.goto`).
     pub(crate) operation: &'a str,
+    /// Client form in which the call's Timeline name is spelled (ADR 0099).
+    pub(crate) form: Form,
     /// Page URL at completion, if known.
     pub(crate) url: Option<String>,
     /// Elapsed action duration in milliseconds.
     pub(crate) duration_ms: u64,
     /// Outcome label (`"ok"` or error code).
     pub(crate) outcome: Option<String>,
+    /// `call_cancelled` details when the action ended with `call_cancelled`.
+    pub(crate) call_cancelled: Option<CallCancelledDetails>,
     /// Whether post-action CDP screenshot/DOM capture may run.
     pub(crate) capture: ActionCapture,
 }
@@ -268,10 +274,13 @@ impl TraceCaptureStage {
             .trace
             .timeline_append(TimelineRecord {
                 page_id: Some(action.page_id.0.clone()),
-                name: Some(action.operation.to_owned()),
+                name: Some(naming::timeline_call(action.form, action.operation)),
+                operation: Some(action.operation.to_owned()),
+                client_form: Some(action.form),
                 url: action.url,
                 duration_ms: Some(action.duration_ms),
                 outcome: action.outcome,
+                call_cancelled: action.call_cancelled,
                 frame: captured.frame,
                 dom_snapshot: captured.dom_snapshot,
                 ..TimelineRecord::new(TimelineKind::Action)

@@ -593,7 +593,7 @@ CREATE TABLE trace_segments (
             bytes INTEGER NOT NULL,
             closed INTEGER NOT NULL
         ) STRICT;
-INSERT INTO "trace_segments" VALUES(1,'trace/segment-000001.jsonl',1,2,2,246,1);
+INSERT INTO "trace_segments" VALUES(1,'trace/segment-000001.jsonl',1,5,5,865,1);
 CREATE TABLE trap_link_suspected (
             work_item TEXT NOT NULL PRIMARY KEY,
             revealable INTEGER NOT NULL

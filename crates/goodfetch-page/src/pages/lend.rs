@@ -16,7 +16,8 @@ use goodfetch_protocol::page::lend::{
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use recording::{
-    record_cut_in_run_state, record_lend_audit, record_lend_end_audit, record_open_in_run_state,
+    record_cut_in_run_state, record_lend_audit, record_lend_end_audit, record_lent_page_timeline,
+    record_open_in_run_state,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -882,6 +883,14 @@ async fn record_lent_page_ended(
         }),
     };
     trace::provenance(run_trace, entry).await;
+    record_lent_page_timeline(
+        run_trace,
+        page_id,
+        session_id,
+        cdp_endpoint_id,
+        Some(reason),
+    )
+    .await;
 }
 
 async fn record_lend_opened(
@@ -896,6 +905,7 @@ async fn record_lend_opened(
         record_open_in_run_state(page, cdp_endpoint_id, page_id, work_item_id).await;
     }
     record_lend_audit(context, page, page_id, cdp_endpoint_id, work_item_id).await;
+    page.owner.expect_fetch();
     trace::provenance(
         &page.run.trace,
         json!({
@@ -906,6 +916,14 @@ async fn record_lend_opened(
             "cdp_endpoint_id": cdp_endpoint_id,
             "work_item_id": work_item_id,
         }),
+    )
+    .await;
+    record_lent_page_timeline(
+        &page.run.trace,
+        page_id,
+        &page.session,
+        cdp_endpoint_id,
+        None,
     )
     .await;
 }

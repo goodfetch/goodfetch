@@ -90,20 +90,7 @@ pub(super) async fn dispatch(
         .unwrap_or_else(|| Url::parse("about:blank").expect("invariant: valid about:blank URL"));
     for entry in entries {
         let Some(plugin_name) = entry.plugin.as_deref() else {
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                format!(
-                    "Hook `{}` at stage `{}` uses a Script Hook, which this engine does not build yet (`script_hooks`)",
-                    entry.name,
-                    stage.as_str()
-                ),
-                &CapabilityUnavailableDetails {
-                    key: HOOKS.name.to_owned(),
-                    layer: SettingsLayer::Run,
-                    kind: "script_hooks".to_owned(),
-                    fix: "name a process Plugin with `plugin` instead of `script`".to_owned(),
-                },
-            ));
+            return Err(script_hook_unavailable(&entry.name, stage));
         };
         let hook = page
             .run
@@ -134,9 +121,12 @@ pub(super) async fn dispatch(
             url: url.map(str::to_owned),
             run: page.run.identity.id().clone(),
         };
+        let started = clock.now();
         let outcome = HookDriver::new(&entry.name, &hook, &accounts, &clock, &deadline)
             .call(&params, Some(callback))
             .await;
+        let duration_ms = u64::try_from(clock.now().saturating_duration_since(started).as_millis())
+            .unwrap_or(u64::MAX);
         trace::provenance(
             &page.run.trace,
             json!({
@@ -149,24 +139,91 @@ pub(super) async fn dispatch(
             }),
         )
         .await;
-        outcome.map_err(|error| {
-            if error.code() == "deadline_exceeded"
-                || error.code() == "limit_reached"
-                || error.code() == "hook_failed"
-            {
-                error
-            } else {
-                hook_failed(
-                    &stage,
-                    &entry.name,
-                    "HookError",
-                    error.message(),
-                    Some(error.code().to_owned()),
-                )
-            }
-        })?;
+        let mapped = outcome.map_err(|error| map_page_hook_error(stage, &entry.name, error));
+        record_page_hook_timeline(
+            &page.run.trace,
+            page_id,
+            stage,
+            &entry.name,
+            url,
+            duration_ms,
+            &mapped,
+        )
+        .await;
+        mapped?;
     }
     Ok(())
+}
+
+fn script_hook_unavailable(name: &str, stage: HookStageName) -> CallError {
+    CallError::new(
+        &CAPABILITY_UNAVAILABLE,
+        format!(
+            "Hook `{name}` at stage `{}` uses a Script Hook, which this engine does not build yet (`script_hooks`)",
+            stage.as_str()
+        ),
+        &CapabilityUnavailableDetails {
+            key: HOOKS.name.to_owned(),
+            layer: SettingsLayer::Run,
+            kind: "script_hooks".to_owned(),
+            fix: "name a process Plugin with `plugin` instead of `script`".to_owned(),
+        },
+    )
+}
+
+fn map_page_hook_error(stage: HookStageName, name: &str, error: CallError) -> CallError {
+    if matches!(
+        error.code(),
+        "deadline_exceeded" | "limit_reached" | "hook_failed"
+    ) {
+        error
+    } else {
+        hook_failed(
+            &stage,
+            name,
+            "HookError",
+            error.message(),
+            Some(error.code().to_owned()),
+        )
+    }
+}
+
+async fn record_page_hook_timeline(
+    trace: &goodfetch_engine::run_trace::RunTrace,
+    page_id: &PageId,
+    stage: HookStageName,
+    name: &str,
+    url: Option<&str>,
+    duration_ms: u64,
+    mapped: &Result<(), CallError>,
+) {
+    if !trace.is_timeline_active() {
+        return;
+    }
+    let (timeline_outcome, exception) = match mapped {
+        Ok(()) => ("ok".to_owned(), None),
+        Err(error) => {
+            let exception = error.details().and_then(|details| {
+                goodfetch_engine::run_trace::extract_exception_from_details(
+                    details,
+                    error.message(),
+                )
+            });
+            (error.code().to_owned(), exception)
+        }
+    };
+    let _ = trace
+        .record_hook_call(goodfetch_engine::run_trace::HookTimelineEntry {
+            stage: stage.as_str().to_owned(),
+            name: name.to_owned(),
+            page_id: Some(page_id.0.clone()),
+            url: url.map(str::to_owned),
+            duration_ms: Some(duration_ms),
+            outcome: timeline_outcome,
+            exception,
+            message: None,
+        })
+        .await;
 }
 
 /// Executes `page.*` / `locator.*` callbacks from one in-flight Hook call on

@@ -61,6 +61,7 @@ struct CdpSessionsState {
 
 struct OpenCdpSession {
     id: CdpSessionId,
+    page_id: PageId,
     page: OpenPage,
     shared_host: bool,
     /// Whether this session sent `Runtime.enable` without a matching
@@ -99,6 +100,7 @@ impl CdpSessions {
         let id = CdpSessionId(format!("{}.cdp-{}", page_id.0, state.next_id));
         let open = Arc::new(OpenCdpSession {
             id: id.clone(),
+            page_id: page_id.clone(),
             page,
             shared_host,
             #[expect(
@@ -206,6 +208,7 @@ impl Pages {
                 .insert(&params.page_id, page.clone(), shared_host, external_driver);
 
         // Record the attach in the Audit log and mark results unguarded in Provenance.
+        page.owner.expect_fetch();
         record_attach_audit(context, &page, &params.page_id, &cdp_session_id).await;
         trace::provenance(
             &page.run.trace,
@@ -269,6 +272,7 @@ impl Pages {
             shared_host,
         );
         if let CommandDecision::Refuse(reason) = decision {
+            record_refused_timeline(&open, &params.method, reason).await;
             return Err(cdp_command_refused(params.method, reason));
         }
 
@@ -292,6 +296,7 @@ impl Pages {
             )
             .await
         {
+            record_refused_timeline(&open, &params.method, reason).await;
             return Err(cdp_command_refused(params.method, reason));
         }
         let result = open
@@ -509,6 +514,27 @@ async fn record_attach_audit(
         details,
     )
     .await;
+}
+
+async fn record_refused_timeline(open: &OpenCdpSession, method: &str, reason: &str) {
+    if !open.page.run.trace.is_timeline_active() {
+        return;
+    }
+    let _ = open
+        .page
+        .run
+        .trace
+        .timeline_append(goodfetch_engine::run_trace::TimelineRecord {
+            page_id: Some(open.page_id.0.clone()),
+            session_id: Some(open.page.session.0.clone()),
+            name: Some(method.to_owned()),
+            outcome: Some(CDP_COMMAND_REFUSED.name.to_owned()),
+            reason: Some(reason.to_owned()),
+            ..goodfetch_engine::run_trace::TimelineRecord::new(
+                goodfetch_protocol::run_trace::TimelineKind::RefusedCommand,
+            )
+        })
+        .await;
 }
 
 #[cfg(test)]

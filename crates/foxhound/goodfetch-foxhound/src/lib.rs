@@ -141,10 +141,11 @@ pub use goodfetch_collie_client::{
     RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest,
     SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, Session, Start,
     StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
-    StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineKind, TimelineStep,
-    TraceKeep, TraceSaved, TraceStepArtifact, UnsentReason, UrlMatcher, UsageKind,
-    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, schemars,
-    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
+    StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineException,
+    TimelineKind, TimelinePauseEnded, TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+    UnsentReason, UrlMatcher, UsageKind, VerifyWebhookOptions, WaitedFor, events, inspect_runs,
+    logging, new_planned_run_id, schemars, secret, sort_needs_you_items, stop_runs, verify_webhook,
+    verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::batch::{
     AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,

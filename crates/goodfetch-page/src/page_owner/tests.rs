@@ -42,7 +42,7 @@ pub(crate) fn parts_with_walls(
         hiding: Hiding::new(None, Arc::new(Sheets::new(driver, run))),
         page_id: Arc::clone(page_id),
         events,
-        dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run),
+        dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run, None),
         init_scripts: InitScripts::new(CdpPage::of(driver), run.clone(), page_id.subscribe()),
         interception,
         tasks: run.clone(),

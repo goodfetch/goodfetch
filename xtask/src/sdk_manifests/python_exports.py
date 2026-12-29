@@ -1032,8 +1032,8 @@ def _iter_type_params_exprs(node: ast.stmt) -> list[ast.expr]:
         if isinstance(param, ast.TypeVar) and param.bound is not None:
             exprs.append(param.bound)
         if (
-            sys.version_info >= (3, 13)
-            and isinstance(param, ast.TypeVar | ast.ParamSpec | ast.TypeVarTuple)
+            isinstance(param, ast.TypeVar | ast.ParamSpec | ast.TypeVarTuple)
+            and sys.version_info >= (3, 13)
             and param.default_value is not None
         ):
             exprs.append(param.default_value)

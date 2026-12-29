@@ -164,4 +164,26 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             && content.contains("https://site.test/other"),
         "Run trace must record page_navigated_during_call with both addresses: {content}"
     );
+    let timeline =
+        goodfetch_engine::run_trace::read_timeline(goodfetch_engine::run_trace::TimelineRead {
+            run_folder: dir.path(),
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: true,
+            after: None,
+            limit: Some(20),
+            kinds: Some(&[goodfetch_protocol::run_trace::TimelineKind::Navigation]),
+        })
+        .expect("read navigation timeline");
+    assert!(
+        timeline.steps.iter().any(|step| {
+            step.kind == goodfetch_protocol::run_trace::TimelineKind::Navigation
+                && step.operation.as_deref() == Some("page.extract")
+                && step.url.as_deref() == Some("https://site.test/start")
+                && step.navigated_to.as_deref() == Some("https://site.test/other")
+                && step.outcome.as_deref() == Some("page_navigated_during_call")
+        }),
+        "expected Navigation Timeline step beside page_navigated_during_call: {:?}",
+        timeline.steps
+    );
 }

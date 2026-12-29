@@ -327,6 +327,7 @@ fn page_context_with_options(
         suppress_favicon,
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
+        refusals: crate::page_events::Refusals::default(),
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -1381,6 +1382,7 @@ fn clean_non_fetch_state(
         suppress_favicon: false,
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
+        refusals: crate::page_events::Refusals::default(),
     })
 }
 
@@ -4148,6 +4150,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             suppress_favicon: false,
             closed: tokio_util::sync::CancellationToken::new(),
             routed: Arc::new(watch::Sender::new(0)),
+            refusals: crate::page_events::Refusals::default(),
         });
         let pending = Arc::new(Pending::default());
         pending.join(&page_state);
@@ -4421,6 +4424,7 @@ fn build_sw_carried_fixture(
         suppress_favicon: false,
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
+        refusals: crate::page_events::Refusals::default(),
     });
     let pending = Arc::new(Pending::default());
     pending.join(&page_state);

@@ -840,10 +840,12 @@ async fn record_navigation_timeline(
     operation: &'static str,
     started: tokio::time::Instant,
     navigated: &Navigated,
+    context: &CallContext,
 ) {
     let Some(stage) = &page.trace_capture else {
         return;
     };
+    context.mark_timeline_recorded();
     let completed_at = page.clock.now();
     let duration_ms = u64::try_from(completed_at.saturating_duration_since(started).as_millis())
         .unwrap_or(u64::MAX);
@@ -860,9 +862,11 @@ async fn record_navigation_timeline(
             crate::cdp::trace_capture::ActionTrace {
                 page_id,
                 operation,
+                form: context.form(),
                 url,
                 duration_ms,
                 outcome: Some("ok".to_owned()),
+                call_cancelled: None,
                 capture: crate::cdp::trace_capture::ActionCapture::WithCdp,
             },
         )
@@ -1484,6 +1488,20 @@ impl ConsentDeadline {
             )
             .non_retryable()
     }
+}
+
+struct ResolvedNavCtx<'a> {
+    target: FinishNavTarget<'a>,
+    response: PageResponse,
+    block: Option<crate::blocks::Block>,
+    touched: bool,
+    received: std::time::SystemTime,
+    consent_observed: ConsentObserved,
+    read: recovery::NavigationRead,
+    provenance: NavProvenance,
+    judging: &'a recovery::Judging<'a>,
+    events: &'a goodfetch_engine::events::Events,
+    context: &'a CallContext,
 }
 
 /// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
@@ -2830,44 +2848,26 @@ impl Pages {
             applied_scriptlets: outcome.applied_scriptlets,
         };
         let operation = target.destination.operation();
-        let navigated = if let Some(block) = block {
-            let nav = BlockedNavContext {
-                destination: target.destination,
-                wait_until: target.wait_until,
-                events,
-                context,
-            };
-            let doc = BlockedNavDocument {
-                response,
-                block,
-                touched,
-                received,
-            };
-            self.finish_blocked_navigation(page_id, page, nav, doc, provenance)
-                .await?
-        } else {
-            let judged = recovery::judge_with_read(&judging, &response, read).await;
-            let first = blocking_off::FirstLoad {
-                destination: target.destination,
-                wait_until: target.wait_until,
-                timeout: target.timeout,
-                response,
-                judged,
-                block: None,
-                touched,
-                consent_observed,
-            };
-            Box::pin(self.settle_navigation(
+        let nav_started = target.nav_started;
+        let navigated = self
+            .resolve_navigation_outcome(
                 page_id,
                 page,
-                first,
-                target.consent_deadline,
-                provenance,
-                events,
-                context,
-            ))
-            .await?
-        };
+                ResolvedNavCtx {
+                    target,
+                    response,
+                    block,
+                    touched,
+                    received,
+                    consent_observed,
+                    read,
+                    provenance,
+                    judging: &judging,
+                    events,
+                    context,
+                },
+            )
+            .await?;
         Self::dispatch_nav_hook(
             outcome.run_hooks,
             page_id,
@@ -2876,8 +2876,59 @@ impl Pages {
             navigated.response.as_ref().map(|resp| resp.url.as_str()),
         )
         .await?;
-        record_navigation_timeline(page_id, page, operation, target.nav_started, &navigated).await;
+        record_navigation_timeline(page_id, page, operation, nav_started, &navigated, context)
+            .await;
         Ok(navigated)
+    }
+
+    fn resolve_navigation_outcome<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        page: &'a OpenPage,
+        nav: ResolvedNavCtx<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Navigated, CallError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(block) = nav.block {
+                let blocked_nav = BlockedNavContext {
+                    destination: nav.target.destination,
+                    wait_until: nav.target.wait_until,
+                    events: nav.events,
+                    context: nav.context,
+                };
+                let doc = BlockedNavDocument {
+                    response: nav.response,
+                    block,
+                    touched: nav.touched,
+                    received: nav.received,
+                };
+                return self
+                    .finish_blocked_navigation(page_id, page, blocked_nav, doc, nav.provenance)
+                    .await;
+            }
+            let judged = recovery::judge_with_read(nav.judging, &nav.response, nav.read).await;
+            let first = blocking_off::FirstLoad {
+                destination: nav.target.destination,
+                wait_until: nav.target.wait_until,
+                timeout: nav.target.timeout,
+                response: nav.response,
+                judged,
+                block: None,
+                touched: nav.touched,
+                consent_observed: nav.consent_observed,
+            };
+            Box::pin(self.settle_navigation(
+                page_id,
+                page,
+                first,
+                nav.target.consent_deadline,
+                nav.provenance,
+                nav.events,
+                nav.context,
+            ))
+            .await
+        })
     }
 
     async fn finish_blocked_navigation(
@@ -3390,6 +3441,9 @@ impl Pages {
         ))
         .await;
         drop(in_flight_gesture);
+        if page.trace_capture.is_some() {
+            context.mark_timeline_recorded();
+        }
         if let Some(entry) = entry.as_ref()
             && (outcome.is_ok() || forced_guard.dispatched())
         {
@@ -3399,36 +3453,8 @@ impl Pages {
         forced_guard.disarm();
         let outcome = outcome?;
         if let Some(pending) = outcome.needs_human_pause.clone() {
-            let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
-                page_id: locator.page_id.clone(),
-                reason: Some(pending.reason),
-                until: None,
-                timeout: None,
-            };
-            if let Err(error) = Box::pin(self.pause_with_origin(
-                pause_params,
-                context.form(),
-                goodfetch_protocol::run::PauseOrigin::Engine {
-                    step: goodfetch_protocol::run::EngineStep::LoginRecovery,
-                },
-            ))
-            .await
-            {
-                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
-                    return Err(crate::code_sources::code_source_unavailable(
-                        &pending.placeholder,
-                        &pending.source_name,
-                        pending.provider,
-                        goodfetch_protocol::secrets::SecretFailure::NoCode,
-                        format!(
-                            "Human pause for `{}` expired without a code: {}",
-                            pending.placeholder,
-                            error.message()
-                        ),
-                    ));
-                }
-                return Err(error);
-            }
+            self.run_code_source_pause(&locator.page_id, pending, context.form())
+                .await?;
         }
         if outcome.password_filled {
             page.page_check.login.note_password_filled();
@@ -3440,6 +3466,45 @@ impl Pages {
             )
             .await?;
         Ok(outcome)
+    }
+
+    async fn run_code_source_pause(
+        &self,
+        page_id: &PageId,
+        pending: crate::placeholders::PendingCodePause,
+        form: Form,
+    ) -> Result<(), CallError> {
+        let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
+            page_id: page_id.clone(),
+            reason: Some(pending.reason),
+            until: None,
+            timeout: None,
+        };
+        if let Err(error) = Box::pin(self.pause_with_origin(
+            pause_params,
+            form,
+            goodfetch_protocol::run::PauseOrigin::Engine {
+                step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+            },
+        ))
+        .await
+        {
+            if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
+                return Err(crate::code_sources::code_source_unavailable(
+                    &pending.placeholder,
+                    &pending.source_name,
+                    pending.provider,
+                    goodfetch_protocol::secrets::SecretFailure::NoCode,
+                    format!(
+                        "Human pause for `{}` expired without a code: {}",
+                        pending.placeholder,
+                        error.message()
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Sends the request `params` names from its page's Session, through

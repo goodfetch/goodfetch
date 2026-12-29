@@ -73,7 +73,7 @@
 //! Size: one page's event reader and the state its calls read, kept whole
 //! so each event changes that state in one place, under one lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -157,6 +157,19 @@ struct RefusalsShared {
     requests: Mutex<BTreeMap<String, (ErrorData, bool)>>,
     /// The latest main-frame navigation refused that no call waited on.
     navigations: watch::Sender<Option<Arc<RefusedNavigation>>>,
+    /// Whether network requests on this page are expected to pass through the
+    /// Fetch gate (or external code attached via `page.lend` / `cdp_session`).
+    fetch_expected: crate::sync::AtomicBool,
+    /// Bounded set of CDP `network_id`s seen on `Fetch.requestPaused` so
+    /// `Network.loadingFinished` detects ungated requests with zero `Fetch`
+    /// messages added (ADR 0089, ADR 0140 C5).
+    gated: Mutex<GatedIds>,
+}
+
+#[derive(Default)]
+struct GatedIds {
+    order: VecDeque<String>,
+    set: std::collections::BTreeSet<String>,
 }
 
 /// A main-frame navigation refused with no navigation call waiting on it:
@@ -167,6 +180,37 @@ pub(crate) struct RefusedNavigation {
 }
 
 impl Refusals {
+    /// Marks that network requests on this page are expected to be gated.
+    pub(crate) fn expect_fetch(&self) {
+        self.0
+            .fetch_expected
+            .store(true, crate::sync::Ordering::Release);
+    }
+
+    /// Whether ungated-request detection is active on this page.
+    pub(crate) fn is_fetch_expected(&self) -> bool {
+        self.0.fetch_expected.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// Notes that `network_id` passed through `Fetch.requestPaused`.
+    pub(crate) fn mark_gated(&self, network_id: &str) {
+        let mut gated = lock(&self.0.gated);
+        if gated.set.insert(network_id.to_owned()) {
+            gated.order.push_back(network_id.to_owned());
+            while gated.order.len() > ENDED_LIMIT {
+                if let Some(evicted) = gated.order.pop_front() {
+                    gated.set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    /// Returns true if `network_id` was observed on `Fetch.requestPaused` and
+    /// removes it from the bounded set.
+    fn take_gated(&self, network_id: &str) -> bool {
+        lock(&self.0.gated).set.remove(network_id)
+    }
+
     /// Leaves `refusal` for the request `request_id`, before the browser
     /// fails it; `recorded` when no call waits on it.
     pub(crate) fn leave(&self, request_id: &str, refusal: ErrorData, recorded: bool) {
@@ -1072,6 +1116,13 @@ impl PageEvents {
         shared.spawn(read(followed, Arc::clone(&shared), trace_capture));
         shared.spawn(document::watch_idle(Arc::clone(&shared)));
         Self { shared }
+    }
+
+    /// Marks that requests on this page are expected to pass through Fetch
+    /// gating so bypassed requests appear on the Timeline as `ungated`
+    /// (ADR 0089, zero `Fetch` messages).
+    pub(crate) fn expect_fetch(&self) {
+        self.shared.refusals.expect_fetch();
     }
 
     /// What the page's events do with each of its out-of-process frames and
@@ -2542,7 +2593,12 @@ fn file_chooser_opened(
 
 /// Builds a [`TimelineRecord`] for a completed browser request directly from
 /// its tracked request and response metadata without touching `emit_with`.
-fn timeline_network_record(shared: &Shared, tracked: &Tracked) -> TimelineRecord {
+fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked) -> TimelineRecord {
+    let was_gated = shared.refusals.take_gated(network_id);
+    let is_http =
+        tracked.request.url.starts_with("http://") || tracked.request.url.starts_with("https://");
+    let ungated =
+        shared.refusals.is_fetch_expected() && tracked.from_the_network && is_http && !was_gated;
     let status = tracked.response.as_ref().map(|resp| resp.status);
     let mime_type = tracked.response.as_ref().and_then(|resp| {
         resp.headers
@@ -2581,10 +2637,15 @@ fn timeline_network_record(shared: &Shared, tracked: &Tracked) -> TimelineRecord
         .filter(|text| !text.is_empty());
     TimelineRecord {
         page_id: Some(shared.page_id().0),
-        name: Some("network".to_owned()),
+        name: Some(if ungated {
+            "network.ungated".to_owned()
+        } else {
+            "network".to_owned()
+        }),
         url: Some(tracked.request.url.clone()),
         duration_ms: Some(duration_ms),
         outcome,
+        ungated: ungated.then_some(true),
         status,
         method: Some(tracked.request.method.clone()),
         level: Some("browser".to_owned()),
@@ -2658,7 +2719,7 @@ fn finished_request(
     } else if let Some(tracked) = state.requests.get_mut(network_id) {
         tracked.ended = Some(Ended::Finished);
         if shared.run.trace.is_timeline_active() {
-            trace_record = Some(timeline_network_record(shared, tracked));
+            trace_record = Some(timeline_network_record(shared, network_id, tracked));
         }
         let has_response = tracked.response.is_some();
         let emit_finished = will_emit(state, PageEventName::RequestFinished);

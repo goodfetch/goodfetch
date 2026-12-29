@@ -3,9 +3,11 @@
 
 use goodfetch_engine::CallContext;
 use goodfetch_engine::audit::Origin;
+use goodfetch_engine::run_trace::{RunTrace, TimelineRecord};
 use goodfetch_protocol::audit::{Actor, LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
-use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::lend::{AttachCutReason, CdpEndpointId};
+use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::run_trace::TimelineKind;
 use serde_json::json;
 
 use crate::approvals::record_login_audit;
@@ -128,5 +130,32 @@ pub(super) async fn record_lend_end_audit(
         .engine
         .audit()
         .record(&origin, &LENT_PAGE_ENDED, details, page.clock.timestamp())
+        .await;
+}
+
+pub(super) async fn record_lent_page_timeline(
+    run_trace: &RunTrace,
+    page_id: &PageId,
+    session_id: &SessionId,
+    cdp_endpoint_id: &CdpEndpointId,
+    reason: Option<AttachCutReason>,
+) {
+    if !run_trace.is_timeline_active() {
+        return;
+    }
+    let (name, outcome) = match reason {
+        None => ("lent_page.attached", "started"),
+        Some(_) => ("lent_page.ended", "ended"),
+    };
+    let _ = run_trace
+        .timeline_append(TimelineRecord {
+            page_id: Some(page_id.0.clone()),
+            session_id: Some(session_id.0.clone()),
+            name: Some(name.to_owned()),
+            outcome: Some(outcome.to_owned()),
+            reason: reason.map(|r| r.as_str().to_owned()),
+            message: Some(cdp_endpoint_id.0.clone()),
+            ..TimelineRecord::new(TimelineKind::LentPage)
+        })
         .await;
 }

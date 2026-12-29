@@ -97,6 +97,14 @@ impl<'a> Arrived<'a> {
         Ok(self.preamble.take().unwrap_or_default())
     }
 
+    /// Returns the page ID captured during the single-pass params/preamble read
+    /// without triggering a second decode (`E1.decodes == 1`). Must be called
+    /// after [`Self::preamble`].
+    pub(crate) fn cached_page(&self) -> Option<Cow<'a, str>> {
+        let page = self.page.get()?;
+        json_string(page.get())
+    }
+
     /// Checks what dispatch takes of them, once, and keeps the page they
     /// name: their own `page_id`, else their locator's.
     fn check(&self) -> Result<(), CallError> {

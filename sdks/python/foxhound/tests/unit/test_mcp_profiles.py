@@ -348,7 +348,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 33897,
+                "wire_bytes": 34035,
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
@@ -496,7 +496,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 249060,
+                "wire_bytes": 249198,
             },
         }
     )

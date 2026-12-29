@@ -6,11 +6,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::catalog::{
-    Authority, Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Setting,
-    Stability, ValueKind, schema_of,
+    Authority, Entries, Form, Operation, OperationClass, OperationKind, ProtocolVersion, Reach,
+    Setting, Stability, ValueKind, schema_of,
 };
+use crate::connection::CallCancelledDetails;
 use crate::open_value::UnknownValue;
 use crate::run::{RunId, RunParams};
+use crate::settings::SettingsLayer;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -112,6 +114,28 @@ pub enum TimelineKind {
     Network,
     /// Browser console message.
     Console,
+    /// Client operation call.
+    Call,
+    /// Human pause step.
+    HumanPause,
+    /// Hook call step.
+    Hook,
+    /// Failed program handler.
+    Handler,
+    /// Failed Agent tool call.
+    AgentTool,
+    /// Failed Success check.
+    SuccessCheck,
+    /// Consent answer from a Decision provider.
+    Consent,
+    /// Setting changed on resume.
+    SettingChanged,
+    /// Lent page attach lifecycle.
+    LentPage,
+    /// Refused CDP command.
+    RefusedCommand,
+    /// Navigation during a call.
+    Navigation,
     /// Unknown step kind from newer engine.
     #[serde(untagged)]
     #[schemars(skip)]
@@ -120,12 +144,23 @@ pub enum TimelineKind {
 
 impl TimelineKind {
     /// Known kinds in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 16] = [
         Self::Action,
         Self::Effect,
         Self::Frame,
         Self::Network,
         Self::Console,
+        Self::Call,
+        Self::HumanPause,
+        Self::Hook,
+        Self::Handler,
+        Self::AgentTool,
+        Self::SuccessCheck,
+        Self::Consent,
+        Self::SettingChanged,
+        Self::LentPage,
+        Self::RefusedCommand,
+        Self::Navigation,
     ];
 
     /// Its wire name.
@@ -137,9 +172,86 @@ impl TimelineKind {
             Self::Frame => "frame",
             Self::Network => "network",
             Self::Console => "console",
+            Self::Call => "call",
+            Self::HumanPause => "human_pause",
+            Self::Hook => "hook",
+            Self::Handler => "handler",
+            Self::AgentTool => "agent_tool",
+            Self::SuccessCheck => "success_check",
+            Self::Consent => "consent",
+            Self::SettingChanged => "setting_changed",
+            Self::LentPage => "lent_page",
+            Self::RefusedCommand => "refused_command",
+            Self::Navigation => "navigation",
             Self::Unknown(kind) => kind.as_str(),
         }
     }
+}
+
+/// How a Human pause on the Timeline ended (ADRs 0102 and 0113).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("open" = true), transform = crate::open_value::known_members)]
+#[non_exhaustive]
+pub enum TimelinePauseEnded {
+    /// Its `until` condition held.
+    Condition,
+    /// A person answered "Done".
+    Done,
+    /// A person handed control back.
+    HandBack,
+    /// A person declined the pause.
+    Declined,
+    /// Its timeout expired.
+    Timeout,
+    /// The program cancelled its own call with `$/cancel`.
+    Cancelled,
+    /// Another party or a closed parent ended the call (`call_cancelled`).
+    CallCancelled,
+    /// Unknown ending from a newer engine.
+    #[serde(untagged)]
+    #[schemars(skip)]
+    Unknown(UnknownValue),
+}
+
+impl TimelinePauseEnded {
+    /// Known endings in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Condition,
+        Self::Done,
+        Self::HandBack,
+        Self::Declined,
+        Self::Timeout,
+        Self::Cancelled,
+        Self::CallCancelled,
+    ];
+
+    /// Its wire name.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        match self {
+            Self::Condition => "condition",
+            Self::Done => "done",
+            Self::HandBack => "hand_back",
+            Self::Declined => "declined",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::CallCancelled => "call_cancelled",
+            Self::Unknown(value) => value.as_str(),
+        }
+    }
+}
+
+/// Exception type and message raised by a program's handler, Hook, Agent tool,
+/// or Success check (ADRs 0079, 0080, 0100, 0102, 0104).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TimelineException {
+    /// Program exception or error type name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_type: String,
+    /// Program exception or error message.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: String,
 }
 
 fn known_timeline_kinds<'de, D: Deserializer<'de>>(
@@ -218,6 +330,18 @@ pub struct TimelineStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub name: Option<String>,
+    /// Canonical catalog operation name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub operation: Option<String>,
+    /// Client form in which `name` is spelled (ADR 0099).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub client_form: Option<Form>,
+    /// Optional session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: Option<String>,
     /// Optional associated URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -230,6 +354,50 @@ pub struct TimelineStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub outcome: Option<String>,
+    /// True when cancelled by the program's own `$/cancel` (ADR 0080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub cancelled: Option<bool>,
+    /// Details when ended by `call_cancelled` (`by`, `closed`, `person`; ADR 0113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub call_cancelled: Option<CallCancelledDetails>,
+    /// How a Human pause ended (ADRs 0102 and 0113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pause_ended: Option<TimelinePauseEnded>,
+    /// Program exception type and message on handler, Hook, Agent tool, or Success check failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception: Option<TimelineException>,
+    /// Hook stage name (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub stage: Option<String>,
+    /// Settings layer for a setting changed on resume (ADR 0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub layer: Option<SettingsLayer>,
+    /// Reason for a Lent page end, refused command, pause, or consent decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<String>,
+    /// Person or Decision provider acting on this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub actor: Option<String>,
+    /// Destination URL of a navigation beside `page_navigated_during_call` (ADR 0114).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub navigated_to: Option<String>,
+    /// True when a network request bypassed the page's Fetch gate (ADR 0089).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub ungated: Option<bool>,
+    /// True when a network request came from a service worker (ADR 0121).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub service_worker: Option<bool>,
     /// Optional HTTP status code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

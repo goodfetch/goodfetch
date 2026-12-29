@@ -93,11 +93,11 @@ pub use goodfetch_collie_client::{
     TableCellScope, TableGrid, TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef,
     TableSection, TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation,
     TableTruncationReason, TablesFormat, TablesOptions, TextInput, TextLocationMatch, TextMatch,
-    TextOptions, TextPatternInvalidDetails, TextQuery, TimelineArtifact, TimelineKind,
-    TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact, UniqueSelectorFailureReason,
-    UnsentReason, UrlMatcher, UsageKind, VerifyWebhookOptions, WaitedFor, events, inspect_runs,
-    logging, new_planned_run_id, plugins, schemars, secret, settings, sort_needs_you_items,
-    stop_runs, verify_webhook, verify_webhook_with,
+    TextOptions, TextPatternInvalidDetails, TextQuery, TimelineArtifact, TimelineException,
+    TimelineKind, TimelinePauseEnded, TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+    UniqueSelectorFailureReason, UnsentReason, UrlMatcher, UsageKind, VerifyWebhookOptions,
+    WaitedFor, events, inspect_runs, logging, new_planned_run_id, plugins, schemars, secret,
+    settings, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

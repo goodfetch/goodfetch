@@ -413,6 +413,22 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 66
+title = "As a developer, I want each call on the Timeline shown in the form its Client wrote it (`page.waitForURL` from TypeScript, `page.wait_for_url` from Python, the CLI's command), so that I recognise my own program (ADR 0099)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 68
+title = "As a developer, I want each Human pause on the Timeline with how it ended (its condition, \"Done\", \"Hand back\", \"Decline\", its timeout, the program's cancel, or `call_cancelled` with `by` and `closed`), a call my own program cancelled shown as cancelled apart from `call_cancelled`, and a failed handler, Hook, Agent tool or Success check showing my code's exception type and message, so that a stuck login or a broken step is diagnosed (ADRs 0079, 0080, 0100, 0102, 0104, 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 69
 title = "As a user, I want a run that keeps no trace to carry the \"no trace\" mark, so that a missing trace is never a surprise."
 milestone = "M3 Browser automation"

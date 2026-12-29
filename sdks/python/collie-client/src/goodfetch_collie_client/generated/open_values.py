@@ -222,7 +222,7 @@ A value this package does not know, which a newer engine may send, is kept as re
 Experimental: outside semver until it is promoted (ADR 0030).
 """
 
-TimelineKind: TypeAlias = Literal["action", "effect", "frame", "network", "console"] | str
+TimelineKind: TypeAlias = Literal["action", "effect", "frame", "network", "console", "call", "human_pause", "hook", "handler", "agent_tool", "success_check", "consent", "setting_changed", "lent_page", "refused_command", "navigation"] | str
 """Kind of step recorded on a Run's Timeline.
 
 A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -232,6 +232,33 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `frame`: Periodic visual frame.
 - `network`: Network request or response.
 - `console`: Browser console message.
+- `call`: Client operation call.
+- `human_pause`: Human pause step.
+- `hook`: Hook call step.
+- `handler`: Failed program handler.
+- `agent_tool`: Failed Agent tool call.
+- `success_check`: Failed Success check.
+- `consent`: Consent answer from a Decision provider.
+- `setting_changed`: Setting changed on resume.
+- `lent_page`: Lent page attach lifecycle.
+- `refused_command`: Refused CDP command.
+- `navigation`: Navigation during a call.
+
+Experimental: outside semver until it is promoted (ADR 0030).
+"""
+
+TimelinePauseEnded: TypeAlias = Literal["condition", "done", "hand_back", "declined", "timeout", "cancelled", "call_cancelled"] | str
+"""How a Human pause on the Timeline ended (ADRs 0102 and 0113).
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `condition`: Its `until` condition held.
+- `done`: A person answered "Done".
+- `hand_back`: A person handed control back.
+- `declined`: A person declined the pause.
+- `timeout`: Its timeout expired.
+- `cancelled`: The program cancelled its own call with `$/cancel`.
+- `call_cancelled`: Another party or a closed parent ended the call (`call_cancelled`).
 
 Experimental: outside semver until it is promoted (ADR 0030).
 """

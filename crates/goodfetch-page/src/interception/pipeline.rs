@@ -40,8 +40,8 @@ use goodfetch_protocol::page::functions::{
     PAGE_VALUE_INVALID, PageValueDirection, PageValueInvalidDetails, PageValueKind,
 };
 use goodfetch_protocol::page::route::{
-    AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, RouteFetched,
-    RouteHandled, RouteId, RouteRequest,
+    AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, ROUTE_HANDLE,
+    RouteFetched, RouteHandled, RouteId, RouteRequest,
 };
 use goodfetch_protocol::page::{
     NAVIGATION_FAILED, NavigationFailedDetails, PageId, RequestFailed, ServiceWorkerRequest,
@@ -325,6 +325,9 @@ impl PageContext {
     /// Hands `paused` to the `fetch` that waits for its response, or runs it
     /// through the pipeline.
     fn dispatch_paused(self: &Arc<Self>, paused: PausedRequest, answering: &mut Answering) {
+        if let Some(network_id) = paused.network_id() {
+            self.refusals.mark_gated(network_id.as_str());
+        }
         let at_response = paused.at_response();
         if !at_response && self.main_document(&paused) {
             self.record_navigation_guard(&paused);
@@ -790,7 +793,15 @@ impl PageContext {
             let _ = self.send_on(&held, false).await;
         }
         for (route, url, mut sent) in watchers {
-            if let Err(ClientRequestError::Failed { message, .. }) = sent.answer().await {
+            if let Err(ClientRequestError::Failed {
+                code,
+                message,
+                details,
+                ..
+            }) = sent.answer().await
+            {
+                self.record_route_handler_failure(&url, &code, &message, &details)
+                    .await;
                 let live = route.fail(handler_failed(&url, &message));
                 self.remove(&route);
                 if live {
@@ -1189,7 +1200,15 @@ impl PageContext {
     ) -> Routed {
         let id = held.paused.id();
         match (ended, stage) {
-            (Err(ClientRequestError::Failed { message, .. }), _) => {
+            (
+                Err(ClientRequestError::Failed {
+                    code,
+                    message,
+                    details,
+                    ..
+                }),
+                _,
+            ) => {
                 if held.navigation {
                     self.state.note_navigation_observation(
                         held.paused.network_id().map(NetworkId::as_str),
@@ -1205,6 +1224,8 @@ impl PageContext {
                 }
                 // Its failure waits before the request fails, so the call
                 // waiting on it raises it; never sent half-changed.
+                self.record_route_handler_failure(held.url(), &code, &message, &details)
+                    .await;
                 self.handler_failed(route, held, &message);
                 self.fail(id, AbortReason::Failed).await;
                 Routed::Ended
@@ -1233,6 +1254,47 @@ impl PageContext {
         if live {
             self.state.leave(handler_failed(&url, message));
         }
+    }
+
+    async fn record_route_handler_failure(
+        &self,
+        url: &str,
+        code: &str,
+        message: &str,
+        details: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        if !self.run.lists.trace.is_timeline_active() {
+            return;
+        }
+        let exception =
+            goodfetch_engine::run_trace::extract_exception_from_details(details, message)
+                .unwrap_or_else(|| goodfetch_protocol::run_trace::TimelineException {
+                    exception_type: if code == PAGE_HANDLER_FAILED.name || code == "handler_failed"
+                    {
+                        "Error".to_owned()
+                    } else {
+                        code.to_owned()
+                    },
+                    message: message.to_owned(),
+                });
+        let page_id = match &self.sender {
+            Sender::Page(page_id) | Sender::Frame(page_id) => Some(page_id.borrow().0.clone()),
+            Sender::ServiceWorker { .. } | Sender::SharedWorker => None,
+        };
+        let _ = self
+            .run
+            .lists
+            .trace
+            .record_handler_failure(goodfetch_engine::run_trace::HandlerFailureEntry {
+                name: Some("route".to_owned()),
+                operation: Some(ROUTE_HANDLE.name.to_owned()),
+                page_id,
+                url: Some(url.to_owned()),
+                outcome: PAGE_HANDLER_FAILED.name.to_owned(),
+                exception,
+                message: None,
+            })
+            .await;
     }
 
     /// Takes `route` out of the page's and its Session's tables.

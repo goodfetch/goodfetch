@@ -198,7 +198,10 @@ async fn find_live_run(
     connection.runs.live(run_id).await.ok()
 }
 
-async fn run_of_call(runs_of_calls: &[Arc<dyn RunOfCall>], named: &Named) -> Option<RunId> {
+pub(super) async fn run_of_call(
+    runs_of_calls: &[Arc<dyn RunOfCall>],
+    named: &Named,
+) -> Option<RunId> {
     if let Some(session) = &named.session {
         return runs_of_calls
             .iter()

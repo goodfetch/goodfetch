@@ -2137,6 +2137,10 @@ pub struct Runs {
     /// lock-free on the E1 JSON-RPC dispatch path so non-Recipe traffic pays
     /// a single atomic load.
     collie_recipes: Arc<crate::sync::AtomicU64>,
+    /// How many live Runs currently have an active Run trace Timeline
+    /// (`trace.keep != never`), checked lock-free on E1 JSON-RPC dispatch so
+    /// non-Run traffic pays a single atomic load.
+    active_timelines: Arc<crate::sync::AtomicU64>,
     /// The per-user Politeness file/store shared across Runs and read-only operations.
     politeness: Arc<SharedPoliteness>,
     /// Becomes `true` once the registry finishes its startup writes
@@ -2599,6 +2603,7 @@ impl Runs {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (live_count, live) = watch::channel(0);
         let collie_recipes = Arc::new(crate::sync::AtomicU64::new(0));
+        let active_timelines = Arc::new(crate::sync::AtomicU64::new(0));
         let (startup_done_tx, startup_done) = watch::channel(false);
         let readers = Arc::clone(setup.engine.owner());
         let limits = Limits {
@@ -2643,6 +2648,7 @@ impl Runs {
             registry: Arc::new(owner.part("Run registry")),
             live,
             collie_recipes: Arc::clone(&collie_recipes),
+            active_timelines: Arc::clone(&active_timelines),
             politeness: Arc::clone(&politeness),
             startup_done,
         };
@@ -2658,6 +2664,7 @@ impl Runs {
             live: BTreeMap::new(),
             live_count,
             collie_recipes,
+            active_timelines,
             ended: EndedRuns::new(),
             runs: runs.downgrade(),
             limits: Arc::clone(&runs.limits),
@@ -4694,6 +4701,11 @@ impl Runs {
         self.collie_recipes.load(crate::sync::Ordering::Acquire) > 0
     }
 
+    /// Whether any live Run currently has an active Timeline (`trace.keep != never`).
+    pub(crate) fn has_active_timelines(&self) -> bool {
+        self.active_timelines.load(crate::sync::Ordering::Acquire) > 0
+    }
+
     /// Downloads a remote object-storage Checkpoint (`s3://`, `gs://`, `az://`)
     /// into a temporary staging file in `run_id`'s folder using `settings` (or
     /// the machine's settings snapshot when `None`). Returns `Ok(None)` when
@@ -5213,6 +5225,9 @@ struct Live {
     /// Whether this Run was counted in `Registry::collie_recipes` when it
     /// went live, stored here so `ended` decrements even after `run.take()`.
     collie_recipe_run: bool,
+    /// Whether this Run was counted in `Registry::active_timelines` when it
+    /// went live.
+    active_timeline: bool,
 }
 
 /// A raw ending call queued for a Run whose end is already decided: either its
@@ -5405,6 +5420,8 @@ struct Registry {
     live_count: watch::Sender<usize>,
     /// Shared lock-free count of live Collie-named Recipe runs (ADR 0096).
     collie_recipes: Arc<crate::sync::AtomicU64>,
+    /// Shared lock-free count of live Runs with an active Timeline.
+    active_timelines: Arc<crate::sync::AtomicU64>,
     /// What it keeps of the Runs this engine ended: nothing of most
     /// (`runs::ended`).
     ended: EndedRuns,
@@ -5538,6 +5555,18 @@ async fn trace_changes(run: &LiveRun, changed: &[ChangedSetting]) {
                 %error,
                 key = change.key,
                 "a changed setting cannot be written to the Run trace"
+            );
+        }
+        if let Err(error) = run
+            .shared
+            .trace
+            .timeline_setting_changed(change.key, change.layer, change.epoch)
+            .await
+        {
+            tracing::warn!(
+                %error,
+                key = change.key,
+                "a changed setting cannot be written to the Run trace Timeline"
             );
         }
     }
@@ -6350,6 +6379,10 @@ impl Registry {
         if let Some(live) = self.live.remove(&run_id) {
             if live.collie_recipe_run {
                 self.collie_recipes
+                    .fetch_sub(1, crate::sync::Ordering::Release);
+            }
+            if live.active_timeline {
+                self.active_timelines
                     .fetch_sub(1, crate::sync::Ordering::Release);
             }
             self.setup.engine.blocking_off().clear_run(&run_id);
@@ -8368,6 +8401,11 @@ impl Registry {
             self.collie_recipes
                 .fetch_add(1, crate::sync::Ordering::Release);
         }
+        if run.shared.trace.is_timeline_active() {
+            live.active_timeline = true;
+            self.active_timelines
+                .fetch_add(1, crate::sync::Ordering::Release);
+        }
         watch_safe_points(&run, timeout, live.ended_by);
         self.setup.metrics.run_live(live.kind);
         self.watch_panics(&live, &run);
@@ -8462,6 +8500,7 @@ impl Registry {
             essential_folder: None,
             closing_endings: None,
             collie_recipe_run: false,
+            active_timeline: false,
         };
         let row = self.index_row(&live, Lifecycle::Running, None);
         let index = self.setup.engine.run_index().clone();
@@ -8523,6 +8562,7 @@ impl Registry {
             essential_folder: None,
             closing_endings: None,
             collie_recipe_run: false,
+            active_timeline: false,
         };
         let row = self.index_row(&live, lifecycle, None);
         let index = self.setup.engine.run_index().clone();

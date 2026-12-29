@@ -991,7 +991,7 @@ impl ClosedValue {
 }
 
 /// What `call_cancelled` details (ADR 0113).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CallCancelledDetails {
     /// Who stopped the call.
     #[schemars(extend("arrived_in" = "0.1"))]

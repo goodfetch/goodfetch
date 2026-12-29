@@ -10,8 +10,13 @@ use std::path::Path;
 
 use data_encoding::{BASE64, HEXLOWER};
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_protocol::catalog::Form;
+use goodfetch_protocol::connection::CallCancelledDetails;
 use goodfetch_protocol::home::RUN_TRACE_SEGMENT_PREFIX;
-use goodfetch_protocol::run_trace::{TimelineArtifact, TimelineKind, TimelineStep};
+use goodfetch_protocol::run_trace::{
+    TimelineArtifact, TimelineException, TimelineKind, TimelinePauseEnded, TimelineStep,
+};
+use goodfetch_protocol::settings::SettingsLayer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -167,6 +172,15 @@ pub struct TimelineRecord {
     /// Optional action, effect, or event name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Canonical catalog operation name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Client form in which `name` is spelled (ADR 0099).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_form: Option<Form>,
+    /// Optional session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Optional URL associated with this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -176,6 +190,39 @@ pub struct TimelineRecord {
     /// Optional outcome or error code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// True when cancelled by the program's own `$/cancel` (ADR 0080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    /// Details when ended by `call_cancelled` (ADR 0113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_cancelled: Option<CallCancelledDetails>,
+    /// How a Human pause ended (ADRs 0102 and 0113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_ended: Option<TimelinePauseEnded>,
+    /// Program exception type and message on handler, Hook, Agent tool, or Success check failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception: Option<TimelineException>,
+    /// Hook stage name (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Settings layer for a setting changed on resume (ADR 0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<SettingsLayer>,
+    /// Reason for a Lent page end, refused command, pause, or consent decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Person or Decision provider acting on this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Destination URL of a navigation beside `page_navigated_during_call` (ADR 0114).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigated_to: Option<String>,
+    /// True when a network request bypassed the page's Fetch gate (ADR 0089).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ungated: Option<bool>,
+    /// True when a network request came from a service worker (ADR 0121).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_worker: Option<bool>,
     /// Optional HTTP status code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
@@ -211,9 +258,23 @@ impl TimelineRecord {
             timestamp: String::new(),
             page_id: None,
             name: None,
+            operation: None,
+            client_form: None,
+            session_id: None,
             url: None,
             duration_ms: None,
             outcome: None,
+            cancelled: None,
+            call_cancelled: None,
+            pause_ended: None,
+            exception: None,
+            stage: None,
+            layer: None,
+            reason: None,
+            actor: None,
+            navigated_to: None,
+            ungated: None,
+            service_worker: None,
             status: None,
             method: None,
             level: None,
@@ -234,9 +295,23 @@ impl TimelineRecord {
             timestamp: self.timestamp.clone(),
             page_id: self.page_id.clone(),
             name: self.name.clone(),
+            operation: self.operation.clone(),
+            client_form: self.client_form,
+            session_id: self.session_id.clone(),
             url: self.url.clone(),
             duration_ms: self.duration_ms,
             outcome: self.outcome.clone(),
+            cancelled: self.cancelled,
+            call_cancelled: self.call_cancelled.clone(),
+            pause_ended: self.pause_ended.clone(),
+            exception: self.exception.clone(),
+            stage: self.stage.clone(),
+            layer: self.layer,
+            reason: self.reason.clone(),
+            actor: self.actor.clone(),
+            navigated_to: self.navigated_to.clone(),
+            ungated: self.ungated,
+            service_worker: self.service_worker,
             status: self.status,
             method: self.method.clone(),
             level: self.level.clone(),

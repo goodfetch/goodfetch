@@ -1017,6 +1017,7 @@ pub(crate) async fn act(
     // its optional Timeline capture stage send counts on its kind's row
     // (`C3.commands`, ADR 0140).
     let operation = request.operation;
+    let form = request.form;
     let owner = request.owner;
     let trace = request.trace;
     let started = trace.map(|_| clock.now());
@@ -1078,61 +1079,80 @@ pub(crate) async fn act(
     }
     .await;
     if let Some(trace) = trace {
-        Box::pin(record_action_trace(
+        Box::pin(record_action_trace(ActionTraceInput {
             trace,
-            &counted_page,
+            counted_page: &counted_page,
             owner,
             clock,
             started,
             operation,
-            &outcome,
-        ))
+            form,
+            outcome: &outcome,
+        }))
         .await;
     }
     outcome
 }
 
+struct ActionTraceInput<'a> {
+    trace: TraceAction<'a>,
+    counted_page: &'a PageDriver,
+    owner: &'a PageOwner,
+    clock: &'a Clock,
+    started: Option<Instant>,
+    operation: &'a str,
+    form: Form,
+    outcome: &'a Result<Acted, CallError>,
+}
+
 /// Records the outcome of a guarded action into the Run trace Timeline,
 /// skipping blocking post-action CDP capture on expired/cancelled/crashed
 /// outcomes so the caller gets its error at the deadline (ADR 0080).
-async fn record_action_trace(
-    trace: TraceAction<'_>,
-    counted_page: &PageDriver,
-    owner: &PageOwner,
-    clock: &Clock,
-    started: Option<Instant>,
-    operation: &str,
-    outcome: &Result<Acted, CallError>,
-) {
-    let completed_at = clock.now();
-    let duration_ms = started.map_or(0, |t| {
+async fn record_action_trace(input: ActionTraceInput<'_>) {
+    let completed_at = input.clock.now();
+    let duration_ms = input.started.map_or(0, |t| {
         u64::try_from(completed_at.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
     });
-    let (outcome_label, capture) = match outcome {
+    let (outcome_label, call_cancelled, capture) = match input.outcome {
         Ok(_) => (
             Some("ok".to_owned()),
+            None,
             crate::cdp::trace_capture::ActionCapture::WithCdp,
         ),
         Err(error) => {
             let code = error.code();
+            let details = (code == goodfetch_protocol::connection::CALL_CANCELLED.name)
+                .then(|| {
+                    error.details().and_then(|map| {
+                        serde_json::from_value::<
+                            goodfetch_protocol::connection::CallCancelledDetails,
+                        >(serde_json::Value::Object(map.clone()))
+                        .ok()
+                    })
+                })
+                .flatten();
             (
                 Some(code.to_owned()),
+                details,
                 crate::cdp::trace_capture::ActionCapture::for_error_code(code),
             )
         }
     };
-    trace
+    input
+        .trace
         .stage
         .record_action(
-            counted_page,
-            trace.latest_frame,
+            input.counted_page,
+            input.trace.latest_frame,
             completed_at,
             crate::cdp::trace_capture::ActionTrace {
-                page_id: trace.page_id,
-                operation,
-                url: owner.current_url(),
+                page_id: input.trace.page_id,
+                operation: input.operation,
+                form: input.form,
+                url: input.owner.current_url(),
                 duration_ms,
                 outcome: outcome_label,
+                call_cancelled,
                 capture,
             },
         )

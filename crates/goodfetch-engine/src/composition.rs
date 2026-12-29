@@ -86,6 +86,7 @@ pub struct CallContext {
     channels: Option<Arc<CallChannels>>,
     acting_for_model: bool,
     call_form: Option<Form>,
+    timeline_recorded: Option<Arc<crate::sync::AtomicBool>>,
 }
 
 /// What only a streaming handler's or an input-taking handler's calls
@@ -331,7 +332,33 @@ impl CallContext {
             channels: channels.map(Arc::new),
             acting_for_model,
             call_form: None,
+            timeline_recorded: None,
         }
+    }
+
+    /// Attaches a per-call flag allowing handlers that emit their own richer
+    /// Timeline step (`Action`, `Effect`, `HumanPause`) to prevent duplicate
+    /// generic `Call` step recording on RPC completion (ADR 0099).
+    #[must_use]
+    pub(crate) fn with_timeline_recorded(mut self, flag: Arc<crate::sync::AtomicBool>) -> Self {
+        self.timeline_recorded = Some(flag);
+        self
+    }
+
+    /// Marks that this call has already recorded its own step on the Run
+    /// trace Timeline so generic RPC call recording skips emitting a duplicate
+    /// `Call` step.
+    pub fn mark_timeline_recorded(&self) {
+        if let Some(flag) = &self.timeline_recorded {
+            flag.store(true, crate::sync::Ordering::Release);
+        }
+    }
+
+    /// Returns the shared Timeline-recorded flag for this call, if tracking
+    /// is active (e.g. for cancellation `Drop` guards such as `page.pause`).
+    #[must_use]
+    pub fn timeline_recorded_flag(&self) -> Option<Arc<crate::sync::AtomicBool>> {
+        self.timeline_recorded.clone()
     }
 
     /// Applies per-call metadata (`_meta.acting_for_model`, `_meta.form`)

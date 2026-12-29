@@ -119,6 +119,20 @@ pub fn operation(form: Form, name: &str) -> String {
     name.split('.').map(spell).collect::<Vec<_>>().join(".")
 }
 
+/// An operation's name as `form`'s Client wrote it on the Timeline (ADR 0099):
+/// each SDK's own spelling (`page.waitForURL` in TypeScript, `page.wait_for_url`
+/// in Python and Rust), the CLI's command words (`page wait-for-url`), an MCP
+/// or adapter tool's underscored name (`page_wait_for_url`), and the catalog's
+/// canonical name for every other form.
+#[must_use]
+pub fn timeline_call(form: Form, name: &str) -> String {
+    match form {
+        Form::Typescript | Form::Python | Form::Rust | Form::Catalog => operation(form, name),
+        Form::Cli => name.replace('.', " ").replace('_', "-"),
+        Form::Tool => name.replace('.', "_"),
+    }
+}
+
 /// A setting key (ADR 0083) as `form`'s user sets it: `crawl.payload.max_size`
 /// gives `crawl.payload.maxSize` in TypeScript, stays so in Python, whose
 /// segments are dict keys and escape no keyword, and gives the module path
@@ -214,7 +228,7 @@ mod tests {
 
     use super::{
         Form, INITIALISMS, camel, event, listened, operation, parameter, pascal, rust_snake,
-        rust_type, setting, snake,
+        rust_type, setting, snake, timeline_call,
     };
     use crate::page::events::{PAGE_PAGE_ERROR, PAGE_WEB_SOCKET};
 
@@ -469,6 +483,28 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(operation(form, name), expected);
+    }
+
+    /// A Timeline call name reads as the Client that sent it wrote it
+    /// (ADR 0099): TypeScript camelCase with initialisms, Python/Rust snake
+    /// case with keyword escapes, CLI space-and-hyphen command words, MCP
+    /// underscore tool names, and canonical catalog names otherwise.
+    #[rstest]
+    #[case::typescript(Form::Typescript, "page.wait_for_url", "page.waitForURL")]
+    #[case::python(Form::Python, "page.wait_for_url", "page.wait_for_url")]
+    #[case::rust(Form::Rust, "page.wait_for_url", "page.wait_for_url")]
+    #[case::cli(Form::Cli, "page.wait_for_url", "page wait-for-url")]
+    #[case::tool(Form::Tool, "page.wait_for_url", "page_wait_for_url")]
+    #[case::catalog(Form::Catalog, "page.wait_for_url", "page.wait_for_url")]
+    #[case::cli_multi_word_ns(Form::Cli, "key_value_store.get_value", "key-value-store get-value")]
+    #[case::python_keyword(Form::Python, "route.continue", "route.continue_")]
+    #[case::rust_keyword(Form::Rust, "route.continue", "route.r#continue")]
+    fn a_timeline_call_spells_by_its_callers_form(
+        #[case] form: Form,
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(timeline_call(form, name), expected);
     }
 
     /// A setting key reads as its caller sets it (ADR 0099's casing table):

@@ -795,6 +795,8 @@ pub(super) struct PageState {
     /// Handle into the page's events for staging response-stage wire bytes
     /// and checking whether a non-document request's response is wanted.
     pub(super) bodies: PageBodies,
+    /// Shared refusal and Fetch-gating tracker handed to [`PageEvents`].
+    refusals: Refusals,
     /// Active discovery-click capture (issue 1087): when set, main-frame
     /// navigations, popup first requests and unsafe requests (`method` not
     /// `GET`/`HEAD`/`OPTIONS`) are recorded and aborted unsent inline on the
@@ -972,6 +974,7 @@ fn worker_page_state(
         on_document: None,
         charset_refetch: None,
         bodies: PageBodies::default(),
+        refusals: Refusals::default(),
         discovery: Mutex::owned(None, owner.clone()),
         caching: session.caching.clone(),
         pending_cache: Mutex::owned(None, owner.clone()),
@@ -1559,6 +1562,7 @@ impl PageState {
                 };
                 let cdp = CdpPage::of(&driver);
                 cdp.pause_requests_opening().await?;
+                self.refusals.expect_fetch();
                 let frames = {
                     let mut deferred = lock(&self.deferred_frames);
                     deferred.fetch_enabled = true;
@@ -1991,6 +1995,7 @@ impl Interception {
         if needs_fetch {
             cdp.pause_requests_opening().await?;
             let _ = state.fetch_active.set(());
+            state.refusals.expect_fetch();
         } else {
             // A clean relayed page pauses nothing: prime the Session's browser
             // context with the relay's credentials once so requests go straight
@@ -2112,7 +2117,7 @@ impl Interception {
             scriptlets,
         } = rules;
         let PageHooks {
-            refusals: _,
+            refusals,
             bodies,
             on_document,
             charset_refetch,
@@ -2153,6 +2158,7 @@ impl Interception {
             on_document,
             charset_refetch,
             bodies,
+            refusals,
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),

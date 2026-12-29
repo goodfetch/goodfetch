@@ -824,14 +824,31 @@ async fn handled(
                     Answer::Released
                 }
                 Err(ClientRequestError::Failed { code, retryable, message, details }) => {
-                    match escaped_refusal(&code, &details) {
-                        Some(reason) => Answer::Refused(reason),
-                        None => Answer::failed(AttemptFailure::entered(
+                    if let Some(reason) = escaped_refusal(&code, &details) {
+                        Answer::Refused(reason)
+                    } else {
+                        record_handler_failure_timeline(
+                            run,
+                            params,
+                            &code,
+                            &message,
+                            Some(&details),
+                        )
+                        .await;
+                        Answer::failed(AttemptFailure::entered(
                             code, retryable, message, details,
-                        )),
+                        ))
                     }
                 }
                 Err(ClientRequestError::Malformed(message)) => {
+                    record_handler_failure_timeline(
+                        run,
+                        params,
+                        HANDLER_FAILED.name,
+                        &message,
+                        None,
+                    )
+                    .await;
                     Answer::failed(AttemptFailure::named(HANDLER_FAILED.name, false, message))
                 }
                 Err(_) => Answer::ClientGone,
@@ -848,6 +865,40 @@ async fn handled(
         },
     };
     (answer, sent_at)
+}
+
+async fn record_handler_failure_timeline(
+    run: &CrawlRun,
+    params: &CrawlRequestHandleParams,
+    code: &str,
+    message: &str,
+    details: Option<&Map<String, Value>>,
+) {
+    if !run.trace().is_timeline_active() {
+        return;
+    }
+    let exception = details
+        .and_then(|map| goodfetch_engine::run_trace::extract_exception_from_details(map, message))
+        .unwrap_or_else(|| goodfetch_protocol::run_trace::TimelineException {
+            exception_type: match details {
+                None => "MalformedAnswer".to_owned(),
+                Some(_) if code == HANDLER_FAILED.name => "Error".to_owned(),
+                Some(_) => code.to_owned(),
+            },
+            message: message.to_owned(),
+        });
+    let _ = run
+        .trace()
+        .record_handler_failure(goodfetch_engine::run_trace::HandlerFailureEntry {
+            name: Some(params.crawl_request.label.clone()),
+            operation: Some(CRAWL_REQUEST_HANDLE.name.to_owned()),
+            page_id: Some(params.page_id.0.clone()),
+            url: Some(params.crawl_request.url.clone()),
+            outcome: code.to_owned(),
+            exception,
+            message: None,
+        })
+        .await;
 }
 
 fn given_back(code: &str, details: &Map<String, Value>) -> bool {

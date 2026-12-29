@@ -85,7 +85,8 @@ use goodfetch_protocol::home::{
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::run_trace::{NoTraceMark, TraceKeep};
+use goodfetch_protocol::run_trace::{NoTraceMark, TimelineException, TimelineKind, TraceKeep};
+use goodfetch_protocol::settings::SettingsLayer;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
@@ -652,6 +653,18 @@ impl RunTrace {
         self.written(log, line).await
     }
 
+    fn prepare_timeline_line(&self, mut record: TimelineRecord) -> io::Result<(u64, Vec<u8>)> {
+        if record.seq == 0 {
+            record.seq = self.next_timeline_seq();
+        }
+        if record.timestamp.is_empty() {
+            record.timestamp = self.timestamp_now();
+        }
+        let seq = record.seq;
+        let line = self.encode_timeline_record(record)?;
+        Ok((seq, line))
+    }
+
     /// Encodes and masks `record`, writes it to the active Timeline segment,
     /// and waits until it is flushed to disk so an immediate `run.timeline`
     /// read observes it. Does nothing when [`Self::is_timeline_active`] is
@@ -666,18 +679,11 @@ impl RunTrace {
     ///
     /// Dropping the future stops waiting; a line already sent to the writer
     /// still finishes writing.
-    pub async fn timeline_append(&self, mut record: TimelineRecord) -> io::Result<()> {
+    pub async fn timeline_append(&self, record: TimelineRecord) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
         }
-        if record.seq == 0 {
-            record.seq = self.next_timeline_seq();
-        }
-        if record.timestamp.is_empty() {
-            record.timestamp = self.timestamp_now();
-        }
-        let seq = record.seq;
-        let line = self.encode_timeline_record(record)?;
+        let (seq, line) = self.prepare_timeline_line(record)?;
         self.write_timeline_line(seq, line, true).await
     }
 
@@ -689,19 +695,12 @@ impl RunTrace {
     /// # Cancel safety
     ///
     /// Dropping the future before the channel accepts the entry drops it.
-    pub async fn timeline_enqueue(&self, mut record: TimelineRecord) {
+    pub async fn timeline_enqueue(&self, record: TimelineRecord) {
         if !self.is_timeline_active() {
             return;
         }
-        if record.seq == 0 {
-            record.seq = self.next_timeline_seq();
-        }
-        if record.timestamp.is_empty() {
-            record.timestamp = self.timestamp_now();
-        }
-        let seq = record.seq;
-        let line = match self.encode_timeline_record(record) {
-            Ok(line) => line,
+        let (seq, line) = match self.prepare_timeline_line(record) {
+            Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(%error, "a Timeline record of the Run trace cannot be encoded");
                 return;
@@ -710,6 +709,54 @@ impl RunTrace {
         if let Err(error) = self.write_timeline_line(seq, line, false).await {
             tracing::warn!(%error, "the Run trace did not take a Timeline record");
         }
+    }
+
+    /// Ensures the Run trace writer actor is started when Timeline recording is
+    /// active so subsequent synchronous [`Self::timeline_try_enqueue`] calls
+    /// (such as `Drop` cancellation guards) enqueue in strict FIFO order ahead
+    /// of any later `run.timeline` flush without spawning.
+    pub async fn ensure_timeline_writer(&self) {
+        if !self.is_timeline_active() {
+            return;
+        }
+        let _ = self.writer().await;
+    }
+
+    /// Encodes and masks `record` and enqueues it onto the Timeline segment
+    /// writer synchronously when its writer is already started, falling back to
+    /// a tracked task on the Run's owner if the mailbox is full or unstarted.
+    /// Does nothing when [`Self::is_timeline_active`] is false
+    /// (`E5.formatting_off == 0`).
+    pub fn timeline_try_enqueue(&self, record: TimelineRecord) {
+        if !self.is_timeline_active() {
+            return;
+        }
+        let (seq, line) = match self.prepare_timeline_line(record) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error, "a Timeline record of the Run trace cannot be encoded");
+                return;
+            }
+        };
+        if let Some(mirror) = &self.0.mirror {
+            mirror.try_send(RUN_TRACE_SEGMENT_PREFIX, &line);
+        }
+        let entry = Entry::TimelineAppend {
+            seq,
+            line,
+            written: None,
+        };
+        let entry = match self.0.writer.get() {
+            None => entry,
+            Some(writer) => match writer.try_send(entry) {
+                Ok(()) | Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(entry)) => entry,
+            },
+        };
+        let trace = self.clone();
+        self.0.owner.spawn(async move {
+            let _ = trace.sent(entry).await;
+        });
     }
 
     /// Flushes the active Timeline segment and returns metadata for all
@@ -1000,6 +1047,161 @@ impl RunTrace {
         }
         let mut entry = serde_json::to_value(change)?;
         self.written_masked(Log::Settings, &mut entry).await
+    }
+
+    /// Appends a Timeline `setting_changed` step for a setting changed on
+    /// resume with its layer and run epoch — never its value (ADR 0102).
+    /// No-op when Timeline recording is inactive (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn timeline_setting_changed(
+        &self,
+        key: &str,
+        layer: SettingsLayer,
+        epoch: u64,
+    ) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            name: Some(key.to_owned()),
+            layer: Some(layer),
+            outcome: Some("changed".to_owned()),
+            message: Some(format!("epoch {epoch}")),
+            ..TimelineRecord::new(TimelineKind::SettingChanged)
+        })
+        .await
+    }
+
+    /// Records one Hook call by stage and name on the Timeline, including the
+    /// program's exception type and message when it failed (ADRs 0102 and 0104).
+    /// No-op when Timeline recording is inactive (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn record_hook_call(&self, entry: HookTimelineEntry) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            page_id: entry.page_id,
+            name: Some(entry.name),
+            stage: Some(entry.stage),
+            url: entry.url,
+            duration_ms: entry.duration_ms,
+            outcome: Some(entry.outcome),
+            exception: entry.exception,
+            message: entry.message,
+            ..TimelineRecord::new(TimelineKind::Hook)
+        })
+        .await
+    }
+
+    /// Records one failed program handler on the Timeline with its exception
+    /// type and message (ADRs 0079, 0080, 0102, 0104).
+    /// No-op when Timeline recording is inactive (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn record_handler_failure(&self, entry: HandlerFailureEntry) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            page_id: entry.page_id,
+            name: entry.name,
+            operation: entry.operation,
+            url: entry.url,
+            outcome: Some(entry.outcome),
+            exception: Some(entry.exception),
+            message: entry.message,
+            ..TimelineRecord::new(TimelineKind::Handler)
+        })
+        .await
+    }
+
+    /// Records a failed Agent tool call on the Timeline with the program's
+    /// exception type and message (`agent_tool_failed`; ADRs 0079 and 0100).
+    /// No-op when Timeline recording is inactive (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn record_agent_tool_failure(
+        &self,
+        tool: &str,
+        page_id: Option<String>,
+        url: Option<String>,
+        exception: TimelineException,
+    ) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            page_id,
+            name: Some(tool.to_owned()),
+            url,
+            outcome: Some("agent_tool_failed".to_owned()),
+            exception: Some(exception),
+            ..TimelineRecord::new(TimelineKind::AgentTool)
+        })
+        .await
+    }
+
+    /// Records a failed Success check on the Timeline with the program's
+    /// exception type and message (`success_check_threw`; ADRs 0079 and 0100).
+    /// No-op when Timeline recording is inactive (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn record_success_check_failure(
+        &self,
+        check_name: Option<String>,
+        page_id: Option<String>,
+        url: Option<String>,
+        exception: TimelineException,
+    ) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            page_id,
+            name: check_name,
+            url,
+            outcome: Some("success_check_threw".to_owned()),
+            exception: Some(exception),
+            ..TimelineRecord::new(TimelineKind::SuccessCheck)
+        })
+        .await
+    }
+
+    /// Records a consent answer chosen by a Decision provider on the Timeline
+    /// (ADR 0048). No-op when Timeline recording is inactive
+    /// (`E5.formatting_off == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing to the Timeline segment fails.
+    pub async fn record_consent_decision(&self, entry: ConsentDecisionEntry) -> io::Result<()> {
+        if !self.is_timeline_active() {
+            return Ok(());
+        }
+        self.timeline_append(TimelineRecord {
+            page_id: entry.page_id,
+            name: Some(entry.action.clone()),
+            url: entry.url,
+            outcome: Some(entry.action),
+            actor: Some(entry.provider),
+            reason: entry.reason,
+            message: Some(entry.domain),
+            ..TimelineRecord::new(TimelineKind::Consent)
+        })
+        .await
     }
 
     /// Appends `call`, one call a Plugin kind's driver made into an
@@ -1696,11 +1898,24 @@ fn mask_timeline_record(record: &mut TimelineRecord, masks: &Masks) {
     mask_string(&mut record.timestamp, masks);
     mask_opt_string(&mut record.page_id, masks);
     mask_opt_string(&mut record.name, masks);
+    mask_opt_string(&mut record.operation, masks);
+    mask_opt_string(&mut record.session_id, masks);
     mask_opt_string(&mut record.url, masks);
     mask_opt_string(&mut record.outcome, masks);
+    mask_opt_string(&mut record.stage, masks);
+    mask_opt_string(&mut record.reason, masks);
+    mask_opt_string(&mut record.actor, masks);
+    mask_opt_string(&mut record.navigated_to, masks);
     mask_opt_string(&mut record.method, masks);
     mask_opt_string(&mut record.level, masks);
     mask_opt_string(&mut record.message, masks);
+    if let Some(cancelled) = record.call_cancelled.as_mut() {
+        mask_opt_string(&mut cancelled.person, masks);
+    }
+    if let Some(exception) = record.exception.as_mut() {
+        mask_string(&mut exception.exception_type, masks);
+        mask_string(&mut exception.message, masks);
+    }
     if let Some(network) = record.network.as_mut() {
         mask_opt_string(&mut network.resource_type, masks);
         mask_opt_string(&mut network.mime_type, masks);
@@ -1732,6 +1947,97 @@ fn mask_timeline_record(record: &mut TimelineRecord, masks: &Masks) {
             }
         }
     }
+}
+
+/// Metadata for recording one Hook call on the Timeline (ADR 0104).
+#[derive(Clone, Debug)]
+pub struct HookTimelineEntry {
+    /// Hook stage name (e.g. `before_navigation`, `before_request`, `after_response`).
+    pub stage: String,
+    /// Hook name.
+    pub name: String,
+    /// Optional page ID.
+    pub page_id: Option<String>,
+    /// Optional URL associated with the Hook call.
+    pub url: Option<String>,
+    /// Optional duration in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// Outcome (`"ok"`, `"skipped"`, `"blocked"`, `"hook_failed"`, etc.).
+    pub outcome: String,
+    /// Program exception type and message when the Hook failed.
+    pub exception: Option<TimelineException>,
+    /// Optional concise note.
+    pub message: Option<String>,
+}
+
+/// Metadata for recording one failed program handler on the Timeline
+/// (ADRs 0079, 0080, 0102, 0104).
+#[derive(Clone, Debug)]
+pub struct HandlerFailureEntry {
+    /// Handler name or label (e.g. route pattern, dialog, crawl label, plugin handler name).
+    pub name: Option<String>,
+    /// Optional canonical operation or handler request name (e.g. `crawl_request.handle`, `route.handle`).
+    pub operation: Option<String>,
+    /// Optional page ID.
+    pub page_id: Option<String>,
+    /// Optional URL associated with the handler invocation.
+    pub url: Option<String>,
+    /// Error code (`"handler_failed"`, `"page_handler_failed"`, `"<kind>_handler_failed"`, etc.).
+    pub outcome: String,
+    /// Program exception type and message.
+    pub exception: TimelineException,
+    /// Optional concise context message.
+    pub message: Option<String>,
+}
+
+/// Metadata for recording one consent answer chosen by a Decision provider on
+/// the Timeline (ADR 0048).
+#[derive(Clone, Debug)]
+pub struct ConsentDecisionEntry {
+    /// Decision provider name.
+    pub provider: String,
+    /// Site domain.
+    pub domain: String,
+    /// Consent answer chosen (e.g. `"reject"`, `"accept"`, `"read_past"`, `"leave"`).
+    pub action: String,
+    /// Optional reason from the Decision provider.
+    pub reason: Option<String>,
+    /// Optional page ID.
+    pub page_id: Option<String>,
+    /// Optional URL.
+    pub url: Option<String>,
+}
+
+/// Extracts a [`TimelineException`] from a JSON-RPC error's `details` map when
+/// it carries `exception_type` / `type` and `exception_message` / `message`.
+#[must_use]
+pub fn extract_exception_from_details(
+    details: &serde_json::Map<String, serde_json::Value>,
+    fallback_message: &str,
+) -> Option<TimelineException> {
+    let exception_type = details
+        .get("exception_type")
+        .or_else(|| details.get("type"))
+        .or_else(|| details.get("error_type"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let message = details
+        .get("exception_message")
+        .or_else(|| details.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback_message);
+    Some(TimelineException {
+        exception_type: exception_type.to_owned(),
+        message: message.to_owned(),
+    })
+}
+
+/// Extracts a [`TimelineException`] from a wire [`goodfetch_protocol::jsonrpc::ErrorObject`].
+#[must_use]
+pub fn extract_exception_from_error(
+    error: &goodfetch_protocol::jsonrpc::ErrorObject,
+) -> Option<TimelineException> {
+    extract_exception_from_details(&error.data.details, &error.message)
 }
 
 /// The writer's state, on its actor: each file's buffered handle, opened at

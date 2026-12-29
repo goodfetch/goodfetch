@@ -97,3 +97,119 @@ fn forced_http_fetch_tier_records_network_timeline_without_launching_a_browser()
     );
     assert_eq!(trace_keep, "always");
 }
+
+/// Crawl Hooks by stage and name (both passing and failing with `hook_failed`)
+/// and a failed crawl handler (`handler_failed`) each appear on the Timeline
+/// with the program's exception type and message (ADRs 0079, 0102, 0104).
+///
+/// Covers: `story:12-68`, `operation:run.timeline`
+#[test]
+fn crawl_hooks_and_failed_handler_show_stage_name_and_exception_on_timeline() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 10).unwrap();
+    let mut engine = attached(&env);
+    let url_hook_fail = proving_ground.url("catalog.test", "/catalog/1");
+    let url_handler_fail = proving_ground.url("catalog.test", "/catalog/2");
+
+    crate::frontier::crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "crawl-hooks-timeline",
+            "seeds": [
+                { "url": url_hook_fail, "label": "hook_label" },
+                { "url": url_handler_fail, "label": "handler_label" },
+            ],
+            "labels": {
+                "hook_label": {},
+                "handler_label": {},
+            },
+            "settings": settings(
+                &proving_ground,
+                &json!({
+                    "fetch": { "tier": "http" },
+                    "trace": { "keep": "always" },
+                    "consent": { "handling": "off" },
+                }),
+            ),
+            "hooks": [
+                { "name": "sign-request", "stage": "before_request", "labels": ["hook_label"] },
+                { "name": "verify-body", "stage": "after_response", "labels": ["hook_label"] },
+            ],
+        }),
+        &mut |_inside, params| {
+            if let Some(hook_name) = params.get("hook").and_then(Value::as_str) {
+                if hook_name == "verify-body" {
+                    return json!({
+                        "error": {
+                            "code": -32000,
+                            "message": "unexpected payload",
+                            "data": {
+                                "code": "hook_failed",
+                                "retryable": false,
+                                "exception_type": "ValueError",
+                                "exception_message": "unexpected payload",
+                            }
+                        }
+                    });
+                }
+                return json!({ "result": {} });
+            }
+            json!({
+                "error": {
+                    "code": -32000,
+                    "message": "missing price field",
+                    "data": {
+                        "code": "handler_failed",
+                        "retryable": false,
+                        "exception_type": "KeyError",
+                        "exception_message": "missing price field",
+                    }
+                }
+            })
+        },
+    );
+
+    let timeline = engine.ask(
+        99,
+        "run.timeline",
+        &json!({ "run_id": "crawl-hooks-timeline", "limit": 500 }),
+    );
+    assert!(engine.finished());
+
+    let steps = timeline["result"]["steps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected steps array: {timeline}"));
+
+    // Passing Hook recorded by stage and name.
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("hook")
+                && s["stage"] == json!("before_request")
+                && s["name"] == json!("sign-request")
+                && s["outcome"] == json!("ok")
+        }),
+        "expected passing before_request Hook `sign-request` on Timeline: {steps:?}"
+    );
+    // Failing Hook recorded by stage and name with exception type and message.
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("hook")
+                && s["stage"] == json!("after_response")
+                && s["name"] == json!("verify-body")
+                && s["outcome"] == json!("hook_failed")
+                && s["exception"]["exception_type"] == json!("ValueError")
+                && s["exception"]["message"] == json!("unexpected payload")
+        }),
+        "expected failing after_response Hook `verify-body` with ValueError on Timeline: {steps:?}"
+    );
+    // Failing crawl handler recorded with exception type and message.
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("handler")
+                && s["outcome"] == json!("handler_failed")
+                && s["exception"]["exception_type"] == json!("KeyError")
+                && s["exception"]["message"] == json!("missing price field")
+        }),
+        "expected failed crawl handler with KeyError on Timeline: {steps:?}"
+    );
+}

@@ -329,7 +329,9 @@ impl Sessions {
         let cdp = CdpPage::of(driver);
         let init_scripts = InitScripts::new(cdp.clone(), tasks.clone(), served.subscribe());
         let in_frames = vec![events.frames(), init_scripts.frames()];
-        let dialogs = self.dialogs.start(served.subscribe(), cdp, tasks);
+        let dialogs = self
+            .dialogs
+            .start(served.subscribe(), cdp, tasks, Some(run.trace.clone()));
         let taken_in = TakenIn {
             page: page.clone(),
             served,

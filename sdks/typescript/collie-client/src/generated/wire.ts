@@ -423,6 +423,7 @@ export type CollieWireType =
   | "TierProvenance"
   | "TimeRange"
   | "TimelineArtifact"
+  | "TimelineException"
   | "TimelineStep"
   | "TouchscreenTapParams"
   | "TraceSaveAsParams"
@@ -869,7 +870,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "TierProvenance": f("calls_sent_on", "forced_by"),
     "TimeRange": f(["from", "time"], ["until", "time"]),
     "TimelineArtifact": f("content_type", "handle_id"),
-    "TimelineStep": f(["dom_snapshot", t("TimelineArtifact")], "duration_ms", ["frame", t("TimelineArtifact")], "page_id", "step_id"),
+    "TimelineException": f("exception_type"),
+    "TimelineStep": f("call_cancelled", "client_form", ["dom_snapshot", t("TimelineArtifact")], "duration_ms", ["exception", t("TimelineException")], ["frame", t("TimelineArtifact")], "navigated_to", "page_id", "pause_ended", "service_worker", "session_id", "step_id"),
     "TouchscreenTapParams": f("page_id"),
     "TraceSaveAsParams": f("run_id"),
     "TraceStepArtifact": f("content_type"),

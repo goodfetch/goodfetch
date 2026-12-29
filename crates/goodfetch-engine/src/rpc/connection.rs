@@ -65,14 +65,17 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{GroupRouting, Product, Reach, SettingScope};
 use goodfetch_protocol::connection::{
-    CANCEL, CancelParams, Form, HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT,
-    PanicEnded, PrivateEndpoint, Surface, TIMEOUT_HELLO, TOO_MANY_CALLS, TooManyCallsDetails,
+    CALL_CANCELLED, CANCEL, CallCancelledDetails, CancelParams, CancelledBy, Form, HELLO,
+    HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT, PanicEnded, PrivateEndpoint, Surface,
+    TIMEOUT_HELLO, TOO_MANY_CALLS, TooManyCallsDetails,
 };
 use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::foxhound_names;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId, TraceContext};
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
+use goodfetch_protocol::naming;
+use goodfetch_protocol::run_trace::TimelineKind;
 use goodfetch_protocol::settings::SettingLimit;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -81,7 +84,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use super::raw_call::{Named, RawCall};
+use super::raw_call::{Named, RawCall, run_of_call};
 use super::websocket::{
     self, Forwarded, LiveViewSocket, MessageReader, MessageWriter, NotOpened, Opened, Path,
     Prefixed, Rejoined,
@@ -2593,11 +2596,178 @@ impl<'a> CallOrigin<'a> {
     }
 }
 
+/// Run-lifecycle envelope and read-only inspection operations excluded from
+/// generic `TimelineKind::Call` recording so starting/ending a Run or reading
+/// a Timeline never mutates the Timeline or opens a Timeline segment on a
+/// Run whose trace has no entries (ADR 0140 `E5.run_file_opens` / `E5.run_spawns`).
+fn is_timeline_call_excluded(operation: &str) -> bool {
+    matches!(
+        operation,
+        "run.start"
+            | "run.finish"
+            | "run.stop"
+            | "run.pause"
+            | "run.resume"
+            | "run.timeline"
+            | "run.trace"
+            | "run.progress"
+            | "run.report"
+            | "run.list"
+            | "crawl.start"
+            | "crawl.resume"
+            | "dataset.records"
+            | "trace.step_artifact"
+            | "trace.save_as"
+            | "trace.stream"
+            | "events.subscribe"
+            | "connection.set_log_level"
+    )
+}
+
+/// Captures per-call metadata needed to record a `TimelineKind::Call` step on
+/// completion when the handler itself did not already emit a richer step
+/// (`Action`, `Effect`, `HumanPause`). `None` on `Dispatched` whenever no Run
+/// has an active Timeline (zero allocations on E1).
+struct TimelineCallTracker {
+    connection: Arc<ConnectionContext>,
+    named: Named,
+    resolved_run: RunId,
+    recorded: Arc<crate::sync::AtomicBool>,
+    started_at: Instant,
+}
+
+impl TimelineCallTracker {
+    async fn record(
+        self,
+        method: &str,
+        form: Form,
+        answered: &Result<Answered, CallError>,
+        program_cancelled: bool,
+    ) {
+        if self.recorded.load(crate::sync::Ordering::Acquire) {
+            return;
+        }
+        let Ok(run) = self.connection.runs.live(self.resolved_run).await else {
+            return;
+        };
+        if !run.trace.is_timeline_active() {
+            return;
+        }
+        let elapsed_ms = u64::try_from(
+            self.connection
+                .engine
+                .clock()
+                .now()
+                .saturating_duration_since(self.started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let (outcome, cancelled, call_cancelled, exception, message) = if program_cancelled {
+            (Some("cancelled".to_owned()), Some(true), None, None, None)
+        } else {
+            match answered {
+                Ok(_) => (Some("ok".to_owned()), None, None, None, None),
+                Err(error) if error.code() == CALL_CANCELLED.name => {
+                    let details = error.details().and_then(|map| {
+                        serde_json::from_value::<CallCancelledDetails>(Value::Object(map.clone()))
+                            .ok()
+                    });
+                    (
+                        Some(CALL_CANCELLED.name.to_owned()),
+                        None,
+                        details,
+                        None,
+                        Some(error.message().to_owned()),
+                    )
+                }
+                Err(error) => {
+                    let exception = error.details().and_then(|map| {
+                        crate::run_trace::extract_exception_from_details(map, error.message())
+                    });
+                    (
+                        Some(error.code().to_owned()),
+                        None,
+                        None,
+                        exception,
+                        Some(error.message().to_owned()),
+                    )
+                }
+            }
+        };
+        let _ = run
+            .trace
+            .timeline_append(crate::run_trace::TimelineRecord {
+                page_id: self.named.page,
+                session_id: self.named.session,
+                name: Some(naming::timeline_call(form, method)),
+                operation: Some(method.to_owned()),
+                client_form: Some(form),
+                duration_ms: Some(elapsed_ms),
+                outcome,
+                cancelled,
+                call_cancelled,
+                exception,
+                message,
+                ..crate::run_trace::TimelineRecord::new(TimelineKind::Call)
+            })
+            .await;
+    }
+}
+
+fn is_program_cancel_error(error: Option<&CallError>) -> bool {
+    let Some(error) = error else {
+        return false;
+    };
+    if error.code() != CALL_CANCELLED.name {
+        return false;
+    }
+    let Some(details) = error.details().and_then(|map| {
+        serde_json::from_value::<CallCancelledDetails>(Value::Object(map.clone())).ok()
+    }) else {
+        return false;
+    };
+    details.by == CancelledBy::Client && details.closed.is_none() && details.person.is_none()
+}
+
 pub(super) struct Dispatched {
     pub(super) answer: CallWatch<tracing::instrument::Instrumented<GuardAnswer>>,
     pub(super) span: tracing::Span,
     cancel_mode: CancelMode,
     form: Option<Form>,
+    timeline: Option<TimelineCallTracker>,
+}
+
+struct StartedWrap<'a> {
+    policy: DispatchPolicy<'a>,
+    operation: &'static goodfetch_protocol::catalog::Operation,
+    token: &'a CancellationToken,
+    preamble: Preamble<'a>,
+    page: Option<String>,
+    answer: GuardAnswer,
+    settles_cancellation: bool,
+    acting_for_model: bool,
+}
+
+fn call_dispatch_meta<'a>(
+    policy: DispatchPolicy<'a>,
+    operation: &goodfetch_protocol::catalog::Operation,
+    preamble: &'a Preamble<'a>,
+) -> (Option<&'a TraceContext>, Option<Form>, bool) {
+    let meta = preamble.meta.as_ref();
+    match policy {
+        DispatchPolicy::Client { fallback_trace, .. } => (
+            trace_for(meta, fallback_trace),
+            preamble.form,
+            operation.cancellable && !preamble.raw,
+        ),
+        DispatchPolicy::GroupLocal { fallback_trace } => (
+            trace_for(meta, fallback_trace),
+            preamble.form,
+            operation.cancellable,
+        ),
+        DispatchPolicy::Forwarded { .. } => (meta, preamble.form, false),
+        DispatchPolicy::HttpRecords { fallback_trace } => (fallback_trace, None, false),
+    }
 }
 
 fn trace_for<'a>(
@@ -2633,70 +2803,64 @@ impl Dispatch {
             .surface
             .get()
             .is_some_and(|surface| surface.acts_for_model());
-        let context = CallContext::new(connection, operation, id.clone(), token.clone(), channels)
-            .with_call_meta(forwarded_for_model, None);
-        let arrived = Arrived::new(params, self.work());
-        let started = prepared.call(arrived.params(), context)?;
-        // The Records query is constructed here, with no wire metadata.
-        // Its request span takes only the HTTP headers, never query fields.
-        let preamble = match policy {
-            DispatchPolicy::HttpRecords { .. } => Preamble::default(),
-            DispatchPolicy::Client { .. }
-            | DispatchPolicy::GroupLocal { .. }
-            | DispatchPolicy::Forwarded { .. } => arrived.preamble()?,
-        };
-        let acting_for_model =
-            connection_for_model || forwarded_for_model || preamble.acting_for_model;
-        let meta = preamble.meta.as_ref();
-        let (trace, form, cancellable) = match policy {
-            DispatchPolicy::Client { fallback_trace, .. } => (
-                trace_for(meta, fallback_trace),
-                preamble.form,
-                operation.cancellable && !preamble.raw,
-            ),
-            DispatchPolicy::GroupLocal { fallback_trace } => (
-                trace_for(meta, fallback_trace),
-                preamble.form,
-                operation.cancellable,
-            ),
-            DispatchPolicy::Forwarded { .. } => (meta, preamble.form, false),
-            DispatchPolicy::HttpRecords { fallback_trace } => (fallback_trace, None, false),
-        };
-        let span = trace::server_span(operation.name, id, &preamble.ids, trace);
-        let settles_cancellation = started.settles_cancellation;
-        // Only direct Client calls use the raw mark and record their own
-        // cancellation in the Run trace (ADR 0099).
-        let answer = if let DispatchPolicy::Client {
-            connection,
-            closing,
-            ..
-        } = policy
-            && preamble.raw
-        {
-            let [run, session] = preamble.ids.map(|named| named.map(Cow::into_owned));
-            RawCall {
-                operation: operation.name,
-                arrived_at: connection.engine.clock().timestamp(),
-                named: Named {
-                    run,
-                    session,
-                    page: arrived.params().page().map(Cow::into_owned),
-                },
-                connection: Arc::clone(connection),
-                runs_of_calls: Arc::clone(&self.runs_of_calls),
-                cancelled: operation.cancellable.then(|| token.clone()),
+        let track_timeline = connection.runs.has_active_timelines()
+            && !is_timeline_call_excluded(operation.name)
+            && !matches!(policy, DispatchPolicy::HttpRecords { .. });
+        let timeline_flag = track_timeline.then(|| Arc::new(crate::sync::AtomicBool::new(false)));
+        let timeline_connection = track_timeline.then(|| Arc::clone(&connection));
+        let mut context =
+            CallContext::new(connection, operation, id.clone(), token.clone(), channels)
+                .with_call_meta(forwarded_for_model, None);
+        if let Some(flag) = &timeline_flag {
+            context = context.with_timeline_recorded(Arc::clone(flag));
+        }
+        let (answer, span, cancellable, settles_cancellation, form, timeline_named) = {
+            let arrived = Arrived::new(params, self.work());
+            let started = prepared.call(arrived.params(), context)?;
+            // The Records query is constructed here, with no wire metadata.
+            // Its request span takes only the HTTP headers, never query fields.
+            let preamble = match policy {
+                DispatchPolicy::HttpRecords { .. } => Preamble::default(),
+                DispatchPolicy::Client { .. }
+                | DispatchPolicy::GroupLocal { .. }
+                | DispatchPolicy::Forwarded { .. } => arrived.preamble()?,
+            };
+            let timeline_named = timeline_flag.as_ref().map(|_| Named {
+                run: preamble.ids[0].as_deref().map(str::to_owned),
+                session: preamble.ids[1].as_deref().map(str::to_owned),
+                page: arrived.cached_page().map(Cow::into_owned),
+            });
+            let acting_for_model =
+                connection_for_model || forwarded_for_model || preamble.acting_for_model;
+            let (trace, form, cancellable) = call_dispatch_meta(policy, operation, &preamble);
+            let span = trace::server_span(operation.name, id, &preamble.ids, trace);
+            let settles_cancellation = started.settles_cancellation;
+            let raw_page = preamble
+                .raw
+                .then(|| arrived.params().page().map(Cow::into_owned))
+                .flatten();
+            let answer = self.wrap_started_answer(StartedWrap {
+                policy,
+                operation,
+                token,
+                preamble,
+                page: raw_page,
+                answer: started.answer,
                 settles_cancellation,
-                closing: closing.filter(|_| operation.cancellable).cloned(),
-            }
-            .recorded(started.answer)
-        } else {
-            started.answer
+                acting_for_model,
+            });
+            (
+                answer,
+                span,
+                cancellable,
+                settles_cancellation,
+                form,
+                timeline_named,
+            )
         };
-        let answer = if acting_for_model {
-            Box::pin(trace::model_call(answer))
-        } else {
-            answer
-        };
+        let timeline = self
+            .build_timeline_tracker(timeline_connection, timeline_flag, timeline_named)
+            .await;
         Ok(Dispatched {
             answer: CallWatch {
                 answer: answer.instrument(span.clone()),
@@ -2705,6 +2869,63 @@ impl Dispatch {
             span,
             cancel_mode: cancel_mode(cancellable, settles_cancellation),
             form,
+            timeline,
+        })
+    }
+
+    fn wrap_started_answer(&self, wrap: StartedWrap<'_>) -> GuardAnswer {
+        // Only direct Client calls use the raw mark and record their own
+        // cancellation in the Run trace (ADR 0099).
+        let answer = if let DispatchPolicy::Client {
+            connection,
+            closing,
+            ..
+        } = wrap.policy
+            && wrap.preamble.raw
+        {
+            let [run, session] = wrap.preamble.ids.map(|named| named.map(Cow::into_owned));
+            RawCall {
+                operation: wrap.operation.name,
+                arrived_at: connection.engine.clock().timestamp(),
+                named: Named {
+                    run,
+                    session,
+                    page: wrap.page,
+                },
+                connection: Arc::clone(connection),
+                runs_of_calls: Arc::clone(&self.runs_of_calls),
+                cancelled: wrap.operation.cancellable.then(|| wrap.token.clone()),
+                settles_cancellation: wrap.settles_cancellation,
+                closing: closing.filter(|_| wrap.operation.cancellable).cloned(),
+            }
+            .recorded(wrap.answer)
+        } else {
+            wrap.answer
+        };
+        if wrap.acting_for_model {
+            Box::pin(trace::model_call(answer))
+        } else {
+            answer
+        }
+    }
+
+    async fn build_timeline_tracker(
+        &self,
+        connection: Option<Arc<ConnectionContext>>,
+        recorded: Option<Arc<crate::sync::AtomicBool>>,
+        named: Option<Named>,
+    ) -> Option<TimelineCallTracker> {
+        let (connection, recorded, named) = (connection?, recorded?, named?);
+        let resolved_run = match &named.run {
+            Some(run) => RunId::parse(run).ok(),
+            None => run_of_call(&self.runs_of_calls, &named).await,
+        }?;
+        Some(TimelineCallTracker {
+            started_at: connection.engine.clock().now(),
+            connection,
+            named,
+            resolved_run,
+            recorded,
         })
     }
 }
@@ -3325,19 +3546,38 @@ impl Dispatched {
             answer,
             span,
             cancel_mode,
+            timeline,
             ..
         } = self;
+        let mut program_cancelled = false;
         let answered = match cancel_mode {
             CancelMode::None => answer.await,
             CancelMode::Abort => tokio::select! {
                 biased;
                 answered = answer => answered,
-                () = token.cancelled() => Err(closing
-                    .and_then(Closing::error)
-                    .unwrap_or_else(cancelled_by_client)),
+                () = token.cancelled() => {
+                    if let Some(close_error) = closing.and_then(Closing::error) {
+                        Err(close_error)
+                    } else {
+                        program_cancelled = true;
+                        Err(cancelled_by_client())
+                    }
+                }
             },
             CancelMode::Settle => resolve_settled_cancel(answer.await, token, closing),
         };
+        if !program_cancelled
+            && token.is_cancelled()
+            && closing.and_then(Closing::error).is_none()
+            && is_program_cancel_error(answered.as_ref().err())
+        {
+            program_cancelled = true;
+        }
+        if let Some(tracker) = timeline {
+            tracker
+                .record(method, form, &answered, program_cancelled)
+                .await;
+        }
         let line = match answered {
             Ok(answered) => {
                 record(method, None);

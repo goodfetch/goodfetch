@@ -26,6 +26,7 @@ from goodfetch_collie_client.generated.open_values import (
     ScheduleCapKind,
     ScheduleState,
     TimelineKind,
+    TimelinePauseEnded,
     TriggerInvalidReason,
     Verdict,
 )
@@ -11197,6 +11198,23 @@ class TimelineArtifact(BaseModel):
     """Byte length."""
 
 
+class TimelineException(BaseModel):
+    """
+    Exception type and message raised by a program's handler, Hook, Agent tool,
+    or Success check (ADRs 0079, 0080, 0100, 0102, 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    exception_type: str
+    """Program exception or error type name."""
+    message: str
+    """Program exception or error message."""
+
+
 class TimelineStep(BaseModel):
     """
     One step on a Run's Timeline.
@@ -11208,6 +11226,22 @@ class TimelineStep(BaseModel):
         extra="allow",
         arbitrary_types_allowed=True,
     )
+    actor: str | None = None
+    """Person or Decision provider acting on this step."""
+    call_cancelled: CallCancelledDetails | None = None
+    """
+    Details when ended by `call_cancelled` (`by`, `closed`, `person`; ADR 0113).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    cancelled: bool | None = None
+    """True when cancelled by the program's own `$/cancel` (ADR 0080)."""
+    client_form: Form | None = None
+    """
+    Client form in which `name` is spelled (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     dom_snapshot: TimelineArtifact | None = None
     """
     Optional DOM snapshot artifact handle.
@@ -11216,6 +11250,12 @@ class TimelineStep(BaseModel):
     """
     duration_ms: Annotated[int | None, Field(ge=0)] = None
     """Optional duration in milliseconds."""
+    exception: TimelineException | None = None
+    """
+    Program exception type and message on handler, Hook, Agent tool, or Success check failure.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     frame: TimelineArtifact | None = None
     """
     Optional frame artifact handle.
@@ -11224,6 +11264,12 @@ class TimelineStep(BaseModel):
     """
     kind: TimelineKind
     """Step kind."""
+    layer: SettingsLayer | None = None
+    """
+    Settings layer for a setting changed on resume (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     level: str | None = None
     """Optional console level or tier."""
     message: str | None = None
@@ -11232,16 +11278,36 @@ class TimelineStep(BaseModel):
     """Optional HTTP method."""
     name: str | None = None
     """Optional action or event name."""
+    navigated_to: str | None = None
+    """Destination URL of a navigation beside `page_navigated_during_call` (ADR 0114)."""
+    operation: str | None = None
+    """Canonical catalog operation name."""
     outcome: str | None = None
     """Optional outcome or error code."""
     page_id: str | None = None
     """Optional page ID."""
+    pause_ended: TimelinePauseEnded | None = None
+    """
+    How a Human pause ended (ADRs 0102 and 0113).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    reason: str | None = None
+    """Reason for a Lent page end, refused command, pause, or consent decision."""
+    service_worker: bool | None = None
+    """True when a network request came from a service worker (ADR 0121)."""
+    session_id: str | None = None
+    """Optional session ID."""
+    stage: str | None = None
+    """Hook stage name (ADR 0104)."""
     status: Annotated[int | None, Field(ge=0, le=65535)] = None
     """Optional HTTP status code."""
     step_id: Annotated[int, Field(ge=0)]
     """Monotonic step position."""
     timestamp: str
     """RFC 3339 UTC timestamp."""
+    ungated: bool | None = None
+    """True when a network request bypassed the page's Fetch gate (ADR 0089)."""
     url: str | None = None
     """Optional associated URL."""
 

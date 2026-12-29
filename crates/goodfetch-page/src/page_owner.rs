@@ -444,6 +444,15 @@ impl PageOwner {
         self.parts.request.interception.close();
     }
 
+    /// Marks that network requests on this page are expected to pass through
+    /// Fetch gating (or that external code is attached via `page.lend` /
+    /// `cdp_session`), so requests observed solely via `Network` events without
+    /// hitting `Fetch.requestPaused` are recorded as `ungated` on the Timeline
+    /// with zero `Fetch` messages added (ADR 0089, ADR 0140 C5).
+    pub(crate) fn expect_fetch(&self) {
+        self.parts.request.events.expect_fetch();
+    }
+
     fn take_navigation_observation_at(
         &self,
         clock: &goodfetch_engine::clock::Clock,

@@ -1757,6 +1757,8 @@ async fn record_effect_timeline(
     if !run.trace.is_timeline_active() {
         return;
     }
+    context.mark_timeline_recorded();
+    let form = context.form();
     let captured = context
         .engine()
         .capture_trace_page(run.identity.id().clone())
@@ -1777,7 +1779,9 @@ async fn record_effect_timeline(
         .trace
         .timeline_append(crate::run_trace::TimelineRecord {
             page_id,
-            name: Some(operation.to_owned()),
+            name: Some(goodfetch_protocol::naming::timeline_call(form, operation)),
+            operation: Some(operation.to_owned()),
+            client_form: Some(form),
             url,
             outcome: Some(outcome.to_owned()),
             message: Some(key.to_owned()),

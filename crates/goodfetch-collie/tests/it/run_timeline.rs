@@ -12,6 +12,8 @@
     reason = "integration test opens SQLite, reads extracted files, and polls live Timeline steps on its own thread"
 )]
 
+mod details;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Cursor, Read as _};

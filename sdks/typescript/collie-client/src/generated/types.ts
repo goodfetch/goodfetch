@@ -3616,13 +3616,61 @@ export type RunStateFilesystem = "nfs" | "smb" | "fuse_object_storage";
  * - `frame`: Periodic visual frame.
  * - `network`: Network request or response.
  * - `console`: Browser console message.
+ * - `call`: Client operation call.
+ * - `human_pause`: Human pause step.
+ * - `hook`: Hook call step.
+ * - `handler`: Failed program handler.
+ * - `agent_tool`: Failed Agent tool call.
+ * - `success_check`: Failed Success check.
+ * - `consent`: Consent answer from a Decision provider.
+ * - `setting_changed`: Setting changed on resume.
+ * - `lent_page`: Lent page attach lifecycle.
+ * - `refused_command`: Refused CDP command.
+ * - `navigation`: Navigation during a call.
  *
  * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TimelineKind".
  */
-export type TimelineKind = "action" | "effect" | "frame" | "network" | "console" | (string & {});
+export type TimelineKind =
+  | "action"
+  | "effect"
+  | "frame"
+  | "network"
+  | "console"
+  | "call"
+  | "human_pause"
+  | "hook"
+  | "handler"
+  | "agent_tool"
+  | "success_check"
+  | "consent"
+  | "setting_changed"
+  | "lent_page"
+  | "refused_command"
+  | "navigation"
+  | (string & {});
+/**
+ * How a Human pause on the Timeline ended (ADRs 0102 and 0113).
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `condition`: Its `until` condition held.
+ * - `done`: A person answered "Done".
+ * - `hand_back`: A person handed control back.
+ * - `declined`: A person declined the pause.
+ * - `timeout`: Its timeout expired.
+ * - `cancelled`: The program cancelled its own call with `$/cancel`.
+ * - `call_cancelled`: Another party or a closed parent ended the call (`call_cancelled`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelinePauseEnded".
+ */
+export type TimelinePauseEnded =
+  "condition" | "done" | "hand_back" | "declined" | "timeout" | "cancelled" | "call_cancelled" | (string & {});
 /**
  * Which Operator policy cap a Schedule exceeded (`schedule_cap_exceeded`).
  *
@@ -18133,6 +18181,22 @@ export interface RunTimelineResult {
  */
 export interface TimelineStep {
   /**
+   * Person or Decision provider acting on this step.
+   */
+  actor?: string | null;
+  /**
+   * Details when ended by `call_cancelled` (`by`, `closed`, `person`; ADR 0113).
+   */
+  callCancelled?: CallCancelledDetails | null;
+  /**
+   * True when cancelled by the program's own `$/cancel` (ADR 0080).
+   */
+  cancelled?: boolean | null;
+  /**
+   * Client form in which `name` is spelled (ADR 0099).
+   */
+  clientForm?: Form | null;
+  /**
    * Optional DOM snapshot artifact handle.
    */
   domSnapshot?: TimelineArtifact | null;
@@ -18141,6 +18205,10 @@ export interface TimelineStep {
    */
   durationMs?: number | null;
   /**
+   * Program exception type and message on handler, Hook, Agent tool, or Success check failure.
+   */
+  exception?: TimelineException | null;
+  /**
    * Optional frame artifact handle.
    */
   frame?: TimelineArtifact | null;
@@ -18148,6 +18216,10 @@ export interface TimelineStep {
    * Step kind.
    */
   kind: TimelineKind;
+  /**
+   * Settings layer for a setting changed on resume (ADR 0102).
+   */
+  layer?: SettingsLayer | null;
   /**
    * Optional console level or tier.
    */
@@ -18165,6 +18237,14 @@ export interface TimelineStep {
    */
   name?: string | null;
   /**
+   * Destination URL of a navigation beside `page_navigated_during_call` (ADR 0114).
+   */
+  navigatedTo?: string | null;
+  /**
+   * Canonical catalog operation name.
+   */
+  operation?: string | null;
+  /**
    * Optional outcome or error code.
    */
   outcome?: string | null;
@@ -18172,6 +18252,26 @@ export interface TimelineStep {
    * Optional page ID.
    */
   pageId?: string | null;
+  /**
+   * How a Human pause ended (ADRs 0102 and 0113).
+   */
+  pauseEnded?: TimelinePauseEnded | null;
+  /**
+   * Reason for a Lent page end, refused command, pause, or consent decision.
+   */
+  reason?: string | null;
+  /**
+   * True when a network request came from a service worker (ADR 0121).
+   */
+  serviceWorker?: boolean | null;
+  /**
+   * Optional session ID.
+   */
+  sessionId?: string | null;
+  /**
+   * Hook stage name (ADR 0104).
+   */
+  stage?: string | null;
   /**
    * Optional HTTP status code.
    */
@@ -18184,6 +18284,10 @@ export interface TimelineStep {
    * RFC 3339 UTC timestamp.
    */
   timestamp: string;
+  /**
+   * True when a network request bypassed the page's Fetch gate (ADR 0089).
+   */
+  ungated?: boolean | null;
   /**
    * Optional associated URL.
    */
@@ -18218,6 +18322,25 @@ export interface TimelineArtifact {
    * Byte length.
    */
   size: number;
+}
+/**
+ * Exception type and message raised by a program's handler, Hook, Agent tool,
+ * or Success check (ADRs 0079, 0080, 0100, 0102, 0104).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineException".
+ */
+export interface TimelineException {
+  /**
+   * Program exception or error type name.
+   */
+  exceptionType: string;
+  /**
+   * Program exception or error message.
+   */
+  message: string;
 }
 /**
  * A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).

@@ -296,7 +296,10 @@ from goodfetch_collie_client.generated.handles import (
     Locator,
     Page,
 )
-from goodfetch_collie_client.generated.open_values import TimelineKind
+from goodfetch_collie_client.generated.open_values import (
+    TimelineKind,
+    TimelinePauseEnded,
+)
 from goodfetch_collie_client.generated.plugins import (
     AsyncSdkHandlerOptions,
     SdkHandlerOptions,
@@ -439,6 +442,7 @@ if TYPE_CHECKING:
         StartedAs,
         TextLocationMatch,
         TimelineArtifact,
+        TimelineException,
         TimelineStep,
         TraceSaved,
         TraceStepArtifact,
@@ -538,6 +542,7 @@ _LAZY_MODELS = frozenset(
         "StartedAs",
         "TextLocationMatch",
         "TimelineArtifact",
+        "TimelineException",
         "TimelineStep",
         "TraceSaved",
         "TraceStepArtifact",
@@ -987,7 +992,9 @@ __all__ = [
     "TextMatch",
     "TextPatternInvalidError",
     "TimelineArtifact",
+    "TimelineException",
     "TimelineKind",
+    "TimelinePauseEnded",
     "TimelineStep",
     "TokenNotAuthorizedError",
     "TooManyCallsError",

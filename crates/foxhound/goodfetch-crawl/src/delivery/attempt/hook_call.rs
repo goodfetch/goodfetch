@@ -12,15 +12,12 @@
 //! [`ended_in_stage`] runs a request or page stage's chain, the Record
 //! stage's `record_stage`.
 
+mod settings;
+
 use std::collections::BTreeMap;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::client::ClientRequestError;
-use goodfetch_engine::plugin_kinds::hook::{HookDriver, hook_failed};
-use goodfetch_engine::plugin_kinds::run_plugins::StartError;
-use goodfetch_engine::run::accounts::RunAccounts;
-use goodfetch_engine::secrets::secret_error;
-use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, hostile_input};
 use goodfetch_fetch_tier::{ChainHop, FetchTiers, HandOver, PageFacts};
 use goodfetch_protocol::foxhound::block::BlockCause;
@@ -40,15 +37,12 @@ use goodfetch_protocol::hook::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId};
-use goodfetch_protocol::plugin::HookStageName;
-use goodfetch_protocol::plugin::hook::{HOOKS, HookCallParams, HookEntry};
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
-};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+pub(super) use self::settings::run_settings_hooks;
+use self::settings::{HookTimelineCall, record_hook_timeline};
 use super::{Answer, failed, given_back};
 use crate::crawl_run::CrawlRun;
 use crate::delivery::failure::AttemptFailure;
@@ -157,108 +151,6 @@ struct Calling<'a> {
     response: Option<&'a PageResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page: Option<CallingPage<'a>>,
-}
-
-/// Maps a [`CrawlHookStage`] to its catalog [`HookStageName`].
-fn stage_name(stage: &CrawlHookStage) -> Option<HookStageName> {
-    match stage {
-        CrawlHookStage::Unknown(_) => None,
-        known => serde_json::from_value(Value::String(known.as_str().to_owned())).ok(),
-    }
-}
-
-/// Runs settings-named process-Plugin Hooks (`hooks` setting) for `stage` in
-/// layer order before the crawl's Hooks in code (ADR 0104).
-pub(super) async fn run_settings_hooks<'a>(
-    target: HookTarget<'_>,
-    stage: &CrawlHookStage,
-    entries: impl Iterator<Item = &'a HookEntry>,
-    url: &str,
-    page_id: Option<&PageId>,
-) -> Result<(), Answer> {
-    let entries: Vec<&HookEntry> = entries.collect();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let Some(stage_id) = stage_name(stage) else {
-        return Ok(());
-    };
-    let label = target.leased.crawl_request.label.as_str();
-    let settings = target.run.identity().settings().map(RunSettings::resolved);
-    let clock = target.run.identity().clock();
-    let deadline = target.hooks.deadline(label);
-    let accounts = RunAccounts {
-        identity: target.run.identity(),
-        charging: target.run.charging(),
-        trace: target.run.trace(),
-    };
-    for entry in entries {
-        target
-            .run
-            .identity()
-            .metrics()
-            .counted_work()
-            .count(Row::HookCalls);
-        let Some(plugin_name) = entry.plugin.as_deref() else {
-            let error = CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                format!(
-                    "Hook `{}` at stage `{}` uses a Script Hook, which this engine does not build yet (`script_hooks`)",
-                    entry.name,
-                    stage.as_str()
-                ),
-                &CapabilityUnavailableDetails {
-                    key: HOOKS.name.to_owned(),
-                    layer: SettingsLayer::Run,
-                    kind: "script_hooks".to_owned(),
-                    fix: "name a process Plugin with `plugin` instead of `script`".to_owned(),
-                },
-            );
-            return Err(failed(&error));
-        };
-        let hook = target
-            .run
-            .plugins()
-            .hook_for_run(
-                plugin_name,
-                &entry.name,
-                &stage_id,
-                settings,
-                target.run.keys().secrets(),
-            )
-            .await
-            .map_err(|error| match error {
-                StartError::Refused(error) => failed(&error),
-                StartError::Secret(error) => failed(&secret_error(&error)),
-            })?;
-        let params = HookCallParams {
-            stage: stage_id,
-            page: page_id.cloned(),
-            url: Some(url.to_owned()),
-            run: target.run.identity().id().clone(),
-        };
-        let outcome = HookDriver::new(&entry.name, &hook, &accounts, &clock, deadline)
-            .call(&params, None)
-            .await;
-        if let Err(error) = outcome {
-            let mapped = if error.code() == "deadline_exceeded"
-                || error.code() == "limit_reached"
-                || error.code() == "hook_failed"
-            {
-                error
-            } else {
-                hook_failed(
-                    &stage_id,
-                    &entry.name,
-                    "PluginHookError",
-                    error.message(),
-                    Some(error.code().to_owned()),
-                )
-            };
-            return Err(failed(&mapped));
-        }
-    }
-    Ok(())
 }
 
 /// Runs the attempt's `before_request` Hook chain in declaration order,
@@ -885,39 +777,112 @@ async fn call_hook(
         return Err(Answer::ClientGone);
     };
     let clock = target.run.identity().clock();
-    let raised = |code, message: &str, details: &Map<String, Value>| {
-        Answer::failed(raised(stage, (&hook.name, label), code, message, details))
-    };
-    tokio::select! {
+    let started = clock.now();
+    let result = tokio::select! {
         biased;
         answer = deadline.within(&clock, stage.waited_for(), sent.answer()) => match answer {
             Ok(Ok(handled)) => Ok(handled),
             Ok(Err(ClientRequestError::Failed { code, details, .. })) if given_back(&code, &details) => {
-                Err(Answer::Released)
+                Err((Answer::Released, "released".to_owned(), None))
             }
             Ok(Err(ClientRequestError::Failed { code, retryable, message, details })) => {
-                Err(raised((code, retryable), &message, &details))
+                Err(hook_failed_answer(
+                    raised(stage, (&hook.name, label), (code, retryable), &message, &details),
+                ))
             }
-            Ok(Err(ClientRequestError::Malformed(message))) => Err(raised(
-                (HOOK_FAILED.name.to_owned(), true),
-                &message,
-                &Map::new(),
-            )),
-            Ok(Err(_)) => Err(Answer::ClientGone),
+            Ok(Err(ClientRequestError::Malformed(message))) => {
+                Err(hook_failed_answer(raised(
+                    stage,
+                    (&hook.name, label),
+                    (HOOK_FAILED.name.to_owned(), true),
+                    &message,
+                    &Map::new(),
+                )))
+            }
+            Ok(Err(_)) => Err((Answer::ClientGone, "client_gone".to_owned(), None)),
             Err(exceeded) => {
                 sent.cancel().await;
-                Err(Answer::failed(AttemptFailure::entered(
-                    exceeded.code().to_owned(),
-                    exceeded.retryable(),
-                    exceeded.message().to_owned(),
-                    exceeded.details().cloned().unwrap_or_default(),
-                )))
+                let code = exceeded.code().to_owned();
+                Err((
+                    Answer::failed(AttemptFailure::entered(
+                        code.clone(),
+                        exceeded.retryable(),
+                        exceeded.message().to_owned(),
+                        exceeded.details().cloned().unwrap_or_default(),
+                    )),
+                    code,
+                    None,
+                ))
             }
         },
         _ = target.lease.ended() => {
             sent.cancel().await;
-            Err(Answer::LeaseEnded)
+            Err((Answer::LeaseEnded, "lease_ended".to_owned(), None))
         }
+    };
+    let duration_ms = u64::try_from(clock.now().saturating_duration_since(started).as_millis())
+        .unwrap_or(u64::MAX);
+    let (outcome, exception) = hook_call_outcome(&result);
+    record_hook_timeline(
+        target.run.trace(),
+        HookTimelineCall {
+            stage,
+            name: &hook.name,
+            page_id: stage_ctx.page.map(|p| p.page_id.0.as_str()),
+            url: &crawl_request.url,
+            duration_ms,
+            outcome,
+            exception,
+        },
+    )
+    .await;
+    result.map_err(|(answer, _, _)| answer)
+}
+
+fn hook_failed_answer(
+    failure: AttemptFailure,
+) -> (
+    Answer,
+    String,
+    Option<goodfetch_protocol::run_trace::TimelineException>,
+) {
+    let exception = goodfetch_engine::run_trace::extract_exception_from_details(
+        &failure.details,
+        &failure.message,
+    );
+    (
+        Answer::failed(failure),
+        HOOK_FAILED.name.to_owned(),
+        exception,
+    )
+}
+
+fn hook_call_outcome(
+    result: &Result<
+        CrawlHookHandled,
+        (
+            Answer,
+            String,
+            Option<goodfetch_protocol::run_trace::TimelineException>,
+        ),
+    >,
+) -> (
+    &str,
+    Option<goodfetch_protocol::run_trace::TimelineException>,
+) {
+    match result {
+        Ok(handled) => {
+            let outcome = match handled.ending {
+                None => "ok",
+                Some(CrawlHookEnding::Skip { .. }) => "skip",
+                Some(CrawlHookEnding::Block { .. }) => "block",
+                Some(CrawlHookEnding::Retry { .. }) => "retry",
+                Some(CrawlHookEnding::Drop { .. }) => "drop",
+                Some(CrawlHookEnding::Reject { .. }) => "reject",
+            };
+            (outcome, None)
+        }
+        Err((_, outcome, exception)) => (outcome.as_str(), exception.clone()),
     }
 }
 

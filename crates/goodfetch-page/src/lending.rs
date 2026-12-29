@@ -2794,6 +2794,26 @@ async fn record_refused(page: &OpenPage, page_id: &PageId, method: &str, reason:
         }),
     )
     .await;
+    if page.run.trace.is_timeline_active() {
+        let _ = page
+            .run
+            .trace
+            .timeline_append(goodfetch_engine::run_trace::TimelineRecord {
+                page_id: Some(page_id.0.clone()),
+                session_id: Some(page.session.0.clone()),
+                name: Some(method.to_owned()),
+                outcome: Some(
+                    goodfetch_protocol::page::cdp_session::CDP_COMMAND_REFUSED
+                        .name
+                        .to_owned(),
+                ),
+                reason: Some(reason.to_owned()),
+                ..goodfetch_engine::run_trace::TimelineRecord::new(
+                    goodfetch_protocol::run_trace::TimelineKind::RefusedCommand,
+                )
+            })
+            .await;
+    }
 }
 
 #[cfg(test)]

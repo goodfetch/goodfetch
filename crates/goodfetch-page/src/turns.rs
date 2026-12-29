@@ -253,6 +253,20 @@ async fn record_in_trace(run_trace: &RunTrace, operation: &str, nav: &NavigatedD
         }),
     )
     .await;
+    if run_trace.is_timeline_active() {
+        let _ = run_trace
+            .timeline_append(goodfetch_engine::run_trace::TimelineRecord {
+                name: Some(operation.to_owned()),
+                operation: Some(operation.to_owned()),
+                url: Some(nav.url.clone()),
+                navigated_to: Some(nav.navigated_to.clone()),
+                outcome: Some(PAGE_NAVIGATED_DURING_CALL.name.to_owned()),
+                ..goodfetch_engine::run_trace::TimelineRecord::new(
+                    goodfetch_protocol::run_trace::TimelineKind::Navigation,
+                )
+            })
+            .await;
+    }
 }
 
 #[cfg(test)]

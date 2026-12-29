@@ -42711,6 +42711,26 @@
       ],
       "type": "object"
     },
+    "TimelineException": {
+      "description": "Exception type and message raised by a program's handler, Hook, Agent tool,\nor Success check (ADRs 0079, 0080, 0100, 0102, 0104).",
+      "properties": {
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "Program exception or error type name.",
+          "type": "string"
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Program exception or error message.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "exception_type",
+        "message"
+      ],
+      "type": "object"
+    },
     "TimelineKind": {
       "description": "Kind of step recorded on a Run's Timeline.",
       "oneOf": [
@@ -42738,6 +42758,102 @@
           "const": "console",
           "description": "Browser console message.",
           "type": "string"
+        },
+        {
+          "const": "call",
+          "description": "Client operation call.",
+          "type": "string"
+        },
+        {
+          "const": "human_pause",
+          "description": "Human pause step.",
+          "type": "string"
+        },
+        {
+          "const": "hook",
+          "description": "Hook call step.",
+          "type": "string"
+        },
+        {
+          "const": "handler",
+          "description": "Failed program handler.",
+          "type": "string"
+        },
+        {
+          "const": "agent_tool",
+          "description": "Failed Agent tool call.",
+          "type": "string"
+        },
+        {
+          "const": "success_check",
+          "description": "Failed Success check.",
+          "type": "string"
+        },
+        {
+          "const": "consent",
+          "description": "Consent answer from a Decision provider.",
+          "type": "string"
+        },
+        {
+          "const": "setting_changed",
+          "description": "Setting changed on resume.",
+          "type": "string"
+        },
+        {
+          "const": "lent_page",
+          "description": "Lent page attach lifecycle.",
+          "type": "string"
+        },
+        {
+          "const": "refused_command",
+          "description": "Refused CDP command.",
+          "type": "string"
+        },
+        {
+          "const": "navigation",
+          "description": "Navigation during a call.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
+    "TimelinePauseEnded": {
+      "description": "How a Human pause on the Timeline ended (ADRs 0102 and 0113).",
+      "oneOf": [
+        {
+          "const": "condition",
+          "description": "Its `until` condition held.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "A person answered \"Done\".",
+          "type": "string"
+        },
+        {
+          "const": "hand_back",
+          "description": "A person handed control back.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "A person declined the pause.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Its timeout expired.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The program cancelled its own call with `$/cancel`.",
+          "type": "string"
+        },
+        {
+          "const": "call_cancelled",
+          "description": "Another party or a closed parent ended the call (`call_cancelled`).",
+          "type": "string"
         }
       ],
       "open": true
@@ -42745,6 +42861,46 @@
     "TimelineStep": {
       "description": "One step on a Run's Timeline.",
       "properties": {
+        "actor": {
+          "arrived_in": "0.1",
+          "description": "Person or Decision provider acting on this step.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "call_cancelled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallCancelledDetails"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Details when ended by `call_cancelled` (`by`, `closed`, `person`; ADR 0113)."
+        },
+        "cancelled": {
+          "arrived_in": "0.1",
+          "description": "True when cancelled by the program's own `$/cancel` (ADR 0080).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "client_form": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Form"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Client form in which `name` is spelled (ADR 0099)."
+        },
         "dom_snapshot": {
           "anyOf": [
             {
@@ -42767,6 +42923,18 @@
             "null"
           ]
         },
+        "exception": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Program exception type and message on handler, Hook, Agent tool, or Success check failure."
+        },
         "frame": {
           "anyOf": [
             {
@@ -42783,6 +42951,18 @@
           "$ref": "#/$defs/TimelineKind",
           "arrived_in": "0.1",
           "description": "Step kind."
+        },
+        "layer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingsLayer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Settings layer for a setting changed on resume (ADR 0102)."
         },
         "level": {
           "arrived_in": "0.1",
@@ -42816,6 +42996,22 @@
             "null"
           ]
         },
+        "navigated_to": {
+          "arrived_in": "0.1",
+          "description": "Destination URL of a navigation beside `page_navigated_during_call` (ADR 0114).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation": {
+          "arrived_in": "0.1",
+          "description": "Canonical catalog operation name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "outcome": {
           "arrived_in": "0.1",
           "description": "Optional outcome or error code.",
@@ -42827,6 +43023,50 @@
         "page_id": {
           "arrived_in": "0.1",
           "description": "Optional page ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause_ended": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelinePauseEnded"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "How a Human pause ended (ADRs 0102 and 0113)."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Reason for a Lent page end, refused command, pause, or consent decision.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service_worker": {
+          "arrived_in": "0.1",
+          "description": "True when a network request came from a service worker (ADR 0121).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "Optional session ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "arrived_in": "0.1",
+          "description": "Hook stage name (ADR 0104).",
           "type": [
             "string",
             "null"
@@ -42854,6 +43094,14 @@
           "arrived_in": "0.1",
           "description": "RFC 3339 UTC timestamp.",
           "type": "string"
+        },
+        "ungated": {
+          "arrived_in": "0.1",
+          "description": "True when a network request bypassed the page's Fetch gate (ADR 0089).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "url": {
           "arrived_in": "0.1",

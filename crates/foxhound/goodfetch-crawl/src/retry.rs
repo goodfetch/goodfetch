@@ -251,6 +251,7 @@ where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
+    let reopen_own_sinks = crate::start::run_own_sinks(&settings);
     let checked = prepare_resume(
         &context,
         &run_id,
@@ -300,10 +301,20 @@ where
                 prepare_resumed_driver(&context, identity.id(), kind, settings.resolved()).await?;
             let result = readmit_fn(identity.clone(), run.state.clone()).await;
             if let Some(driver) = driver {
-                if let Some(claim) = claim {
-                    claim.deliver();
+                let pending = match claim {
+                    Some(claim) => claim.deliver(reopen_own_sinks),
+                    None if !reopen_own_sinks.is_empty() => {
+                        Some(redeclared.stage_own_sinks(identity.id(), reopen_own_sinks))
+                    }
+                    None => None,
+                };
+                if let Some(pending) = &pending {
+                    pending.attach_call(context.clone());
                 }
                 identity.spawn(driver(*run.clone(), context.clone(), settings));
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
             } else if let Some(claim) = claim {
                 claim.restore();
             }

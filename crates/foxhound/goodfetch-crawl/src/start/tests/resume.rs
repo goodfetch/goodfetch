@@ -429,3 +429,769 @@ fn run_resume_of_paused_crawl_refuses_local_only_rotating_secret_provider_in_dae
         .unwrap();
     assert_eq!(epoch, 1, "refused resume must not advance the Run's epoch");
 }
+
+fn engine_with_sinks() -> Engine {
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(crate::url_of))
+        .with(goodfetch_sink::contribution())
+        .with(crate::start::contribution(
+            tiers(),
+            goodfetch_sink::Sinks::new(),
+        ));
+    Engine::new(identity, &composition).unwrap()
+}
+
+fn sink_dataset_counts(path: &std::path::Path) -> Vec<(String, i64)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT _goodfetch_dataset, count(*) FROM records GROUP BY _goodfetch_dataset ORDER BY _goodfetch_dataset")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// Two competing `crawl.start` calls racing to resume the same interrupted Run
+/// with distinct redeclared Datasets, Labels, and Hooks cannot overwrite or
+/// drop each other's staged declarations: exactly one wins with `resumed`, the
+/// loser fails with `run_in_use`, and the resumed Run records and runs only
+/// the winner's declarations and Hooks (#5192).
+#[test]
+fn competing_concurrent_crawl_start_resumes_isolate_redeclared_datasets_labels_and_hooks() {
+    let env = TestEnv::new();
+    let run_id = "raced-resume";
+
+    // Start and pause after page 1 so pages 2 and 3 remain pending.
+    crawl(
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if page_of(params).ends_with("/1") {
+                    Reply::Calls(
+                        vec![(
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "base",
+                                "records": [{ "page": page_of(params) }],
+                            }),
+                        )],
+                        Box::new(Reply::Records(Vec::new())),
+                    )
+                } else {
+                    Reply::Silent
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(3),
+                        "datasets": [{ "name": "base" }],
+                        "labels": { "page": {} },
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            loop {
+                let file = run_file(&env, run_id);
+                let states: Vec<String> = work_items(&file)
+                    .into_iter()
+                    .map(|(_, status, _, _)| status)
+                    .collect();
+                if states == ["succeeded", "leased", "pending"] {
+                    break;
+                }
+                let _ = client
+                    .call("run.progress", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+            }
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        },
+    );
+
+    let alpha_params = json!({
+        "run_id": run_id,
+        "seeds": seeds(3),
+        "datasets": [{ "name": "base" }, { "name": "alpha_ds" }],
+        "labels": { "page": {}, "alpha_label": {} },
+        "hooks": [{ "name": "alpha_hook", "stage": "before_record_commit" }],
+    });
+    let beta_params = json!({
+        "run_id": run_id,
+        "seeds": seeds(3),
+        "datasets": [{ "name": "base" }, { "name": "beta_ds" }],
+        "labels": { "page": {}, "beta_label": {} },
+        "hooks": [{ "name": "beta_hook", "stage": "before_record_commit" }],
+    });
+
+    let (first, second, report, hooked) = crawl(
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if params.get("hook").is_some() {
+                    Reply::Records(Vec::new())
+                } else {
+                    Reply::Calls(
+                        vec![(
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "base",
+                                "records": [{ "page": page_of(params) }],
+                            }),
+                        )],
+                        Box::new(Reply::Records(Vec::new())),
+                    )
+                }
+            };
+            let (first, second) = client
+                .call_pair(
+                    ("crawl.start", alpha_params),
+                    ("crawl.start", beta_params),
+                    &mut handler,
+                )
+                .await;
+            let report = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            let hooked: Vec<String> = client
+                .hooked
+                .iter()
+                .filter_map(|p| p["hook"].as_str().map(str::to_owned))
+                .collect();
+            (first, second, report, hooked)
+        },
+    );
+
+    let (winner, loser) = match (
+        first["result"]["started_as"].as_str(),
+        second["result"]["started_as"].as_str(),
+    ) {
+        (Some("resumed"), None) => {
+            assert_eq!(
+                second["error"]["data"]["code"],
+                json!("run_in_use"),
+                "{second}"
+            );
+            ("alpha", "beta")
+        }
+        (None, Some("resumed")) => {
+            assert_eq!(
+                first["error"]["data"]["code"],
+                json!("run_in_use"),
+                "{first}"
+            );
+            ("beta", "alpha")
+        }
+        other => panic!(
+            "expected exactly one resumed and one run_in_use: {other:?}\nfirst={first}\nsecond={second}"
+        ),
+    };
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+
+    let file = run_file(&env, run_id);
+    let datasets: Vec<String> = goodfetch_dataset::Declarations::read(&file)
+        .unwrap()
+        .declarations()
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    assert!(
+        datasets.contains(&format!("{winner}_ds")),
+        "winner dataset missing: {datasets:?}"
+    );
+    assert!(
+        !datasets.contains(&format!("{loser}_ds")),
+        "loser dataset leaked: {datasets:?}"
+    );
+
+    let labels = crate::labels::read(&file).unwrap();
+    assert!(
+        labels.contains_key(&format!("{winner}_label")),
+        "winner label missing: {labels:?}"
+    );
+    assert!(
+        !labels.contains_key(&format!("{loser}_label")),
+        "loser label leaked: {labels:?}"
+    );
+
+    let winner_hook = format!("{winner}_hook");
+    let loser_hook = format!("{loser}_hook");
+    assert!(
+        !hooked.is_empty() && hooked.iter().all(|h| h == &winner_hook),
+        "expected only winner hook {winner_hook}, got {hooked:?}"
+    );
+    assert!(!hooked.contains(&loser_hook));
+}
+
+/// Resuming a Crawl that adds Dataset `b` (previously only `a`) activates and
+/// delivers to inherited single-Dataset, inherited multi-Dataset (`[a, b]`),
+/// inherited all-Dataset (`[]`, using `b`'s newly recorded key), and
+/// Run-declared Sinks targeting `b`, while keeping an inherited Sink targeting
+/// genuinely undeclared Dataset `c` `inactive` (#5192).
+#[test]
+fn resuming_crawl_adding_dataset_activates_effective_sinks_and_keeps_undeclared_inactive() {
+    let env = TestEnv::new();
+    let run_id = "resumed-sinks";
+    let engine = engine_with_sinks();
+
+    let inh_new_db = env.folder().join("inh-new.sqlite");
+    let inh_multi_db = env.folder().join("inh-multi.sqlite");
+    let inh_all_db = env.folder().join("inh-all.sqlite");
+    let inh_undeclared_db = env.folder().join("inh-undeclared.sqlite");
+    let run_new_db = env.folder().join("run-new.sqlite");
+
+    // Initial start declares only Dataset `a`, then pauses after page 1.
+    let _ = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if page_of(params).ends_with("/1") {
+                    Reply::Calls(
+                        vec![(
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "a",
+                                "records": [{ "id": page_of(params), "kind": "a" }],
+                            }),
+                        )],
+                        Box::new(Reply::Records(Vec::new())),
+                    )
+                } else {
+                    Reply::Silent
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(3),
+                        "datasets": [{ "name": "a", "key": ["id"] }],
+                        "labels": { "page": {} },
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            loop {
+                let file = run_file(&env, run_id);
+                let states: Vec<String> = work_items(&file)
+                    .into_iter()
+                    .map(|(_, status, _, _)| status)
+                    .collect();
+                if states == ["succeeded", "leased", "pending"] {
+                    break;
+                }
+                let _ = client
+                    .call("run.progress", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+            }
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        },
+    );
+
+    // Resume on a Connection carrying inherited Sinks (user configuration layer)
+    // while redeclaring Datasets `[a, b]` and adding a Run-declared Sink `run_new`.
+    let ((resumed, report), _) = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            let config_path = env.home().join("1").join("configuration.toml");
+            let mut content = std::fs::read_to_string(&config_path).unwrap();
+            content.push_str(
+                r#"
+[settings.sinks.inh_new]
+type = "sqlite"
+datasets = ["b"]
+destination = "env:TEST_SINK_INH_NEW"
+
+[settings.sinks.inh_multi]
+type = "sqlite"
+datasets = ["a", "b"]
+destination = "env:TEST_SINK_INH_MULTI"
+
+[settings.sinks.inh_all]
+type = "sqlite"
+datasets = ["a", "b"]
+mode = "upsert"
+destination = "env:TEST_SINK_INH_ALL"
+
+[settings.sinks.inh_undeclared]
+type = "sqlite"
+datasets = ["c"]
+destination = "env:TEST_SINK_INH_UNDECLARED"
+"#,
+            );
+            std::fs::write(&config_path, content).unwrap();
+            let mut deps = default_dependencies(&env, RunStateOptions::default());
+            deps.environment.insert(
+                "TEST_SINK_INH_NEW".into(),
+                inh_new_db.clone().into_os_string(),
+            );
+            deps.environment.insert(
+                "TEST_SINK_INH_MULTI".into(),
+                inh_multi_db.clone().into_os_string(),
+            );
+            deps.environment.insert(
+                "TEST_SINK_INH_ALL".into(),
+                inh_all_db.clone().into_os_string(),
+            );
+            deps.environment.insert(
+                "TEST_SINK_INH_UNDECLARED".into(),
+                inh_undeclared_db.clone().into_os_string(),
+            );
+            deps.environment.insert(
+                "TEST_SINK_RUN_NEW".into(),
+                run_new_db.clone().into_os_string(),
+            );
+            deps
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                let url = page_of(params);
+                Reply::Calls(
+                    vec![
+                        (
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "a",
+                                "records": [{ "id": url, "kind": "a" }],
+                            }),
+                        ),
+                        (
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "b",
+                                "records": [{ "id": url, "kind": "b" }],
+                            }),
+                        ),
+                    ],
+                    Box::new(Reply::Records(Vec::new())),
+                )
+            };
+            let resumed = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(3),
+                        "datasets": [
+                            { "name": "a", "key": ["id"] },
+                            { "name": "b", "key": ["id"] },
+                        ],
+                        "labels": { "page": {} },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            let report = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            (resumed, report)
+        },
+    );
+
+    assert_eq!(
+        resumed["result"]["started_as"],
+        json!("resumed"),
+        "{resumed}"
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+
+    let sinks = report["result"]["sinks"].as_array().unwrap();
+    let status_of = |name: &str| {
+        sinks
+            .iter()
+            .find(|s| s["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing sink {name} in {sinks:#?}"))
+    };
+    assert_eq!(
+        status_of("inh_new")["status"],
+        json!("complete"),
+        "{sinks:#?}"
+    );
+    assert_eq!(
+        status_of("inh_multi")["status"],
+        json!("complete"),
+        "{sinks:#?}"
+    );
+    assert_eq!(
+        status_of("inh_all")["status"],
+        json!("complete"),
+        "{sinks:#?}"
+    );
+    assert_eq!(
+        status_of("inh_undeclared")["status"],
+        json!("inactive"),
+        "{sinks:#?}"
+    );
+    assert_eq!(
+        status_of("inh_undeclared")["undeclared_datasets"],
+        json!(["c"]),
+        "{sinks:#?}"
+    );
+
+    assert_eq!(sink_dataset_counts(&inh_new_db), vec![("b".to_owned(), 2)]);
+    assert_eq!(
+        sink_dataset_counts(&inh_multi_db),
+        vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
+    );
+    assert_eq!(
+        sink_dataset_counts(&inh_all_db),
+        vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
+    );
+
+    // Part 2: Run-declared Sink (`settings.sinks` at Run layer) targeting a
+    // newly added Dataset `b` on resume stays active and delivers.
+    let run_sink_id = "resumed-run-sink";
+    let _ = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if page_of(params).ends_with("/1") {
+                    Reply::Calls(
+                        vec![(
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "a",
+                                "records": [{ "id": page_of(params), "kind": "a" }],
+                            }),
+                        )],
+                        Box::new(Reply::Records(Vec::new())),
+                    )
+                } else {
+                    Reply::Silent
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_sink_id,
+                        "seeds": seeds(3),
+                        "datasets": [{ "name": "a", "key": ["id"] }],
+                        "labels": { "page": {} },
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            loop {
+                let file = run_file(&env, run_sink_id);
+                let states: Vec<String> = work_items(&file)
+                    .into_iter()
+                    .map(|(_, status, _, _)| status)
+                    .collect();
+                if states == ["succeeded", "leased", "pending"] {
+                    break;
+                }
+                let _ = client
+                    .call(
+                        "run.progress",
+                        json!({ "run_id": run_sink_id }),
+                        &mut handler,
+                    )
+                    .await;
+            }
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_sink_id }), &mut handler)
+                .await;
+            assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        },
+    );
+    let ((run_resumed, run_report), _) = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            let mut deps = default_dependencies(&env, RunStateOptions::default());
+            deps.environment.insert(
+                "TEST_SINK_RUN_NEW".into(),
+                run_new_db.clone().into_os_string(),
+            );
+            deps
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                let url = page_of(params);
+                Reply::Calls(
+                    vec![(
+                        "crawl_request.push",
+                        json!({
+                            "run_id": params["run_id"],
+                            "crawl_request_id": params["crawl_request"]["id"],
+                            "lease_epoch": params["lease_epoch"],
+                            "dataset": "b",
+                            "records": [{ "id": url, "kind": "b" }],
+                        }),
+                    )],
+                    Box::new(Reply::Records(Vec::new())),
+                )
+            };
+            let resumed = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_sink_id,
+                        "seeds": seeds(3),
+                        "datasets": [
+                            { "name": "a", "key": ["id"] },
+                            { "name": "b", "key": ["id"] },
+                        ],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "sinks": {
+                                "run_new": {
+                                    "type": "sqlite",
+                                    "datasets": ["b"],
+                                    "destination": "env:TEST_SINK_RUN_NEW",
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            let report = client
+                .call("run.finish", json!({ "run_id": run_sink_id }), &mut handler)
+                .await;
+            (resumed, report)
+        },
+    );
+    assert_eq!(
+        run_resumed["result"]["started_as"],
+        json!("resumed"),
+        "{run_resumed}"
+    );
+    assert_eq!(
+        run_report["result"]["lifecycle"],
+        json!("finished"),
+        "{run_report}"
+    );
+    let run_sinks = run_report["result"]["sinks"].as_array().unwrap();
+    assert_eq!(
+        run_sinks
+            .iter()
+            .find(|s| s["name"] == json!("run_new"))
+            .unwrap()["status"],
+        json!("complete"),
+        "{run_sinks:#?}"
+    );
+    assert_eq!(sink_dataset_counts(&run_new_db), vec![("b".to_owned(), 2)]);
+}
+
+/// On resume, a Sink probe refusal (`sink_guarantee_unmet`, ADR 0026) ends the
+/// Run `failed` without mutating prior persisted Dataset or Hook declarations
+/// (#5192).
+#[test]
+fn resumed_crawl_sink_probe_refusal_ends_failed_without_mutating_persisted_declarations() {
+    let env = TestEnv::new();
+    let run_id = "refused-sink-resume";
+    let engine = engine_with_sinks();
+
+    let _ = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                if params.get("hook").is_some() {
+                    Reply::Records(Vec::new())
+                } else if page_of(params).ends_with("/1") {
+                    Reply::Calls(
+                        vec![(
+                            "crawl_request.push",
+                            json!({
+                                "run_id": params["run_id"],
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "a",
+                                "records": [{ "page": page_of(params) }],
+                            }),
+                        )],
+                        Box::new(Reply::Records(Vec::new())),
+                    )
+                } else {
+                    Reply::Silent
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(3),
+                        "datasets": [{ "name": "a" }],
+                        "labels": { "page": {} },
+                        "hooks": [{ "name": "initial_hook", "stage": "before_record_commit" }],
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            loop {
+                let file = run_file(&env, run_id);
+                let states: Vec<String> = work_items(&file)
+                    .into_iter()
+                    .map(|(_, status, _, _)| status)
+                    .collect();
+                if states == ["succeeded", "leased", "pending"] {
+                    break;
+                }
+                let _ = client
+                    .call("run.progress", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+            }
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        },
+    );
+
+    let missing_sink = env.folder().join("does-not-exist").join("sink.sqlite");
+    let ((finished, report), _) = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            let mut deps = default_dependencies(&env, RunStateOptions::default());
+            deps.environment.insert(
+                "TEST_SINK_BROKEN".into(),
+                missing_sink.clone().into_os_string(),
+            );
+            deps
+        },
+        async |client| {
+            let mut handler = |_: &Value| Reply::Records(Vec::new());
+            let resumed = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(3),
+                        "datasets": [{ "name": "a" }, { "name": "b" }],
+                        "labels": { "page": {} },
+                        "hooks": [{ "name": "after_hook", "stage": "before_record_commit" }],
+                        "settings": {
+                            "crawl": { "min_sink_guarantee": "fenced" },
+                            "sinks": {
+                                "broken": {
+                                    "type": "sqlite",
+                                    "datasets": ["b"],
+                                    "destination": "env:TEST_SINK_BROKEN",
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(
+                resumed["result"]["started_as"],
+                json!("resumed"),
+                "{resumed}"
+            );
+            let finished = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            let report = client
+                .call("run.report", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            (finished, report)
+        },
+    );
+
+    assert_eq!(
+        finished["error"]["data"]["code"],
+        json!("sink_guarantee_unmet"),
+        "{finished:#?}"
+    );
+    assert_eq!(
+        report["result"]["lifecycle"],
+        json!("failed"),
+        "{report:#?}"
+    );
+    let file = run_file(&env, run_id);
+    let datasets: Vec<String> = goodfetch_dataset::Declarations::read(&file)
+        .unwrap()
+        .declarations()
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    assert_eq!(
+        datasets,
+        vec!["a".to_owned()],
+        "Sink probe refusal must not mutate persisted Dataset declarations"
+    );
+    let hooks: Vec<String> = file
+        .prepare("SELECT declaration FROM declared_hooks ORDER BY position")
+        .unwrap()
+        .query_map([], |row| {
+            let raw: String = row.get(0)?;
+            let decl: goodfetch_protocol::foxhound::hook::CrawlHookDeclaration =
+                serde_json::from_str(&raw).unwrap();
+            Ok(decl.name)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        hooks,
+        vec!["initial_hook".to_owned()],
+        "Sink probe refusal must not mutate persisted Hook declarations"
+    );
+}

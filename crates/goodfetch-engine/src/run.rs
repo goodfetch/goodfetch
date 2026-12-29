@@ -35,7 +35,7 @@ use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::group::{ErasureTarget, LEAD_UNREACHABLE};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    Checkpoint, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
+    Checkpoint, EndingError, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
 };
 use goodfetch_protocol::run::{RESERVED_TAG_PREFIX, Tags};
 use goodfetch_protocol::run::{
@@ -79,7 +79,7 @@ use crate::recipe::validate_manifest as validate_recipe_manifest;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
-    Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
+    Aborter, Behind, EndedBy, Ending, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
     RecordedResume, ReopenRedeclared, Resume, Resumed, RollbackBy, RunError, SafeStop, Start,
     StartError, Started, StopTimeout, StorageExhausted, UnsupportedFolder,
 };
@@ -1300,13 +1300,24 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .map_err(start_error)?;
     let started = match started {
         Started::New(run) => {
-            prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
-            RunStarted {
+            let started = RunStarted {
                 run_id: run.identity.id().clone(),
                 started_as: StartedAs::New,
                 lifecycle: goodfetch_protocol::run::Lifecycle::Running,
                 needs: run_product,
+            };
+            if let Err(error) = limits.give(&started, &context).await {
+                run.end
+                    .end(Ending::Failed(EndingError {
+                        code: error.code().to_owned(),
+                        message: error.message().to_owned(),
+                        details: error.details().cloned().unwrap_or_default(),
+                    }))
+                    .await;
+                return Err(error);
             }
+            prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
+            started
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
@@ -1321,14 +1332,17 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                     detached: false,
                     recorded: None,
                     recording: prepared,
+                    limits,
                 })),
                 params.accept_plugin_change,
             )
             .await?
         }
-        Started::Ended(ended) => ended,
+        Started::Ended(ended) => {
+            limits.give(&ended, &context).await?;
+            ended
+        }
     };
-    limits.give(&started, &context).await?;
     Ok(started)
 }
 
@@ -2288,8 +2302,13 @@ pub struct StartResume {
     /// A local Checkpoint already checked against the start's recording.
     pub recorded: Option<RecordedResume>,
     /// Prepared Response recording attached only after exclusive Run ownership
-    /// is acquired (`Resumed::New`) and before any resumed driver starts.
+    /// is acquired (`Resumed::New`) and Limits are installed, before any
+    /// resumed driver starts.
     pub recording: PreparedRecording,
+    /// Run Limits checked at start, installed inside exclusive `Resumed::New`
+    /// activation before attaching `recording` or spawning any resumed driver
+    /// (and on `Resumed::Unchanged`, ADR 0102).
+    pub limits: StartLimits,
 }
 
 /// How [`resume_run`] was reached: directly from `run.resume` (which uses the
@@ -2343,7 +2362,7 @@ pub async fn resume_run(
         },
         surface: context.surface(),
     });
-    let (Reopened { resumed, settings }, start_recording) = match source {
+    let (Reopened { resumed, settings }, start_payload) = match source {
         ResumeSource::Resume(checked) => (
             checked
                 .reopen(
@@ -2369,6 +2388,7 @@ pub async fn resume_run(
                 detached,
                 recorded,
                 recording,
+                limits,
             } = *start;
             let request = Resume {
                 run_id,
@@ -2387,7 +2407,7 @@ pub async fn resume_run(
                 .resume_checked(request, recorded)
                 .await
                 .map_err(|error| run_error(error, context))?;
-            (Reopened { resumed, settings }, Some(recording))
+            (Reopened { resumed, settings }, Some((recording, limits)))
         }
     };
     match resumed {
@@ -2403,7 +2423,17 @@ pub async fn resume_run(
             };
             let driver =
                 prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?;
-            if let Some(recording) = start_recording {
+            if let Some((recording, limits)) = start_payload {
+                if let Err(error) = limits.give(&started, context).await {
+                    run.end
+                        .end(Ending::Failed(EndingError {
+                            code: error.code().to_owned(),
+                            message: error.message().to_owned(),
+                            details: error.details().cloned().unwrap_or_default(),
+                        }))
+                        .await;
+                    return Err(error);
+                }
                 recording.attach(
                     context,
                     identity.id(),
@@ -2422,12 +2452,18 @@ pub async fn resume_run(
             run_id,
             lifecycle,
             needs,
-        } => Ok(RunStarted {
-            run_id,
-            started_as: StartedAs::Ended,
-            lifecycle,
-            needs,
-        }),
+        } => {
+            let started = RunStarted {
+                run_id,
+                started_as: StartedAs::Ended,
+                lifecycle,
+                needs,
+            };
+            if let Some((_, limits)) = start_payload {
+                limits.give(&started, context).await?;
+            }
+            Ok(started)
+        }
     }
 }
 

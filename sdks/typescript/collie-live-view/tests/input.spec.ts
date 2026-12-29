@@ -11,7 +11,7 @@
 // - Phone emulation (touch + pop-up keyboard field) works on Chromium and WebKit.
 // - The component's own controls pass `keyboardWalk` and axe WCAG 2.2 AA.
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -131,18 +131,6 @@ function toStringArray(value: unknown): readonly string[] {
     : [];
 }
 
-function configureDaemon(envMap: Readonly<Record<string, string>>): void {
-  const home = envMap["GOODFETCH_HOME"];
-  if (home === undefined) {
-    return;
-  }
-  const configPath = join(home, "0.0", "configuration.toml");
-  const entry = '\n[settings.daemon]\naddress = "127.0.0.1:0"\n';
-  if (existsSync(configPath)) {
-    appendFileSync(configPath, entry);
-  }
-}
-
 test(
   "AZERTY, QWERTZ, dead keys, CDP composition, Enter-during-composition suppression, and escape chord work against Proving ground keys page",
   {
@@ -162,6 +150,7 @@ test(
       toolManifest: process.env["GOODFETCH_TEST_TOOLS"],
       provingGroundSeed: 1,
       browser: true,
+      daemon: "collie",
     });
     const pg = env.description.proving_ground;
     if (pg === undefined) {
@@ -171,12 +160,6 @@ test(
     const keysUrl = `http://1.keys.test:${pgPort}/type`;
 
     const collieEnv = productEnv(env.description, "collie");
-    const collieBin = collieEnv["GOODFETCH_COLLIE_ENGINE_PATH"];
-    if (collieBin === undefined) {
-      throw new Error("Missing GOODFETCH_COLLIE_ENGINE_PATH");
-    }
-    configureDaemon(collieEnv);
-    execFileSync(collieBin, ["daemon", "start"], { env: collieEnv, stdio: "pipe" });
 
     try {
       // oxlint-disable-next-line eslint/no-restricted-properties -- Collie.connect opens the Goodfetch SDK connection.
@@ -382,12 +365,8 @@ test(
         await collie.close();
       }
     } finally {
-      try {
-        execFileSync(collieBin, ["daemon", "stop"], { env: collieEnv, stdio: "pipe" });
-      } catch {
-        // Ignore if already stopped.
-      }
       await env.close();
+      await processes.close();
       await sample.close();
       rmSync(distDir, { recursive: true, force: true });
     }
@@ -413,14 +392,9 @@ test.describe("phone emulation", () => {
         testName: testInfo.title,
         toolManifest: process.env["GOODFETCH_TEST_TOOLS"],
         browser: true,
+        daemon: "collie",
       });
       const collieEnv = productEnv(env.description, "collie");
-      const collieBin = collieEnv["GOODFETCH_COLLIE_ENGINE_PATH"];
-      if (collieBin === undefined) {
-        throw new Error("Missing GOODFETCH_COLLIE_ENGINE_PATH");
-      }
-      configureDaemon(collieEnv);
-      execFileSync(collieBin, ["daemon", "start"], { env: collieEnv, stdio: "pipe" });
 
       try {
         // oxlint-disable-next-line eslint/no-restricted-properties -- Collie.connect opens the Goodfetch SDK connection.
@@ -482,12 +456,8 @@ test.describe("phone emulation", () => {
           await collie.close();
         }
       } finally {
-        try {
-          execFileSync(collieBin, ["daemon", "stop"], { env: collieEnv, stdio: "pipe" });
-        } catch {
-          // Ignore if already stopped.
-        }
         await env.close();
+        await processes.close();
         await sample.close();
         rmSync(distDir, { recursive: true, force: true });
       }

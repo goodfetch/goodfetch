@@ -1,8 +1,7 @@
 // Runs extracted TypeScript docs code samples from `target/docs-samples/`
 // against a local Proving ground origin (ADR 0068, ADR 0097).
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import {
-  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -537,6 +536,12 @@ export function readSamplesFilterFromEnv(): ReadonlySet<string> | null {
   return new Set(parsed);
 }
 
+function isLiveViewSample(product: DocsSampleProduct, sample: DocsSampleEntry): boolean {
+  return (
+    product === "collie" && (sample.page.includes("live-view") || sample.page.includes("live_view"))
+  );
+}
+
 /**
  * Registers the Vitest integration suite for a Product's extracted TypeScript
  * docs samples, including a fixture check against a real local Proving ground
@@ -651,41 +656,41 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
       });
     }
 
-    for (const sample of samples) {
+    const runSample = async (
+      sample: DocsSampleEntry,
+      testEnv: Parameters<typeof productEnv>[0],
+      provingGroundAddress: string,
+    ): Promise<void> => {
+      expect(sample.file).not.toBeNull();
+      const sourcePath = join(manifestDir, sample.file ?? "");
+      const origin = provingGroundDocsOrigin(provingGroundAddress);
+      const env = productEnv(testEnv, product);
+      await runTypeScriptSample(sourcePath, {
+        origin,
+        repoRoot,
+        env,
+      });
+      executed += 1;
+    };
+
+    const regularSamples = samples.filter((sample) => !isLiveViewSample(product, sample));
+    const liveViewSamples = samples.filter((sample) => isLiveViewSample(product, sample));
+
+    for (const sample of regularSamples) {
       test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround }) => {
-        expect(sample.file).not.toBeNull();
-        const sourcePath = join(manifestDir, sample.file ?? "");
-        const origin = provingGroundDocsOrigin(provingGround.address);
-        const env = productEnv(testEnv, product);
-        const needsLiveViewDaemon =
-          product === "collie" &&
-          (sample.page.includes("live-view") || sample.page.includes("live_view"));
-        const collieBin = env["GOODFETCH_COLLIE_ENGINE_PATH"];
-        if (needsLiveViewDaemon && collieBin !== undefined) {
-          const home = env["GOODFETCH_HOME"];
-          if (home !== undefined) {
-            const configPath = join(home, "0.0", "configuration.toml");
-            if (existsSync(configPath)) {
-              appendFileSync(configPath, '\n[settings.daemon]\naddress = "127.0.0.1:0"\n');
-            }
-          }
-          execFileSync(collieBin, ["daemon", "start"], { env, stdio: "pipe" });
-        }
-        try {
-          await runTypeScriptSample(sourcePath, {
-            origin,
-            repoRoot,
-            env,
+        await runSample(sample, testEnv, provingGround.address);
+      });
+    }
+
+    for (const group of liveViewSamples.length > 0 ? [liveViewSamples] : []) {
+      describe("live view", () => {
+        test.override("withDaemon", true);
+
+        for (const sample of group) {
+          test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround, daemon }) => {
+            expect(daemon.token).not.toBe("");
+            await runSample(sample, testEnv, provingGround.address);
           });
-          executed += 1;
-        } finally {
-          if (needsLiveViewDaemon && collieBin !== undefined) {
-            try {
-              execFileSync(collieBin, ["daemon", "stop"], { env, stdio: "pipe" });
-            } catch {
-              // Ignore if already stopped.
-            }
-          }
         }
       });
     }

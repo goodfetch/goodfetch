@@ -4,7 +4,7 @@
 // verifies live frame rendering and connection/control/Session events, and
 // runs `keyboardWalk` and axe WCAG 2.2 AA checks (story 130's embedded part).
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,18 +117,6 @@ async function startSampleOrigin(distDir: string): Promise<SampleOrigin> {
   };
 }
 
-function configureEphemeralDaemonAddress(envMap: Readonly<Record<string, string>>): void {
-  const home = envMap["GOODFETCH_HOME"];
-  if (home === undefined) {
-    return;
-  }
-  const configPath = join(home, "0.0", "configuration.toml");
-  const entry = '\n[settings.daemon]\naddress = "127.0.0.1:0"\n';
-  if (existsSync(configPath)) {
-    appendFileSync(configPath, entry);
-  }
-}
-
 test(
   "embedded <goodfetch-live-view> renders real Collie frames on a second loopback origin and passes keyboard walk and axe",
   { annotation: { type: "covers", description: "story:12-60" } },
@@ -142,14 +130,9 @@ test(
       testName: testInfo.title,
       toolManifest: process.env["GOODFETCH_TEST_TOOLS"],
       browser: true,
+      daemon: "collie",
     });
     const collieEnv = productEnv(env.description, "collie");
-    const collieBin = collieEnv["GOODFETCH_COLLIE_ENGINE_PATH"];
-    if (collieBin === undefined) {
-      throw new Error("Missing GOODFETCH_COLLIE_ENGINE_PATH");
-    }
-    configureEphemeralDaemonAddress(collieEnv);
-    execFileSync(collieBin, ["daemon", "start"], { env: collieEnv, stdio: "pipe" });
 
     try {
       // oxlint-disable-next-line eslint/no-restricted-properties -- Collie.connect opens the Goodfetch SDK connection, not Playwright's browser.connect.
@@ -292,12 +275,8 @@ test(
         await collie.close();
       }
     } finally {
-      try {
-        execFileSync(collieBin, ["daemon", "stop"], { env: collieEnv, stdio: "pipe" });
-      } catch {
-        // Ignore if already stopped.
-      }
       await env.close();
+      await processes.close();
       await sample.close();
       rmSync(distDir, { recursive: true, force: true });
     }

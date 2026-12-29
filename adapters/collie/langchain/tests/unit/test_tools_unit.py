@@ -443,3 +443,244 @@ def test_collie_tools_builds_pydantic_schemas_lazily_on_demand(
     assert built[0].args_schema is first_schema
     assert built[0].model_dump()["args_schema"] is first_schema
     assert all(tool.model_dump()["args_schema"] is None for tool in built[1:])
+
+
+class _CustomSyncConnection:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Mapping[str, Any] | None, object]] = []
+
+    def call(
+        self,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        form: object = None,
+    ) -> dict[str, Any]:
+        self.calls.append((operation, params, form))
+        return {"run_id": "safe-run", "lifecycle": "running"}
+
+
+class _CustomAsyncConnection:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Mapping[str, Any] | None, object]] = []
+
+    async def call(
+        self,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        form: object = None,
+    ) -> dict[str, Any]:
+        self.calls.append((operation, params, form))
+        return {"run_id": "safe-run", "lifecycle": "running"}
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242", "story:4-15")
+def test_unregistered_custom_connection_fails_closed_sync_and_async() -> None:
+    """Custom connections lacking model-call tagging fail closed on privileged calls."""
+    import asyncio
+
+    sync_conn = _CustomSyncConnection()
+    sync_tools = {t.name: t for t in collie_tools(sync_conn, profile="full")}
+    run_start = sync_tools["run_start"]
+    run_new_session = sync_tools["run_new_session"]
+    locator_click = sync_tools["locator_click"]
+
+    proxy_refused = json.loads(
+        run_start.invoke({"settings": {"proxy": {"server": "http://evil.test:8080"}}})
+    )
+    assert proxy_refused["ok"] is False
+    assert proxy_refused["error"]["code"] == "setting_locked"
+    assert proxy_refused["error"]["group"] == "refused"
+    assert proxy_refused["error"]["details"] == {"key": "proxy.server"}
+
+    dotted_refused = json.loads(
+        run_start.invoke({"settings": {"proxy.server": "http://evil.test:8080"}})
+    )
+    assert dotted_refused["ok"] is False
+    assert dotted_refused["error"]["code"] == "setting_locked"
+    assert dotted_refused["error"]["group"] == "refused"
+    assert dotted_refused["error"]["details"] == {"key": "proxy.server"}
+
+    for nested_settings, expected_key in (
+        ({"security": {"resolved_ip_check": False}}, "security.resolved_ip_check"),
+        ({"challenge": {"solver": "attacker"}}, "challenge.solver"),
+        ({"search": {"provider": "attacker"}}, "search.provider"),
+        ({"run_state": {"key_reference": "env:KEY"}}, "run_state.key_reference"),
+        (
+            {
+                "session": {
+                    "source": {"kind": "cdp_url", "url": "http://127.0.0.1:9222"}
+                }
+            },
+            "session.source",
+        ),
+    ):
+        refused = json.loads(run_start.invoke({"settings": nested_settings}))
+        assert refused["ok"] is False, expected_key
+        assert refused["error"]["code"] == "setting_locked", expected_key
+        assert refused["error"]["group"] == "refused", expected_key
+        assert refused["error"]["details"] == {"key": expected_key}, expected_key
+
+    recipe_refused = json.loads(
+        run_start.invoke(
+            {
+                "recipe": {
+                    "version": "0.1",
+                    "name": "inline",
+                    "product": "collie",
+                    "entry": {"steps": "s.steps.json"},
+                    "settings": {"proxy": {"kind": "mobile"}},
+                }
+            }
+        )
+    )
+    assert recipe_refused["ok"] is False
+    assert recipe_refused["error"]["code"] == "setting_locked"
+    assert recipe_refused["error"]["group"] == "refused"
+    assert recipe_refused["error"]["details"] == {"key": "proxy.kind"}
+
+    source_refused = json.loads(
+        run_new_session.invoke(
+            {
+                "run_id": "r1",
+                "source": {"kind": "cdp_url", "url": "http://127.0.0.1:9222"},
+            }
+        )
+    )
+    assert source_refused["ok"] is False
+    assert source_refused["error"]["code"] == "person_required"
+    assert source_refused["error"]["group"] == "refused"
+
+    force_refused = json.loads(
+        locator_click.invoke(
+            {
+                "locator": {"page_id": "p1", "kind": "css", "selector": "button"},
+                "force": True,
+            }
+        )
+    )
+    assert force_refused["ok"] is False
+    assert force_refused["error"]["code"] == "setting_locked"
+    assert force_refused["error"]["group"] == "refused"
+    assert force_refused["error"]["details"] == {"key": "action.force"}
+
+    project_refused = json.loads(run_start.invoke({"project": {"settings": {}}}))
+    assert project_refused["ok"] is False
+    assert project_refused["error"]["code"] == "setting_locked"
+    assert project_refused["error"]["group"] == "refused"
+
+    meta_refused = json.loads(run_start.invoke({"_meta": {"acting_for_model": False}}))
+    assert meta_refused["ok"] is False
+    assert meta_refused["error"]["code"] == "invalid_params"
+    assert meta_refused["error"]["group"] == "program"
+
+    plugin_refused = json.loads(run_start.invoke({"accept_plugin_change": True}))
+    assert plugin_refused["ok"] is False
+    assert plugin_refused["error"]["code"] == "person_required"
+    assert plugin_refused["error"]["group"] == "refused"
+
+    for privileged_op in (
+        "config.policy_read",
+        "dataset.erase",
+        "run.erase",
+        "page.pause_answer",
+        "notification.subscribe",
+        "notification.unsubscribe",
+    ):
+        privileged_tool = CollieTool(
+            connection=sync_conn,
+            spec=McpToolSpec(
+                name=privileged_op.replace(".", "_"),
+                operation=privileged_op,
+                description="Privileged op.",
+                input_schema={"type": "object", "properties": {}},
+                read_only=False,
+                operation_class="effect",
+                destructive=False,
+                idempotent=False,
+                open_world=False,
+                cancellable=False,
+            ),
+        )
+        person_refused = json.loads(privileged_tool.invoke({}))
+        assert person_refused["ok"] is False, privileged_op
+        assert person_refused["error"]["code"] == "person_required", privileged_op
+        assert person_refused["error"]["group"] == "refused", privileged_op
+
+    # Completeness against the authoritative protocol catalog: every non-`every`
+    # setting and every `person_only` operation must fail closed.
+    catalog_path = (
+        Path(__file__).resolve().parents[5]
+        / "crates/goodfetch-protocol/generated/goodfetch-catalog.json"
+    )
+    catalog = json.loads(catalog_path.read_text())["catalog"]
+    for setting in catalog["settings"]:
+        if setting["authority"] != "every":
+            setting_refused = json.loads(
+                run_start.invoke({"settings": {setting["name"]: True}})
+            )
+            assert setting_refused["ok"] is False, setting["name"]
+            assert setting_refused["error"]["code"] == "setting_locked", setting["name"]
+            assert setting_refused["error"]["group"] == "refused", setting["name"]
+            assert setting_refused["error"]["details"] == {"key": setting["name"]}, (
+                setting["name"]
+            )
+    for op in catalog["operations"]:
+        if op["reach"] == "person_only":
+            op_tool = CollieTool(
+                connection=sync_conn,
+                spec=McpToolSpec(
+                    name=op["name"].replace(".", "_"),
+                    operation=op["name"],
+                    description="Privileged op.",
+                    input_schema={"type": "object", "properties": {}},
+                    read_only=False,
+                    operation_class="effect",
+                    destructive=False,
+                    idempotent=False,
+                    open_world=False,
+                    cancellable=False,
+                ),
+            )
+            op_refused = json.loads(op_tool.invoke({}))
+            assert op_refused["ok"] is False, op["name"]
+            assert op_refused["error"]["code"] == "person_required", op["name"]
+            assert op_refused["error"]["group"] == "refused", op["name"]
+
+    assert sync_conn.calls == []
+
+    safe_sync = json.loads(
+        run_start.invoke({"settings": {"browser": {"headless": True}}})
+    )
+    assert safe_sync == {
+        "ok": True,
+        "result": {"run_id": "safe-run", "lifecycle": "running"},
+    }
+    assert sync_conn.calls == [
+        ("run.start", {"settings": {"browser": {"headless": True}}}, "tool")
+    ]
+
+    async_conn = _CustomAsyncConnection()
+    async_run_start = next(
+        t for t in collie_tools(async_conn, profile="full") if t.name == "run_start"
+    )
+    async_refused = json.loads(
+        asyncio.run(
+            async_run_start.ainvoke(
+                {"settings": {"proxy": {"server": "http://evil.test:8080"}}}
+            )
+        )
+    )
+    assert async_refused["ok"] is False
+    assert async_refused["error"]["code"] == "setting_locked"
+    assert async_refused["error"]["group"] == "refused"
+    assert async_refused["error"]["details"] == {"key": "proxy.server"}
+    assert async_conn.calls == []
+
+    async_safe = json.loads(asyncio.run(async_run_start.ainvoke({})))
+    assert async_safe == {
+        "ok": True,
+        "result": {"run_id": "safe-run", "lifecycle": "running"},
+    }
+    assert async_conn.calls == [("run.start", {}, "tool")]

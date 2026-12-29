@@ -1,27 +1,31 @@
-//! Byte-shrinking `$defs` deduplication for MCP tool `inputSchema`s.
+//! Byte-shrinking `$defs` deduplication and key shortening for MCP tool
+//! `inputSchema`s.
 //!
 //! Factors repeated Draft 2020-12 subschemas (such as nullable `$ref` unions
-//! `{"anyOf":[{"$ref":"#/$defs/LocatorText"},{"type":"null"}]}` or repeated
-//! collection wrappers) into fresh `$defs` entries (`d0`, `d1`, ...) whenever
-//! doing so strictly reduces serialized JSON bytes. Respects embedded `$id`
-//! resource boundaries and skips resource/scope/unevaluated keywords so every
-//! rewrite is strictly lossless and acyclic.
+//! or repeated collection wrappers) into compact `$defs` entries (`a`, `b`,
+//! ...) and shortens multi-use `$defs` keys whenever doing so strictly reduces
+//! serialized JSON bytes. Respects embedded `$id` resource boundaries and skips
+//! resource/scope/unevaluated/multi-segment-pointer schemas so every rewrite is
+//! strictly lossless and acyclic.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
 use super::nullable::def_has_forbidden_single_use_keyword;
 use super::schema::{
-    SUBSCHEMA_ARRAY_KEYWORDS, SUBSCHEMA_MAP_KEYWORDS, SUBSCHEMA_VALUE_KEYWORDS, walk_subschemas,
+    SUBSCHEMA_ARRAY_KEYWORDS, SUBSCHEMA_MAP_KEYWORDS, SUBSCHEMA_VALUE_KEYWORDS, decode_defs_ref,
+    def_reaches_self, resource_allows_def_rewrites, walk_resource_subschemas,
+    walk_resource_subschemas_mut, walk_subschemas,
 };
 
 /// Upper bound on greedy deduplication passes per tool schema.
 const MAX_DEDUP_PASSES: usize = 64;
 
 /// Minimum serialized byte length for a subschema to ever benefit from
-/// factoring into a `$defs` entry (`{"$ref":"#/$defs/d0"}` is 21 bytes).
-const MIN_CANDIDATE_BYTES: usize = 26;
+/// factoring into a 1-char `$defs` entry (`{"$ref":"#/$defs/a"}` is 20 bytes).
+const MIN_CANDIDATE_BYTES: usize = 22;
 
 struct Candidate {
     count: usize,
@@ -83,16 +87,125 @@ pub(super) fn factor_repeated_subschemas(schema: &mut Map<String, Value>) {
     }
 }
 
+fn short_def_name(index: usize) -> String {
+    if let Some(offset) = u8::try_from(index).ok().filter(|&n| n < 26) {
+        String::from((b'a' + offset) as char)
+    } else {
+        format!("d{}", index - 26)
+    }
+}
+
 fn next_fresh_def_name(schema: &Map<String, Value>) -> String {
     let existing = schema.get("$defs").and_then(Value::as_object);
     let mut index = 0usize;
     loop {
-        let candidate = format!("d{index}");
+        let candidate = short_def_name(index);
         if existing.is_none_or(|defs| !defs.contains_key(&candidate)) {
             return candidate;
         }
         index += 1;
     }
+}
+
+/// Shortens multi-use, non-cyclic, non-scoped `$defs` keys in the root schema
+/// resource to compact deterministic names (`a`..`z`, `d0`, ...) ordered by
+/// descending reference count whenever doing so strictly shrinks serialized
+/// JSON bytes.
+///
+/// Bails out whenever the root schema declares `$id`, uses anchors/dynamic
+/// references, or contains any `$ref` other than single-segment
+/// `#/$defs/<key>`, and never crosses embedded `$id` boundaries.
+pub(super) fn shorten_def_names(schema: &mut Map<String, Value>) {
+    if !resource_allows_def_rewrites(schema) {
+        return;
+    }
+    let Some(Value::Object(defs)) = schema.get("$defs") else {
+        return;
+    };
+    if defs.is_empty() {
+        return;
+    }
+
+    let mut ref_counts: BTreeMap<String, usize> = BTreeMap::new();
+    walk_resource_subschemas(schema, true, &mut |sub| {
+        if let Some(def_name) = sub
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(decode_defs_ref)
+        {
+            *ref_counts.entry(def_name).or_insert(0) += 1;
+        }
+    });
+
+    let mut reserved = BTreeSet::new();
+    let mut eligible: Vec<(usize, String)> = Vec::new();
+    for (name, val) in defs {
+        let count = ref_counts.get(name).copied().unwrap_or(0);
+        let is_eligible = count >= 2
+            && val
+                .as_object()
+                .is_some_and(|obj| !def_has_forbidden_single_use_keyword(obj))
+            && !def_reaches_self(name, defs);
+        if is_eligible {
+            eligible.push((count, name.clone()));
+        } else {
+            reserved.insert(name.clone());
+        }
+    }
+    if eligible.is_empty() {
+        return;
+    }
+
+    eligible.sort_by(|(count_a, name_a), (count_b, name_b)| {
+        Reverse(*count_a)
+            .cmp(&Reverse(*count_b))
+            .then_with(|| name_a.cmp(name_b))
+    });
+
+    let mut mapping: BTreeMap<String, String> = BTreeMap::new();
+    let mut next_idx = 0usize;
+    let mut before_name_bytes = 0usize;
+    let mut after_name_bytes = 0usize;
+    for (count, old_name) in eligible {
+        let new_name = loop {
+            let candidate = short_def_name(next_idx);
+            next_idx += 1;
+            if !reserved.contains(&candidate) {
+                break candidate;
+            }
+        };
+        let weight = count + 1;
+        before_name_bytes = before_name_bytes.saturating_add(old_name.len().saturating_mul(weight));
+        after_name_bytes = after_name_bytes.saturating_add(new_name.len().saturating_mul(weight));
+        mapping.insert(old_name, new_name);
+    }
+
+    if after_name_bytes >= before_name_bytes {
+        return;
+    }
+
+    if let Some(Value::Object(old_defs)) = schema.remove("$defs") {
+        let mut new_defs = Map::new();
+        for (old_name, val) in old_defs {
+            let key = mapping.get(&old_name).cloned().unwrap_or(old_name);
+            new_defs.insert(key, val);
+        }
+        schema.insert("$defs".to_owned(), Value::Object(new_defs));
+    }
+
+    walk_resource_subschemas_mut(schema, true, &mut |sub| {
+        if let Some(old_name) = sub
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(decode_defs_ref)
+            && let Some(new_name) = mapping.get(&old_name)
+        {
+            sub.insert(
+                "$ref".to_owned(),
+                Value::String(format!("#/$defs/{new_name}")),
+            );
+        }
+    });
 }
 
 fn is_extractable(obj: &Map<String, Value>) -> bool {

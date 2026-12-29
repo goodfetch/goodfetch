@@ -508,6 +508,35 @@ impl sealed::PageEvent for Popup {
     }
 }
 
+/// The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileChooser;
+
+impl PageEvent for FileChooser {
+    type Data = ::goodfetch_protocol::page::files::PageFileChooser;
+}
+
+impl sealed::PageEvent for FileChooser {
+    const EVENT: ::goodfetch_protocol::page::events::PageEventName =
+        ::goodfetch_protocol::page::events::PageEventName::FileChooser;
+    const NAME: &'static str = "page.file_chooser";
+
+    fn warn() {
+        crate::markers::warn("page.file_chooser", true, None);
+    }
+
+    type Built = ::goodfetch_protocol::page::files::PageFileChooser;
+
+    fn listen(
+        host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
+        params: ::goodfetch_protocol::page::events::PageOnParams,
+    ) -> crate::EventStream<::goodfetch_protocol::page::files::PageFileChooser> {
+        host.listen("page.on", params, Self::NAME)
+    }
+}
+
 impl super::handles::Page {
     /// Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
     ///

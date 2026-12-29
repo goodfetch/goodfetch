@@ -263,6 +263,7 @@ impl Proxied {
         .with_resend_trace(goodfetch_engine::run_trace::RequestLog::new(
             &self.run.trace,
         ))
+        .with_run_trace(self.run.trace.clone())
         .with_resend_charging(
             self.run.charging.clone(),
             self.proxy_kind.map(|kind| kind.as_str().to_owned()),
@@ -402,6 +403,10 @@ impl Transport for Proxied {
 
     fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
         self.direct.resend_trace()
+    }
+
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.direct.run_trace()
     }
 
     fn resend_charging(

@@ -256,4 +256,59 @@ describe("Foxhound.read", () => {
     expect(result.passages?.sourceSha256).toBe(digest);
     expect(result.passages?.passages[0]?.headingPath).toEqual(["Article Title"]);
   });
+
+  test("frames crawl.read with tables.expandGrid and decodes TableGridOutcome", async () => {
+    const fake = makeReadTransport(() => ({
+      result: {
+        run_id: "read-tables",
+        source_url: "https://prices.test/eu",
+        final_url: "https://prices.test/eu",
+        base_url: "https://prices.test/eu",
+        status: 200,
+        fetched_at: "2026-12-16T00:00:00Z",
+        title: "EU Prices",
+        main_content: "found",
+        tables: [
+          {
+            caption: "EU Prices",
+            header_rows: [["Country", "Price"]],
+            body_rows: [["France", "100 EUR"]],
+            table_index: 0,
+            grid: {
+              status: "expanded",
+              grid: {
+                row_count: 2,
+                col_count: 2,
+                sections: [
+                  { kind: "head", start_row: 0, row_count: 1 },
+                  { kind: "body", start_row: 1, row_count: 1 },
+                ],
+                cells: [],
+                rows: [],
+              },
+            },
+          },
+        ],
+        seed: { kind: "added", id: "req-1", url: "https://prices.test/eu" },
+      },
+    }));
+
+    const foxhound = await connectOver(fake.transport);
+    const result = await foxhound.read("https://prices.test/eu", {
+      formats: {
+        tables: { expandGrid: true, maxArea: 1024, overflowPolicy: "refuse" },
+      },
+    });
+    await foxhound.close();
+
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.params).toMatchObject({
+      url: "https://prices.test/eu",
+      formats: {
+        tables: { expand_grid: true, max_area: 1024, overflow_policy: "refuse" },
+      },
+    });
+    expect(result.tables?.[0]?.tableIndex).toBe(0);
+    expect(result.tables?.[0]?.grid?.status).toBe("expanded");
+  });
 });

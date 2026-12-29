@@ -380,11 +380,7 @@ impl XmlTable {
         parent: Option<&mut Self>,
         builder: &mut WordDocumentBuilder,
     ) -> Result<(), ConvertError> {
-        let table = Table {
-            caption: None,
-            header_rows: self.header_rows,
-            body_rows: self.body_rows,
-        };
+        let table = Table::ordinary(None, self.header_rows, self.body_rows);
         if let Some(parent) = parent {
             parent.nested.push(table);
             parent.nested.extend(self.nested);

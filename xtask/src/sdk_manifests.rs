@@ -17,7 +17,8 @@
 //! `xtask sdk-exports` verifies that every listed line names a real hand-written
 //! export ([`exports`]), that each listed catalog-operation member carries its
 //! entry's doc text and `experimental`/`deprecated` markers, that no public
-//! export leaks `_meta`, that `sdks/doc-obligations.toml` holds, and that every
+//! export leaks `_meta` or generator-internal positional variant classes, that
+//! `sdks/doc-obligations.toml` holds, and that every
 //! catalog operation reaches a public member of every SDK or an `[[unreached]]`
 //! line says why it does not.
 #![expect(

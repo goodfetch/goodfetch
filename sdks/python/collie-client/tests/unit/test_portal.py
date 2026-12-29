@@ -149,8 +149,16 @@ def test_private_loop_call_releases_closed_over_objects_before_returning() -> No
     try:
         for _ in range(25):
             ref = invoke_once()
-            gc.collect()
-            gc.collect()
+            if ref() is not None:
+                # Reclaim young-generation cycles cheaply first; fall back to
+                # full collections only if `token` is still alive (e.g.
+                # promoted out of gen 0 or delayed reclamation on 3.14t) so
+                # the loop avoids 50 full gen-2 sweeps over a large xdist heap.
+                gc.collect(0)
+                if ref() is not None:
+                    gc.collect()
+                if ref() is not None:
+                    gc.collect()
             assert ref() is None
     finally:
         loop.stop()

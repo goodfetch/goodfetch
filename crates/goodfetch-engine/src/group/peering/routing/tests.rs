@@ -321,6 +321,7 @@ fn sample_progress_call(run_id: &RunId, traceparent: &str) -> ForwardedCall {
         form: Form::Catalog,
         behind_gateway: false,
         answers_as_a_person: false,
+        acting_for_model: false,
     }
 }
 
@@ -897,6 +898,7 @@ fn placed_run_start_caches_engine_generated_run_id_route() {
             form: Form::Catalog,
             behind_gateway: false,
             answers_as_a_person: false,
+            acting_for_model: false,
         };
         let placement = PlacementRequest {
             receiving_member: "member-a".to_owned(),
@@ -967,6 +969,7 @@ fn placed_run_start_error_reply_does_not_cache_route() {
             form: Form::Catalog,
             behind_gateway: false,
             answers_as_a_person: false,
+            acting_for_model: false,
         };
         let placement = PlacementRequest {
             receiving_member: "member-a".to_owned(),

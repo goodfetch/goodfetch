@@ -80,9 +80,16 @@ _Item = TypeVar("_Item")
 class AsyncCrawlRunView(AsyncRunView):
     """A read-only view of a crawl's Run opened by `AsyncFoxhound.open_crawl_run`."""
 
-    def __init__(self, connection: ClientConnection, run_id: str) -> None:
+    def __init__(
+        self,
+        connection: ClientConnection,
+        run_id: str,
+        *,
+        acting_for_model: bool = False,
+    ) -> None:
         """Takes the Connection and the Run ID `open_crawl_run()` was given."""
         super().__init__(connection, run_id)
+        self._acting_for_model = acting_for_model
 
     def _read(
         self,
@@ -162,6 +169,8 @@ class AsyncCrawlRunView(AsyncRunView):
             params["wall"] = wall
         if fresh:
             params["fresh"] = True
+        if self._acting_for_model:
+            params["_meta"] = {"form": "tool", "acting_for_model": True}
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = record_of(method, notified)

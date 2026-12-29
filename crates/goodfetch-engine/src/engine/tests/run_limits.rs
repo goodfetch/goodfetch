@@ -450,10 +450,12 @@ fn resume_run_late_limits_give_refusal_ends_run_failed_without_driver_or_recordi
                             run: Some(Product::Collie),
                             project: None,
                             recipe: None,
+                            connection_settings: serde_json::Map::new(),
+                            connection_acting_for_model: context.connection_acts_for_model(),
                             settings: serde_json::Map::new(),
                             origin: Some(RunOrigin::Settings),
                             registered: context.registered_settings().clone(),
-                            acting_for_model: context.surface().acts_for_model(),
+                            acting_for_model: context.acts_for_model(),
                             exposed: context.exposed(),
                         })
                         .await

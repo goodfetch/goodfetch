@@ -433,6 +433,7 @@ fn daemon_group_engine(
                                 form: Form::Cli,
                                 behind_gateway: false,
                                 answers_as_a_person: false,
+                                acting_for_model: false,
                             })
                             .await;
                         let reply: Value = serde_json::from_slice(&bytes).unwrap();

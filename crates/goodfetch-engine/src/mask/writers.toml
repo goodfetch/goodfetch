@@ -373,6 +373,14 @@ path = "crates/goodfetch-engine/src/run_trace.rs"
 how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/run_trace/index.rs"
+how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths and closed flags; `trace_meta` holds only `trace.keep` policy and optional `no_trace` mark, bounded reason (`never`, `storage_critical`, `write_failed`), folder path and UTC timestamp, never a resolved Secret value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_trace/segments.rs"
+how = "masked: `SegmentWriter::append` opens `trace/segment-NNNNNN.jsonl` and writes only JSONL lines already masked by `RunTrace::encode_timeline_record` through the Run's `Mask` at `Scope::KeptOutput`"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/run_trace/warc.rs"
 how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk; rollback and cut-back opens only truncate uncommitted tails"
 
@@ -459,6 +467,10 @@ how = "holds no value: Sessions' settings, Secret settings by reference"
 [[writer]]
 path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
 how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
+
+[[writer]]
+path = "crates/goodfetch-page/src/uploads/fs.rs"
+how = "holds no value: caller-supplied upload bytes staged verbatim in `<run_folder>/uploads/` for Chromium `DOM.setFileInputFiles`, never engine-resolved Secret values, and removed when the Run ends"
 
 [[writer]]
 path = "crates/goodfetch-saved-file/src/folder.rs"

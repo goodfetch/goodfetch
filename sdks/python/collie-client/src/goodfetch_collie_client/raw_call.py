@@ -79,6 +79,7 @@ def raw_params(
     value: tuple[Sequence[str], str, object] | None = None,
     *,
     form: Form | str | None = None,
+    acting_for_model: bool = False,
 ) -> dict[str, object]:
     """The params `operation` is sent with, its `timeout` and raw mark among them.
 
@@ -125,10 +126,13 @@ def raw_params(
             )
         sent["timeout"] = _wire_timeout(timeout)
     # The envelope's raw mark, `RequestMeta`'s `raw` (ADR 0099, ADR 0132),
-    # plus any per-call naming form override (e.g. `"tool"` for Framework adapters).
+    # plus any per-call naming form override and trusted model-caller flag
+    # (ADR 0092) written only by the SDK's internal adapter seam.
     meta: dict[str, object] = {"raw": True}
     if form is not None:
         meta["form"] = str(form)
+    if acting_for_model:
+        meta["acting_for_model"] = True
     sent[_META] = meta
     return sent
 

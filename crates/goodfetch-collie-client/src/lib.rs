@@ -100,9 +100,26 @@ pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };
 pub use goodfetch_protocol::page::route::UrlMatcher;
+pub use goodfetch_protocol::page::selectors::{
+    AmbiguityReason, ExampleLocator, ExampleTarget, LocateTextLimits, LocateTextParams,
+    LocateTextResult, MatchSelector, RelatedNode, RelatedSuggestion, SearchTruncation,
+    SnapshotStaleDetails, SuggestRelatedLimits, SuggestRelatedParams, SuggestRelatedResult,
+    SuggestTruncation, SuggestionAmbiguity, SuggestionExampleInvalidDetails,
+    SuggestionExampleInvalidReason, TextLocationMatch, TextPatternInvalidDetails, TextQuery,
+    UniqueSelectorFailureReason,
+};
+pub use goodfetch_protocol::page::tables::{
+    GridOverflowPolicy, GridPosition, TableAnomaly, TableCellKind, TableCellScope, TableGrid,
+    TableGridOutcome, TableGridRefusal, TableGridSlot, TableHeaderRef, TableSection,
+    TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
+    TablesFormat, TablesOptions,
+};
 pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
 pub use goodfetch_protocol::run::{HumanPause, RecordingSaved};
-pub use goodfetch_protocol::run_trace::TraceSaved;
+pub use goodfetch_protocol::run_trace::{
+    NoTraceMark, RunTimelineParams, RunTimelineResult, TimelineArtifact, TimelineKind,
+    TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+};
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;
 pub use identities::Identities;

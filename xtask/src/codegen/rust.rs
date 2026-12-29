@@ -1110,12 +1110,24 @@ impl Module {
             let own = self.setters.entry((*builds, params.clone())).or_default();
             for (name, setter) in setters {
                 own.entry(name.clone()).or_insert_with(|| {
-                    let body = match &setter.scope {
-                        Some(scope) => format!(
+                    let body = if let Some(scope) = &setter.scope {
+                        format!(
                             "self.try_edit(move |request| {{\n            request.{name} = {}.within(::goodfetch_protocol::catalog::SettingScope::{scope})?;\n            Ok(())\n        }})",
                             setter.set
-                        ),
-                        None => format!("self.edit(move |request| request.{name} = {})", setter.set),
+                        )
+                    } else {
+                        let inline =
+                            format!("self.edit(move |request| request.{name} = {})", setter.set);
+                        // Match rustfmt's 100-column wrap width so wrapped closure bodies keep
+                        // a trailing semicolon (`clippy::semicolon_if_nothing_returned`).
+                        if inline.len() + 8 > 100 {
+                            format!(
+                                "self.edit(move |request| {{\n            request.{name} = {};\n        }})",
+                                setter.set
+                            )
+                        } else {
+                            inline
+                        }
                     };
                     format!(
                         "{}    pub fn {name}(self, {name}: {}) -> Self {{\n        {body}\n    }}\n",

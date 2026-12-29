@@ -50,6 +50,7 @@ export {
 export { parse, type SchemaIssue, wireSchema } from "./schema.ts";
 export { thrownException, thrownStack } from "./thrown.ts";
 export { alsoInNamespace } from "./raw-call.ts";
+export { invokeAsModel, openModelCrawlRun, registerModelCrawlRunOpener } from "./connection.ts";
 export { type EntryMarkers, warnDeprecated, warnEntry, warnExperimental } from "./markers.ts";
 export { attemptStoreOf, ensureRunOpen, pageOf, responseOf, type RunHost } from "./run.ts";
 export { ensureRunViewOpen } from "./run-view.ts";

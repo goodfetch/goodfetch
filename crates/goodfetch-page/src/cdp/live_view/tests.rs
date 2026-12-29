@@ -18,7 +18,9 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
 
-use super::{ScreencastCommand, ScreencastPage, WatchedTabs, events_ended, watch_failure};
+use super::{
+    LatestFrame, ScreencastCommand, ScreencastPage, WatchedTabs, events_ended, watch_failure,
+};
 
 /// The tab's session on the browser's connection.
 const TARGET: &str = "tab";
@@ -148,7 +150,12 @@ fn played() -> (WatchedTabs, WatchedSession, Piped, Played) {
         connection,
         target: TargetSession(TARGET.to_owned()),
     };
-    tabs.page_opened(&session(), &page("p1"), Arc::new(tab));
+    tabs.page_opened(
+        &session(),
+        &page("p1"),
+        Arc::new(tab),
+        LatestFrame::disabled(),
+    );
     let watched = tabs.watch(&session()).expect("the Session is open");
     let played = Played {
         pipe: browser,
@@ -402,11 +409,21 @@ fn a_sessions_tabs_follow_its_pages_until_it_closes() {
             connection: other,
             target: TargetSession("other".to_owned()),
         });
-        tabs.page_opened(&session(), &page("p2"), Arc::<Tab>::clone(&second));
+        tabs.page_opened(
+            &session(),
+            &page("p2"),
+            Arc::<Tab>::clone(&second),
+            LatestFrame::disabled(),
+        );
         assert_eq!(*seen.borrow_and_update(), [page("p1"), page("p2")]);
         tabs.page_closed(&session(), &page("p1"));
         assert_eq!(*seen.borrow_and_update(), [page("p2")]);
-        tabs.page_opened(&SessionId("s9".to_owned()), &page("p3"), second);
+        tabs.page_opened(
+            &SessionId("s9".to_owned()),
+            &page("p3"),
+            second,
+            LatestFrame::disabled(),
+        );
         assert!(!seen.has_changed().expect("the Session is open"));
         assert!(tabs.watch(&SessionId("s9".to_owned())).is_none());
         tabs.session_closed(&session());

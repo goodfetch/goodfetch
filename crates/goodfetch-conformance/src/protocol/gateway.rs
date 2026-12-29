@@ -655,7 +655,9 @@ fn reads_a_foxhound_run(run: &mut CaseRun<'_>) -> Result<(), Gone> {
 /// A model's Client, the MCP server's, meets behind the gateway the rules
 /// it meets on a local engine (ADR 0092): it sets no proxy, whose setter
 /// receives the proxy's password, on a run or on a Session, each refused
-/// with `setting_locked`.
+/// with `setting_locked`. A shared program Connection carrying per-call
+/// `_meta.acting_for_model: true` meets the same model restrictions without
+/// altering the Connection's own role for interleaved direct program calls.
 fn models_client(run: &mut CaseRun<'_>) -> Result<(), Gone> {
     let proxy = json!({"proxy": {"server": "http://proxy.example:3128"}});
     let model = run.client(As::Model)?;
@@ -673,6 +675,52 @@ fn models_client(run: &mut CaseRun<'_>) -> Result<(), Gone> {
     run.check(
         "a model's `run.new_session` setting `proxy.server` answers `setting_locked`",
         code_of(&session) == SETTING_LOCKED.name,
+    );
+
+    // Interleaved direct program and per-call model invocations on one shared
+    // program Connection keep each call's rights isolated through the gateway.
+    let shared = run.client(As::Program(Product::Collie))?;
+    let direct_start = run.call(shared, RUN_START.name, &json!({ "settings": proxy }))?;
+    run.check(
+        "a shared program Connection's direct `run.start` setting `proxy.server` is accepted",
+        direct_start.get("result").is_some(),
+    );
+    let model_start = run.call(
+        shared,
+        RUN_START.name,
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+            "settings": proxy,
+        }),
+    )?;
+    run.check(
+        "a shared program Connection's per-call model `run.start` setting `proxy.server` answers `setting_locked`",
+        code_of(&model_start) == SETTING_LOCKED.name,
+    );
+    let model_run_id = run.start(
+        shared,
+        RUN_START.name,
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+        }),
+    )?;
+    let model_session = run.call(
+        shared,
+        RUN_NEW_SESSION.name,
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+            "run_id": model_run_id,
+            "settings": proxy,
+        }),
+    )?;
+    run.check(
+        "a shared program Connection's per-call model `run.new_session` setting `proxy.server` answers `setting_locked`",
+        code_of(&model_session) == SETTING_LOCKED.name,
+    );
+    let direct_after = run.call(shared, RUN_START.name, &json!({ "settings": proxy }))?;
+    run.check(
+        "a direct `run.start` after per-call model calls keeps program rights on the same Connection",
+        direct_after.get("result").is_some(),
     );
     Ok(())
 }

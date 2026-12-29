@@ -49,7 +49,7 @@ use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
 use goodfetch_engine::sync::{AtomicBool, Ordering};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::input::MouseButton;
 use goodfetch_protocol::page::waits::{Count, ElementState};
 use goodfetch_protocol::page::{
@@ -367,8 +367,10 @@ pub(crate) enum Action {
     SelectOption(Vec<SelectOption>),
     /// Selects the text of its target (or its `<label>`'s control).
     SelectText,
-    /// Sets files on an `<input type="file">`.
-    SetInputFiles(Vec<InputFile>),
+    /// Sets files (already staged inside the Run's directory) on an
+    /// `<input type="file">` through `DOM.setFileInputFiles` (ADRs 0056 and
+    /// 0085).
+    SetInputFiles(Vec<String>),
     /// Focuses its target once attached and unique.
     Focus,
     /// Blurs its target once attached and unique.
@@ -460,7 +462,6 @@ impl Action {
             Self::Scroll
                 | Self::SelectOption(_)
                 | Self::SelectText
-                | Self::SetInputFiles(_)
                 | Self::Focus
                 | Self::Blur
                 | Self::ScrollIntoViewIfNeeded
@@ -535,6 +536,17 @@ impl Window {
     }
 }
 
+/// Per-Session Timeline capture inputs handed to [`act`] so action frames and
+/// `DOMSnapshot.captureSnapshot` run once per action inside the guard on
+/// `counted_page` (`C3.commands`, ADRs 0031 and 0140; #1026). `None` when
+/// `trace.keep: never`.
+#[derive(Clone, Copy)]
+pub(crate) struct TraceAction<'a> {
+    pub(crate) stage: &'a crate::cdp::TraceCaptureStage,
+    pub(crate) page_id: &'a goodfetch_protocol::page::PageId,
+    pub(crate) latest_frame: &'a crate::cdp::LatestFrame,
+}
+
 /// One locator action: what it acts on, and for whom.
 pub(crate) struct Request<'a> {
     /// The operation, such as `locator.click`.
@@ -566,6 +578,8 @@ pub(crate) struct Request<'a> {
     pub(crate) human_input: Option<PageHumanInput>,
     /// The page's resolved `locator.test_id_attribute`.
     pub(crate) test_id_attribute: &'a str,
+    /// Per-Session Timeline capture stage (`None` when `trace.keep: never`).
+    pub(crate) trace: Option<TraceAction<'a>>,
 }
 
 /// ADR 0106's send window of one page's commands: its Run, and the lease
@@ -999,9 +1013,13 @@ pub(crate) async fn act(
         form: request.form,
         limit: request.window.limit.clone(),
     };
-    // Every command the attempt and its post-gesture navigation settlement send
-    // counts on its kind's row (`C3.commands`, ADR 0140).
+    // Every command the attempt, its post-gesture navigation settlement, and
+    // its optional Timeline capture stage send counts on its kind's row
+    // (`C3.commands`, ADR 0140).
     let operation = request.operation;
+    let owner = request.owner;
+    let trace = request.trace;
+    let started = trace.map(|_| clock.now());
     let counted_page = page.counting(request.action.commands(request.human_input.is_some()));
     // A check answers within its slice of the deadline, so the guard's own
     // loop reports what it saw last; past that, the page is not answering.
@@ -1009,53 +1027,116 @@ pub(crate) async fn act(
     let total = request.window.duration;
     let progress = request.window.progress.clone();
     let dispatched = AtomicBool::new(false);
-    let (acted, settle) = tokio::select! {
-        biased;
-        acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
-        () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
-            return if dispatched.load(Ordering::Acquire) {
-                Err(uncertain_at(
-                    asked,
-                    WaitedFor::BROWSER_ANSWER,
-                    "input was dispatched before the action's deadline passed without confirming whether it landed".to_owned(),
-                    total + SLICE,
-                ))
-            } else {
-                Err(at_deadline(
-                    asked,
-                    Seen::Waiting {
-                        step: Step::Attached,
-                        observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
-                        matches: Vec::new(),
-                    },
-                    total + SLICE,
-                ))
-            };
+    let outcome: Result<Acted, CallError> = async {
+        let (acted, settle) = tokio::select! {
+            biased;
+            acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
+            () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
+                return if dispatched.load(Ordering::Acquire) {
+                    Err(uncertain_at(
+                        asked,
+                        WaitedFor::BROWSER_ANSWER,
+                        "input was dispatched before the action's deadline passed without confirming whether it landed".to_owned(),
+                        total + SLICE,
+                    ))
+                } else {
+                    Err(at_deadline(
+                        asked,
+                        Seen::Waiting {
+                            step: Step::Attached,
+                            observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
+                            matches: Vec::new(),
+                        },
+                        total + SLICE,
+                    ))
+                };
+            }
+        };
+        if let Some(PendingSettle { watch, mut disarm }) = settle {
+            match Box::pin(counted_page.settle_gesture(*watch, operation)).await {
+                Ok(GestureSettled::Committed) => {
+                    if let Some(disarm) = disarm.as_mut() {
+                        disarm.forget();
+                    }
+                }
+                Ok(GestureSettled::SameDocument) => {
+                    if let Some(disarm) = disarm.take() {
+                        disarm.disarm_now().await;
+                    }
+                }
+                Err(error) => {
+                    if error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
+                        && let Some(disarm) = disarm.as_mut()
+                    {
+                        disarm.forget();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(acted)
+    }
+    .await;
+    if let Some(trace) = trace {
+        Box::pin(record_action_trace(
+            trace,
+            &counted_page,
+            owner,
+            clock,
+            started,
+            operation,
+            &outcome,
+        ))
+        .await;
+    }
+    outcome
+}
+
+/// Records the outcome of a guarded action into the Run trace Timeline,
+/// skipping blocking post-action CDP capture on expired/cancelled/crashed
+/// outcomes so the caller gets its error at the deadline (ADR 0080).
+async fn record_action_trace(
+    trace: TraceAction<'_>,
+    counted_page: &PageDriver,
+    owner: &PageOwner,
+    clock: &Clock,
+    started: Option<Instant>,
+    operation: &str,
+    outcome: &Result<Acted, CallError>,
+) {
+    let completed_at = clock.now();
+    let duration_ms = started.map_or(0, |t| {
+        u64::try_from(completed_at.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
+    });
+    let (outcome_label, capture) = match outcome {
+        Ok(_) => (
+            Some("ok".to_owned()),
+            crate::cdp::trace_capture::ActionCapture::WithCdp,
+        ),
+        Err(error) => {
+            let code = error.code();
+            (
+                Some(code.to_owned()),
+                crate::cdp::trace_capture::ActionCapture::for_error_code(code),
+            )
         }
     };
-    if let Some(PendingSettle { watch, mut disarm }) = settle {
-        match Box::pin(counted_page.settle_gesture(*watch, operation)).await {
-            Ok(GestureSettled::Committed) => {
-                if let Some(disarm) = disarm.as_mut() {
-                    disarm.forget();
-                }
-            }
-            Ok(GestureSettled::SameDocument) => {
-                if let Some(disarm) = disarm.take() {
-                    disarm.disarm_now().await;
-                }
-            }
-            Err(error) => {
-                if error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
-                    && let Some(disarm) = disarm.as_mut()
-                {
-                    disarm.forget();
-                }
-                return Err(error);
-            }
-        }
-    }
-    Ok(acted)
+    trace
+        .stage
+        .record_action(
+            counted_page,
+            trace.latest_frame,
+            completed_at,
+            crate::cdp::trace_capture::ActionTrace {
+                page_id: trace.page_id,
+                operation,
+                url: owner.current_url(),
+                duration_ms,
+                outcome: outcome_label,
+                capture,
+            },
+        )
+        .await;
 }
 
 /// Performs `request` on `page` through the guard, as [`act`] does, until
@@ -1168,8 +1249,8 @@ async fn attempt(
                 Action::SelectOption(options) => Some(options.as_slice()),
                 _ => None,
             },
-            files: match &request.action {
-                Action::SetInputFiles(files) => Some(files.as_slice()),
+            file_count: match &request.action {
+                Action::SetInputFiles(files) => Some(files.len()),
                 _ => None,
             },
             click_offsets: click_offsets.as_ref().map(AsRef::as_ref),
@@ -1318,6 +1399,33 @@ async fn attempt(
                 ));
             }
             Seen::Done => return Ok((Acted::default(), None)),
+            Seen::FileInputReady => {
+                let Action::SetInputFiles(files) = &request.action else {
+                    return Err(tracker.map_error(mismatched(&seen), &request, budget.spent()));
+                };
+                if budget.remaining().is_zero() {
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
+                }
+                if let Err(error) = request.sent.mark(request.operation).await {
+                    return Err(tracker.map_error(error, &request, budget.spent()));
+                }
+                tracker.mark_irrevocable();
+                let Some(set) = budget
+                    .run_before_deadline(turn.set_file_input_files(files))
+                    .await
+                else {
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
+                };
+                let set = match set {
+                    Ok(set) => set,
+                    Err(error) => {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
+                };
+                if set {
+                    return Ok((Acted::default(), None));
+                }
+            }
             Seen::Selected { values } => {
                 return Ok((
                     Acted {
@@ -2664,6 +2772,7 @@ fn finish_wait_seen(
         | Seen::Focused { .. }
         | Seen::Scrolled
         | Seen::Done
+        | Seen::FileInputReady
         | Seen::Selected { .. }
         | Seen::Unsupported { .. }
         | Seen::Answer { .. }
@@ -3518,6 +3627,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Focused { .. }
         | Seen::Scrolled
         | Seen::Done
+        | Seen::FileInputReady
         | Seen::Selected { .. }
         | Seen::Unsupported { .. }
         | Seen::Ready { .. }

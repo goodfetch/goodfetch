@@ -9,7 +9,7 @@ use goodfetch_protocol::convert::{
     DocumentTextStatus,
 };
 use goodfetch_protocol::page::{
-    Asked, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MarkdownFormat,
+    Asked, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MarkdownFormat, TablesFormat,
 };
 use serde_json::{Value, json};
 
@@ -384,7 +384,7 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
     let page_req = FormatsRequest {
         markdown: Some(MarkdownFormat::Asked(Asked)),
         text: Some(Asked),
-        tables: Some(Asked),
+        tables: Some(TablesFormat::Asked(Asked)),
         metadata: Some(Asked),
         html: None,
         links: None,

@@ -385,6 +385,9 @@ impl RawMark {
 tokio::task_local! {
     /// Set while a raw call's handler runs (ADR 0099).
     static RAW_CALL: RawMark;
+    /// Set while a call acting for a model runs (ADR 0092), so requests it
+    /// forwards to a Run's owner keep model restrictions.
+    static MODEL_CALL: ();
 }
 
 /// Runs `handler`, a raw call's (ADR 0099), under its `mark`, so that a
@@ -395,9 +398,21 @@ pub(crate) async fn raw_call<F: Future>(mark: RawMark, handler: F) -> F::Output 
     RAW_CALL.scope(mark, handler).await
 }
 
+/// Runs `handler` under the model-caller mark (ADR 0092), so requests it
+/// forwards to a Run's owner carry `_meta.acting_for_model: true`. Only calls
+/// acting for a model run under it: direct program calls pay nothing.
+pub(crate) async fn model_call<F: Future>(handler: F) -> F::Output {
+    MODEL_CALL.scope((), handler).await
+}
+
 /// Whether the current task runs a raw call's handler.
 pub fn in_raw_call() -> bool {
     RAW_CALL.try_with(|_| ()).is_ok()
+}
+
+/// Whether the current task runs a call acting for a model (ADR 0092).
+pub fn in_model_call() -> bool {
+    MODEL_CALL.try_with(|()| ()).is_ok()
 }
 
 /// The mark of the raw call whose handler the current task runs, if it

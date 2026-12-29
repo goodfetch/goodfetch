@@ -286,6 +286,10 @@ account = "example"
 account_key = "env:EXAMPLE"
 sas_token = "env:EXAMPLE"
 
+[settings.trace]
+keep = "when_needed"
+frame_interval = 30000
+
 [settings.effect.output]
 max_size = 4
 
@@ -948,6 +952,10 @@ account = "example"
 account_key = "env:EXAMPLE"
 sas_token = "env:EXAMPLE"
 
+[lock.trace]
+keep = "when_needed"
+frame_interval = 30000
+
 [lock.effect.output]
 max_size = 4
 
@@ -1429,6 +1437,9 @@ budget = 4
 
 [cap.checkpoint]
 interval = 30000
+
+[cap.trace]
+frame_interval = 30000
 
 [cap.effect.output]
 max_size = 4

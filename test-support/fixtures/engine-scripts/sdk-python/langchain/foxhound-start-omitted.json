@@ -24,7 +24,18 @@
         }
       }
     },
-    { "expect": { "method": "run.start", "params": { "_meta": { "raw": true, "form": "tool" } } } },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          }
+        }
+      }
+    },
     {
       "reply": {
         "result": {

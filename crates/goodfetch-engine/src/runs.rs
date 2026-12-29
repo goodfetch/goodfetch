@@ -94,6 +94,7 @@ use goodfetch_protocol::run::{
     RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
     RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
 };
+use goodfetch_protocol::run_trace::{TRACE_FRAME_INTERVAL, TRACE_KEEP, TraceKeep};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
 use goodfetch_protocol::security::{
@@ -1910,6 +1911,7 @@ enum Decision {
     },
     PrepareLive {
         activation: Box<opening::Activation>,
+        initial_trace_seq: u64,
         answer: oneshot::Sender<PreparedLive>,
     },
     WentLive {
@@ -3788,6 +3790,17 @@ impl Runs {
             os_code: None,
             message: "the engine's Runs have stopped".to_owned(),
         };
+        if let Ok(live) = self.live(run_id.clone()).await {
+            if live.trace.keep() == goodfetch_protocol::run_trace::TraceKeep::Never {
+                return Ok(None);
+            }
+            let _ = live.trace.flush_segments_snapshot().await;
+        } else if let Ok(mut reader) = self.reader(run_id.clone()).await
+            && let Ok(Some((goodfetch_protocol::run_trace::TraceKeep::Never, _))) =
+                reader.read(run_trace::index::read_meta).await
+        {
+            return Ok(None);
+        }
         let folder = self.folder(run_id.clone()).await.map_err(|_| stopped())?;
         let (answer, answered) = oneshot::channel();
         self.commands
@@ -6734,8 +6747,6 @@ impl Registry {
         );
         let resolved = args.settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
-        let read_interval = ledger_read_interval(args.settings.as_ref());
-        let thresholds = usage_thresholds(args.settings.as_ref());
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
         args.keys.secrets.bind_owner(owner.state_owner());
         let mask = args.keys.secrets.mask().clone();
@@ -6748,6 +6759,8 @@ impl Registry {
             mask,
             run_owner: &owner,
             warnings: &warnings,
+            state: &args.state,
+            initial_seq: args.initial_trace_seq,
         });
         let (identity, stop) = self.build_run_identity(
             args.run_id,
@@ -6764,8 +6777,8 @@ impl Registry {
             stop: &stop,
             connection: args.connection,
             extra_limit_scopes: args.extra_limit_scopes,
-            read_interval,
-            thresholds,
+            read_interval: ledger_read_interval(identity.settings()),
+            thresholds: usage_thresholds(identity.settings()),
         });
         let (let_finish, end, send_window) =
             self.build_run_end(args.run_id, &identity, &args.state);
@@ -6958,6 +6971,11 @@ impl Registry {
             .driving(args.kind)
             .provenance_log
             .is_none_or(|setting| get_or_default(args.resolved, setting));
+        let trace_keep_raw = args
+            .resolved
+            .map_or("when_needed", |resolved| resolved.get::<&str>(&TRACE_KEEP));
+        let trace_keep = TraceKeep::parse(trace_keep_raw).unwrap_or(TraceKeep::WhenNeeded);
+        let frame_interval: Duration = get_or_default(args.resolved, &TRACE_FRAME_INTERVAL);
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
         let warn_owner = Arc::clone(args.run_owner);
         let warn_sink = args.warnings.clone();
@@ -6972,15 +6990,36 @@ impl Registry {
                 }
             });
         });
+        let seg_owner = Arc::clone(args.run_owner);
+        let seg_state = args.state.clone();
+        let seg_run_id = args.run_id.clone();
+        let on_segment_closed = run_trace::OnSegmentClosed::new(move |meta| {
+            let state = seg_state.clone();
+            let run_id = seg_run_id.clone();
+            seg_owner.spawn(async move {
+                if let Err(error) = state
+                    .write_deferred(move |connection| {
+                        run_trace::index::upsert_segment(connection, &meta)
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, %run_id, "the closed trace segment metadata was not indexed");
+                }
+            });
+        });
         let trace = run_trace::RunTrace::new_for_run(run_trace::RunTraceParts {
             owner: Arc::clone(&trace_owner),
             run_folder: args.folder,
             mask: args.mask,
             work: self.setup.metrics.counted_work().clone(),
             logs_provenance,
+            trace_keep,
+            frame_interval,
+            initial_seq: args.initial_seq,
             mirror: self.setup.trace_mirror.clone(),
             clock: self.setup.engine.clock(),
             on_stopped: Some(on_stopped),
+            on_segment_closed: Some(on_segment_closed),
         });
         (trace_owner, trace)
     }
@@ -8186,7 +8225,11 @@ impl Registry {
     /// Builds a newly started or resumed Run's [`Live`] entry and Run index
     /// row before it goes live; for a resume, atomically forgets prior ended
     /// and unrecorded entries in the same registry step.
-    fn prepare_live(&mut self, activation: opening::Activation) -> PreparedLive {
+    fn prepare_live(
+        &mut self,
+        activation: opening::Activation,
+        initial_trace_seq: u64,
+    ) -> PreparedLive {
         let opening::Activation {
             run_id,
             run_instance,
@@ -8226,6 +8269,7 @@ impl Registry {
             keys,
             extra_limit_scopes: &extra_limit_scopes,
             run_instance: run_instance.clone(),
+            initial_trace_seq,
         });
         let (ended_by, lifecycle, progress_message) = match mode {
             opening::ActivationMode::Started { charging, ended_by } => {
@@ -8332,8 +8376,12 @@ impl Registry {
             Decision::ClaimResume { request, answer } => {
                 let _ = answer.send(self.claim_resume(*request));
             }
-            Decision::PrepareLive { activation, answer } => {
-                let _ = answer.send(self.prepare_live(*activation));
+            Decision::PrepareLive {
+                activation,
+                initial_trace_seq,
+                answer,
+            } => {
+                let _ = answer.send(self.prepare_live(*activation, initial_trace_seq));
             }
             Decision::WentLive {
                 live,
@@ -8373,6 +8421,7 @@ struct NewRunArgs<'a> {
     keys: Keys,
     extra_limit_scopes: &'a [LimitScope],
     run_instance: Option<RunInstance>,
+    initial_trace_seq: u64,
 }
 
 struct RunChargingArgs<'a> {
@@ -8393,6 +8442,8 @@ struct NewTraceArgs<'a> {
     mask: crate::mask::Mask,
     run_owner: &'a Arc<TaskOwner>,
     warnings: &'a ReportWarnings,
+    state: &'a RunState,
+    initial_seq: u64,
 }
 
 /// The registry's loop is gone: the engine stops, and so does the work
@@ -8595,9 +8646,19 @@ impl Decisions {
                 )),
             ),
         };
+        let initial_trace_seq = match &activation.mode {
+            opening::ActivationMode::Started { .. } => 1,
+            opening::ActivationMode::Resumed { .. } => activation
+                .state
+                .read(run_trace::index::max_last_seq)
+                .await
+                .unwrap_or(0)
+                .saturating_add(1),
+        };
         let prepared = self
             .ask(|answer| Decision::PrepareLive {
                 activation: Box::new(activation),
+                initial_trace_seq,
                 answer,
             })
             .await?;
@@ -8994,7 +9055,9 @@ fn build_trace_copy(
     let mut files = Vec::new();
     collect_trace_files(&trace_dir, &trace_dir, &mut files)
         .map_err(|error| KeepError::io(&error, "read the Run trace folder"))?;
-    if files.is_empty() {
+    let synthesized_har = run_trace::har::build_har(folder)
+        .map_err(|error| KeepError::io(&error, "synthesize trace.har from the Run trace"))?;
+    if files.is_empty() && synthesized_har.is_none() {
         return Ok(None);
     }
     if governor
@@ -9011,6 +9074,7 @@ fn build_trace_copy(
         });
     }
     files.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let has_har = files.iter().any(|(name, _)| name == "trace.har");
     let mut buffer = Cursor::new(Vec::new());
     {
         let mut archive = zip::ZipWriter::new(&mut buffer);
@@ -9030,6 +9094,20 @@ fn build_trace_copy(
             archive
                 .write_all(&bytes)
                 .map_err(|error| KeepError::io(&error, "write the Run trace archive"))?;
+        }
+        if !has_har && let Some(har_bytes) = synthesized_har {
+            archive
+                .start_file("trace.har", options)
+                .map_err(|error| KeepError::Storage {
+                    reason: "other",
+                    os_code: None,
+                    message: format!(
+                        "could not write trace.har into the Run trace archive: {error}"
+                    ),
+                })?;
+            archive.write_all(&har_bytes).map_err(|error| {
+                KeepError::io(&error, "write trace.har into the Run trace archive")
+            })?;
         }
         archive.finish().map_err(|error| KeepError::Storage {
             reason: "other",

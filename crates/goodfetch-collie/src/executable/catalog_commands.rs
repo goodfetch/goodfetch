@@ -197,16 +197,6 @@ pub struct OwnCommands {
     pub answers: &'static [ItemPrompt],
 }
 
-impl OwnCommands {
-    /// Collie's executable's: none.
-    pub const COLLIE: Self = Self {
-        commands: &[],
-        standalone: &[],
-        members: collies_members,
-        answers: &[],
-    };
-}
-
 /// The command of `commands` of `operation`, if it is one.
 fn own_of(commands: &'static [OwnCommand], operation: &Operation) -> Option<&'static OwnCommand> {
     commands
@@ -602,11 +592,6 @@ fn canonical(word: &str) -> String {
 /// that run it: its namespace, then its member, each [`spelled`].
 pub(crate) fn command_words(name: &str) -> String {
     spelled(&name.replace('.', " "))
-}
-
-/// The commands of the group `group` of Collie's executable.
-fn collies_members(group: Command) -> Command {
-    members(group, Product::Collie, &[])
 }
 
 /// The commands of the group `group`, one per operation of its namespace

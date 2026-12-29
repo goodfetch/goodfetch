@@ -8,7 +8,9 @@ use goodfetch_protocol::convert::{
     ConvertFormats, ConvertInvalidReason, ConvertUnsupportedReason, DocumentOmissionReason,
     DocumentPageStatus, DocumentTextStatus,
 };
-use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlFormat, HtmlKind, MarkdownFormat};
+use goodfetch_protocol::page::{
+    Asked, FormatsRequest, HtmlFormat, HtmlKind, MarkdownFormat, TablesFormat,
+};
 
 use self::fixtures::{
     biff_bof, biff_boolerr, biff_boundsheet, biff_eof, biff_formula_num, biff_formula_str,
@@ -779,7 +781,7 @@ fn convert_and_page_formats_projections_validate_and_match() {
         &FormatsRequest {
             markdown: Some(MarkdownFormat::Asked(Asked)),
             text: Some(Asked),
-            tables: Some(Asked),
+            tables: Some(TablesFormat::Asked(Asked)),
             metadata: Some(Asked),
             per_page_markdown: Some(Asked),
             ..FormatsRequest::default()

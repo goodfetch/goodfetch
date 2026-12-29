@@ -29,8 +29,9 @@ use goodfetch_protocol::run::{
     RunWarning,
 };
 use goodfetch_protocol::run_trace::{
-    RUN_TRACE, RunTraceResult, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
-    TraceStreamParams, TraceStreamed,
+    RUN_TIMELINE, RUN_TRACE, RunTimelineParams, RunTimelineResult, RunTraceResult, TRACE_SAVE_AS,
+    TRACE_STEP_ARTIFACT, TRACE_STREAM, TraceSaveAsParams, TraceSaved, TraceStepArtifact,
+    TraceStepArtifactParams, TraceStreamParams, TraceStreamed,
 };
 use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::OptionalExtension as _;
@@ -44,9 +45,9 @@ use crate::run::{run_error, unwritten};
 use crate::run_files::{self, KeepError, SaveError, Saving};
 use crate::runs::RunError;
 
-/// The handlers of the calls on a Run's kept files, Checkpoints, trace copies
-/// and Response recordings.
-pub(crate) fn handlers() -> [Handler; 8] {
+/// The handlers of the calls on a Run's kept files, Checkpoints, trace copies,
+/// Timeline steps, and Response recordings.
+pub(crate) fn handlers() -> [Handler; 10] {
     [
         Handler::new(&DOWNLOAD_SAVE_AS, save_as).streaming(),
         Handler::new(&RECORDING_SAVE_AS, recording_save_as).streaming(),
@@ -59,6 +60,8 @@ pub(crate) fn handlers() -> [Handler; 8] {
         Handler::new(&RUN_TRACE, run_trace),
         Handler::new(&TRACE_SAVE_AS, trace_save_as).streaming(),
         Handler::new(&TRACE_STREAM, trace_stream).streaming(),
+        Handler::new(&RUN_TIMELINE, run_timeline),
+        Handler::new(&TRACE_STEP_ARTIFACT, trace_step_artifact).streaming(),
     ]
 }
 
@@ -543,6 +546,183 @@ async fn trace_stream(
     Ok(TraceStreamed {
         size: kept.size,
         digest: kept.digest,
+    })
+}
+
+async fn run_timeline(
+    params: RunTimelineParams,
+    context: CallContext,
+) -> Result<RunTimelineResult, CallError> {
+    context.check_authority()?;
+    let failed = |error: RunError| run_error(error, &context);
+    let (live_segments, live_no_trace, live_ended, live_folder) =
+        if let Ok(live) = context.runs().live(params.run_id.clone()).await {
+            let segments = live
+                .trace
+                .flush_segments_snapshot()
+                .await
+                .unwrap_or_default();
+            (
+                segments,
+                live.trace.no_trace_mark(),
+                false,
+                Some(live.identity.folder().to_owned()),
+            )
+        } else {
+            (Vec::new(), None, true, None)
+        };
+    let mut reader = context
+        .runs()
+        .reader(params.run_id.clone())
+        .await
+        .map_err(failed)?;
+    let (exists, lifecycle_ended, mut indexed, meta) = reader
+        .read(|connection| {
+            let lifecycle: Option<String> = connection
+                .prepare_cached("SELECT lifecycle FROM run")?
+                .query_row([], |row| row.get(0))
+                .optional()?;
+            let exists = lifecycle.is_some();
+            let lifecycle_ended = lifecycle
+                .as_deref()
+                .is_some_and(|l| l != goodfetch_protocol::run::Lifecycle::Running.as_str());
+            let segments = crate::run_trace::index::read_segments(connection)?;
+            let meta = crate::run_trace::index::read_meta(connection)?;
+            Ok((exists, lifecycle_ended, segments, meta))
+        })
+        .await
+        .map_err(failed)?;
+    if !exists {
+        return Err(run_error(RunError::NotFound(params.run_id), &context));
+    }
+    let folder = match live_folder {
+        Some(folder) => folder,
+        None => context
+            .runs()
+            .folder(params.run_id.clone())
+            .await
+            .map_err(failed)?,
+    };
+    indexed.extend(live_segments);
+    let no_trace = live_no_trace.or_else(|| meta.and_then(|(_, mark)| mark));
+    let run_ended = live_ended && lifecycle_ended;
+    let after = params.after;
+    let limit = params.limit;
+    let kinds = params.kinds;
+    let read_folder = folder.clone();
+    context
+        .engine()
+        .owner()
+        .blocking(move || {
+            crate::run_trace::timeline::read_timeline(crate::run_trace::TimelineRead {
+                run_folder: &read_folder,
+                indexed_segments: &indexed,
+                no_trace,
+                run_ended,
+                after,
+                limit,
+                kinds: kinds.as_deref(),
+            })
+        })
+        .await
+        .map_err(|error| {
+            keep_error(
+                &params.run_id,
+                &folder,
+                KeepError::io(&error, "read the Run trace Timeline"),
+            )
+        })
+}
+
+async fn trace_step_artifact(
+    params: TraceStepArtifactParams,
+    context: CallContext,
+) -> Result<TraceStepArtifact, CallError> {
+    context.check_authority()?;
+    let failed = |error: RunError| run_error(error, &context);
+    let live_folder = if let Ok(live) = context.runs().live(params.run_id.clone()).await {
+        let _ = live.trace.flush_segments_snapshot().await;
+        Some(live.identity.folder().to_owned())
+    } else {
+        None
+    };
+    let mut reader = context
+        .runs()
+        .reader(params.run_id.clone())
+        .await
+        .map_err(failed)?;
+    let exists: bool = reader
+        .read(|connection| {
+            let count: i64 = connection
+                .prepare_cached("SELECT count(*) FROM run")?
+                .query_row([], |row| row.get(0))?;
+            Ok(count > 0)
+        })
+        .await
+        .map_err(failed)?;
+    if !exists {
+        return Err(run_error(RunError::NotFound(params.run_id), &context));
+    }
+    let folder = match live_folder {
+        Some(folder) => folder,
+        None => context
+            .runs()
+            .folder(params.run_id.clone())
+            .await
+            .map_err(failed)?,
+    };
+    let read_folder = folder.clone();
+    let handle_id = params.handle_id.clone();
+    let expected_digest = params.digest.clone();
+    let resolved = context
+        .engine()
+        .owner()
+        .blocking(move || {
+            crate::run_trace::timeline::read_step_artifact(
+                &read_folder,
+                &handle_id,
+                &expected_digest,
+            )
+        })
+        .await
+        .map_err(|error| {
+            keep_error(
+                &params.run_id,
+                &folder,
+                KeepError::io(&error, "read the Timeline step artifact"),
+            )
+        })?;
+    let Some((content_type, bytes, digest)) = resolved else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "the Run `{}` has no step artifact `{}` with digest `{}`",
+                params.run_id, params.handle_id, params.digest
+            ),
+        ));
+    };
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let sent = context
+        .stream()
+        .send_bytes_checked(&bytes, || context.check_authority())
+        .await?;
+    if sent < size {
+        let error = if context.is_cancelled() {
+            SaveError::Cancelled
+        } else {
+            SaveError::Source {
+                reason: "broken_pipe",
+                os_code: None,
+                message: format!("the step artifact stream ended after {sent} of {size} bytes"),
+            }
+        };
+        return Err(save_error(error, &params.handle_id, &folder));
+    }
+    context.check_authority()?;
+    Ok(TraceStepArtifact {
+        content_type,
+        size,
+        digest,
     })
 }
 

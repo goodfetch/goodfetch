@@ -418,7 +418,7 @@ async fn approve_model_action(
     context: &CallContext,
     action: ApprovalAction,
 ) -> Result<(), CallError> {
-    if !context.surface().acts_for_model() {
+    if !context.acts_for_model() {
         return Ok(());
     }
     approvals

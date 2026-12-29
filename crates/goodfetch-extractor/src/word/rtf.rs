@@ -694,11 +694,11 @@ impl RtfParser<'_> {
             self.table_body_rows.push(row);
         }
         if !self.table_header_rows.is_empty() || !self.table_body_rows.is_empty() {
-            let table = Table {
-                caption: None,
-                header_rows: std::mem::take(&mut self.table_header_rows),
-                body_rows: std::mem::take(&mut self.table_body_rows),
-            };
+            let table = Table::ordinary(
+                None,
+                std::mem::take(&mut self.table_header_rows),
+                std::mem::take(&mut self.table_body_rows),
+            );
             self.builder.push_table(table)?;
         }
         Ok(())

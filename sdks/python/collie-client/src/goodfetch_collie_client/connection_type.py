@@ -13,6 +13,10 @@ import functools
 import threading
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client._internal import (
+    register_async_model_caller,
+    register_sync_model_caller,
+)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -60,6 +64,18 @@ class AsyncConnection:
         self._connection = connection
         self._schedules = AsyncSchedules(connection)
         self._identities = AsyncIdentities(connection)
+
+        async def _call_as_model(
+            operation: str,
+            params: Mapping[str, JsonValue] | None,
+            form: Form | str | None,
+        ) -> JsonValue:
+            sent = raw_params(
+                operation, params, not_given, form=form, acting_for_model=True
+            )
+            return await connection.raw(operation, sent)
+
+        register_async_model_caller(self, _call_as_model)
 
     @property
     def engine(self) -> EngineInfo:
@@ -336,6 +352,20 @@ class Connection:
         self._close_lock = threading.Lock()
         self._closed = False
         self._close_failure: Exception | None = None
+
+        def _call_as_model(
+            operation: str,
+            params: Mapping[str, JsonValue] | None,
+            form: Form | str | None,
+        ) -> JsonValue:
+            sent = raw_params(
+                operation, params, not_given, form=form, acting_for_model=True
+            )
+            return call_sync(
+                loop, operation, functools.partial(connection.raw, operation, sent)
+            )
+
+        register_sync_model_caller(self, _call_as_model)
 
     @property
     def engine(self) -> EngineInfo:

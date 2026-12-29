@@ -61,6 +61,8 @@ pub enum PageEventName {
     Close,
     /// `page.popup`.
     Popup,
+    /// `page.file_chooser`.
+    FileChooser,
 }
 
 /// What `page.on` takes: the page and the event listened to.
@@ -489,6 +491,7 @@ pub const PAGE_ON: Operation = Operation {
         &PAGE_CRASH,
         &PAGE_CLOSE,
         &super::session_pages::PAGE_POPUP,
+        &super::files::PAGE_FILE_CHOOSER,
     ],
     cancellable: true,
     input: None,

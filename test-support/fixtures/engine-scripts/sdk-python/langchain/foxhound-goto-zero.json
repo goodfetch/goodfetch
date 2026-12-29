@@ -31,7 +31,11 @@
           "page_id": "page-1",
           "url": "https://shop.test/missing",
           "timeout": 0,
-          "_meta": { "raw": true, "form": "tool" }
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          }
         }
       }
     },

@@ -28,7 +28,11 @@
       "expect": {
         "method": "dataset.page",
         "params": {
-          "_meta": { "raw": true, "form": "tool" },
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          },
           "run_id": "read-run",
           "dataset": "catalog",
           "columns": [],
@@ -36,6 +40,13 @@
         }
       }
     },
-    { "reply": { "result": { "through": 0, "records": [] } } }
+    {
+      "reply": {
+        "result": {
+          "through": 0,
+          "records": []
+        }
+      }
+    }
   ]
 }

@@ -85,6 +85,9 @@ use goodfetch_protocol::page::route::{
     ROUTE_FULFILL, RouteAbortParams, RouteAnswered, RouteFetched, RouteFulfillParams,
     RouteOverridesParams, SESSION_ROUTE, SessionRouteParams,
 };
+use goodfetch_protocol::page::selectors::{
+    LocateTextParams, PAGE_LOCATE_TEXT, PAGE_SUGGEST_RELATED, SuggestRelatedParams,
+};
 use goodfetch_protocol::page::session::{
     NewSessionPageParams, NewSessionParams, RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE,
     SessionClosed, SessionOpened, SessionParams,
@@ -160,9 +163,11 @@ mod pause;
 mod plugin_extractor;
 mod recovery_ladder;
 mod scroll_collect;
+mod selectors;
 pub(crate) mod served_formats;
 mod settlement;
 mod storage;
+mod uploads;
 mod waits;
 
 /// Whether `recovery`'s composed detection read saw a Consent prompt runner
@@ -270,6 +275,38 @@ struct PageRuns {
     remote: Arc<RemoteSessions>,
 }
 
+/// Captures an active browser page's visual frame and DOM snapshot on declared
+/// Effects (`effect.open` / `effect.close`, ADRs 0031 and 0145).
+struct PageTraceCapturer {
+    sessions: Sessions,
+}
+
+impl goodfetch_engine::TracePageCapturer for PageTraceCapturer {
+    fn capture_for_run(
+        &self,
+        run_id: RunId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<goodfetch_engine::CapturedTracePage>> + Send>,
+    > {
+        let sessions = self.sessions.clone();
+        Box::pin(async move {
+            let (page_id, page) = sessions.active_page_for_run(&run_id)?;
+            let url = page.owner.current_url();
+            let not_before = page.clock.now();
+            Some(
+                crate::cdp::TraceCaptureStage::capture_for_effect(
+                    &page.driver,
+                    &page.latest_frame,
+                    not_before,
+                    &page_id,
+                    url,
+                )
+                .await,
+            )
+        })
+    }
+}
+
 impl RunOfCall for PageRuns {
     fn page_run<'a>(
         &'a self,
@@ -343,6 +380,9 @@ pub fn contribution_with(
                 remote: Arc::clone(&remote),
             }))
             .with_watched_sessions(Arc::new(pages.sessions.watched()))
+            .with_trace_page_capturer(Arc::new(PageTraceCapturer {
+                sessions: pages.sessions.clone(),
+            }))
             .with_needs_you_source(approvals.needs_you_source())
             .with_needs_you_source(pages.pauses.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
@@ -376,6 +416,7 @@ pub fn contribution_with(
     let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
     let contribution = lend::with_lend_handlers(contribution, &pages);
     let contribution = borrow::with_borrow_handlers(contribution, &pages);
+    let contribution = uploads::with_upload_handlers(contribution, &pages);
     let contribution =
         identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
     let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
@@ -578,7 +619,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             Handler::new(
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
-                    let for_model = context.surface().acts_for_model();
+                    let for_model = context.acts_for_model();
                     let needs_fetch = matches!(
                         params.event,
                         goodfetch_protocol::page::events::PageEventName::Response
@@ -604,7 +645,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         .with_handler(Handler::new(
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 let owner = waiting.page_owner(&params.page_id);
                 let armed = owner
                     .as_ref()
@@ -643,7 +684,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                         Ok((owner, deadline))
                     });
                 let (form, pages) = (context.form(), reading_pages.clone());
-                let for_model = context.surface().acts_for_model();
+                let for_model = context.acts_for_model();
                 // A body the engine kept reads from the Run's folder, even on
                 // a crashed page (ADR 0085); any other read is a call on the
                 // page, as its waits are: a page that ends under it raises
@@ -706,6 +747,14 @@ async fn gesture(
         },
         human_input: page.human_input.clone(),
         test_id_attribute: &page.test_id_attribute,
+        trace: page
+            .trace_capture
+            .as_ref()
+            .map(|stage| crate::guard::TraceAction {
+                stage,
+                page_id: &locator.page_id,
+                latest_frame: &page.latest_frame,
+            }),
     };
     let acted = page
         .life
@@ -718,6 +767,43 @@ async fn gesture(
         return Err(failure);
     }
     acted
+}
+
+/// Records a completed navigation (`page.goto`, `page.reload`, `page.go_back`,
+/// `page.go_forward`) in the Run trace Timeline when capture is active.
+async fn record_navigation_timeline(
+    page_id: &PageId,
+    page: &OpenPage,
+    operation: &'static str,
+    started: tokio::time::Instant,
+    navigated: &Navigated,
+) {
+    let Some(stage) = &page.trace_capture else {
+        return;
+    };
+    let completed_at = page.clock.now();
+    let duration_ms = u64::try_from(completed_at.saturating_duration_since(started).as_millis())
+        .unwrap_or(u64::MAX);
+    let url = navigated
+        .response
+        .as_ref()
+        .map(|resp| resp.url.clone())
+        .or_else(|| page.owner.current_url());
+    stage
+        .record_action(
+            &page.driver,
+            &page.latest_frame,
+            completed_at,
+            crate::cdp::trace_capture::ActionTrace {
+                page_id,
+                operation,
+                url,
+                duration_ms,
+                outcome: Some("ok".to_owned()),
+                capture: crate::cdp::trace_capture::ActionCapture::WithCdp,
+            },
+        )
+        .await;
 }
 
 /// Maps a passage validation failure into a `PASSAGE_INVALID` call error.
@@ -1314,9 +1400,16 @@ impl ConsentDeadline {
     }
 }
 
-/// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
+/// Adds the handlers of the page's reads, `page.content`, `page.formats`,
+/// `page.read`, `page.locate_text`, and `page.suggest_related`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
+    let (content, formatting, reading, locating, suggesting) = (
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+    );
     contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
@@ -1337,6 +1430,20 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
             move |params: PageReadParams, context: CallContext| {
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &PAGE_LOCATE_TEXT,
+            move |params: LocateTextParams, context: CallContext| {
+                let pages = locating.clone();
+                async move { selectors::locate_text(&pages, params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &PAGE_SUGGEST_RELATED,
+            move |params: SuggestRelatedParams, context: CallContext| {
+                let pages = suggesting.clone();
+                async move { selectors::suggest_related(&pages, params, &context).await }
             },
         ))
 }
@@ -2087,7 +2194,13 @@ impl BrowserPages for Opener {
                     Some(context),
                 )
                 .await?;
-            discovery::run(&self.pages.sessions, &page, locator, context).await
+            Box::pin(discovery::run(
+                &self.pages.sessions,
+                &page,
+                locator,
+                context,
+            ))
+            .await
         })
     }
 }
@@ -2434,6 +2547,7 @@ impl Pages {
                 wait_until,
                 timeout,
                 consent_deadline,
+                nav_started,
                 arrived,
                 read_encoding,
                 blocked_before,
@@ -2521,7 +2635,7 @@ impl Pages {
         let value = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 guard::ask(
                     &page.owner,
                     operation,
@@ -2551,7 +2665,7 @@ impl Pages {
         let count = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 guard::count(
                     &page.owner,
                     operation,
@@ -2795,7 +2909,7 @@ impl Pages {
             observer: observer.as_ref(),
         };
         page.sending(PAGE_REQUEST.name).await?;
-        if context.surface().acts_for_model() {
+        if context.acts_for_model() {
             page.life
                 .call(PageEvent::ModelRead, async { Ok(()) })
                 .await?;
@@ -2935,7 +3049,7 @@ impl Pages {
         let returns = page
             .life
             .call(
-                PageEvent::read(context.surface().acts_for_model()),
+                PageEvent::read(context.acts_for_model()),
                 Box::pin(evaluate_locator_in_frames(
                     &page,
                     locator_ref,
@@ -2984,7 +3098,7 @@ impl Pages {
         page.sending(operation).await?;
         let returns = page
             .life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
+            .call(PageEvent::read(context.acts_for_model()), async {
                 page.owner
                     .reads()
                     .await?
@@ -3024,10 +3138,7 @@ impl Pages {
             .register_init_script(source, pending, &params.page_id);
         let registered = page
             .life
-            .call(
-                PageEvent::read(context.surface().acts_for_model()),
-                registering,
-            )
+            .call(PageEvent::read(context.acts_for_model()), registering)
             .await?;
         page.injections
             .mark(
@@ -3455,7 +3566,7 @@ impl Pages {
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
-        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let for_model = context.is_some_and(CallContext::acts_for_model);
         let document = page
             .life
             .call(
@@ -3493,7 +3604,7 @@ impl Pages {
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         validate_html_page_formats(&params.formats)?;
         let cdp = CdpPage::of(&page.driver);
-        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let for_model = context.is_some_and(CallContext::acts_for_model);
         let document = page
             .life
             .call(
@@ -3647,7 +3758,7 @@ impl Pages {
             })?;
         }
         let declared = goodfetch_extractor::fields::Fields::of(&params.fields, work);
-        let read_event = PageEvent::read(context.surface().acts_for_model());
+        let read_event = PageEvent::read(context.acts_for_model());
         let reading = page
             .life
             .call(read_event, page.owner.reads())
@@ -4045,7 +4156,7 @@ fn resolve_call_force(
         effective,
         page.action_force,
         force,
-        context.surface().acts_for_model(),
+        context.acts_for_model(),
     )
     .map_err(|error| settings_error(&error, context))
 }

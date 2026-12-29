@@ -32,7 +32,7 @@ use super::challenge_ladder;
 use super::hooks;
 use super::{
     ConsentDeadline, ConsentDetection, ConsentObserved, Pages, check_lease,
-    record_navigation_observation, record_scriptlets_for_url,
+    record_navigation_observation, record_navigation_timeline, record_scriptlets_for_url,
 };
 use crate::block_detection::BlockPlan;
 use crate::blocks::Block;
@@ -67,6 +67,7 @@ pub(super) struct ExplicitNavigation<'a> {
     )]
     pub(super) timeout: Option<Option<u64>>,
     pub(super) consent_deadline: ConsentDeadline,
+    pub(super) nav_started: tokio::time::Instant,
     pub(super) arrived: ArrivedDocument,
     pub(super) read_encoding: bool,
     pub(super) blocked_before: u64,
@@ -133,12 +134,14 @@ impl Pages {
             wait_until,
             timeout,
             consent_deadline,
+            nav_started,
             arrived,
             read_encoding,
             blocked_before,
             run_hooks,
             applied_scriptlets,
         } = explicit;
+        let operation = destination.operation();
         let response = arrived.response;
         dispatch_nav_hook(
             run_hooks,
@@ -184,6 +187,7 @@ impl Pages {
             navigated.response.as_ref().map(|resp| resp.url.as_str()),
         )
         .await?;
+        record_navigation_timeline(page_id, page, operation, nav_started, &navigated).await;
         Ok(navigated)
     }
 

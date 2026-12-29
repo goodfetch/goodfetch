@@ -281,6 +281,12 @@ const WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
+    name: "test.model_session_proxy_isolation",
+    description: "Verifies model Session proxy override refuses before CDP launch while inherited model Session and direct program override succeed.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -986,6 +992,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &HELD_HTTP_AND_EXT_DRIVER_ROLLBACK,
                     held_http_and_ext_driver_rollback,
+                ))
+                .with_handler(Handler::new(
+                    &MODEL_SESSION_PROXY_ISOLATION,
+                    model_session_proxy_isolation,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -7705,6 +7715,320 @@ fn run_state_writer_panic_still_returns_run_state_unavailable_and_cleans_up() {
     assert_eq!(r["stopped_cleanly"], json!(false), "{reply}");
     assert_eq!(r["record_code"], json!("run_state_unavailable"), "{reply}");
     assert_eq!(r["end_code"], json!("run_state_unavailable"), "{reply}");
+}
+
+fn write_approved_proxy_config(env: &TestEnv, with_caller_password: bool) {
+    let config_dir =
+        Home::new(env.home().to_owned()).per_major(&ProductVersion::parse("1.4.0").unwrap());
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let password_line = if with_caller_password {
+        "password = \"caller:UNREACHABLE_PROXY_SECRET\"\nusername = \"approved\"\n"
+    } else {
+        ""
+    };
+    let toml = format!(
+        "version = \"0.1\"\n\
+         \n\
+         [settings.proxy]\n\
+         provider = \"list\"\n\
+         kind = \"datacenter\"\n\
+         country = \"US\"\n\
+         sticky_lifetime = 300000\n\
+         bypass = \".approved.test\"\n\
+         {password_line}\
+         \n\
+         [settings.proxy.providers.list]\n\
+         price = \"2 USD\"\n\
+         servers = [\n\
+           {{ server = \"http://198.51.100.1:3128\", kind = \"datacenter\", country = \"US\" }},\n\
+           {{ server = \"http://198.51.100.2:3128\", kind = \"residential\", country = \"DE\" }},\n\
+         ]\n"
+    );
+    std::fs::write(config_dir.join("configuration.toml"), toml).unwrap();
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): setting OR clearing any of the 8
+/// clearable `proxy.*` keys at the Session layer from a Client acting for a
+/// model returns `setting_locked` with an actionable model hint before any
+/// browser launch (no browser installed in `TestEnv`) or Secret resolution
+/// (`caller:UNREACHABLE_PROXY_SECRET` with no `resolveSecret` handler).
+///
+/// Covers: `setting:proxy.provider`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.kind`, `setting:proxy.username`, `setting:proxy.password`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`, `error:setting_locked`
+#[test]
+fn model_session_proxy_set_and_clear_refuses_before_browser_launch_or_secret_resolution() {
+    let env = TestEnv::new();
+    write_approved_proxy_config(&env, true);
+
+    let cases: [(&str, Value); 8] = [
+        ("proxy.provider", json!("list")),
+        ("proxy.server", json!("http://203.0.113.9:3128")),
+        ("proxy.bypass", json!(".internal.test")),
+        ("proxy.kind", json!("residential")),
+        ("proxy.username", json!("attacker")),
+        ("proxy.password", json!("env:ATTACKER_PROXY_PASSWORD")),
+        ("proxy.country", json!("DE")),
+        ("proxy.sticky_lifetime", json!(60_000)),
+    ];
+
+    let engine = engine();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    rt.block_on(async {
+        let deps = dependencies(&env, false);
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut call_rpc = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = call_rpc(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "sdk_typescript",
+                    "needs": "collie",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], json!("collie"), "{hello}");
+
+            let started = call_rpc(
+                1,
+                "run.start",
+                json!({ "run_id": "model-proxy-session-zero-launch" }),
+            )
+            .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let mut next_id = 2_i64;
+            for (key, set_value) in &cases {
+                for (clear, value) in [(false, set_value.clone()), (true, Value::Null)] {
+                    let reply = call_rpc(
+                        next_id,
+                        "run.new_session",
+                        json!({
+                            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                            "run_id": "model-proxy-session-zero-launch",
+                            "settings": { (*key): value },
+                        }),
+                    )
+                    .await;
+                    next_id += 1;
+                    assert_eq!(
+                        reply["error"]["data"]["code"],
+                        json!("setting_locked"),
+                        "key={key} clear={clear}: {reply}"
+                    );
+                    assert_eq!(
+                        reply["error"]["data"]["key"],
+                        json!(key),
+                        "key={key} clear={clear}: {reply}"
+                    );
+                    let fix = reply["error"]["data"]["fix"].as_str().unwrap_or("");
+                    assert!(
+                        fix.contains(key) && fix.contains("model"),
+                        "expected actionable model hint for key={key} clear={clear}, got: {reply}"
+                    );
+                }
+            }
+
+            let finished = call_rpc(
+                next_id,
+                "run.finish",
+                json!({ "run_id": "model-proxy-session-zero-launch" }),
+            )
+            .await;
+            assert!(finished.get("result").is_some(), "{finished}");
+            drop(call_rpc);
+            writer.shutdown().await.unwrap();
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        served.unwrap();
+    });
+}
+
+async fn model_session_proxy_isolation(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let mode = params["mode"].as_str().unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+
+    let result = if mode == "model" {
+        let refused = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: serde_json::from_value(json!({ "proxy": { "country": "DE" } }))
+                        .unwrap(),
+                },
+                &context,
+            )
+            .await
+            .expect_err("model Session proxy override must fail with setting_locked");
+        let cdp_commands_after_refusal = fake.received().len();
+        let sessions_after_refusal = sessions.index.sessions_of(&run_id).len();
+
+        let inherited = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: Map::new(),
+                },
+                &context,
+            )
+            .await?;
+        let inherited_proxy_country = browser
+            .identity
+            .settings()
+            .unwrap()
+            .resolved()
+            .value(&goodfetch_protocol::page::proxy::PROXY_COUNTRY)
+            .clone();
+        json!({
+            "refused_code": refused.code(),
+            "cdp_commands_after_refusal": cdp_commands_after_refusal,
+            "sessions_after_refusal": sessions_after_refusal,
+            "inherited_session": inherited.session_id,
+            "inherited_country": inherited_proxy_country,
+        })
+    } else {
+        let overridden = sessions
+            .new_session(
+                NewSessionParams {
+                    run_id: run_id.clone(),
+                    source: None,
+                    settings: serde_json::from_value(json!({
+                        "proxy": {
+                            "country": "DE",
+                            "kind": "residential",
+                            "sticky_lifetime": 60_000,
+                        }
+                    }))
+                    .unwrap(),
+                },
+                &context,
+            )
+            .await?;
+        let (_, own) = sessions.own_settings(&overridden.session_id)?;
+        let effective = browser
+            .identity
+            .settings()
+            .unwrap()
+            .resolved()
+            .beneath(&own)
+            .unwrap();
+        json!({
+            "program_session": overridden.session_id,
+            "program_country": effective.value(&goodfetch_protocol::page::proxy::PROXY_COUNTRY).clone(),
+            "program_kind": effective.value(&goodfetch_protocol::page::proxy::PROXY_KIND).clone(),
+            "program_sticky_lifetime": effective.value(&goodfetch_protocol::page::proxy::PROXY_STICKY_LIFETIME).clone(),
+        })
+    };
+
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(result)
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): a model Session override is refused
+/// with zero CDP commands or recorded Sessions, while a permitted inherited
+/// model Session keeps the approved proxy and a direct program Session changes
+/// country, kind, and sticky lifetime within policy.
+///
+/// Covers: `setting:proxy.country`, `setting:proxy.kind`, `setting:proxy.sticky_lifetime`
+#[test]
+fn model_session_proxy_refuses_zero_cdp_while_inherited_and_program_override_succeed() {
+    let env = TestEnv::new();
+    write_approved_proxy_config(&env, false);
+
+    let [model_reply, program_reply] = calls_on(
+        &env,
+        [
+            (
+                "test.model_session_proxy_isolation",
+                json!({
+                    "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+                    "run_id": "model-session-proxy-cdp",
+                    "mode": "model",
+                }),
+            ),
+            (
+                "test.model_session_proxy_isolation",
+                json!({
+                    "run_id": "program-session-proxy-cdp",
+                    "mode": "program",
+                }),
+            ),
+        ],
+        false,
+    );
+
+    assert_eq!(
+        model_reply["result"],
+        json!({
+            "refused_code": "setting_locked",
+            "cdp_commands_after_refusal": 0,
+            "sessions_after_refusal": 0,
+            "inherited_session": "model-session-proxy-cdp.session-1",
+            "inherited_country": "US",
+        }),
+        "{model_reply}"
+    );
+    assert_eq!(
+        program_reply["result"],
+        json!({
+            "program_session": "program-session-proxy-cdp.session-1",
+            "program_country": "DE",
+            "program_kind": "residential",
+            "program_sticky_lifetime": 60_000,
+        }),
+        "{program_reply}"
+    );
 }
 
 /// Lock-free Page ID allocation is strictly monotonic across concurrent

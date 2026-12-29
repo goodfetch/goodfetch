@@ -8,7 +8,7 @@ use goodfetch_protocol::convert::{
     ConvertEncodingSource, ConvertFormats, ConvertInvalidReason, ConvertUnsupportedReason,
     DocumentTextStatus,
 };
-use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat};
+use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat, TablesFormat};
 
 use super::*;
 use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
@@ -683,7 +683,7 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
 
     let page_req = FormatsRequest {
         markdown: Some(MarkdownFormat::Asked(Asked)),
-        tables: Some(Asked),
+        tables: Some(TablesFormat::Asked(Asked)),
         ..FormatsRequest::default()
     };
     let page_formats =

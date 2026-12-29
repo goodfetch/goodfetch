@@ -27,7 +27,14 @@
     {
       "expect": {
         "method": "run.report",
-        "params": { "run_id": "missing-run", "_meta": { "raw": true, "form": "tool" } }
+        "params": {
+          "run_id": "missing-run",
+          "_meta": {
+            "raw": true,
+            "form": "tool",
+            "acting_for_model": true
+          }
+        }
       }
     },
     {

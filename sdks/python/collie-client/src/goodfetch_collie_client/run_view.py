@@ -46,7 +46,9 @@ if TYPE_CHECKING:
         RunId,
         RunProgress,
         RunReport,
+        RunTimelineResult,
     )
+    from goodfetch_collie_client.generated.open_values import TimelineKind
     from goodfetch_collie_client.json_values import JSONValue
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.schema import JSONSchema
@@ -293,6 +295,35 @@ class AsyncRunView:
         )
         return result_of(RunReport, raw)
 
+    async def timeline(
+        self,
+        *,
+        after: int | None = None,
+        kinds: list[TimelineKind] | None = None,
+        limit: int | None = None,
+    ) -> RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.timeline", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._ensure_open("run.timeline")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunTimelineParams,
+            RunTimelineResult,
+        )
+
+        params = RunTimelineParams(run_id=RunId(self._id))
+        if after is not None:
+            params.after = after
+        if kinds is not None:
+            params.kinds = kinds
+        if limit is not None:
+            params.limit = limit
+        raw = await self._connection.call("run.timeline", params)
+        return result_of(RunTimelineResult, raw)
+
     async def trace(self) -> AsyncRunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
 
@@ -463,6 +494,28 @@ class RunView:
                 timeout=timeout,
                 expected_instance=expected_instance,
                 resend=resend,
+            ),
+        )
+
+    def timeline(
+        self,
+        *,
+        after: int | None = None,
+        kinds: list[TimelineKind] | None = None,
+        limit: int | None = None,
+    ) -> RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return call_sync(
+            self._loop,
+            "run.timeline",
+            functools.partial(
+                self._view.timeline,
+                after=after,
+                kinds=kinds,
+                limit=limit,
             ),
         )
 

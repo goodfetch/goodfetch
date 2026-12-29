@@ -140,7 +140,7 @@ fn read_scope_settings(
         }
         values
     };
-    if context.surface().acts_for_model() {
+    if context.acts_for_model() {
         values = values.from_model();
     }
     Ok(values)
@@ -189,6 +189,12 @@ pub(in crate::sessions) fn own_settings(
         ));
     }
     let values = not_locked(values, run, "Session", context)?;
+    if let Some(run_settings) = run.identity.settings() {
+        run_settings
+            .resolved()
+            .check_beneath(&values)
+            .map_err(|error| settings_error(&error, context))?;
+    }
     Ok(values)
 }
 

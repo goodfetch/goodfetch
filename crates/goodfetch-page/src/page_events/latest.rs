@@ -42,6 +42,15 @@ impl<V, const LIMIT: usize> Latest<V, LIMIT> {
     pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         self.values.get_mut(key)
     }
+
+    /// Removes and returns the value under `key`, if kept.
+    pub(super) fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.values.remove(key)?;
+        if let Some(position) = self.order.iter().position(|kept| kept == key) {
+            self.order.remove(position);
+        }
+        Some(removed)
+    }
 }
 
 /// The latest values kept by key, bounded both by entry count (`LIMIT`) and
@@ -168,6 +177,9 @@ mod tests {
             (latest.get("a"), latest.get("b"), latest.get("c")),
             (None, Some(&3), Some(&4))
         );
+        assert_eq!(latest.remove("b"), Some(3));
+        assert_eq!(latest.remove("b"), None);
+        assert_eq!(latest.get("c"), Some(&4));
     }
 
     #[test]

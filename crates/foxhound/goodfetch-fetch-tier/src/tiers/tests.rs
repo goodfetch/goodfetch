@@ -60,6 +60,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
         None,
         None,
         None,
+        None,
         goodfetch_engine::sync::StateOwner::new(|| {}),
     );
     let local = source(2);
@@ -84,6 +85,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
     let sessions = SessionTransports::owned(
         config(),
+        None,
         None,
         None,
         None,
@@ -6696,6 +6698,736 @@ fn frame_locators_never_fall_back_to_main_document_in_links_or_http_waits() {
 
         live.finish().await;
     });
+}
+
+async fn send_rpc_reply(
+    writer: &mut goodfetch_engine::transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+    >,
+    msg: &serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut bytes = serde_json::to_vec(msg).unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Starts a live in-memory Foxhound engine with `goodfetch_page` wired to `tiers`,
+/// so JSON-RPC calls (`page.read`, `page.formats`, `page.locate_text`,
+/// `page.suggest_related`) traverse the real `FetchTiers` guard and `ServedDocument` seam.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture runs an in-memory engine task on the test runtime"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test fixture captures RunParts once across a oneshot channel"
+)]
+async fn start_live_with_pages(tiers: super::FetchTiers) -> LiveRun {
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use serde_json::{Value, json};
+    use tokio::io::AsyncBufReadExt as _;
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slot: CapturedRunSlot = Arc::new(std::sync::Mutex::new(Some(tx)));
+    let capture = Contribution::new("test").with_handler(Handler::new(
+        &CAPTURE_RUN,
+        move |params: Value, context: CallContext| {
+            let slot = Arc::clone(&slot);
+            async move {
+                let captured = capture_run_parts(&context, params.get("settings")).await;
+                if let Some(tx) = slot.lock().unwrap().take() {
+                    let _ = tx.send(captured);
+                }
+                Ok::<Value, CallError>(json!({ "ok": true }))
+            }
+        },
+    ));
+    let engine = Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_page::contribution_with(
+                (Vec::new(), goodfetch_page::Launcher::Executable),
+                tiers,
+                Arc::new(TestNoBlocks),
+            ))
+            .with(capture),
+    )
+    .unwrap();
+
+    let dependencies = test_live_dependencies(&env, std::collections::BTreeMap::new());
+    let (network, dialer) = transport::in_memory();
+    let server = tokio::spawn(async move {
+        engine
+            .run_attached(Network::InMemory(network), dependencies)
+            .await
+            .unwrap();
+    });
+
+    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    send_rpc(
+        &mut writer,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "hello",
+            "params": {
+                "protocol_version": "0.1", "surface": "rust",
+                "needs": "foxhound", "product_version": "1.4.0",
+            },
+        }),
+    )
+    .await;
+    send_rpc(
+        &mut writer,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test.capture_run",
+            "params": {
+                "settings": {
+                    "site_preferences": { "respect_robots_txt": false },
+                    "fetch": { "block_classification": false },
+                }
+            }
+        }),
+    )
+    .await;
+    let (parts, engine_ctx, context, second_copies) = rx.await.unwrap();
+    let browser = goodfetch_page::BrowserRun::of(&parts, &engine_ctx);
+    LiveRun {
+        parts,
+        browser,
+        engine: engine_ctx,
+        context,
+        second_copies,
+        env,
+        writer,
+        lines,
+        next_id: 4,
+        server,
+    }
+}
+
+/// Non-document responses on both the HTTP document tier and a browser-held
+/// `NotDocument` page refuse `page.locate_text`, `page.suggest_related`, and
+/// `page.read` immediately with `response_not_document` and zero escalation
+/// (Spec #4756 / ADR 0119).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers + goodfetch-page RPC check"
+)]
+#[tokio::test]
+async fn not_document_refuses_locate_text_suggest_related_and_read_with_zero_escalation() {
+    use bytes::Bytes;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::PageId;
+    use serde_json::json;
+    use url::Url;
+
+    use crate::choice::TierChoice;
+    use crate::content_types::ContentTypes;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+    let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+        routes: scripted_fetch_routes(),
+        hits,
+    });
+    let tiers = super::FetchTiers::serving(transport);
+    let mut live = start_live_with_pages(tiers.clone()).await;
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier");
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let base = test_hand_over(&of_run, &second_copies, "req-json", 1, lease);
+    let work = of_run.run.identity.metrics().counted_work();
+    let ho = hand_over_with(&base, |inputs| {
+        inputs.untouched = Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work));
+        inputs.content_types = ContentTypes::of(&json!(["application/json"])).unwrap();
+    });
+    let guard = tiers.attempt_pages(Arc::clone(&ho));
+
+    // 1. Served non-document page (`application/json`, unforced `auto` tier).
+    let choice_auto = TierChoice {
+        tier: FetchTier::Http,
+        forced: None,
+    };
+    let json_page = tiers
+        .serve_saved(
+            &http,
+            &live.browser,
+            &choice_auto,
+            &ho,
+            Url::parse("http://shop.test/data.json").unwrap(),
+            200,
+            vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            Bytes::from_static(br#"{"price": 19.99}"#),
+            None,
+        )
+        .await
+        .expect("serve_saved json");
+
+    let locate_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": json_page.0,
+                "query": { "kind": "literal", "needle": "19.99" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        locate_err["error"]["data"]["code"], "response_not_document",
+        "{locate_err}"
+    );
+    assert_eq!(
+        locate_err["error"]["data"]["content_type"],
+        "application/json"
+    );
+    assert_eq!(locate_err["error"]["data"]["call"], "page.locate_text");
+
+    let suggest_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": json_page.0,
+                "example": {
+                    "revision": "rev-1",
+                    "locator": { "kind": "selector", "selector": "span.price" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        suggest_err["error"]["data"]["code"], "response_not_document",
+        "{suggest_err}"
+    );
+    assert_eq!(
+        suggest_err["error"]["data"]["content_type"],
+        "application/json"
+    );
+    assert_eq!(suggest_err["error"]["data"]["call"], "page.suggest_related");
+
+    let read_err = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "page.read",
+            "params": {
+                "page_id": json_page.0,
+                "fields": {
+                    "title": { "locator": { "kind": "css", "selector": "h1" } }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        read_err["error"]["data"]["code"], "response_not_document",
+        "{read_err}"
+    );
+    assert_eq!(read_err["error"]["data"]["call"], "page.read");
+    assert_eq!(
+        tiers
+            .served
+            .served_page(&json_page)
+            .expect("served json page")
+            .escalated(),
+        None,
+        "response_not_document must never escalate"
+    );
+
+    // 2. Browser-held `NotDocument` (`application/octet-stream`) refuses both too.
+    let bin_page = PageId("browser-bin-4756".to_owned());
+    tiers.served.learn_browser_not_document(
+        &ho,
+        &bin_page,
+        super::served::NotDocument::new(
+            "application/octet-stream".to_owned(),
+            None,
+            "req-bin-4756".to_owned(),
+            Bytes::from_static(b"\x00\x01\x02"),
+            None,
+            Arc::clone(&live.browser),
+            None,
+        ),
+    );
+    let bin_locate = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": bin_page.0,
+                "query": { "kind": "literal", "needle": "x" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bin_locate["error"]["data"]["code"], "response_not_document",
+        "{bin_locate}"
+    );
+    assert_eq!(
+        bin_locate["error"]["data"]["content_type"],
+        "application/octet-stream"
+    );
+
+    let bin_suggest = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": bin_page.0,
+                "example": {
+                    "revision": "rev-1",
+                    "locator": { "kind": "element", "element_index": 0 }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bin_suggest["error"]["data"]["code"], "response_not_document",
+        "{bin_suggest}"
+    );
+    assert_eq!(
+        bin_suggest["error"]["data"]["content_type"],
+        "application/octet-stream"
+    );
+
+    drop(guard);
+    live.finish().await;
+}
+
+/// HTTP document-tier matrix (`#2402` + Spec `#4756`): 1-field and 20-field
+/// `page.read` (including repeated cards keeping a partial row intact, XPath,
+/// attributes, regex captures, transforms, fallbacks, and an absent field),
+/// `page.formats` (`tables.expand_grid` on a malformed table with both an
+/// overlap and a hole), `page.locate_text`, and `page.suggest_related` all
+/// execute on the HTTP tier with zero escalation and zero extra parses after
+/// `KeptTree` creation.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers + goodfetch-page RPC matrix"
+)]
+#[tokio::test]
+async fn http_tier_one_and_twenty_field_matrix_with_cards_malformed_table_and_selectors_zero_escalation()
+ {
+    use bytes::Bytes;
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::PageFormats;
+    use goodfetch_protocol::page::read::{PageRead, UnreadReason};
+    use goodfetch_protocol::page::selectors::{
+        LocateTextResult, MatchSelector, SuggestRelatedResult,
+    };
+    use goodfetch_protocol::page::tables::{TableAnomaly, TableGridOutcome, TableGridSlot};
+    use serde_json::json;
+    use url::Url;
+
+    use crate::choice::TierChoice;
+    use crate::content_types::ContentTypes;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    const MATRIX_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+  <title>Catalog Matrix</title>
+  <meta name="description" content="European hardware catalog">
+  <link rel="canonical" href="/hardware/matrix">
+</head>
+<body>
+  <header>
+    <h1 class="page-title">European Hardware Matrix</h1>
+    <span class="sku" data-sku="HW-9000">SKU: HW-9000</span>
+    <span class="brand">NordicNet</span>
+    <span class="category">Networking</span>
+    <data class="unit-price" value="149.50">$149.50</data>
+    <span class="currency">EUR</span>
+    <time class="updated" datetime="2026-11-15">November 15, 2026</time>
+    <span class="stock" data-qty="42">In stock (42)</span>
+    <span class="rating">4.8 / 5</span>
+    <span class="warranty">24 months</span>
+    <span class="origin">Finland</span>
+    <span class="weight">320 g</span>
+    <a class="spec-sheet" href="/docs/hw-9000.pdf">Datasheet</a>
+    <img class="hero" src="/img/hw-9000.png" alt="Hardware hero">
+    <span class="fallback-only">Fallback Value</span>
+    <ul class="tags"><li>fiber</li><li>poe</li><li>rack</li></ul>
+  </header>
+  <main>
+    <section id="catalog">
+      <article class="card" data-sku="sku-1">
+        <h2 class="title">Alpha Router</h2>
+        <span class="price">$19.99</span>
+        <span class="badge">New</span>
+      </article>
+      <article class="card" data-sku="sku-2">
+        <h2 class="title">Beta Switch</h2>
+        <span class="price">$29.50</span>
+      </article>
+      <article class="card" data-sku="sku-3">
+        <h2 class="title">Gamma Hub</h2>
+        <span class="price">$42.00</span>
+        <span class="badge">Sale</span>
+      </article>
+    </section>
+    <table id="malformed">
+      <thead><tr><th colspan="2">Spec</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>A</td><td rowspan="2">B</td><td>C</td></tr>
+        <tr><td colspan="2">D</td></tr>
+        <tr><td>E</td></tr>
+      </tbody>
+    </table>
+  </main>
+  <footer id="site-footer">
+    <span class="price">$0.00 promo</span>
+  </footer>
+</body>
+</html>"#;
+
+    let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+    let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+        routes: scripted_fetch_routes(),
+        hits,
+    });
+    let tiers = super::FetchTiers::serving(transport);
+    let mut live = start_live_with_pages(tiers.clone()).await;
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier");
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let base = test_hand_over(&of_run, &second_copies, "req-matrix", 1, lease);
+    let work = of_run.run.identity.metrics().counted_work().clone();
+    let ho = hand_over_with(&base, |inputs| {
+        inputs.untouched = Arc::new(UntouchedReaders::of(
+            UntouchedDemand {
+                signs: true,
+                keeps: true,
+                ..UntouchedDemand::default()
+            },
+            &work,
+        ));
+        inputs.content_types = ContentTypes::default();
+    });
+    let guard = tiers.attempt_pages(Arc::clone(&ho));
+
+    let choice_auto = TierChoice {
+        tier: FetchTier::Http,
+        forced: None,
+    };
+    let page = tiers
+        .serve_saved(
+            &http,
+            &live.browser,
+            &choice_auto,
+            &ho,
+            Url::parse("http://shop.test/hardware/matrix").unwrap(),
+            200,
+            vec![(
+                "Content-Type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            )],
+            Bytes::from_static(MATRIX_HTML.as_bytes()),
+            None,
+        )
+        .await
+        .expect("serve_saved matrix");
+
+    let parses_after_serve = work.read(Row::PageParses);
+
+    // 1. 1-field `page.read`
+    let one_field_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "page.read",
+            "params": {
+                "page_id": page.0,
+                "fields": {
+                    "title": { "locator": { "kind": "css", "selector": "h1.page-title" } }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(one_field_reply.get("result").is_some(), "{one_field_reply}");
+    let one_read: PageRead = serde_json::from_value(one_field_reply["result"].clone()).unwrap();
+    assert_eq!(one_read.values["title"], json!("European Hardware Matrix"));
+    assert_eq!(one_read.unread, []);
+
+    // 2. 20-field `page.read` matrix including repeated cards with intact partial row
+    let twenty_fields = json!({
+        "f01_title": { "locator": { "kind": "css", "selector": "h1.page-title" } },
+        "f02_meta_desc": { "locator": { "kind": "css", "selector": "meta[name='description']" }, "attribute": "content" },
+        "f03_canonical": { "locator": { "kind": "css", "selector": "link[rel='canonical']" }, "attribute": "href" },
+        "f04_sku_attr": { "locator": { "kind": "css", "selector": ".sku" }, "attribute": "data-sku" },
+        "f05_sku_regex": { "locator": { "kind": "css", "selector": ".sku" }, "match": { "pattern": "HW-([0-9]+)", "group": 1 } },
+        "f06_brand_xpath": { "locator": { "kind": "xpath", "selector": "//span[@class='brand']" } },
+        "f07_category": { "locator": { "kind": "css", "selector": ".category" } },
+        "f08_price_num": { "locator": { "kind": "css", "selector": "data.unit-price" }, "transform": { "kind": "number", "locale": "en-US" } },
+        "f09_currency": { "locator": { "kind": "css", "selector": ".currency" } },
+        "f10_updated_date": { "locator": { "kind": "css", "selector": "time.updated" }, "transform": { "kind": "date", "locale": "en-US" } },
+        "f11_stock_qty": { "locator": { "kind": "css", "selector": ".stock" }, "attribute": "data-qty", "transform": { "kind": "number", "locale": "en-US" } },
+        "f12_rating": { "locator": { "kind": "css", "selector": ".rating" }, "match": { "pattern": "([0-9]+\\.[0-9]+)", "group": 1 } },
+        "f13_warranty": { "locator": { "kind": "css", "selector": ".warranty" } },
+        "f14_origin": { "locator": { "kind": "css", "selector": ".origin" } },
+        "f15_weight": { "locator": { "kind": "css", "selector": ".weight" } },
+        "f16_datasheet": { "locator": { "kind": "css", "selector": "a.spec-sheet" }, "attribute": "href" },
+        "f17_hero_img": { "locator": { "kind": "css", "selector": "img.hero" }, "attribute": "src" },
+        "f18_fallback": {
+            "locator": { "kind": "css", "selector": ".does-not-exist" },
+            "fallbacks": [{ "kind": "css", "selector": ".fallback-only" }]
+        },
+        "f19_tags": { "list": { "locator": { "kind": "css", "selector": "ul.tags > li" } } },
+        "f20_cards": {
+            "rows": { "kind": "css", "selector": "#catalog > article.card" },
+            "fields": {
+                "title": { "locator": { "kind": "css", "selector": ".title" } },
+                "price": { "locator": { "kind": "css", "selector": ".price" } },
+                "badge": { "locator": { "kind": "css", "selector": ".badge" } }
+            }
+        }
+    });
+    assert_eq!(twenty_fields.as_object().unwrap().len(), 20);
+
+    let twenty_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "page.read",
+            "params": {
+                "page_id": page.0,
+                "fields": twenty_fields
+            }
+        }),
+    )
+    .await;
+    assert!(twenty_reply.get("result").is_some(), "{twenty_reply}");
+    let twenty_read: PageRead = serde_json::from_value(twenty_reply["result"].clone()).unwrap();
+    assert_eq!(twenty_read.values.len(), 20);
+    assert_eq!(
+        twenty_read.values["f01_title"],
+        json!("European Hardware Matrix")
+    );
+    assert_eq!(
+        twenty_read.values["f02_meta_desc"],
+        json!("European hardware catalog")
+    );
+    assert_eq!(
+        twenty_read.values["f03_canonical"],
+        json!("http://shop.test/hardware/matrix")
+    );
+    assert_eq!(twenty_read.values["f04_sku_attr"], json!("HW-9000"));
+    assert_eq!(twenty_read.values["f05_sku_regex"], json!("9000"));
+    assert_eq!(twenty_read.values["f06_brand_xpath"], json!("NordicNet"));
+    assert_eq!(twenty_read.values["f08_price_num"], json!(149.5));
+    assert_eq!(twenty_read.values["f10_updated_date"], json!("2026-11-15"));
+    assert_eq!(twenty_read.values["f11_stock_qty"], json!(42));
+    assert_eq!(twenty_read.values["f12_rating"], json!("4.8"));
+    assert_eq!(
+        twenty_read.values["f16_datasheet"],
+        json!("http://shop.test/docs/hw-9000.pdf")
+    );
+    assert_eq!(
+        twenty_read.values["f17_hero_img"],
+        json!("http://shop.test/img/hw-9000.png")
+    );
+    assert_eq!(twenty_read.values["f18_fallback"], json!("Fallback Value"));
+    assert_eq!(
+        twenty_read.values["f19_tags"],
+        json!(["fiber", "poe", "rack"])
+    );
+    // Partial row (card 2 lacking `.badge`) stays intact with its other fields read.
+    assert_eq!(
+        twenty_read.values["f20_cards"],
+        json!([
+            { "title": "Alpha Router", "price": "$19.99", "badge": "New" },
+            { "title": "Beta Switch", "price": "$29.50", "badge": null },
+            { "title": "Gamma Hub", "price": "$42.00", "badge": "Sale" }
+        ])
+    );
+    assert!(
+        twenty_read
+            .unread
+            .iter()
+            .any(|u| u.field.contains("badge") && u.reason == UnreadReason::NoElement),
+        "partial row missing badge must be recorded in unread: {:?}",
+        twenty_read.unread
+    );
+
+    // 3. `page.formats` with `tables.expand_grid` on malformed table (0 escalation).
+    let formats_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "page.formats",
+            "params": {
+                "page_id": page.0,
+                "formats": { "tables": { "expand_grid": true } }
+            }
+        }),
+    )
+    .await;
+    assert!(formats_reply.get("result").is_some(), "{formats_reply}");
+    let formats: PageFormats = serde_json::from_value(formats_reply["result"].clone()).unwrap();
+    let tables = formats.tables.expect("tables present");
+    assert_eq!(tables.len(), 1);
+    let Some(TableGridOutcome::Expanded { grid }) = &tables[0].grid else {
+        panic!("expected expanded malformed table grid");
+    };
+    assert!(
+        grid.anomalies
+            .iter()
+            .any(|a| matches!(a, TableAnomaly::Overlap { .. })),
+        "malformed table must surface overlap anomaly: {:?}",
+        grid.anomalies
+    );
+    assert!(
+        grid.rows.iter().flatten().any(|slot| matches!(
+            slot,
+            TableGridSlot::Occupied { overlapping_cells, .. } if !overlapping_cells.is_empty()
+        )),
+        "malformed table grid slot must record overlapping_cells: {:?}",
+        grid.rows
+    );
+    assert!(
+        grid.anomalies
+            .iter()
+            .any(|a| matches!(a, TableAnomaly::Hole { .. })),
+        "malformed table must surface hole anomaly: {:?}",
+        grid.anomalies
+    );
+
+    // 4. `page.locate_text` + `page.suggest_related` on HTTP tier (0 escalation, 0 extra parses).
+    let locate_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "page.locate_text",
+            "params": {
+                "page_id": page.0,
+                "query": { "kind": "literal", "needle": "$19.99" },
+                "scope": "#catalog"
+            }
+        }),
+    )
+    .await;
+    assert!(locate_reply.get("result").is_some(), "{locate_reply}");
+    let located: LocateTextResult = serde_json::from_value(locate_reply["result"].clone()).unwrap();
+    let MatchSelector::Unique { selector } = &located.matches[0].selector else {
+        panic!("expected unique selector");
+    };
+
+    let suggest_reply = send_rpc_reply(
+        &mut live.writer,
+        &mut live.lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "page.suggest_related",
+            "params": {
+                "page_id": page.0,
+                "example": {
+                    "revision": located.revision,
+                    "locator": { "kind": "selector", "selector": selector }
+                },
+                "subtree_scope": "#catalog"
+            }
+        }),
+    )
+    .await;
+    assert!(suggest_reply.get("result").is_some(), "{suggest_reply}");
+    let suggested: SuggestRelatedResult =
+        serde_json::from_value(suggest_reply["result"].clone()).unwrap();
+    assert_ne!(suggested.suggestions.len(), 0);
+    let member_texts: Vec<&str> = suggested.suggestions[0]
+        .members
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(member_texts, vec!["$19.99", "$29.50", "$42.00"]);
+
+    // Verify zero escalation and zero extra HTML parses across all 5 HTTP-tier reads!
+    assert_eq!(
+        tiers
+            .served
+            .served_page(&page)
+            .expect("served page")
+            .escalated(),
+        None,
+        "HTTP-tier page.read + expanded grid + locate_text + suggest_related must cause 0 escalation"
+    );
+    assert_eq!(
+        work.read(Row::PageParses),
+        parses_after_serve,
+        "KeptTree must serve all 5 reads with 0 extra HTML parses"
+    );
+
+    drop(guard);
+    live.finish().await;
 }
 
 struct ScriptedLightPages {

@@ -79,7 +79,7 @@ impl Sessions {
             &open.run,
             source,
             layer,
-            context.surface().acts_for_model(),
+            context.acts_for_model(),
             &self.pins,
             context,
         )
@@ -152,7 +152,7 @@ pub(in crate::sessions) fn named_source(
     source_origin: Option<crate::page_value::PooledSourceOrigin>,
     context: &CallContext,
 ) -> Option<NamedSource> {
-    let opener_for_model = context.surface().acts_for_model();
+    let opener_for_model = context.acts_for_model();
     match own {
         Some(own) => {
             let (layer, for_model) = source_origin.map_or((SettingsLayer::Run, false), |origin| {

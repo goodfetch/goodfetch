@@ -711,7 +711,7 @@ pub(crate) fn check_label_session_settings(
             goodfetch_engine::settings::Values::read(SettingsLayer::Run, &table, Product::Foxhound)
                 .map_err(|error| settings_error(&error, context))?
                 .from_origin(RunOrigin::Settings);
-        let own = if context.surface().acts_for_model() {
+        let own = if context.acts_for_model() {
             own.from_model()
         } else {
             own

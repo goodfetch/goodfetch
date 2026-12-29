@@ -433,6 +433,14 @@ impl Closing {
                 .is_stopped()
                 .then(|| run_trace::TraceStopped::storage_critical_fallback(&folder.join("trace")))
         });
+        let closed_segments = trace.flush_segments_snapshot().await.unwrap_or_default();
+        let trace_end = TraceEndIndex {
+            segments: closed_segments,
+            keep: trace.keep(),
+            no_trace: no_trace
+                .as_ref()
+                .map(run_trace::TraceStopped::to_no_trace_mark),
+        };
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
         let rolled_back = state.rolled_back();
@@ -456,6 +464,7 @@ impl Closing {
         let ended = write_end_and_notify(
             &state,
             facts,
+            trace_end,
             self.parts,
             mask,
             (!rolled_back.is_empty()).then_some(rolled_back),
@@ -668,6 +677,12 @@ enum WriteEnd {
     Failed(RunStateError),
 }
 
+struct TraceEndIndex {
+    segments: Vec<run_trace::SegmentMeta>,
+    keep: goodfetch_protocol::run_trace::TraceKeep,
+    no_trace: Option<goodfetch_protocol::run_trace::NoTraceMark>,
+}
+
 struct RunEndNotificationInputs<'a> {
     trace: &'a RunTrace,
     engine: &'a EngineContext,
@@ -685,6 +700,7 @@ struct RunEndNotificationInputs<'a> {
 async fn write_end_and_notify(
     state: &RunState,
     facts: EndFacts,
+    trace_end: TraceEndIndex,
     parts: Vec<Arc<dyn ReportPart>>,
     mask: crate::mask::Mask,
     pending_redone: Option<RedoneReport>,
@@ -705,44 +721,36 @@ async fn write_end_and_notify(
             active_observers.push(observer);
         }
     }
-    if active_observers.is_empty() {
-        return match state
-            .write_last(move |connection| {
-                let assembled = report::assemble(connection, &facts, &parts)?;
-                let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
-                    return Ok(None);
-                };
-                write_end(connection, &report)?;
-                if let Some(pending) = pending_redone {
-                    crate::run_warnings::add_redone(connection, pending)?;
-                }
-                Ok(Some(report))
-            })
-            .await
-        {
-            Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
-            Ok(None) => WriteEnd::MasksInterrupted,
-            Err(error) => WriteEnd::Failed(error),
+    let commit = move |connection: &rusqlite::Connection| {
+        let assembled = report::assemble(connection, &facts, &parts)?;
+        let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
+            return Ok(None);
         };
-    }
-    let written = match state
-        .write(move |connection| {
-            let assembled = report::assemble(connection, &facts, &parts)?;
-            let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
-                return Ok(None);
-            };
-            write_end(connection, &report)?;
-            if let Some(pending) = pending_redone {
-                crate::run_warnings::add_redone(connection, pending)?;
-            }
-            Ok(Some(report))
-        })
-        .await
-    {
+        write_end(connection, &report)?;
+        run_trace::index::write_run_end_index(
+            connection,
+            &trace_end.segments,
+            trace_end.keep,
+            trace_end.no_trace.as_ref(),
+        )?;
+        if let Some(pending) = pending_redone {
+            crate::run_warnings::add_redone(connection, pending)?;
+        }
+        Ok(Some(report))
+    };
+    let result = if active_observers.is_empty() {
+        state.write_last(commit).await
+    } else {
+        state.write(commit).await
+    };
+    let written = match result {
         Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
         Ok(None) => return WriteEnd::MasksInterrupted,
         Err(error) => WriteEnd::Failed(error),
     };
+    if active_observers.is_empty() {
+        return written;
+    }
     if let WriteEnd::Written(ref report) = written {
         let context = RunEndedContext {
             report,

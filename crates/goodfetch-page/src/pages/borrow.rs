@@ -174,7 +174,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let is_recipe_run = run.identity.is_recipe_run();
-        if !(context.surface().acts_for_model() || is_recipe_run) {
+        if !(context.acts_for_model() || is_recipe_run) {
             return Ok(());
         }
         self.approvals

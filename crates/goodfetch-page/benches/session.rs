@@ -1700,7 +1700,10 @@ fn benchmark_answered(
             };
             (json!({ "body": body, "base64Encoded": false }), Vec::new())
         }
-        "Runtime.releaseObjectGroup"
+        "Page.captureScreenshot" => (json!({ "data": "/9j/4AAQSkZJRg==" }), Vec::new()),
+        "DOMSnapshot.captureSnapshot" => (json!({ "documents": [], "strings": [] }), Vec::new()),
+        "Console.enable"
+        | "Runtime.releaseObjectGroup"
         | "Runtime.releaseObject"
         | "Fetch.continueRequest"
         | "Fetch.continueResponse"
@@ -4467,6 +4470,21 @@ pub(crate) async fn devtools_listener() -> (TcpListener, String) {
     )
 }
 
+/// Keeps Timeline recording active (action/navigation frames, DOM snapshots,
+/// console, network, and segments) while turning off the wall-clock periodic
+/// frame ticker unless explicitly requested so `Clock::system()` timing cannot
+/// inject extra `Page.captureScreenshot` commands into B2's C2 read windows or
+/// planted-vs-unplanted command totals.
+fn disable_periodic_trace_frames(settings: &mut Map<String, Value>) {
+    let trace = settings
+        .entry("trace".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(map) = trace.as_object_mut() {
+        map.entry("frame_interval".to_owned())
+            .or_insert_with(|| json!(0));
+    }
+}
+
 /// Runs the scenario on `browsers`, with `armed` on a Borrowed browser's
 /// page, watched by `viewer`, in the home `home`, with `settings` on its
 /// Run, doing `plant` once per command the browser reads, and answers what
@@ -4488,6 +4506,7 @@ pub(crate) fn counted(
         "network".to_owned(),
         json!({ "resolve": { STAND_IN_HOST: ["192.0.2.1"] } }),
     );
+    disable_periodic_trace_frames(&mut settings);
     let work = metrics.counted_work().clone();
     let pins = if matches!(
         browsers,
@@ -5009,6 +5028,7 @@ pub(crate) fn two_proxied_runs_on_one_engine(
         "network".to_owned(),
         json!({ "resolve": { STAND_IN_HOST: ["192.0.2.1"] } }),
     );
+    disable_periodic_trace_frames(&mut settings);
     let work = metrics.counted_work().clone();
     let pins = vec![seed_browser_cache(home)];
     let heard = Heard::default();

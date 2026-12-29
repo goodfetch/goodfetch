@@ -47,6 +47,12 @@ export interface RunTraceStreamOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** What `RunTrace.stepArtifact()` takes. */
+export interface RunTraceStepArtifactOptions {
+  /** Cancels `trace.step_artifact` and ends the iteration with the signal's reason. */
+  readonly signal?: AbortSignal | undefined;
+}
+
 /** Opens a credit-paced zero-copy `$/chunk` byte stream for `operation`. */
 export function streamChunks(
   connection: RunCopyConnection,
@@ -222,6 +228,29 @@ export class RunTrace {
       this.#connection,
       "trace.stream",
       { run_id: this.runId, location: this.location },
+      options,
+    );
+  }
+
+  /**
+   * Streams one Timeline step artifact.
+   *
+   * Sends the step artifact's bytes in order, in `$/chunk` notifications of at
+   * most 64 KiB, one per credit granted with `$/credit`, verifying its
+   * content-bound SHA-256 `digest` before streaming.
+   *
+   * @experimental
+   */
+  stepArtifact(
+    handleId: string,
+    digest: string,
+    options: RunTraceStepArtifactOptions = {},
+  ): Sequence<Uint8Array> {
+    warnEntry(collieOperations, "trace.step_artifact");
+    return streamChunks(
+      this.#connection,
+      "trace.step_artifact",
+      { run_id: this.runId, handle_id: handleId, digest },
       options,
     );
   }

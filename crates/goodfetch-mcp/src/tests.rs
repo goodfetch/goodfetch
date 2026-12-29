@@ -5050,3 +5050,441 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
         tasks.wait().await;
     });
 }
+
+/// MCP `page_formats` (`tables.expand_grid`), `page_locate_text`, and
+/// `page_suggest_related` forward all options and project typed
+/// `text_pattern_invalid`, `snapshot_stale`, and `suggestion_example_invalid`
+/// errors with structured details and `fix` leading the text block (Spec #4756).
+#[test]
+fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() {
+    use goodfetch_protocol::page::selectors::{
+        SNAPSHOT_STALE, SUGGESTION_EXAMPLE_INVALID, TEXT_PATTERN_INVALID,
+    };
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let formats_result = json!({
+            "url": "https://example.test/prices",
+            "base_url": "https://example.test/prices",
+            "tables": [{
+                "caption": "European Prices",
+                "header_rows": [["Country", "Price"]],
+                "body_rows": [["France", "100 EUR"]],
+                "table_index": 0,
+                "grid": {
+                    "status": "expanded",
+                    "grid": {
+                        "row_count": 2,
+                        "col_count": 2,
+                        "sections": [
+                            { "kind": "head", "start_row": 0, "row_count": 1 },
+                            { "kind": "body", "start_row": 1, "row_count": 1 }
+                        ],
+                        "cells": [],
+                        "rows": []
+                    }
+                }
+            }, {
+                "caption": "Oversized",
+                "header_rows": [],
+                "body_rows": [],
+                "table_index": 1,
+                "grid": {
+                    "status": "refused",
+                    "refusal": {
+                        "kind": "excessive_area",
+                        "required_rows": 500,
+                        "required_cols": 50,
+                        "required_area": 25000,
+                        "max_rows": 100,
+                        "max_cols": 50,
+                        "max_area": 1024
+                    }
+                }
+            }]
+        });
+        let locate_result = json!({
+            "revision": "rev-1",
+            "matches": [{
+                "element_index": 7,
+                "tag": "span",
+                "text": "$19.99",
+                "matched_text": "$19.99",
+                "selector": {
+                    "kind": "unique",
+                    "selector": "#catalog > article:nth-of-type(1) > span.price"
+                }
+            }],
+            "nodes_visited": 18,
+            "limits": {
+                "max_nodes_visited": 20000,
+                "max_depth": 64,
+                "max_matches": 5,
+                "max_node_text_bytes": 16384,
+                "max_selector_depth": 8,
+                "max_selector_candidates": 32,
+                "allow_positional_selectors": false
+            }
+        });
+        let suggest_result = json!({
+            "revision": "rev-1",
+            "example": {
+                "element_index": 7,
+                "tag": "span",
+                "text": "$19.99",
+                "is_example": true
+            },
+            "suggestions": [{
+                "selector": "#catalog > article.card > span.price",
+                "total_matched": 3,
+                "members": [{
+                    "element_index": 7,
+                    "tag": "span",
+                    "text": "$19.99",
+                    "is_example": true
+                }],
+                "members_truncated": true,
+                "heterogeneous_parents": false,
+                "container_signatures": ["article.card"]
+            }],
+            "ambiguity": {
+                "is_ambiguous": false,
+                "distinct_group_count": 1
+            },
+            "candidates_evaluated": 6,
+            "omitted_unreproducible": 0,
+            "limits": {
+                "max_nodes_visited": 20000,
+                "max_suggestions": 3,
+                "max_members_per_suggestion": 1,
+                "max_candidates_evaluated": 64,
+                "max_ancestor_depth": 8,
+                "max_node_text_bytes": 16384,
+                "include_singleton": false
+            }
+        });
+
+        let formats_engine = formats_result.clone();
+        let locate_engine = locate_result.clone();
+        let suggest_engine = suggest_result.clone();
+
+        let (client, _recorder, tasks) = start_in_memory(None, move |engine_io| async move {
+            let (r, mut w) = tokio::io::split(engine_io);
+            let mut lines = BufReader::new(r).lines();
+            let Message::Request(hello) = read_message(&mut lines).await else {
+                panic!("expected hello");
+            };
+            write_line(&mut w, &hello_ok(&hello.id)).await;
+
+            // 1. page_formats with tables.expand_grid
+            let req1 = read_tool_request(&mut lines).await;
+            assert_eq!(req1.method, "page.formats");
+            let params1 = req1.params.expect("page.formats params");
+            assert_eq!(params1["page_id"], "page_1");
+            assert_eq!(
+                params1["formats"],
+                json!({
+                    "tables": {
+                        "expand_grid": true,
+                        "max_area": 1024,
+                        "overflow_policy": "refuse"
+                    }
+                })
+            );
+            write_line(
+                &mut w,
+                &json!({ "jsonrpc": "2.0", "id": req1.id, "result": formats_engine }),
+            )
+            .await;
+
+            // 2. page_locate_text success
+            let req2 = read_tool_request(&mut lines).await;
+            assert_eq!(req2.method, "page.locate_text");
+            let params2 = req2.params.expect("page.locate_text params");
+            assert_eq!(params2["page_id"], "page_1");
+            assert_eq!(
+                params2["query"],
+                json!({ "kind": "regex", "pattern": r"\$[0-9]+\.[0-9]{2}" })
+            );
+            assert_eq!(params2["scope"], "#catalog");
+            assert_eq!(params2["max_matches"], 5);
+            assert_eq!(params2["allow_positional_selectors"], false);
+            write_line(
+                &mut w,
+                &json!({ "jsonrpc": "2.0", "id": req2.id, "result": locate_engine }),
+            )
+            .await;
+
+            // 3. page_locate_text -> text_pattern_invalid
+            let req3 = read_tool_request(&mut lines).await;
+            assert_eq!(req3.method, "page.locate_text");
+            write_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req3.id,
+                    "error": {
+                        "code": TEXT_PATTERN_INVALID.group.json_rpc_class(),
+                        "message": "Invalid regex pattern.",
+                        "data": {
+                            "code": TEXT_PATTERN_INVALID.name,
+                            "retryable": TEXT_PATTERN_INVALID.retryable,
+                            "pattern": "[unterminated",
+                            "reason": "unclosed character class",
+                            "fix": "Supply a valid Rust regular expression pattern."
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            // 4. page_suggest_related success
+            let req4 = read_tool_request(&mut lines).await;
+            assert_eq!(req4.method, "page.suggest_related");
+            let params4 = req4.params.expect("page.suggest_related params");
+            assert_eq!(params4["page_id"], "page_1");
+            assert_eq!(
+                params4["example"],
+                json!({
+                    "revision": "rev-1",
+                    "locator": {
+                        "kind": "selector",
+                        "selector": "#catalog > article:nth-of-type(1) > span.price"
+                    }
+                })
+            );
+            assert_eq!(params4["subtree_scope"], "#catalog");
+            assert_eq!(params4["max_suggestions"], 3);
+            write_line(
+                &mut w,
+                &json!({ "jsonrpc": "2.0", "id": req4.id, "result": suggest_engine }),
+            )
+            .await;
+
+            // 5. page_suggest_related -> suggestion_example_invalid
+            let req5 = read_tool_request(&mut lines).await;
+            assert_eq!(req5.method, "page.suggest_related");
+            write_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req5.id,
+                    "error": {
+                        "code": SUGGESTION_EXAMPLE_INVALID.group.json_rpc_class(),
+                        "message": "Example selector is ambiguous.",
+                        "data": {
+                            "code": SUGGESTION_EXAMPLE_INVALID.name,
+                            "retryable": SUGGESTION_EXAMPLE_INVALID.retryable,
+                            "reason": "ambiguous_example",
+                            "selector": "span.price",
+                            "scope": "#catalog",
+                            "match_count": 4,
+                            "fix": "Pass a unique example selector from page_locate_text."
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            // 6. page_suggest_related -> snapshot_stale (retryable)
+            let req6 = read_tool_request(&mut lines).await;
+            assert_eq!(req6.method, "page.suggest_related");
+            write_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req6.id,
+                    "error": {
+                        "code": SNAPSHOT_STALE.group.json_rpc_class(),
+                        "message": "Snapshot revision changed.",
+                        "data": {
+                            "code": SNAPSHOT_STALE.name,
+                            "retryable": SNAPSHOT_STALE.retryable,
+                            "expected": "rev-1",
+                            "actual": "rev-2",
+                            "fix": "Re-run page_locate_text to refresh the snapshot revision."
+                        }
+                    }
+                }),
+            )
+            .await;
+
+            let _ = lines.next_line().await;
+        })
+        .await;
+
+        // 1. page_formats expand_grid
+        let fmt_res = client
+            .call_tool(
+                CallToolRequestParams::new("page_formats").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "formats": {
+                            "tables": {
+                                "expand_grid": true,
+                                "max_area": 1024,
+                                "overflow_policy": "refuse"
+                            }
+                        }
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("page_formats succeeded");
+        assert_ne!(fmt_res.is_error, Some(true));
+        assert_eq!(fmt_res.structured_content, Some(formats_result.clone()));
+
+        // 2. page_locate_text success
+        let loc_res = client
+            .call_tool(
+                CallToolRequestParams::new("page_locate_text").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "query": { "kind": "regex", "pattern": r"\$[0-9]+\.[0-9]{2}" },
+                        "scope": "#catalog",
+                        "max_matches": 5,
+                        "allow_positional_selectors": false
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("page_locate_text succeeded");
+        assert_ne!(loc_res.is_error, Some(true));
+        assert_eq!(loc_res.structured_content, Some(locate_result.clone()));
+
+        // 3. page_locate_text -> text_pattern_invalid
+        let bad_pat = client
+            .call_tool(
+                CallToolRequestParams::new("page_locate_text").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "query": { "kind": "regex", "pattern": "[unterminated" }
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("text_pattern_invalid projected");
+        assert_eq!(bad_pat.is_error, Some(true));
+        let bad_pat_sc = bad_pat.structured_content.expect("structuredContent");
+        assert_eq!(bad_pat_sc["code"], "text_pattern_invalid");
+        assert_eq!(bad_pat_sc["group"], "program");
+        assert_eq!(bad_pat_sc["retryable"], false);
+        assert_eq!(bad_pat_sc["operation"], "page.locate_text");
+        assert_eq!(bad_pat_sc["pattern"], "[unterminated");
+        assert!(
+            bad_pat.content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .starts_with("Supply a valid Rust regular expression pattern.")
+        );
+
+        // 4. page_suggest_related success
+        let sug_res = client
+            .call_tool(
+                CallToolRequestParams::new("page_suggest_related").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "example": {
+                            "revision": "rev-1",
+                            "locator": {
+                                "kind": "selector",
+                                "selector": "#catalog > article:nth-of-type(1) > span.price"
+                            }
+                        },
+                        "subtree_scope": "#catalog",
+                        "max_suggestions": 3
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("page_suggest_related succeeded");
+        assert_ne!(sug_res.is_error, Some(true));
+        assert_eq!(sug_res.structured_content, Some(suggest_result.clone()));
+
+        // 5. page_suggest_related -> suggestion_example_invalid
+        let bad_ex = client
+            .call_tool(
+                CallToolRequestParams::new("page_suggest_related").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "example": {
+                            "revision": "rev-1",
+                            "locator": { "kind": "selector", "selector": "span.price" }
+                        },
+                        "subtree_scope": "#catalog"
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("suggestion_example_invalid projected");
+        assert_eq!(bad_ex.is_error, Some(true));
+        let bad_ex_sc = bad_ex.structured_content.expect("structuredContent");
+        assert_eq!(bad_ex_sc["code"], "suggestion_example_invalid");
+        assert_eq!(bad_ex_sc["group"], "page");
+        assert_eq!(bad_ex_sc["retryable"], false);
+        assert_eq!(bad_ex_sc["operation"], "page.suggest_related");
+        assert_eq!(bad_ex_sc["reason"], "ambiguous_example");
+        assert_eq!(bad_ex_sc["match_count"], 4);
+        assert!(
+            bad_ex.content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .starts_with("Pass a unique example selector from page_locate_text.")
+        );
+
+        // 6. page_suggest_related -> snapshot_stale
+        let stale = client
+            .call_tool(
+                CallToolRequestParams::new("page_suggest_related").with_arguments(
+                    json!({
+                        "page_id": "page_1",
+                        "example": {
+                            "revision": "rev-1",
+                            "locator": { "kind": "element", "element_index": 7 }
+                        }
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("snapshot_stale projected");
+        assert_eq!(stale.is_error, Some(true));
+        let stale_sc = stale.structured_content.expect("structuredContent");
+        assert_eq!(stale_sc["code"], "snapshot_stale");
+        assert_eq!(stale_sc["group"], "page");
+        assert_eq!(stale_sc["retryable"], true);
+        assert_eq!(stale_sc["operation"], "page.suggest_related");
+        assert_eq!(stale_sc["expected"], "rev-1");
+        assert_eq!(stale_sc["actual"], "rev-2");
+        assert!(
+            stale.content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .starts_with("Re-run page_locate_text to refresh the snapshot revision.")
+        );
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}

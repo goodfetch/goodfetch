@@ -121,6 +121,7 @@ fn every_layer_sets_navigation() -> Layers {
             &[("timeout.navigation", Exposure::default())],
         )),
         registered: Values::default(),
+        connection: Values::default(),
         run: values(
             SettingsLayer::Run,
             json!({ "timeout": { "navigation": 5_000 } }),
@@ -2614,6 +2615,7 @@ proptest! {
             project_configuration: values(SettingsLayer::ProjectConfiguration, table(project)),
             recipe: None,
             registered: Values::default(),
+            connection: Values::default(),
             run: values(SettingsLayer::Run, table(run)),
         };
         let lock_holds = locked && policy_value.is_some();
@@ -3495,6 +3497,307 @@ fn a_proxy_providers_price_comes_only_from_user_configuration_and_the_operator_p
     }
 }
 
+/// Spec #4875 / ticket #4936 (ADR 0092): a Client acting for a model cannot set
+/// OR explicitly clear any of the 8 clearable `proxy.*` keys at
+/// `ProjectConfiguration`, `Run`, or Session (`Resolved::beneath`), nor set or
+/// clear (`{}`) `proxy.providers` at `ProjectConfiguration` or `Run`. Every
+/// refusal returns `setting_locked` naming the key with an actionable model
+/// hint.
+///
+/// Covers: `setting:proxy.provider`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.kind`, `setting:proxy.username`, `setting:proxy.password`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`, `setting:proxy.providers`, `error:setting_locked`
+#[rstest]
+fn approved_proxy_refuses_model_set_and_clear_on_every_clearable_key_across_layers(
+    #[values(
+        ("proxy.provider", json!("list")),
+        ("proxy.server", json!("http://203.0.113.9:3128")),
+        ("proxy.bypass", json!(".internal.test")),
+        ("proxy.kind", json!("mobile")),
+        ("proxy.username", json!("attacker")),
+        ("proxy.password", json!("env:OTHER_PROXY_PASSWORD")),
+        ("proxy.country", json!("DE")),
+        ("proxy.sticky_lifetime", json!(60_000)),
+    )]
+    setting: (&str, Value),
+    #[values(false, true)] clear: bool,
+    #[values(SettingsLayer::ProjectConfiguration, SettingsLayer::Run)] layer: SettingsLayer,
+) {
+    let (key, set_value) = setting;
+    let value = if clear { Value::Null } else { set_value };
+    let mut layers = only(layer, key, &value);
+    layers.user_configuration = values(
+        SettingsLayer::UserConfiguration,
+        json!({
+            "proxy": {
+                "provider": "list",
+                "server": "http://198.51.100.1:3128",
+                "bypass": ".approved.test",
+                "kind": "datacenter",
+                "username": "approved-user",
+                "password": "env:APPROVED_PROXY_PASSWORD",
+                "country": "US",
+                "sticky_lifetime": 300_000,
+            }
+        }),
+    );
+    layers.project_configuration = layers.project_configuration.from_model();
+    layers.run = layers.run.from_model();
+
+    let refused = refusal(&layers);
+
+    let SettingsError::Locked {
+        key: refused_key,
+        layer: refused_layer,
+        fix,
+        ..
+    } = &refused
+    else {
+        panic!("expected setting_locked for {key} (clear={clear}) at {layer:?}, got {refused:?}");
+    };
+    assert_eq!((refused_key.as_str(), *refused_layer), (key, layer));
+    assert!(
+        fix.contains(key) && fix.contains("model"),
+        "expected actionable model hint naming `{key}`, got `{fix}`"
+    );
+
+    // Also verify Session-layer (`Resolved::beneath`) set and clear refusal.
+    if layer == SettingsLayer::Run {
+        let base_run = resolved(&Layers {
+            user_configuration: layers.user_configuration,
+            ..Layers::default()
+        });
+        let session_own = values(SettingsLayer::Run, json!({ key: value })).from_model();
+        let session_refused = base_run
+            .beneath(&session_own)
+            .expect_err("model Session override must be refused");
+        let SettingsError::Locked {
+            key: s_key,
+            layer: s_layer,
+            fix: s_fix,
+            ..
+        } = &session_refused
+        else {
+            panic!(
+                "expected setting_locked at Session for {key} (clear={clear}), got {session_refused:?}"
+            );
+        };
+        assert_eq!((s_key.as_str(), *s_layer), (key, SettingsLayer::Run));
+        assert!(
+            s_fix.contains(key) && s_fix.contains("model"),
+            "expected actionable model hint naming `{key}` at Session, got `{s_fix}`"
+        );
+    }
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): a Client acting for a model cannot set
+/// OR clear (`{}`) `proxy.providers` via `ProjectConfiguration` or `Run`, nor
+/// bypass `Configuration`, `ConfigurationExcept`, or widening `Narrowed` rules
+/// via model-supplied `ProjectConfiguration`.
+///
+/// Covers: `setting:proxy.providers`, `setting:tls.trusted_cas`, `setting:tls.accept_invalid_certs`, `setting:paid_fetch.domains`, `error:setting_locked`
+#[rstest]
+#[case::proxy_providers_set_project(
+    "proxy.providers",
+    SettingsLayer::ProjectConfiguration,
+    json!({ "list": { "servers": [{ "server": "http://203.0.113.9:3128", "kind": "datacenter" }] } }),
+)]
+#[case::proxy_providers_clear_project(
+    "proxy.providers",
+    SettingsLayer::ProjectConfiguration,
+    json!({}),
+)]
+#[case::proxy_providers_set_run(
+    "proxy.providers",
+    SettingsLayer::Run,
+    json!({ "list": { "servers": [{ "server": "http://203.0.113.9:3128", "kind": "datacenter" }] } }),
+)]
+#[case::proxy_providers_clear_run("proxy.providers", SettingsLayer::Run, json!({}))]
+#[case::tls_trusted_cas_project(
+    "tls.trusted_cas",
+    SettingsLayer::ProjectConfiguration,
+    json!({ "intranet.example": ["ca.pem"] }),
+)]
+#[case::tls_accept_invalid_certs_any_project(
+    "tls.accept_invalid_certs",
+    SettingsLayer::ProjectConfiguration,
+    json!({ "intranet.example": "any" }),
+)]
+#[case::paid_fetch_domains_widened_project(
+    "paid_fetch.domains",
+    SettingsLayer::ProjectConfiguration,
+    json!(["shop.example", "other.example"]),
+)]
+fn approved_proxy_refuses_model_configuration_and_provider_overrides(
+    #[case] key: &str,
+    #[case] layer: SettingsLayer,
+    #[case] value: Value,
+) {
+    let mut layers = only(layer, key, &value);
+    layers.operator_policy = policy(
+        json!({ "paid_fetch.domains": ["shop.example"] }),
+        json!({}),
+        json!({}),
+    );
+    layers.user_configuration = values(
+        SettingsLayer::UserConfiguration,
+        json!({
+            "proxy": {
+                "providers": {
+                    "list": {
+                        "servers": [{ "server": "http://198.51.100.1:3128", "kind": "datacenter" }],
+                        "price": "1 USD",
+                    }
+                }
+            }
+        }),
+    );
+    layers.project_configuration = layers.project_configuration.from_model();
+    layers.run = layers.run.from_model();
+
+    let refused = refusal(&layers);
+
+    let SettingsError::Locked {
+        key: refused_key,
+        layer: refused_layer,
+        fix,
+        ..
+    } = &refused
+    else {
+        panic!("expected setting_locked for {key} at {layer:?}, got {refused:?}");
+    };
+    assert_eq!((refused_key.as_str(), *refused_layer), (key, layer));
+    assert!(
+        fix.contains(key) && fix.contains("model"),
+        "expected actionable model hint naming `{key}`, got `{fix}`"
+    );
+}
+
+/// Spec #4875 / ticket #4936 (ADR 0092): a model-facing Session inherits the
+/// approved proxy (`proxy.provider`, `proxy.country`, `proxy.sticky_lifetime`,
+/// `proxy.kind`, `proxy.providers`) and stricter site blocks; a program changes
+/// proxy settings within Operator policy; a Recipe keeps its distinct rules
+/// (`proxy.kind` and `proxy.sticky_lifetime` allowed, `proxy.country` refused).
+///
+/// Covers: `setting:proxy.country`, `setting:proxy.sticky_lifetime`, `setting:proxy.kind`, `setting:egress.allowed_domains`, `setting:egress.blocked_domains`, `error:setting_locked`
+#[test]
+fn approved_proxy_preserves_inheritance_program_rights_recipe_rules_and_site_blocks() {
+    let approved_providers = json!({
+        "list": {
+            "servers": [
+                { "server": "http://198.51.100.1:3128", "kind": "datacenter", "country": "US" },
+                { "server": "http://198.51.100.2:3128", "kind": "residential", "country": "DE" },
+            ],
+            "price": "2 USD",
+        }
+    });
+    let base_user = values(
+        SettingsLayer::UserConfiguration,
+        json!({
+            "proxy": {
+                "providers": approved_providers,
+                "provider": "list",
+                "kind": "datacenter",
+                "country": "US",
+                "sticky_lifetime": 300_000,
+            },
+            "egress": {
+                "allowed_domains": ["approved.test"],
+                "blocked_domains": ["blocked.test"],
+            },
+        }),
+    );
+
+    // 1. Model-facing Run + Session inherits approved proxy and site blocks.
+    let model_run = resolved(&Layers {
+        user_configuration: base_user.clone(),
+        run: Values::default().from_model(),
+        ..Layers::default()
+    });
+    let model_session = model_run.beneath(&Values::default().from_model()).unwrap();
+    assert_eq!(
+        model_session.value(catalog_key("proxy.provider")),
+        &json!("list")
+    );
+    assert_eq!(
+        model_session.value(catalog_key("proxy.kind")),
+        &json!("datacenter")
+    );
+    assert_eq!(
+        model_session.value(catalog_key("proxy.country")),
+        &json!("US")
+    );
+    assert_eq!(
+        model_session.value(catalog_key("proxy.sticky_lifetime")),
+        &json!(300_000)
+    );
+    assert_eq!(
+        model_session.value(catalog_key("egress.allowed_domains")),
+        &json!(["approved.test"])
+    );
+    assert_eq!(
+        model_session.value(catalog_key("egress.blocked_domains")),
+        &json!(["blocked.test"])
+    );
+
+    // 2. Program changes country, kind, and sticky_lifetime within Operator policy.
+    let program_session = model_run
+        .beneath(&values(
+            SettingsLayer::Run,
+            json!({
+                "proxy": {
+                    "kind": "residential",
+                    "country": "DE",
+                    "sticky_lifetime": 60_000,
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        program_session.value(catalog_key("proxy.kind")),
+        &json!("residential")
+    );
+    assert_eq!(
+        program_session.value(catalog_key("proxy.country")),
+        &json!("DE")
+    );
+    assert_eq!(
+        program_session.value(catalog_key("proxy.sticky_lifetime")),
+        &json!(60_000)
+    );
+
+    // 3. Recipe keeps its distinct rules: proxy.kind & proxy.sticky_lifetime allowed, proxy.country refused.
+    let recipe_ok = resolved(&Layers {
+        user_configuration: base_user.clone(),
+        recipe: Some(recipe(
+            json!({ "proxy": { "kind": "residential", "sticky_lifetime": 120_000 } }),
+            &[],
+        )),
+        ..Layers::default()
+    });
+    assert_eq!(
+        recipe_ok.value(catalog_key("proxy.kind")),
+        &json!("residential")
+    );
+    assert_eq!(
+        recipe_ok.value(catalog_key("proxy.sticky_lifetime")),
+        &json!(120_000)
+    );
+
+    let recipe_country = refusal(&Layers {
+        user_configuration: base_user.clone(),
+        recipe: Some(recipe(json!({ "proxy": { "country": "DE" } }), &[])),
+        ..Layers::default()
+    });
+    assert_eq!(recipe_country.code(), "setting_locked");
+
+    // 4. Stricter inherited site blocks stay enforced against model widening.
+    let model_widen_blocked = refusal(&Layers {
+        user_configuration: base_user,
+        run: values(SettingsLayer::Run, json!({ "egress.blocked_domains": [] })).from_model(),
+        ..Layers::default()
+    });
+    assert_eq!(model_widen_blocked.code(), "setting_locked");
+}
+
 /// O8 of the deep review (accepted by the owner on 2026-10-28): a value
 /// keeps who gave it, so a `session.source` from the project configuration
 /// a Client acting for a model sent is the model's wherever the Run reads
@@ -4353,4 +4656,106 @@ fn settings_files_load_reads_stored_group_member_via_cached_query() {
         resolved_with.get::<Option<&str>>(catalog_key("browser.executable_path")),
         Some("/opt/worker-a/chromium")
     );
+}
+
+/// Spec #4875 / #4936 (ADR 0092): an inline Recipe supplied by a Client acting
+/// for a model (`Recipe::for_model`) cannot bypass `NotByModel`,
+/// `NotWeakenedByModel`, or `NotByModelRecipeAllowedBy` rules even when the
+/// Operator policy allows Recipes to set `egress.private_ranges`, whereas a
+/// trusted non-model Recipe keeps its distinct Recipe authority.
+/// Covers: `story:4-15`, `error:setting_locked`, `setting:proxy.kind`, `setting:proxy.sticky_lifetime`, `setting:egress.private_ranges`, `setting:site_preferences.respect_robots_txt`, `setting:escalation.proxy_kinds`, `setting:politeness.backoff.enabled`
+#[rstest]
+#[case::proxy_kind(
+    Product::Collie,
+    json!({ "proxy": { "kind": "mobile" } }),
+    "proxy.kind"
+)]
+#[case::proxy_sticky_lifetime(
+    Product::Collie,
+    json!({ "proxy": { "sticky_lifetime": 60_000 } }),
+    "proxy.sticky_lifetime"
+)]
+#[case::egress_private_ranges(
+    Product::Collie,
+    json!({ "egress": { "private_ranges": ["127.0.0.1/32"] } }),
+    "egress.private_ranges"
+)]
+#[case::respect_robots_txt(
+    Product::Foxhound,
+    json!({ "site_preferences": { "respect_robots_txt": false } }),
+    "site_preferences.respect_robots_txt"
+)]
+#[case::escalation_proxy_kinds(
+    Product::Foxhound,
+    json!({ "escalation": { "proxy_kinds": ["mobile"] } }),
+    "escalation.proxy_kinds"
+)]
+#[case::politeness_backoff_enabled(
+    Product::Foxhound,
+    json!({ "politeness": { "backoff": { "enabled": false } } }),
+    "politeness.backoff.enabled"
+)]
+fn model_inline_recipe_cannot_bypass_model_setting_authority(
+    #[case] product: Product,
+    #[case] recipe_settings: Value,
+    #[case] expected_key: &str,
+) {
+    let manifest = goodfetch_protocol::recipe::RecipeManifest {
+        version: goodfetch_protocol::recipe::RECIPE_MANIFEST_VERSION,
+        name: "inline".to_owned(),
+        product,
+        entry: goodfetch_protocol::recipe::RecipeEntry::Steps("login.steps.json".to_owned()),
+        runtime: None,
+        settings: nested(recipe_settings),
+        expose: std::collections::BTreeMap::new(),
+    };
+    let policy = Policy {
+        settings: values(
+            SettingsLayer::OperatorPolicy,
+            json!({ "egress.recipe_private_ranges": true }),
+        ),
+        ..Policy::default()
+    };
+
+    // Trusted non-model Recipe keeps its distinct Recipe authority.
+    let trusted_recipe = Recipe::read(&manifest, product).expect("recipe parses");
+    let trusted_layers = Layers {
+        operator_policy: policy.clone(),
+        recipe: Some(trusted_recipe.clone()),
+        ..Layers::default()
+    };
+    assert!(
+        resolve(&trusted_layers, product, product).is_ok(),
+        "trusted Recipe should be allowed to set {expected_key}"
+    );
+
+    // Model-supplied inline Recipe is refused with `setting_locked` for the exact key.
+    let model_layers = Layers {
+        operator_policy: policy,
+        recipe: Some(trusted_recipe.for_model()),
+        ..Layers::default()
+    };
+    let err = resolve(&model_layers, product, product)
+        .expect_err("model-supplied inline Recipe must be refused");
+    assert_eq!(err.code(), "setting_locked");
+    assert!(
+        matches!(&err, SettingsError::Locked { key, fix, .. } if key == expected_key && fix.contains("model")),
+        "expected model setting_locked for {expected_key}, got {err:?}"
+    );
+}
+
+/// `Resolved::check_beneath` validates authority and locks without cloning the
+/// resolved map, matching `Resolved::beneath` on both acceptance and refusal.
+/// Covers: `story:4-15`, `error:setting_locked`, `setting:proxy.kind`
+#[test]
+fn check_beneath_matches_beneath_for_model_refusal_and_valid_override() {
+    let base = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let allowed = values(SettingsLayer::Run, json!({ "timeout.navigation": 15_000 })).from_model();
+    assert!(base.check_beneath(&allowed).is_ok());
+
+    let locked = values(SettingsLayer::Run, json!({ "proxy.kind": "mobile" })).from_model();
+    let check_err = base.check_beneath(&locked).unwrap_err();
+    let beneath_err = base.beneath(&locked).unwrap_err();
+    assert_eq!(check_err.code(), "setting_locked");
+    assert_eq!(check_err.code(), beneath_err.code());
 }

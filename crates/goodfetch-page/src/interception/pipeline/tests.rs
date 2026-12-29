@@ -33,7 +33,9 @@ use crate::interception::{
 };
 use crate::live_run::{LiveRun, played_page};
 use crate::page_events::tests::read_body_handle;
-use crate::page_events::{Listening, PageEvents, Refusals, StagedBody, WaitDeadline};
+use crate::page_events::{
+    Listening, PageEvents, PageEventsOptions, Refusals, StagedBody, WaitDeadline,
+};
 use crate::page_value::{
     Admission, DocumentJudgment, DocumentReader, DocumentResponse, Navigation, NavigationGate,
     PageValue, Permit, ReadDocument, Reader, Reading, Refusal,
@@ -2011,7 +2013,7 @@ fn suppress_favicon_still_records_egress_refused_for_private_ip_favicon() {
                     .map(goodfetch_engine::settings::RunSettings::resolved),
                 &goodfetch_protocol::settings::TIMEOUT_WAIT,
             ),
-            None,
+            PageEventsOptions::default(),
         );
         let mut failed_events = events.listen(PageEventName::RequestFailed, false);
         let cdp = CdpPage::of(&driver);
@@ -3496,7 +3498,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                         .map(goodfetch_engine::settings::RunSettings::resolved),
                     &goodfetch_protocol::settings::TIMEOUT_WAIT,
                 ),
-                None,
+                PageEventsOptions::default(),
             );
             let mut failed_events = events.listen(PageEventName::RequestFailed, false);
             let context = page_context_with_favicon(
@@ -3711,7 +3713,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                     .map(goodfetch_engine::settings::RunSettings::resolved),
                 &goodfetch_protocol::settings::TIMEOUT_WAIT,
             ),
-            None,
+            PageEventsOptions::default(),
         );
         let mut failed_events = events.listen(PageEventName::RequestFailed, false);
         let context = page_context_with_favicon(
@@ -3942,7 +3944,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                         .map(goodfetch_engine::settings::RunSettings::resolved),
                     &goodfetch_protocol::settings::TIMEOUT_WAIT,
                 ),
-                None,
+                PageEventsOptions::default(),
             );
             let mut failed_events = events.listen(PageEventName::RequestFailed, false);
             let context = page_context_with_favicon(

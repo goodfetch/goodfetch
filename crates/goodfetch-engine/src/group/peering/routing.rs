@@ -958,6 +958,7 @@ impl Peering {
             form: Form::Rust,
             behind_gateway: false,
             answers_as_a_person: false,
+            acting_for_model: false,
         };
         let raw_line = if member == self.name {
             let Some(dispatcher) = self.services.local_dispatcher() else {
@@ -1069,6 +1070,7 @@ impl Peering {
             form: params.form,
             behind_gateway: params.behind_gateway,
             answers_as_a_person: params.answers_as_a_person,
+            acting_for_model: params.acting_for_model,
         };
         let raw_line = dispatcher.dispatch(call).await;
         let trimmed = String::from_utf8(raw_line).map_err(|error| internal(&error))?;
@@ -1521,6 +1523,7 @@ impl Peering {
             form: call.form,
             behind_gateway: call.behind_gateway,
             answers_as_a_person: call.answers_as_a_person,
+            acting_for_model: call.acting_for_model,
         };
         let answered = self
             .ask_peer::<PeerRpcForwardResult>(

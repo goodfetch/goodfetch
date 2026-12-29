@@ -93,6 +93,8 @@ pub struct Wreq {
     resend: ResendAccounting,
 }
 
+impl_resend_accounting_builders!(Wreq);
+
 /// What builds a [`Wreq`]'s clients: every one presents the same profile,
 /// connects and goes through the proxy alike, and differs only in the
 /// authorities it trusts and the client certificate it presents.
@@ -217,26 +219,6 @@ impl Wreq {
             presenting: Presenting::default(),
             resend: ResendAccounting::default(),
         })
-    }
-
-    /// Attaches a Run trace [`RequestLog`] to record transport-level resends
-    /// (`fetch.transport_resend`, ADR 0118).
-    #[must_use]
-    pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
-        self.resend.set_trace(log);
-        self
-    }
-
-    /// Attaches Run Usage [`RunCharging`] to charge transport-level resend wire
-    /// bytes (`PROXY_BYTES`, ADR 0118).
-    #[must_use]
-    pub fn with_resend_charging(
-        mut self,
-        charging: RunCharging,
-        proxy_kind: Option<String>,
-    ) -> Self {
-        self.resend.set_charging(charging, proxy_kind);
-        self
     }
 
     /// The address check of its connections, run ahead of a request.
@@ -467,6 +449,10 @@ impl Transport for Wreq {
 
     fn resend_trace(&self) -> Option<&RequestLog> {
         self.resend.trace()
+    }
+
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.resend.run_trace()
     }
 
     fn resend_charging(&self, _url: &Url) -> Option<(&RunCharging, Option<&str>)> {

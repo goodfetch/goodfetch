@@ -83,7 +83,7 @@ impl Sessions {
             return Err(failed.clone());
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
-        if context.surface().acts_for_model() || is_recipe_run {
+        if context.acts_for_model() || is_recipe_run {
             let domains: Vec<String> = open
                 .persistence
                 .saved_state

@@ -131,6 +131,47 @@ export interface Connection extends AsyncDisposable {
   close(): Promise<void>;
 }
 
+const modelConnections = new WeakMap<object, ClientConnection>();
+const modelCrawlRunOpeners = new WeakMap<object, (runId: string) => Promise<unknown>>();
+
+/**
+ * @internal Dispatches `operation` as a model-acting call (`acting_for_model: true`)
+ * when `connection` is an SDK-constructed `BaseConnection`; returns `undefined`
+ * for custom/unregistered connections so adapters fail closed (ADR 0092).
+ */
+export function invokeAsModel(
+  connection: object,
+  operation: string,
+  params: RawParams = {},
+  options: RawCallOptions = {},
+): Promise<JSONValue> | undefined {
+  const client = modelConnections.get(connection);
+  if (client === undefined) {
+    return undefined;
+  }
+  return client.callAsModel(operation, params, options);
+}
+
+/** @internal Registers a Foxhound Connection's model-acting `openCrawlRun` opener. */
+export function registerModelCrawlRunOpener(
+  connection: object,
+  opener: (runId: string) => Promise<unknown>,
+): void {
+  modelCrawlRunOpeners.set(connection, opener);
+}
+
+/**
+ * @internal Opens a model-acting `CrawlRunView` when `connection` is a
+ * registered Foxhound Connection; returns `undefined` otherwise.
+ */
+export function openModelCrawlRun(connection: object, runId: string): Promise<unknown> | undefined {
+  const opener = modelCrawlRunOpeners.get(connection);
+  if (opener === undefined) {
+    return undefined;
+  }
+  return opener(runId);
+}
+
 /**
  * Shared abstract base for Product Connection types (`Collie` and `Foxhound`,
  * ADR 0095): holds the common `Connection` forwarding methods and JSDoc once,
@@ -164,6 +205,7 @@ export abstract class BaseConnection<
     this.#connection = connection;
     this.schedules = connection.schedules;
     this.identities = connection.identities;
+    modelConnections.set(this, connection);
     holdInRealm(this);
   }
 

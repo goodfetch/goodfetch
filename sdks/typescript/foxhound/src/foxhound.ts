@@ -25,6 +25,7 @@ import {
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  registerModelCrawlRunOpener,
   startCallOptions,
   toWire,
   type ClientConnection,
@@ -236,6 +237,12 @@ export class Foxhound extends BaseConnection<
     this.#connection = connection;
     const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
     this.#crawlHost = { connection, calls };
+    registerModelCrawlRunOpener(this, (runId) =>
+      this.#connection.openRunWith(
+        "openCrawlRun",
+        (host) => new CrawlRunView(host, runId, this.#crawlHost, true),
+      ),
+    );
     connection.serve("crawl_request.handle", async (params, signal) =>
       this.#handle(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the engine's requests are not validated beyond `hello`'s protocol version (STYLE.md): `crawl_request.handle` carries its params as the catalog types them, read in camelCase.

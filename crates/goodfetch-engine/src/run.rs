@@ -2318,21 +2318,6 @@ pub enum ResumeSource {
     Start(Box<StartResume>),
 }
 
-/// Resumes the Run named by `source` from its run file, or the Checkpoint at
-/// `checkpoint`, under its checked settings and timeout on a fresh clock, and
-/// starts its kind's driver, as `run.resume` does and a start under the ID of
-/// an interrupted Run does (ADR 0102), `source` naming whether a start
-/// redeclared what its program holds: a Run this engine runs already raises
-/// `run_in_use`, a finished one is answered as it ended, and one its kind's
-/// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) refuses
-/// when no start redeclared stays as it is.
-///
-/// # Errors
-///
-/// As [`run_error`] maps the resume's failure.
-///
-/// # Cancel safety
-///
 async fn install_start_limits_or_fail(
     run: &crate::runs::RunParts,
     started: &RunStarted,
@@ -2427,6 +2412,21 @@ async fn reopen_resume_source(
     }
 }
 
+/// Resumes the Run named by `source` from its run file, or the Checkpoint at
+/// `checkpoint`, under its checked settings and timeout on a fresh clock, and
+/// starts its kind's driver, as `run.resume` does and a start under the ID of
+/// an interrupted Run does (ADR 0102), `source` naming whether a start
+/// redeclared what its program holds: a Run this engine runs already raises
+/// `run_in_use`, a finished one is answered as it ended, and one its kind's
+/// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) refuses
+/// when no start redeclared stays as it is.
+///
+/// # Errors
+///
+/// As [`run_error`] maps the resume's failure.
+///
+/// # Cancel safety
+///
 /// Called only from non-cancellable openers. Once sent, the resume may take
 /// the writer role even if the caller stops waiting.
 pub async fn resume_run(

@@ -199,10 +199,10 @@ fn call_rpc_with(
                 .await;
             assert_eq!(hello["result"]["product"], "foxhound", "{hello}");
             let reply = client.call(method, params, &mut handler).await;
-            let handled = client.handled.clone();
+            let dispatched = client.handled.clone();
             let replies = client.replies.clone();
             client.close().await;
-            (reply, handled, replies)
+            (reply, dispatched, replies)
         };
         let (server, outcome) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
@@ -461,8 +461,7 @@ fn run_handler_kept_responses_returns_responses_not_kept_when_unset() {
     assert_eq!(
         refusal_code(&unset_replies[0]),
         json!("responses_not_kept"),
-        "unset fetch.kept_responses.urls must return responses_not_kept: {:?}",
-        unset_replies
+        "unset fetch.kept_responses.urls must return responses_not_kept: {unset_replies:?}"
     );
 }
 
@@ -536,8 +535,7 @@ fn run_handler_kept_responses_requires_browser_on_forced_non_browser_tier(
     assert_eq!(
         refusal_code(&forced_replies[0]),
         json!("browser_required"),
-        "forced {forced_tier} with fetch.kept_responses.urls must reply browser_required: {:?}",
-        forced_replies
+        "forced {forced_tier} with fetch.kept_responses.urls must reply browser_required: {forced_replies:?}"
     );
     assert_eq!(
         forced_res["result"]["ended"]["kind"], "failed",
@@ -721,7 +719,7 @@ fn run_handler_enforces_session_page_check_on_document_tier_for_run_and_label_ov
         forced_fail["result"]["ended"]["error"]["code"], "page_check_failed",
         "{forced_fail}"
     );
-    assert!(handled.is_empty());
+    assert_eq!(handled, Vec::<Value>::new());
 
     // Forced `http` missing selector + `<meta name="robots" content="noindex">` -> `blocked(decoy)`.
     let (decoy_blocked, handled, _) = call_rpc_with(
@@ -743,7 +741,7 @@ fn run_handler_enforces_session_page_check_on_document_tier_for_run_and_label_ov
         json!({ "kind": "blocked", "cause": "decoy" }),
         "{decoy_blocked}"
     );
-    assert!(handled.is_empty());
+    assert_eq!(handled, Vec::<Value>::new());
 
     // Label-level `session.page_check` overrides Run-level check.
     let label_override = json!({

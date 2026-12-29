@@ -1037,8 +1037,8 @@ destination = "env:TEST_SINK_INHERITED_UNDECLARED"
 }
 
 /// On resume, a Sink probe refusal (`sink_guarantee_unmet`, ADR 0026) ends the
-/// Run `failed` without mutating prior persisted Dataset or Hook declarations
-/// (#5192).
+/// Run `failed` without mutating prior persisted Dataset, Label, or Hook
+/// declarations (#5192).
 #[test]
 fn resumed_crawl_sink_probe_refusal_ends_failed_without_mutating_persisted_declarations() {
     let env = TestEnv::new();

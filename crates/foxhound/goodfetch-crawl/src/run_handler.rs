@@ -223,22 +223,6 @@ struct AttemptExecution<'a> {
 }
 
 async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerResult, CallError> {
-    let AttemptExecution {
-        run,
-        send_window,
-        context,
-        tiers,
-        opened,
-        settings,
-        declared_labels,
-        params,
-        request_id,
-        effective_tier,
-        choice,
-        document,
-        attempt_num,
-        depth,
-    } = args;
     let session_id = SessionId("run-handler-session".to_owned());
     let session = ServingSession {
         id: session_id.clone(),
@@ -246,11 +230,11 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
         revalidate: false,
     };
     let crawl_request = CrawlRequest {
-        id: request_id.to_owned(),
-        url: params.url.clone(),
-        label: params.label.clone(),
-        payload: params.payload.clone(),
-        depth,
+        id: args.request_id.to_owned(),
+        url: args.params.url.clone(),
+        label: args.params.label.clone(),
+        payload: args.params.payload.clone(),
+        depth: args.depth,
         method: HttpMethod::default(),
         headers: BTreeMap::new(),
         body: None,
@@ -261,27 +245,27 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
         http_tier,
         hand_over,
     } = build_ephemeral_hand_over(
-        run,
-        context,
-        tiers,
-        opened,
-        settings,
-        declared_labels,
-        params.label.as_str(),
-        request_id,
-        &document.parsed_url,
+        args.run,
+        args.context,
+        args.tiers,
+        args.opened,
+        args.settings,
+        args.declared_labels,
+        args.params.label.as_str(),
+        args.request_id,
+        &args.document.parsed_url,
         BTreeMap::new(),
         "crawl.run_handler",
     )
     .await?;
 
-    let staging = opened.staging.clone();
+    let staging = args.opened.staging.clone();
     let mut enqueued_log: Vec<StagedEnqueue> = Vec::new();
     let mut seeds_log: Vec<StagedSeed> = Vec::new();
     let mut asks = EphemeralAskDrain {
-        run,
-        opened,
-        request_id,
+        run: args.run,
+        opened: args.opened,
+        request_id: args.request_id,
         session_id: &session_id,
         enqueued: &mut enqueued_log,
         seeds: &mut seeds_log,
@@ -289,38 +273,38 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
 
     let ended = delivery::execute_single_handler(
         SingleHandlerArgs {
-            run,
-            context,
-            tiers,
+            run: args.run,
+            context: args.context,
+            tiers: args.tiers,
             staging: &staging,
             http_tier: &http_tier,
             hand_over,
             scope,
             crawl_request,
             session,
-            effective_tier: effective_tier.clone(),
-            choice,
-            attempt_num,
+            effective_tier: args.effective_tier.clone(),
+            choice: args.choice,
+            attempt_num: args.attempt_num,
             lease_epoch: SYNTHETIC_LEASE_EPOCH,
         },
-        document,
+        args.document,
         &mut asks,
     )
     .await?;
 
     // Collect everything the attempt staged, EVEN WHEN IT ENDED EARLY.
-    let staged = staging.take(request_id, SYNTHETIC_LEASE_EPOCH);
+    let staged = staging.take(args.request_id, SYNTHETIC_LEASE_EPOCH);
     let records = collect_pushed_records(staged.pushed_records());
     let key_value_writes = staged
         .staged_writes()
         .iter()
         .map(convert_staged_write)
         .collect();
-    let effects = collect_recorded_effects(send_window).await;
+    let effects = collect_recorded_effects(args.send_window).await;
 
     Ok(CrawlRunHandlerResult {
         ended,
-        tier: effective_tier,
+        tier: args.effective_tier,
         records,
         enqueued: enqueued_log,
         seeds: seeds_log,

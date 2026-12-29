@@ -47,7 +47,12 @@ from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
 )
-from goodfetch_collie_client.goodfetch_error import GoodfetchError, runtime_message
+from goodfetch_collie_client.goodfetch_error import (
+    BaseGoodfetchError,
+    GoodfetchError,
+    is_engine_reply_error,
+    runtime_message,
+)
 from goodfetch_collie_client.handle import AsyncOpens, Subscription
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.key_value_store import AsyncKeyValueStore, KeyValueStore
@@ -89,7 +94,6 @@ if TYPE_CHECKING:
         RunStarted,
         SettingsExplanation,
     )
-    from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
     from goodfetch_collie_client.handle import (
         AsyncHandleHost,
         AsyncListener,
@@ -292,6 +296,33 @@ class _RunScope:
         )
         return ClosedError(message, operation=operation, fix=fix)
 
+    async def publish_recording(self) -> None:
+        """Disarms and runs any armed automatic Response recording write once."""
+        save_on_end = self.save_recording_on_end
+        if save_on_end is None:
+            return
+        self.save_recording_on_end = None
+        await save_on_end()
+
+    async def publish_recording_on_failure(self) -> None:
+        """Disarms and runs any armed recording write after a terminal Run failure.
+
+        Preserves the Run's own error precedence by logging any write failure
+        after `_save_on_end` reports its `RunWarning` best-effort (ADRs 0105
+        and 0116).
+        """
+        save_on_end = self.save_recording_on_end
+        if save_on_end is None:
+            return
+        self.save_recording_on_end = None
+        try:
+            await save_on_end()
+        except Exception as write_error:
+            _logger.warning(
+                "Could not write Response recording after Run failure: %s",
+                write_error,
+            )
+
 
 class _ValueScope:
     """A value a program holds under a Run: a Session, a page, or a Locator."""
@@ -432,39 +463,19 @@ class _AsyncHost(Generic[_Id]):
         """
         self._ensure_callable(operation)
         await self.run.order.settled()
-        is_end = self._value is None and operation in (
-            "run.finish",
-            "run.stop",
-            "run.abort",
-        )
-        save_on_end = self.run.save_recording_on_end if is_end else None
-        if save_on_end is not None:
-            self.run.save_recording_on_end = None
+        is_end = self._value is None and operation in _ENDING_OPERATIONS
         try:
             result = await send()
-        except BaseException:
-            if save_on_end is not None:
-                try:
-                    await save_on_end()
-                except Exception as write_error:
-                    _logger.warning(
-                        "Could not write Response recording after Run failure: %s",
-                        write_error,
-                    )
+        except BaseException as error:
+            if is_end and _is_terminal_ending_error(error):
+                if self.run.state == "running":
+                    self.run.state = "ended"
+                await self.run.publish_recording_on_failure()
             raise
         if self._value is None and self.run.state == "running" and _says_ended(result):
             self.run.state = "ended"
-        if save_on_end is not None:
-            await save_on_end()
-        elif (
-            self._value is None
-            and operation == "run.report"
-            and _says_ended(result)
-            and self.run.save_recording_on_end is not None
-        ):
-            save_on_report = self.run.save_recording_on_end
-            self.run.save_recording_on_end = None
-            await save_on_report()
+        if is_end and _says_ended(result):
+            await self.run.publish_recording()
         return result
 
     def read(
@@ -1186,35 +1197,32 @@ class AsyncRun(AsyncRunMembers):
         self._scope.raise_failures_within(None)
 
     async def _close(self) -> None:
-        stops = self._scope.state == "running" and not self._detached
+        was = self._scope.state
         self._scope.state = "closed"
-        save_on_end = self._scope.save_recording_on_end if stops else None
-        if save_on_end is not None:
-            self._scope.save_recording_on_end = None
         try:
             await self._scope.order.settled()
-            if stops and self._connection.reachable():
+            if self._detached:
+                return
+            if was == "ended":
+                if self._connection.reachable():
+                    await self._scope.publish_recording()
+                return
+            if was == "running" and self._connection.reachable():
                 try:
                     from goodfetch_collie_client.generated.models import (
                         RunAbortParams,
                         RunId,
                     )
 
-                    await self._connection.call(
+                    result = await self._connection.call(
                         "run.abort", RunAbortParams(run_id=RunId(self.id))
                     )
-                except BaseException:
-                    if save_on_end is not None:
-                        try:
-                            await save_on_end()
-                        except Exception as write_error:
-                            _logger.warning(
-                                "Could not write recording after Run failure: %s",
-                                write_error,
-                            )
+                except BaseException as error:
+                    if _is_terminal_ending_error(error):
+                        await self._scope.publish_recording_on_failure()
                     raise
-                if save_on_end is not None:
-                    await save_on_end()
+                if _says_ended(result):
+                    await self._scope.publish_recording()
         finally:
             self._connection.forget(self)
             await self._scope.stop_listeners(None)
@@ -1250,6 +1258,41 @@ def explain_params(
     if project is not None:
         params.project = project
     return params
+
+
+_ENDING_OPERATIONS = frozenset(
+    {"run.finish", "run.stop", "run.abort", "run.report", "crawl.serve"}
+)
+
+_NON_TERMINAL_ENDING_CODES = frozenset(
+    {
+        "deadline_exceeded",
+        "call_cancelled",
+        "connection_lost",
+        "closed",
+        "engine_exited",
+        "connection_overloaded",
+        "too_many_calls",
+        "run_in_use",
+        "run_busy",
+        "run_conflict",
+        "run_not_found",
+        "run_interrupted",
+        "run_state_unavailable",
+        "run_moved",
+        "token_not_authorized",
+        "invalid_params",
+        "setting_invalid",
+        "setting_not_applicable",
+    }
+)
+
+
+def _is_terminal_ending_error(error: BaseException) -> bool:
+    """Whether an ending-call error confirms Run Lifecycle termination (ADR 0102)."""
+    if not isinstance(error, BaseGoodfetchError) or not is_engine_reply_error(error):
+        return False
+    return error.code == "run_ended" or error.code not in _NON_TERMINAL_ENDING_CODES
 
 
 def _says_ended(result: object) -> bool:

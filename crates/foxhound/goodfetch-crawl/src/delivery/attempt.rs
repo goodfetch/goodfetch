@@ -67,7 +67,7 @@ mod record_stage;
 mod single;
 pub(crate) use single::{
     SavedDocument, SingleAskDrain, SingleHandlerArgs, SingleHookArgs, SingleHookPageContext,
-    execute_single_handler, execute_single_hook, single_browser_error_end,
+    execute_single_handler, execute_single_hook,
 };
 mod site_preferences;
 mod source_fetch;

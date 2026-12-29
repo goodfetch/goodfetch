@@ -40,6 +40,199 @@ pub(crate) fn handler(crawls: Crawls, tiers: FetchTiers) -> Handler {
     })
 }
 
+struct HookStageFlags {
+    use_browser: bool,
+    browser_before_nav: bool,
+    needs_document: bool,
+}
+
+fn hook_stage_flags(stage: &CrawlHookStage, effective_tier: &FetchTier) -> HookStageFlags {
+    let is_page_stage = matches!(
+        stage,
+        CrawlHookStage::BeforeNavigation
+            | CrawlHookStage::AfterNavigation
+            | CrawlHookStage::PageReady
+    );
+    let use_browser = is_page_stage && *effective_tier == FetchTier::Browser;
+    let browser_before_nav = use_browser && *stage == CrawlHookStage::BeforeNavigation;
+    let needs_document = matches!(
+        stage,
+        CrawlHookStage::AfterResponse | CrawlHookStage::AfterNavigation | CrawlHookStage::PageReady
+    ) || (*stage == CrawlHookStage::BeforeNavigation && !use_browser);
+    HookStageFlags {
+        use_browser,
+        browser_before_nav,
+        needs_document,
+    }
+}
+
+fn prepare_hook_document(
+    params: &CrawlRunHookParams,
+    parsed_url: &goodfetch_frontier::Url,
+    flags: &HookStageFlags,
+    base_replayed: goodfetch_engine::response_recording::Replayed,
+) -> Result<
+    (
+        Option<SavedDocument>,
+        goodfetch_engine::response_recording::Replayed,
+    ),
+    CallError,
+> {
+    if flags.needs_document {
+        if let Some(saved) = &params.response {
+            let (status, headers, body) = decode_saved_response(saved)?;
+            let attached = if flags.use_browser {
+                base_replayed.with_saved_document(parsed_url, status, headers.clone(), body.clone())
+            } else {
+                base_replayed
+            };
+            return Ok((
+                Some(SavedDocument {
+                    parsed_url: parsed_url.clone(),
+                    status,
+                    headers,
+                    body,
+                    origin: None,
+                }),
+                attached,
+            ));
+        }
+        let method = params.method.as_ref().map_or("GET", HttpMethod::as_str);
+        let (served, recorded_at) = if flags.use_browser {
+            base_replayed.peek(method, parsed_url)?
+        } else {
+            base_replayed.lookup(method, parsed_url)?
+        };
+        let origin =
+            recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
+        return Ok((
+            Some(SavedDocument {
+                parsed_url: parsed_url.clone(),
+                status: served.head.status,
+                headers: served.head.headers.clone(),
+                body: served.body.clone(),
+                origin,
+            }),
+            base_replayed,
+        ));
+    }
+    if flags.browser_before_nav
+        && let Some(saved) = &params.response
+    {
+        let (status, headers, body) = decode_saved_response(saved)?;
+        let overlay = base_replayed.with_saved_document(parsed_url, status, headers, body);
+        return Ok((None, overlay));
+    }
+    Ok((None, base_replayed))
+}
+
+struct HookExecution<'a> {
+    started: &'a mut StartedEphemeral,
+    context: &'a CallContext,
+    tiers: &'a FetchTiers,
+    setup: &'a EphemeralSetup,
+    params: &'a CrawlRunHookParams,
+    hook_decl: &'a CrawlHookDeclaration,
+    request_id: &'a str,
+    attempt_num: u32,
+    depth: u32,
+    flags: &'a HookStageFlags,
+    document: Option<SavedDocument>,
+    pushed_record: Option<PushedRecord>,
+}
+
+async fn execute_hook_attempt(
+    args: HookExecution<'_>,
+) -> Result<goodfetch_protocol::foxhound::run_hook::HookEnd, CallError> {
+    let run = &args.started.run;
+    let opened = &mut args.started.opened;
+    let page_context = if args.document.is_some() || args.flags.browser_before_nav {
+        let hand_over_secrets = if args.flags.use_browser {
+            args.params.secret_headers.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let EphemeralHandOver {
+            scope,
+            http_tier,
+            hand_over,
+        } = build_ephemeral_hand_over(
+            run,
+            args.context,
+            args.tiers,
+            opened,
+            &args.setup.settings,
+            &args.setup.declared_labels,
+            args.params.label.as_str(),
+            args.request_id,
+            &args.setup.parsed_url,
+            hand_over_secrets,
+            "crawl.run_hook",
+        )
+        .await?;
+        Some(SingleHookPageContext {
+            http_tier,
+            hand_over,
+            scope,
+            document: args.document,
+        })
+    } else {
+        None
+    };
+
+    let session_id = SessionId("run-hook-session".to_owned());
+    let crawl_request = CrawlRequest {
+        id: args.request_id.to_owned(),
+        url: args.params.url.clone(),
+        label: args.params.label.clone(),
+        payload: args.params.payload.clone(),
+        depth: args.depth,
+        method: args.params.method.clone().unwrap_or_default(),
+        headers: args.params.headers.clone(),
+        body: args.params.body.clone(),
+    };
+    let staging = opened.staging.clone();
+    let egress = std::sync::Arc::clone(&opened.egress);
+    let invariants_ref = opened.invariants.clone();
+    let mut ignored_enqueued = Vec::new();
+    let mut ignored_seeds = Vec::new();
+    let mut asks = EphemeralAskDrain {
+        run,
+        opened,
+        request_id: args.request_id,
+        session_id: &session_id,
+        enqueued: &mut ignored_enqueued,
+        seeds: &mut ignored_seeds,
+    };
+
+    delivery::execute_single_hook(
+        SingleHookArgs {
+            run,
+            context: args.context,
+            tiers: args.tiers,
+            staging: &staging,
+            egress: &egress,
+            invariants: &invariants_ref,
+            resolved: args.setup.settings.resolved(),
+            label_settings: &args.setup.label_settings,
+            datasets: &args.setup.datasets,
+            hook_decl: args.hook_decl,
+            crawl_request,
+            session_id: session_id.clone(),
+            effective_tier: args.setup.effective_tier.clone(),
+            choice: args.setup.choice.clone(),
+            secret_headers: &args.params.secret_headers,
+            previous_error: args.params.previous_error.clone(),
+            pushed_record: args.pushed_record,
+            attempt_num: args.attempt_num,
+            lease_epoch: SYNTHETIC_LEASE_EPOCH,
+            page_context,
+        },
+        &mut asks,
+    )
+    .await
+}
+
 async fn run_hook(
     params: CrawlRunHookParams,
     context: CallContext,
@@ -49,16 +242,7 @@ async fn run_hook(
     let hook_decl = find_hook(&params)?;
     let label_decl = validate_label(&params, &hook_decl)?;
     let request_id = REQUEST_IDS.resolve(params.request_id.as_deref())?;
-    let EphemeralSetup {
-        parsed_url,
-        settings,
-        label_settings,
-        declared_labels,
-        datasets,
-        invariants,
-        effective_tier,
-        choice,
-    } = prepare_ephemeral_setup(
+    let setup = prepare_ephemeral_setup(
         &context,
         &params.url,
         &params.labels,
@@ -76,94 +260,27 @@ async fn run_hook(
     let base_replayed = open_handler_replay(
         params.recording.as_ref(),
         params.recording_bytes.as_deref(),
-        settings.resolved(),
+        setup.settings.resolved(),
         &context,
     )
     .await?;
-
-    let is_page_stage = matches!(
-        hook_decl.stage,
-        CrawlHookStage::BeforeNavigation
-            | CrawlHookStage::AfterNavigation
-            | CrawlHookStage::PageReady
-    );
-    let use_browser = is_page_stage && effective_tier == FetchTier::Browser;
-    let browser_before_nav = use_browser && hook_decl.stage == CrawlHookStage::BeforeNavigation;
-    let needs_document = matches!(
-        hook_decl.stage,
-        CrawlHookStage::AfterResponse | CrawlHookStage::AfterNavigation | CrawlHookStage::PageReady
-    ) || (hook_decl.stage == CrawlHookStage::BeforeNavigation && !use_browser);
-
-    let (document, attached_replay) = if needs_document {
-        if let Some(saved) = &params.response {
-            let (status, headers, body) = decode_saved_response(saved)?;
-            let overlay = base_replayed.with_saved_document(
-                &parsed_url,
-                status,
-                headers.clone(),
-                body.clone(),
-            );
-            (
-                Some(SavedDocument {
-                    parsed_url: parsed_url.clone(),
-                    status,
-                    headers,
-                    body,
-                    origin: None,
-                }),
-                if use_browser { overlay } else { base_replayed },
-            )
-        } else {
-            let method = params.method.as_ref().map_or("GET", HttpMethod::as_str);
-            let (served, recorded_at) = if use_browser {
-                base_replayed.peek(method, &parsed_url)?
-            } else {
-                base_replayed.lookup(method, &parsed_url)?
-            };
-            let origin =
-                recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
-            (
-                Some(SavedDocument {
-                    parsed_url: parsed_url.clone(),
-                    status: served.head.status,
-                    headers: served.head.headers.clone(),
-                    body: served.body.clone(),
-                    origin,
-                }),
-                base_replayed,
-            )
-        }
-    } else if browser_before_nav {
-        if let Some(saved) = &params.response {
-            let (status, headers, body) = decode_saved_response(saved)?;
-            let overlay = base_replayed.with_saved_document(&parsed_url, status, headers, body);
-            (None, overlay)
-        } else {
-            (None, base_replayed)
-        }
-    } else {
-        (None, base_replayed)
-    };
+    let flags = hook_stage_flags(&hook_decl.stage, &setup.effective_tier);
+    let (document, attached_replay) =
+        prepare_hook_document(&params, &setup.parsed_url, &flags, base_replayed)?;
 
     let attempt_num = params.attempt.unwrap_or(1).max(1);
     let depth = params.depth.unwrap_or(0);
     let empty_effects = BTreeMap::new();
-    let StartedEphemeral {
-        run_id,
-        send_window: _,
-        run,
-        run_guard,
-        mut opened,
-    } = start_ephemeral_run(EphemeralRunArgs {
+    let mut started = start_ephemeral_run(EphemeralRunArgs {
         context: &context,
         crawls: &crawls,
-        settings: &settings,
+        settings: &setup.settings,
         labels: &params.labels,
-        datasets: &datasets,
-        invariants: &invariants,
+        datasets: &setup.datasets,
+        invariants: &setup.invariants,
         request_id: &request_id,
         url: &params.url,
-        parsed_url: &parsed_url,
+        parsed_url: &setup.parsed_url,
         label: &params.label,
         attempt_num,
         depth,
@@ -173,95 +290,24 @@ async fn run_hook(
     })
     .await?;
 
-    let page_context = if document.is_some() || browser_before_nav {
-        let hand_over_secrets = if use_browser {
-            params.secret_headers.clone()
-        } else {
-            BTreeMap::new()
-        };
-        let EphemeralHandOver {
-            scope,
-            http_tier,
-            hand_over,
-            handle_statuses: _,
-        } = build_ephemeral_hand_over(
-            &run,
-            &context,
-            &tiers,
-            &opened,
-            &settings,
-            &declared_labels,
-            params.label.as_str(),
-            &request_id,
-            &parsed_url,
-            hand_over_secrets,
-            "crawl.run_hook",
-        )
-        .await?;
-        Some(SingleHookPageContext {
-            http_tier,
-            hand_over,
-            scope,
-            document,
-        })
-    } else {
-        None
-    };
-
-    let session_id = SessionId("run-hook-session".to_owned());
-    let crawl_request = CrawlRequest {
-        id: request_id.clone(),
-        url: params.url.clone(),
-        label: params.label.clone(),
-        payload: params.payload.clone(),
-        depth,
-        method: params.method.clone().unwrap_or_default(),
-        headers: params.headers.clone(),
-        body: params.body.clone(),
-    };
-
-    let staging = opened.staging.clone();
-    let egress = std::sync::Arc::clone(&opened.egress);
-    let invariants_ref = opened.invariants.clone();
-    let mut ignored_enqueued = Vec::new();
-    let mut ignored_seeds = Vec::new();
-    let mut asks = EphemeralAskDrain {
-        run: &run,
-        opened: &mut opened,
+    let outcome = execute_hook_attempt(HookExecution {
+        started: &mut started,
+        context: &context,
+        tiers: &tiers,
+        setup: &setup,
+        params: &params,
+        hook_decl: &hook_decl,
         request_id: &request_id,
-        session_id: &session_id,
-        enqueued: &mut ignored_enqueued,
-        seeds: &mut ignored_seeds,
-    };
-
-    let outcome = delivery::execute_single_hook(
-        SingleHookArgs {
-            run: &run,
-            context: &context,
-            tiers: &tiers,
-            staging: &staging,
-            egress: &egress,
-            invariants: &invariants_ref,
-            resolved: settings.resolved(),
-            label_settings: &label_settings,
-            datasets: &datasets,
-            hook_decl: &hook_decl,
-            crawl_request,
-            session_id: session_id.clone(),
-            effective_tier: effective_tier.clone(),
-            choice,
-            secret_headers: &params.secret_headers,
-            previous_error: params.previous_error,
-            pushed_record,
-            attempt_num,
-            lease_epoch: SYNTHETIC_LEASE_EPOCH,
-            page_context,
-        },
-        &mut asks,
-    )
+        attempt_num,
+        depth,
+        flags: &flags,
+        document,
+        pushed_record,
+    })
     .await;
 
-    run_guard.close().await;
+    let run_id = started.run_id.clone();
+    started.run_guard.close().await;
 
     let ended = outcome?;
     let usage = context
@@ -273,7 +319,7 @@ async fn run_hook(
     Ok(CrawlRunHookResult {
         ended,
         stage: hook_decl.stage,
-        tier: effective_tier,
+        tier: setup.effective_tier,
         usage,
     })
 }

@@ -661,10 +661,10 @@ fn resuming_crawl_adding_dataset_activates_effective_sinks_and_keeps_undeclared_
     let run_id = "resumed-sinks";
     let engine = engine_with_sinks();
 
-    let inh_new_db = env.folder().join("inh-new.sqlite");
-    let inh_multi_db = env.folder().join("inh-multi.sqlite");
-    let inh_all_db = env.folder().join("inh-all.sqlite");
-    let inh_undeclared_db = env.folder().join("inh-undeclared.sqlite");
+    let inherited_new_db = env.folder().join("inherited-new.sqlite");
+    let inherited_multi_db = env.folder().join("inherited-multi.sqlite");
+    let inherited_all_db = env.folder().join("inherited-all.sqlite");
+    let inherited_undeclared_db = env.folder().join("inherited-undeclared.sqlite");
     let run_new_db = env.folder().join("run-new.sqlite");
 
     // Initial start declares only Dataset `a`, then pauses after page 1.
@@ -738,45 +738,45 @@ fn resuming_crawl_adding_dataset_activates_effective_sinks_and_keeps_undeclared_
             let mut content = std::fs::read_to_string(&config_path).unwrap();
             content.push_str(
                 r#"
-[settings.sinks.inh_new]
+[settings.sinks.inherited_new]
 type = "sqlite"
 datasets = ["b"]
-destination = "env:TEST_SINK_INH_NEW"
+destination = "env:TEST_SINK_INHERITED_NEW"
 
-[settings.sinks.inh_multi]
+[settings.sinks.inherited_multi]
 type = "sqlite"
 datasets = ["a", "b"]
-destination = "env:TEST_SINK_INH_MULTI"
+destination = "env:TEST_SINK_INHERITED_MULTI"
 
-[settings.sinks.inh_all]
+[settings.sinks.inherited_all]
 type = "sqlite"
 datasets = ["a", "b"]
 mode = "upsert"
-destination = "env:TEST_SINK_INH_ALL"
+destination = "env:TEST_SINK_INHERITED_ALL"
 
-[settings.sinks.inh_undeclared]
+[settings.sinks.inherited_undeclared]
 type = "sqlite"
 datasets = ["c"]
-destination = "env:TEST_SINK_INH_UNDECLARED"
+destination = "env:TEST_SINK_INHERITED_UNDECLARED"
 "#,
             );
             std::fs::write(&config_path, content).unwrap();
             let mut deps = default_dependencies(&env, RunStateOptions::default());
             deps.environment.insert(
-                "TEST_SINK_INH_NEW".into(),
-                inh_new_db.clone().into_os_string(),
+                "TEST_SINK_INHERITED_NEW".into(),
+                inherited_new_db.clone().into_os_string(),
             );
             deps.environment.insert(
-                "TEST_SINK_INH_MULTI".into(),
-                inh_multi_db.clone().into_os_string(),
+                "TEST_SINK_INHERITED_MULTI".into(),
+                inherited_multi_db.clone().into_os_string(),
             );
             deps.environment.insert(
-                "TEST_SINK_INH_ALL".into(),
-                inh_all_db.clone().into_os_string(),
+                "TEST_SINK_INHERITED_ALL".into(),
+                inherited_all_db.clone().into_os_string(),
             );
             deps.environment.insert(
-                "TEST_SINK_INH_UNDECLARED".into(),
-                inh_undeclared_db.clone().into_os_string(),
+                "TEST_SINK_INHERITED_UNDECLARED".into(),
+                inherited_undeclared_db.clone().into_os_string(),
             );
             deps.environment.insert(
                 "TEST_SINK_RUN_NEW".into(),
@@ -850,38 +850,41 @@ destination = "env:TEST_SINK_INH_UNDECLARED"
             .unwrap_or_else(|| panic!("missing sink {name} in {sinks:#?}"))
     };
     assert_eq!(
-        status_of("inh_new")["status"],
+        status_of("inherited_new")["status"],
         json!("complete"),
         "{sinks:#?}"
     );
     assert_eq!(
-        status_of("inh_multi")["status"],
+        status_of("inherited_multi")["status"],
         json!("complete"),
         "{sinks:#?}"
     );
     assert_eq!(
-        status_of("inh_all")["status"],
+        status_of("inherited_all")["status"],
         json!("complete"),
         "{sinks:#?}"
     );
     assert_eq!(
-        status_of("inh_undeclared")["status"],
+        status_of("inherited_undeclared")["status"],
         json!("inactive"),
         "{sinks:#?}"
     );
     assert_eq!(
-        status_of("inh_undeclared")["undeclared_datasets"],
+        status_of("inherited_undeclared")["undeclared_datasets"],
         json!(["c"]),
         "{sinks:#?}"
     );
 
-    assert_eq!(sink_dataset_counts(&inh_new_db), vec![("b".to_owned(), 2)]);
     assert_eq!(
-        sink_dataset_counts(&inh_multi_db),
+        sink_dataset_counts(&inherited_new_db),
+        vec![("b".to_owned(), 2)]
+    );
+    assert_eq!(
+        sink_dataset_counts(&inherited_multi_db),
         vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
     );
     assert_eq!(
-        sink_dataset_counts(&inh_all_db),
+        sink_dataset_counts(&inherited_all_db),
         vec![("a".to_owned(), 3), ("b".to_owned(), 2)]
     );
 

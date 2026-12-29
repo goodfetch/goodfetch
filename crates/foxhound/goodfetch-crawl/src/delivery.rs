@@ -117,7 +117,7 @@ mod websub;
 pub use attempt::count_hook_wire_message;
 pub(crate) use attempt::{
     SavedDocument, SingleAskDrain, SingleHandlerArgs, SingleHookArgs, SingleHookPageContext,
-    execute_single_handler, execute_single_hook, run_hand_over, single_browser_error_end,
+    execute_single_handler, execute_single_hook, run_hand_over,
 };
 pub(crate) use fetching::{SingleAttemptHandOverArgs, single_attempt_hand_over};
 pub(crate) use open::{Launch, OpenedCrawl, drive, resume};

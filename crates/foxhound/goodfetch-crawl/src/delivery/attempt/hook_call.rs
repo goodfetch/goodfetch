@@ -53,8 +53,8 @@ use serde_json::{Map, Value};
 
 pub(crate) use single::SingleAskDrain;
 pub(super) use single::{
-    DirectAskDrain, SingleHookDispatch, classify_single_hook_answer, dispatch_single_hook,
-    single_hook_deadline,
+    DirectAskDrain, SingleHookClassifyCtx, SingleHookDispatch, classify_single_hook_answer,
+    dispatch_single_hook, single_hook_deadline,
 };
 
 use super::{Answer, failed, given_back};
@@ -333,23 +333,23 @@ pub(super) fn parse_rewritten_url(
     hook: &CrawlHookDeclaration,
     label: &str,
     raw: &str,
-) -> Result<goodfetch_frontier::Url, AttemptFailure> {
+) -> Result<goodfetch_frontier::Url, Box<AttemptFailure>> {
     let Ok(parsed) = goodfetch_frontier::Url::parse(raw) else {
-        return Err(invalid_hook_change_failure(
+        return Err(Box::new(invalid_hook_change_failure(
             hook,
             label,
             &format!("The rewritten URL `{raw}` is not a valid absolute URL."),
-        ));
+        )));
     };
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(invalid_hook_change_failure(
+        return Err(Box::new(invalid_hook_change_failure(
             hook,
             label,
             &format!(
                 "The rewritten URL `{raw}` uses scheme `{}`, which a crawl cannot fetch.",
                 parsed.scheme()
             ),
-        ));
+        )));
     }
     Ok(parsed)
 }
@@ -363,7 +363,8 @@ async fn check_rewritten_url(
     request: &CrawlRequest,
     raw: &str,
 ) -> Result<goodfetch_frontier::ParsedUrl, Answer> {
-    let parsed = parse_rewritten_url(hook, label, raw).map_err(Answer::failed)?;
+    let parsed =
+        parse_rewritten_url(hook, label, raw).map_err(|failure| Answer::failed(*failure))?;
     let hop = ChainHop {
         crawl_request: request.id.clone(),
         url: parsed.clone(),

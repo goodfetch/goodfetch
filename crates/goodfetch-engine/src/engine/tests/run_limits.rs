@@ -371,7 +371,8 @@ fn run_start_new_ends_run_failed_without_recording_when_limits_give_fails() {
 #[test]
 fn resume_run_late_limits_give_refusal_ends_run_failed_without_driver_or_recording() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sync::{AtomicBool, Ordering};
 
     use goodfetch_protocol::catalog::{
         Operation, OperationClass, OperationKind, Reach, Stability, schema_of,

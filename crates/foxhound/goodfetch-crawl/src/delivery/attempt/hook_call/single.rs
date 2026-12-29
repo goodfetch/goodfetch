@@ -124,25 +124,27 @@ pub(in super::super) async fn dispatch_single_hook<D: SingleAskDrain>(
     }
 }
 
+/// Borrowed context shared by single-attempt Hook answer and stage-change
+/// classification.
+pub(in super::super) struct SingleHookClassifyCtx<'a> {
+    pub(in super::super) run: &'a std::sync::Arc<CrawlRun>,
+    pub(in super::super) egress: &'a std::sync::Arc<goodfetch_engine::egress::Policy>,
+    pub(in super::super) invariants: &'a crate::invariants::Invariants,
+    pub(in super::super) datasets: &'a Datasets,
+    pub(in super::super) hook_decl: &'a CrawlHookDeclaration,
+    pub(in super::super) crawl_request: &'a CrawlRequest,
+    pub(in super::super) initial_secret_headers: &'a BTreeMap<String, SecretHeader>,
+    pub(in super::super) pushed_record: Option<&'a PushedRecord>,
+}
+
 /// Classifies a single-attempt `crawl_hook.handle` response into [`HookEnd`]
 /// using the canonical Hook error, ending, URL rewrite, header, and Record
 /// validation rules (ADRs 0104 and 0105).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "canonical single-attempt Hook answer classifier sharing hook_call rules"
-)]
 pub(in super::super) async fn classify_single_hook_answer(
-    run: &std::sync::Arc<CrawlRun>,
-    egress: &std::sync::Arc<goodfetch_engine::egress::Policy>,
-    invariants: &crate::invariants::Invariants,
-    datasets: &Datasets,
-    hook_decl: &CrawlHookDeclaration,
-    crawl_request: &CrawlRequest,
-    initial_secret_headers: &BTreeMap<String, SecretHeader>,
-    pushed_record: Option<&PushedRecord>,
+    ctx: SingleHookClassifyCtx<'_>,
     answer: Result<CrawlHookHandled, ClientRequestError>,
 ) -> Result<HookEnd, CallError> {
-    let label = crawl_request.label.as_str();
+    let label = ctx.crawl_request.label.as_str();
     let handled = match answer {
         Ok(handled) => handled,
         Err(ClientRequestError::Failed {
@@ -152,8 +154,8 @@ pub(in super::super) async fn classify_single_hook_answer(
             details,
         }) => {
             let failure = raised(
-                &hook_decl.stage,
-                (&hook_decl.name, label),
+                &ctx.hook_decl.stage,
+                (&ctx.hook_decl.name, label),
                 (code, retryable),
                 &message,
                 &details,
@@ -164,8 +166,8 @@ pub(in super::super) async fn classify_single_hook_answer(
         }
         Err(ClientRequestError::Malformed(message)) => {
             let failure = raised(
-                &hook_decl.stage,
-                (&hook_decl.name, label),
+                &ctx.hook_decl.stage,
+                (&ctx.hook_decl.name, label),
                 (HOOK_FAILED.name.to_owned(), true),
                 &message,
                 &Map::new(),
@@ -176,8 +178,8 @@ pub(in super::super) async fn classify_single_hook_answer(
         }
         Err(other) => {
             let failure = raised(
-                &hook_decl.stage,
-                (&hook_decl.name, label),
+                &ctx.hook_decl.stage,
+                (&ctx.hook_decl.name, label),
                 (HOOK_FAILED.name.to_owned(), false),
                 &other.to_string(),
                 &Map::new(),
@@ -189,21 +191,10 @@ pub(in super::super) async fn classify_single_hook_answer(
     };
 
     if let Some(ending) = handled.ending {
-        return Ok(classify_single_hook_ending(hook_decl, label, ending));
+        return Ok(classify_single_hook_ending(ctx.hook_decl, label, ending));
     }
 
-    classify_single_hook_change(
-        run,
-        egress,
-        invariants,
-        datasets,
-        hook_decl,
-        crawl_request,
-        initial_secret_headers,
-        pushed_record,
-        handled,
-    )
-    .await
+    classify_single_hook_change(ctx, handled).await
 }
 
 fn classify_single_hook_ending(
@@ -236,35 +227,30 @@ fn classify_single_hook_ending(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stage-specific validator mapping CrawlHookHandled into HookEnd"
-)]
 async fn classify_single_hook_change(
-    run: &std::sync::Arc<CrawlRun>,
-    egress: &std::sync::Arc<goodfetch_engine::egress::Policy>,
-    invariants: &crate::invariants::Invariants,
-    datasets: &Datasets,
-    hook_decl: &CrawlHookDeclaration,
-    crawl_request: &CrawlRequest,
-    initial_secret_headers: &BTreeMap<String, SecretHeader>,
-    pushed_record: Option<&PushedRecord>,
+    ctx: SingleHookClassifyCtx<'_>,
     handled: CrawlHookHandled,
 ) -> Result<HookEnd, CallError> {
-    let label = crawl_request.label.as_str();
-    match hook_decl.stage {
+    let label = ctx.crawl_request.label.as_str();
+    match ctx.hook_decl.stage {
         CrawlHookStage::BeforeRequest => {
             if let Some(raw_url) = handled.url.as_deref()
-                && let Some(early) =
-                    check_single_rewritten_url(run, egress, invariants, hook_decl, label, raw_url)
-                        .await?
+                && let Some(early) = check_single_rewritten_url(
+                    ctx.run,
+                    ctx.egress,
+                    ctx.invariants,
+                    ctx.hook_decl,
+                    label,
+                    raw_url,
+                )
+                .await?
             {
                 return Ok(early);
             }
-            let mut plain = crawl_request.headers.clone();
-            let mut secret = initial_secret_headers.clone();
+            let mut plain = ctx.crawl_request.headers.clone();
+            let mut secret = ctx.initial_secret_headers.clone();
             if let Err(failure) = validate_before_request_headers(
-                hook_decl,
+                ctx.hook_decl,
                 label,
                 handled.clone(),
                 &mut plain,
@@ -274,9 +260,9 @@ async fn classify_single_hook_change(
                     error: (*failure).into(),
                 });
             }
-            let headers = strip_protected_headers(handled.headers, initial_secret_headers);
+            let headers = strip_protected_headers(handled.headers, ctx.initial_secret_headers);
             let secret_headers =
-                strip_protected_headers(handled.secret_headers, initial_secret_headers);
+                strip_protected_headers(handled.secret_headers, ctx.initial_secret_headers);
             Ok(HookEnd::Answered {
                 url: handled.url,
                 headers,
@@ -294,13 +280,13 @@ async fn classify_single_hook_change(
         }),
         CrawlHookStage::BeforeRecordCommit => {
             if let Some(replacement) = handled.record
-                && let Some(pushed) = pushed_record
+                && let Some(pushed) = ctx.pushed_record
             {
-                let work = run.identity().metrics().counted_work();
-                match datasets.check_hook_record(
+                let work = ctx.run.identity().metrics().counted_work();
+                match ctx.datasets.check_hook_record(
                     &pushed.dataset,
                     replacement,
-                    &hook_decl.name,
+                    &ctx.hook_decl.name,
                     work,
                 ) {
                     Ok(valid) => Ok(HookEnd::Answered {
@@ -361,7 +347,7 @@ async fn check_single_rewritten_url(
         Ok(parsed) => parsed,
         Err(failure) => {
             return Ok(Some(HookEnd::Failed {
-                error: failure.into(),
+                error: (*failure).into(),
             }));
         }
     };

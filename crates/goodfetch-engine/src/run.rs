@@ -1306,16 +1306,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 lifecycle: goodfetch_protocol::run::Lifecycle::Running,
                 needs: run_product,
             };
-            if let Err(error) = limits.give(&started, &context).await {
-                run.end
-                    .end(Ending::Failed(EndingError {
-                        code: error.code().to_owned(),
-                        message: error.message().to_owned(),
-                        details: error.details().cloned().unwrap_or_default(),
-                    }))
-                    .await;
-                return Err(error);
-            }
+            install_start_limits_or_fail(&run, &started, limits, &context).await?;
             prepared.attach(&context, run.identity.id(), false, Some(run.state.clone()));
             started
         }
@@ -2342,15 +2333,30 @@ pub enum ResumeSource {
 ///
 /// # Cancel safety
 ///
-/// Called only from non-cancellable openers. Once sent, the resume may take
-/// the writer role even if the caller stops waiting.
-pub async fn resume_run(
+async fn install_start_limits_or_fail(
+    run: &crate::runs::RunParts,
+    started: &RunStarted,
+    limits: StartLimits,
     context: &CallContext,
-    checkpoint: Option<FromCheckpoint>,
-    source: ResumeSource,
-    accept_plugin_change: Vec<String>,
-) -> Result<RunStarted, CallError> {
-    let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
+) -> Result<(), CallError> {
+    if let Err(error) = limits.give(started, context).await {
+        run.end
+            .end(Ending::Failed(EndingError {
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+                details: error.details().cloned().unwrap_or_default(),
+            }))
+            .await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn resume_accepted_by(
+    context: &CallContext,
+    accept_plugin_change: &[String],
+) -> Option<RollbackBy> {
+    (!accept_plugin_change.is_empty()).then(|| RollbackBy {
         actor: if context.answers_as_a_person() {
             Actor::Person {
                 name: context.person(),
@@ -2361,9 +2367,18 @@ pub async fn resume_run(
             }
         },
         surface: context.surface(),
-    });
-    let (Reopened { resumed, settings }, start_payload) = match source {
-        ResumeSource::Resume(checked) => (
+    })
+}
+
+async fn reopen_resume_source(
+    context: &CallContext,
+    checkpoint: Option<FromCheckpoint>,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
+) -> Result<(Reopened, Option<(PreparedRecording, StartLimits)>), CallError> {
+    let accepted_by = resume_accepted_by(context, &accept_plugin_change);
+    match source {
+        ResumeSource::Resume(checked) => Ok((
             checked
                 .reopen(
                     context,
@@ -2378,7 +2393,7 @@ pub async fn resume_run(
                 )
                 .await?,
             None,
-        ),
+        )),
         ResumeSource::Start(start) => {
             let StartResume {
                 run_id,
@@ -2407,9 +2422,21 @@ pub async fn resume_run(
                 .resume_checked(request, recorded)
                 .await
                 .map_err(|error| run_error(error, context))?;
-            (Reopened { resumed, settings }, Some((recording, limits)))
+            Ok((Reopened { resumed, settings }, Some((recording, limits))))
         }
-    };
+    }
+}
+
+/// Called only from non-cancellable openers. Once sent, the resume may take
+/// the writer role even if the caller stops waiting.
+pub async fn resume_run(
+    context: &CallContext,
+    checkpoint: Option<FromCheckpoint>,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
+) -> Result<RunStarted, CallError> {
+    let (Reopened { resumed, settings }, start_payload) =
+        reopen_resume_source(context, checkpoint, source, accept_plugin_change).await?;
     match resumed {
         Resumed::New {
             run, kind, needs, ..
@@ -2421,19 +2448,15 @@ pub async fn resume_run(
                 lifecycle: Lifecycle::Running,
                 needs,
             };
+            let recording = if let Some((recording, limits)) = start_payload {
+                install_start_limits_or_fail(&run, &started, limits, context).await?;
+                Some(recording)
+            } else {
+                None
+            };
             let driver =
                 prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?;
-            if let Some((recording, limits)) = start_payload {
-                if let Err(error) = limits.give(&started, context).await {
-                    run.end
-                        .end(Ending::Failed(EndingError {
-                            code: error.code().to_owned(),
-                            message: error.message().to_owned(),
-                            details: error.details().cloned().unwrap_or_default(),
-                        }))
-                        .await;
-                    return Err(error);
-                }
+            if let Some(recording) = recording {
                 recording.attach(
                     context,
                     identity.id(),

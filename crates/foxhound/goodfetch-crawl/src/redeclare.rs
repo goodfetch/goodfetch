@@ -35,7 +35,7 @@ use crate::{code_free, hooks, labels};
 /// activation so competing `crawl.start` / retry callers never overwrite,
 /// cancel, record, or restore one another's declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ActivationToken(u64);
+struct ActivationToken(u64);
 
 /// What a start under the ID of a Run declared: its Datasets, its Labels,
 /// as declared and as the rules its Payloads are checked by, the
@@ -457,7 +457,7 @@ impl Redeclared {
 
     /// Reads the effective redeclared Dataset names and Run-layer Sink names
     /// for a driver-bound `token` without consuming it.
-    pub(crate) fn bound_sink_inputs(
+    fn bound_sink_inputs(
         &self,
         token: ActivationToken,
     ) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
@@ -480,7 +480,7 @@ impl Redeclared {
     /// a resumed driver exits before calling [`Self::record`] (e.g. its Sinks
     /// were refused), without overwriting declarations kept by a newer start
     /// or disturbing any other activation.
-    pub(crate) fn restore_delivering(&self, token: ActivationToken) {
+    fn restore_delivering(&self, token: ActivationToken) {
         let mut state = self.lock();
         restore_bound_entry(&mut state, token);
     }
@@ -489,11 +489,7 @@ impl Redeclared {
     /// through `state`, and answers the Hooks in code kept with them, none
     /// when nothing was attached. A write that fails is logged: the Run goes
     /// on under the declarations it held.
-    pub(crate) async fn record(
-        &self,
-        token: ActivationToken,
-        state: &RunState,
-    ) -> Vec<CrawlHookDeclaration> {
+    async fn record(&self, token: ActivationToken, state: &RunState) -> Vec<CrawlHookDeclaration> {
         let Some(StagedEntry {
             run_id,
             declared:

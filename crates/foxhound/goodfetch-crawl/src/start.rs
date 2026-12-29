@@ -1357,7 +1357,7 @@ async fn validate_crawl_config(
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
-    check_fetch_tiers(settings.resolved(), &label_settings, context).await?;
+    check_fetch_tiers(settings.resolved(), context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()
         .sdk_handlers()
@@ -2275,11 +2275,7 @@ async fn record_label_trap_links_off(
 /// Validates any proved capabilities required by `fetch.backend_capabilities`
 /// after [`preflight::validate`] checked `fetch.*` settings (ADRs 0020 and
 /// 0033; issue 1124).
-async fn check_fetch_tiers(
-    settings: &Resolved,
-    _labels: &goodfetch_fetch_tier::LabelSettings,
-    context: &CallContext,
-) -> Result<(), CallError> {
+async fn check_fetch_tiers(settings: &Resolved, context: &CallContext) -> Result<(), CallError> {
     FetchTiers::check_backend_capabilities(
         settings,
         context.engine().home(),

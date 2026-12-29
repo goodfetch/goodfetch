@@ -442,7 +442,6 @@ pub(crate) struct EphemeralHandOver {
     pub(crate) scope: Arc<()>,
     pub(crate) http_tier: goodfetch_fetch_tier::HttpTier,
     pub(crate) hand_over: Arc<HandOver>,
-    pub(crate) handle_statuses: BTreeSet<u16>,
 }
 
 #[expect(
@@ -503,25 +502,23 @@ pub(crate) async fn build_ephemeral_hand_over(
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         run_id,
     });
-    let (hand_over, handle_statuses) =
-        delivery::single_attempt_hand_over(delivery::SingleAttemptHandOverArgs {
-            run,
-            of_run,
-            settings: settings.resolved(),
-            labels: declared_labels,
-            label,
-            request_id,
-            lease_epoch: SYNTHETIC_LEASE_EPOCH,
-            url: parsed_url.as_str(),
-            second_copies,
-            lease: lease_check,
-            secret_headers,
-        });
+    let hand_over = delivery::single_attempt_hand_over(delivery::SingleAttemptHandOverArgs {
+        run,
+        of_run,
+        settings: settings.resolved(),
+        labels: declared_labels,
+        label,
+        request_id,
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        url: parsed_url.as_str(),
+        second_copies,
+        lease: lease_check,
+        secret_headers,
+    });
     Ok(EphemeralHandOver {
         scope,
         http_tier,
         hand_over,
-        handle_statuses,
     })
 }
 

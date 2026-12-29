@@ -97,7 +97,7 @@ struct HandOverParts<'a> {
 /// Canonical per-attempt [`HandOver`] builder shared between live crawl
 /// delivery ([`Fetching::prepare`]) and single-attempt test execution
 /// ([`single_attempt_hand_over`]) (Spec #5186, #5194).
-fn build_hand_over(parts: HandOverParts<'_>) -> (std::sync::Arc<HandOver>, BTreeSet<u16>) {
+fn build_hand_over(parts: HandOverParts<'_>) -> std::sync::Arc<HandOver> {
     let overrides =
         parts
             .labels
@@ -105,7 +105,7 @@ fn build_hand_over(parts: HandOverParts<'_>) -> (std::sync::Arc<HandOver>, BTree
     let handle_statuses = parts
         .labels
         .handle_statuses(parts.label, &parts.of_run.following.handled);
-    let hand_over = std::sync::Arc::new(HandOver {
+    std::sync::Arc::new(HandOver {
         of_run: parts.of_run,
         crawl_request: parts.crawl_request,
         lease_epoch: parts.lease_epoch,
@@ -118,7 +118,7 @@ fn build_hand_over(parts: HandOverParts<'_>) -> (std::sync::Arc<HandOver>, BTree
         extractor: overrides.extractor,
         encoding: overrides.encoding,
         content_types: overrides.content_types,
-        handle_statuses: handle_statuses.clone(),
+        handle_statuses,
         untouched: parts.untouched,
         capture: None,
         kept_config: parts.kept_config,
@@ -132,8 +132,7 @@ fn build_hand_over(parts: HandOverParts<'_>) -> (std::sync::Arc<HandOver>, BTree
         browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
         attempt_bytes: parts.attempt_bytes,
         navigation_cancelled: None,
-    });
-    (hand_over, handle_statuses)
+    })
 }
 
 /// Inputs for building a canonical single-attempt [`HandOver`] for
@@ -157,7 +156,7 @@ pub(crate) struct SingleAttemptHandOverArgs<'a> {
 /// builders as live Crawl delivery (Spec #5186, #5194).
 pub(crate) fn single_attempt_hand_over(
     args: SingleAttemptHandOverArgs<'_>,
-) -> (std::sync::Arc<HandOver>, BTreeSet<u16>) {
+) -> std::sync::Arc<HandOver> {
     let domain_key = args.of_run.keys.key(args.url);
     let untouched = Untouched::of(args.run, args.labels, None);
     let (run_kept, label_kept) = kept_responses_for_run(args.settings, args.labels);
@@ -166,7 +165,7 @@ pub(crate) fn single_attempt_hand_over(
     let run_content_types =
         ContentTypes::of(args.settings.value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
     let attempt_bytes = args.of_run.pending_bytes.attempt();
-    let (mut hand_over, handle_statuses) = build_hand_over(HandOverParts {
+    let mut hand_over = build_hand_over(HandOverParts {
         of_run: args.of_run,
         crawl_request: args.request_id.to_owned(),
         lease_epoch: args.lease_epoch,
@@ -189,7 +188,7 @@ pub(crate) fn single_attempt_hand_over(
     if !args.secret_headers.is_empty() {
         hand_over = std::sync::Arc::new(hand_over.with_secret_headers(args.secret_headers));
     }
-    (hand_over, handle_statuses)
+    hand_over
 }
 
 /// Compiles `fetch.kept_responses.*` for the Run and each declared Label once
@@ -732,7 +731,7 @@ impl Fetching {
         };
         let admission = FetchAdmission::holding(permit);
         let watch = Watch::new(self.run.identity().metrics());
-        let (hand_over, _) = build_hand_over(HandOverParts {
+        let hand_over = build_hand_over(HandOverParts {
             of_run: std::sync::Arc::clone(&self.of_run),
             crawl_request: request.id.clone(),
             lease_epoch: leased.lease_epoch,

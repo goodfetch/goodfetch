@@ -2,11 +2,12 @@
 //! `crawl.run_hook` (ADRs 0104, 0105, 0110; Spec #5186, ticket #5194).
 //!
 //! Reuses `delivery::attempt`'s [`super::tier_driver`] primitives (`found`,
-//! `judged_with`, `status_failure`, `decoy::noindexed`) and [`super::hook_call`]
-//! dispatch, deadline enforcement, and answer validation so single-attempt test
-//! invocations stay in lockstep with live Crawl delivery.
+//! `judged_with`), attempt helpers (`status_failure`, `failed`,
+//! `run_page_check`), and [`super::hook_call`] dispatch, deadline enforcement,
+//! and answer validation so single-attempt test invocations stay in lockstep
+//! with live Crawl delivery.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -45,8 +46,8 @@ use serde_json::{Map, Value};
 use super::super::failure::{AttemptFailure, reported_block};
 pub(crate) use super::hook_call::SingleAskDrain;
 use super::hook_call::{
-    DirectAskDrain, SingleHookDispatch, classify_single_hook_answer, dispatch_single_hook,
-    single_hook_deadline,
+    DirectAskDrain, SingleHookClassifyCtx, SingleHookDispatch, classify_single_hook_answer,
+    dispatch_single_hook, single_hook_deadline,
 };
 use super::tier_driver::{Found, found, judged_with};
 use super::{Answer, failed, run_page_check, status_failure};
@@ -70,7 +71,7 @@ struct SinglePageGuard {
     staging: Staging,
     request_id: String,
     lease_epoch: u64,
-    run_id: RunId,
+    run: Arc<CrawlRun>,
     session_id: SessionId,
     page_id: PageId,
     is_browser: bool,
@@ -86,7 +87,7 @@ impl SinglePageGuard {
         if self.is_browser {
             let _ = self
                 .tiers
-                .retire_browser(&self.run_id, &self.session_id, &self.context)
+                .retire_browser(self.run.identity().id(), &self.session_id, &self.context)
                 .await;
         } else {
             let _ = self.tiers.close(&self.page_id);
@@ -103,10 +104,10 @@ impl Drop for SinglePageGuard {
             .clear_active_page(&self.request_id, self.lease_epoch);
         if self.is_browser {
             let tiers = self.tiers.clone();
-            let run_id = self.run_id.clone();
+            let run_id = self.run.identity().id().clone();
             let session_id = self.session_id.clone();
             let context = self.context.clone();
-            self.context.engine().task_starter().spawn(async move {
+            self.run.identity().spawn(async move {
                 let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
             });
         } else {
@@ -119,17 +120,22 @@ impl Drop for SinglePageGuard {
 /// is dropped before [`SinglePageGuard`] takes over or [`Self::close`] runs.
 struct SingleBrowserSessionGuard {
     tiers: FetchTiers,
-    run_id: RunId,
+    run: Arc<CrawlRun>,
     session_id: SessionId,
     context: CallContext,
     disarmed: bool,
 }
 
 impl SingleBrowserSessionGuard {
-    fn new(tiers: FetchTiers, run_id: RunId, session_id: SessionId, context: CallContext) -> Self {
+    fn new(
+        tiers: FetchTiers,
+        run: Arc<CrawlRun>,
+        session_id: SessionId,
+        context: CallContext,
+    ) -> Self {
         Self {
             tiers,
-            run_id,
+            run,
             session_id,
             context,
             disarmed: false,
@@ -144,7 +150,7 @@ impl SingleBrowserSessionGuard {
         self.disarmed = true;
         let _ = self
             .tiers
-            .retire_browser(&self.run_id, &self.session_id, &self.context)
+            .retire_browser(self.run.identity().id(), &self.session_id, &self.context)
             .await;
     }
 }
@@ -155,10 +161,10 @@ impl Drop for SingleBrowserSessionGuard {
             return;
         }
         let tiers = self.tiers.clone();
-        let run_id = self.run_id.clone();
+        let run_id = self.run.identity().id().clone();
         let session_id = self.session_id.clone();
         let context = self.context.clone();
-        self.context.engine().task_starter().spawn(async move {
+        self.run.identity().spawn(async move {
             let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
         });
     }
@@ -193,14 +199,104 @@ pub(crate) struct SingleHandlerArgs<'a> {
     pub(crate) http_tier: &'a HttpTier,
     pub(crate) hand_over: Arc<HandOver>,
     pub(crate) scope: Arc<()>,
-    pub(crate) handle_statuses: &'a BTreeSet<u16>,
     pub(crate) crawl_request: CrawlRequest,
     pub(crate) session: ServingSession,
     pub(crate) effective_tier: FetchTier,
     pub(crate) choice: TierChoice,
-    pub(crate) document: SavedDocument,
     pub(crate) attempt_num: u32,
     pub(crate) lease_epoch: u64,
+}
+
+struct OpenedSinglePage {
+    page_id: PageId,
+    response: Option<PageResponse>,
+    facts: Option<PageFacts>,
+    is_browser: bool,
+}
+
+async fn open_single_browser_page<D: SingleAskDrain>(
+    run: &Arc<CrawlRun>,
+    tiers: &FetchTiers,
+    hand_over: &Arc<HandOver>,
+    session_id: &SessionId,
+    crawl_request: &CrawlRequest,
+    context: &CallContext,
+    asks: &mut D,
+) -> Result<(PageId, Option<PageResponse>), CallError> {
+    let pooled = pooled_single_session(session_id);
+    let mut session_guard = SingleBrowserSessionGuard::new(
+        tiers.clone(),
+        Arc::clone(run),
+        session_id.clone(),
+        context.clone(),
+    );
+    match asks
+        .drive(tiers.browser(hand_over, &pooled, crawl_request, context))
+        .await
+    {
+        Ok((page_id, navigated)) => {
+            session_guard.disarm();
+            Ok((page_id, navigated.response))
+        }
+        Err(error) => {
+            session_guard.close().await;
+            Err(error)
+        }
+    }
+}
+
+async fn open_single_handler_page<D: SingleAskDrain>(
+    args: &SingleHandlerArgs<'_>,
+    document: SavedDocument,
+    asks: &mut D,
+) -> Result<Result<OpenedSinglePage, AttemptEnd>, CallError> {
+    if args.effective_tier == FetchTier::Browser {
+        return match open_single_browser_page(
+            args.run,
+            args.tiers,
+            &args.hand_over,
+            &args.session.id,
+            &args.crawl_request,
+            args.context,
+            asks,
+        )
+        .await
+        {
+            Ok((page_id, response)) => Ok(Ok(OpenedSinglePage {
+                page_id,
+                response,
+                facts: None,
+                is_browser: true,
+            })),
+            Err(error) => single_browser_error_end(&args.hand_over.browser_stop, error).map(Err),
+        };
+    }
+    let page_id = match args
+        .run
+        .serve_saved(
+            args.tiers,
+            args.http_tier,
+            &args.choice,
+            &args.hand_over,
+            document.parsed_url,
+            document.status,
+            document.headers,
+            document.body,
+            document.origin,
+        )
+        .await
+    {
+        Ok(page_id) => page_id,
+        Err(stop) => return Ok(Err(single_stop_end(stop))),
+    };
+    let facts = args.tiers.facts(&page_id);
+    let response = facts.as_ref().and_then(|f| f.response.clone());
+    Ok(Ok(OpenedSinglePage {
+        page_id,
+        response,
+        facts,
+        is_browser: false,
+    }))
 }
 
 /// Executes one single-attempt `crawl.run_handler` invocation on `browser` or
@@ -208,95 +304,52 @@ pub(crate) struct SingleHandlerArgs<'a> {
 /// `session.page_check` rules from `delivery::attempt`.
 pub(crate) async fn execute_single_handler<D: SingleAskDrain>(
     args: SingleHandlerArgs<'_>,
+    document: SavedDocument,
     asks: &mut D,
 ) -> Result<AttemptEnd, CallError> {
-    let SingleHandlerArgs {
-        run,
-        context,
-        tiers,
-        staging,
-        http_tier,
-        hand_over,
-        scope,
-        handle_statuses,
-        crawl_request,
-        session,
-        effective_tier,
-        choice,
-        document,
-        attempt_num,
-        lease_epoch,
-    } = args;
-    let run_id = run.identity().id().clone();
-    let request_id = crawl_request.id.clone();
-    let label = crawl_request.label.clone();
-    let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+    let run_id = args.run.identity().id().clone();
+    let request_id = args.crawl_request.id.clone();
+    let label = args.crawl_request.label.clone();
+    let _attempt_pages = args.tiers.attempt_pages(Arc::clone(&args.hand_over));
 
-    let (page_id, response, facts, is_browser) = if effective_tier == FetchTier::Browser {
-        let pooled = pooled_single_session(&session.id);
-        let (page_id, navigated) = match tiers
-            .browser(&hand_over, &pooled, &crawl_request, context)
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = tiers.retire_browser(&run_id, &session.id, context).await;
-                return single_browser_error_end(&hand_over.browser_stop, error);
-            }
-        };
-        (page_id, navigated.response, None, true)
-    } else {
-        let page_id = match run
-            .serve_saved(
-                tiers,
-                http_tier,
-                &choice,
-                &hand_over,
-                document.parsed_url,
-                document.status,
-                document.headers,
-                document.body,
-                document.origin,
-            )
-            .await
-        {
-            Ok(page_id) => page_id,
-            Err(stop) => return Ok(single_stop_end(stop)),
-        };
-        let facts = tiers.facts(&page_id);
-        let response = facts.as_ref().and_then(|f| f.response.clone());
-        (page_id, response, facts, false)
+    let OpenedSinglePage {
+        page_id,
+        response,
+        facts,
+        is_browser,
+    } = match open_single_handler_page(&args, document, asks).await? {
+        Ok(opened) => opened,
+        Err(early_end) => return Ok(early_end),
     };
 
-    staging.set_active_page(
+    args.staging.set_active_page(
         &request_id,
-        lease_epoch,
+        args.lease_epoch,
         page_id.clone(),
-        effective_tier.clone(),
+        args.effective_tier.clone(),
         label,
-        keeps_responses(&hand_over),
+        keeps_responses(&args.hand_over),
     );
     let page_guard = SinglePageGuard {
-        tiers: tiers.clone(),
-        staging: staging.clone(),
+        tiers: args.tiers.clone(),
+        staging: args.staging.clone(),
         request_id,
-        lease_epoch,
-        run_id: run_id.clone(),
-        session_id: session.id.clone(),
+        lease_epoch: args.lease_epoch,
+        run: Arc::clone(args.run),
+        session_id: args.session.id.clone(),
         page_id: page_id.clone(),
         is_browser,
-        context: context.clone(),
+        context: args.context.clone(),
         disarmed: false,
     };
 
     let early_end = check_page_before_handler(
-        run,
-        tiers,
-        &hand_over,
+        args.run,
+        args.tiers,
+        &args.hand_over,
         &page_id,
         response.as_ref(),
         facts.as_ref(),
-        handle_statuses,
         is_browser,
     )
     .await;
@@ -306,27 +359,25 @@ pub(crate) async fn execute_single_handler<D: SingleAskDrain>(
     } else {
         let handle_params = CrawlRequestHandleParams {
             run_id,
-            crawl_request,
-            attempt: attempt_num,
-            lease_epoch,
-            session,
-            tier: effective_tier,
+            crawl_request: args.crawl_request,
+            attempt: args.attempt_num,
+            lease_epoch: args.lease_epoch,
+            session: args.session,
+            tier: args.effective_tier,
             page_id: page_id.clone(),
             response,
         };
-        match context
+        match args
+            .context
             .client()
             .send_noted::<CrawlRequestHandled>(&CRAWL_REQUEST_HANDLE, &handle_params, |_| {})
             .await
         {
             Ok(mut sent) => {
                 let answer = asks.drive(sent.answer()).await;
-                let post_facts = if is_browser {
-                    None
-                } else {
-                    tiers.facts(&page_id)
-                };
-                let escalated = post_facts.and_then(|f| f.escalated);
+                let escalated = (!is_browser)
+                    .then(|| args.tiers.facts(&page_id).and_then(|f| f.escalated))
+                    .flatten();
                 Ok(classify_handler_answer(answer, escalated))
             }
             Err(error) => Err(CallError::protocol(
@@ -336,7 +387,7 @@ pub(crate) async fn execute_single_handler<D: SingleAskDrain>(
         }
     };
 
-    drop(scope);
+    drop(args.scope);
     page_guard.close().await;
     ended_result
 }
@@ -375,12 +426,137 @@ pub(crate) struct SingleHookPageContext {
     pub(crate) document: Option<SavedDocument>,
 }
 
+struct OpenedHookPage {
+    _attempt_pages_hold: goodfetch_fetch_tier::AttemptPages,
+    attempt_scope: Arc<()>,
+    page_guard: SinglePageGuard,
+    response_for_hook: Option<PageResponse>,
+    page_for_hook: HookPageRef,
+}
+
+async fn open_single_hook_page<D: SingleAskDrain>(
+    args: &SingleHookArgs<'_>,
+    page_ctx: SingleHookPageContext,
+    use_browser: bool,
+    asks: &mut D,
+) -> Result<Option<OpenedHookPage>, CallError> {
+    let SingleHookPageContext {
+        http_tier,
+        hand_over,
+        scope,
+        document: Some(doc),
+    } = page_ctx
+    else {
+        return Ok(None);
+    };
+    let request_id = args.crawl_request.id.clone();
+    let attempt_pages_hold = args.tiers.attempt_pages(Arc::clone(&hand_over));
+    let (page_id, response, is_browser) = if use_browser {
+        let (page_id, response) = open_single_browser_page(
+            args.run,
+            args.tiers,
+            &hand_over,
+            &args.session_id,
+            &args.crawl_request,
+            args.context,
+            asks,
+        )
+        .await?;
+        (page_id, response, true)
+    } else {
+        let page_id = args
+            .run
+            .serve_saved(
+                args.tiers,
+                &http_tier,
+                &args.choice,
+                &hand_over,
+                doc.parsed_url,
+                doc.status,
+                doc.headers,
+                doc.body,
+                doc.origin,
+            )
+            .await
+            .map_err(|stop| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("crawl.run_hook failed to serve saved document: {stop:?}"),
+                )
+            })?;
+        let response = args.tiers.facts(&page_id).and_then(|facts| facts.response);
+        (page_id, response, false)
+    };
+
+    args.staging.set_active_page(
+        &request_id,
+        args.lease_epoch,
+        page_id.clone(),
+        args.effective_tier.clone(),
+        args.crawl_request.label.clone(),
+        keeps_responses(&hand_over),
+    );
+    let response_for_hook = (args.hook_decl.stage == CrawlHookStage::AfterResponse)
+        .then_some(response)
+        .flatten();
+    let page_for_hook = HookPageRef {
+        page_id: page_id.clone(),
+        session_id: args.session_id.clone(),
+    };
+    let page_guard = SinglePageGuard {
+        tiers: args.tiers.clone(),
+        staging: args.staging.clone(),
+        request_id,
+        lease_epoch: args.lease_epoch,
+        run: Arc::clone(args.run),
+        session_id: args.session_id.clone(),
+        page_id,
+        is_browser,
+        context: args.context.clone(),
+        disarmed: false,
+    };
+    Ok(Some(OpenedHookPage {
+        _attempt_pages_hold: attempt_pages_hold,
+        attempt_scope: scope,
+        page_guard,
+        response_for_hook,
+        page_for_hook,
+    }))
+}
+
+async fn finish_single_hook_dispatch(
+    args: &SingleHookArgs<'_>,
+    pushed_record: Option<&PushedRecord>,
+    dispatched: SingleHookDispatch,
+) -> Result<HookEnd, CallError> {
+    match dispatched {
+        SingleHookDispatch::Answered(answer) => {
+            classify_single_hook_answer(
+                SingleHookClassifyCtx {
+                    run: args.run,
+                    egress: args.egress,
+                    invariants: args.invariants,
+                    datasets: args.datasets,
+                    hook_decl: args.hook_decl,
+                    crawl_request: &args.crawl_request,
+                    initial_secret_headers: args.secret_headers,
+                    pushed_record,
+                },
+                answer,
+            )
+            .await
+        }
+        SingleHookDispatch::TimedOut(error) => Ok(HookEnd::Failed { error }),
+        SingleHookDispatch::SendFailed(error) => Err(error),
+    }
+}
+
 /// Executes one single-attempt `crawl.run_hook` invocation across all six Hook
 /// stages, reusing `delivery::attempt::hook_call` dispatch, deadline
 /// enforcement, URL rewrite/header/Record validation, and browser page opening
 /// with canonical `HandOver` (`secret_headers` and `keeps_responses`).
 pub(crate) async fn execute_single_hook<D: SingleAskDrain>(
-    args: SingleHookArgs<'_>,
+    mut args: SingleHookArgs<'_>,
     asks: &mut D,
 ) -> Result<HookEnd, CallError> {
     let hook_deadline = single_hook_deadline(
@@ -400,105 +576,13 @@ pub(crate) async fn execute_single_hook<D: SingleAskDrain>(
         return execute_before_navigation_browser_hook(args, hook_deadline, asks).await;
     }
 
-    let run_id = args.run.identity().id().clone();
-    let request_id = args.crawl_request.id.clone();
-    let mut page_guard: Option<SinglePageGuard> = None;
-    let mut response_for_hook: Option<PageResponse> = None;
-    let mut page_for_hook: Option<HookPageRef> = None;
-    let _attempt_pages_hold;
-    let mut attempt_scope = None;
-
-    if let Some(SingleHookPageContext {
-        http_tier,
-        hand_over,
-        scope,
-        document: Some(doc),
-    }) = args.page_context
-    {
-        _attempt_pages_hold = Some(args.tiers.attempt_pages(Arc::clone(&hand_over)));
-        attempt_scope = Some(scope);
-
-        let (page_id, response, is_browser) = if use_browser {
-            let pooled = pooled_single_session(&args.session_id);
-            let mut session_guard = SingleBrowserSessionGuard::new(
-                args.tiers.clone(),
-                run_id.clone(),
-                args.session_id.clone(),
-                args.context.clone(),
-            );
-            let (page_id, navigated) = match asks
-                .drive(
-                    args.tiers
-                        .browser(&hand_over, &pooled, &args.crawl_request, args.context),
-                )
-                .await
-            {
-                Ok(opened_page) => {
-                    session_guard.disarm();
-                    opened_page
-                }
-                Err(error) => {
-                    session_guard.close().await;
-                    return Err(error);
-                }
-            };
-            (page_id, navigated.response, true)
-        } else {
-            let page_id = args
-                .run
-                .serve_saved(
-                    args.tiers,
-                    &http_tier,
-                    &args.choice,
-                    &hand_over,
-                    doc.parsed_url,
-                    doc.status,
-                    doc.headers,
-                    doc.body,
-                    doc.origin,
-                )
-                .await
-                .map_err(|stop| {
-                    CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("crawl.run_hook failed to serve saved document: {stop:?}"),
-                    )
-                })?;
-            let response = args.tiers.facts(&page_id).and_then(|facts| facts.response);
-            (page_id, response, false)
-        };
-
-        args.staging.set_active_page(
-            &request_id,
-            args.lease_epoch,
-            page_id.clone(),
-            args.effective_tier.clone(),
-            args.crawl_request.label.clone(),
-            keeps_responses(&hand_over),
-        );
-        if args.hook_decl.stage == CrawlHookStage::AfterResponse {
-            response_for_hook = response;
-        }
-        page_for_hook = Some(HookPageRef {
-            page_id: page_id.clone(),
-            session_id: args.session_id.clone(),
-        });
-        page_guard = Some(SinglePageGuard {
-            tiers: args.tiers.clone(),
-            staging: args.staging.clone(),
-            request_id,
-            lease_epoch: args.lease_epoch,
-            run_id: run_id.clone(),
-            session_id: args.session_id.clone(),
-            page_id,
-            is_browser,
-            context: args.context.clone(),
-            disarmed: false,
-        });
-    }
+    let opened_page = match args.page_context.take() {
+        Some(page_ctx) => open_single_hook_page(&args, page_ctx, use_browser, asks).await?,
+        None => None,
+    };
 
     let handle_params = CrawlHookHandleParams {
-        run_id,
+        run_id: args.run.identity().id().clone(),
         hook: args.hook_decl.name.clone(),
         stage: args.hook_decl.stage.clone(),
         crawl_request: args.crawl_request.clone(),
@@ -506,14 +590,16 @@ pub(crate) async fn execute_single_hook<D: SingleAskDrain>(
         lease_epoch: args.lease_epoch,
         record: args.pushed_record.clone(),
         secret_headers: args.secret_headers.clone(),
-        tier: Some(args.effective_tier),
-        previous_error: if args.hook_decl.stage == CrawlHookStage::BeforeRequest {
-            args.previous_error
-        } else {
-            None
-        },
-        response: response_for_hook,
-        page: page_for_hook,
+        tier: Some(args.effective_tier.clone()),
+        previous_error: (args.hook_decl.stage == CrawlHookStage::BeforeRequest)
+            .then(|| args.previous_error.take())
+            .flatten(),
+        response: opened_page
+            .as_ref()
+            .and_then(|opened| opened.response_for_hook.clone()),
+        page: opened_page
+            .as_ref()
+            .map(|opened| opened.page_for_hook.clone()),
     };
 
     let dispatched = dispatch_single_hook(
@@ -524,41 +610,47 @@ pub(crate) async fn execute_single_hook<D: SingleAskDrain>(
         asks,
     )
     .await;
+    let result = finish_single_hook_dispatch(&args, args.pushed_record.as_ref(), dispatched).await;
 
-    let result = match dispatched {
-        SingleHookDispatch::Answered(answer) => {
-            classify_single_hook_answer(
-                args.run,
-                args.egress,
-                args.invariants,
-                args.datasets,
-                args.hook_decl,
-                &args.crawl_request,
-                args.secret_headers,
-                args.pushed_record.as_ref(),
-                answer,
-            )
-            .await
-        }
-        SingleHookDispatch::TimedOut(error) => Ok(HookEnd::Failed { error }),
-        SingleHookDispatch::SendFailed(error) => Err(error),
-    };
-
-    drop(attempt_scope);
-    if let Some(guard) = page_guard {
-        guard.close().await;
+    if let Some(opened) = opened_page {
+        drop(opened.attempt_scope);
+        opened.page_guard.close().await;
     }
     result
 }
 
+fn build_before_navigation_params(
+    args: &SingleHookArgs<'_>,
+    run_id: RunId,
+    page_id: PageId,
+) -> CrawlHookHandleParams {
+    CrawlHookHandleParams {
+        run_id,
+        hook: args.hook_decl.name.clone(),
+        stage: args.hook_decl.stage.clone(),
+        crawl_request: args.crawl_request.clone(),
+        attempt: args.attempt_num,
+        lease_epoch: args.lease_epoch,
+        record: None,
+        secret_headers: args.secret_headers.clone(),
+        tier: Some(FetchTier::Browser),
+        previous_error: None,
+        response: None,
+        page: Some(HookPageRef {
+            page_id,
+            session_id: args.session_id.clone(),
+        }),
+    }
+}
+
 async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
-    args: SingleHookArgs<'_>,
+    mut args: SingleHookArgs<'_>,
     hook_deadline: Option<goodfetch_engine::deadline::Deadline>,
     asks: &mut D,
 ) -> Result<HookEnd, CallError> {
     let Some(SingleHookPageContext {
         hand_over, scope, ..
-    }) = args.page_context
+    }) = args.page_context.take()
     else {
         return Err(CallError::protocol(
             ProtocolFailure::InternalError,
@@ -569,51 +661,33 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
     let _attempt_pages_hold = args.tiers.attempt_pages(Arc::clone(&hand_over));
     let session_guard = SingleBrowserSessionGuard::new(
         args.tiers.clone(),
-        run_id.clone(),
+        Arc::clone(args.run),
         args.session_id.clone(),
         args.context.clone(),
     );
     let pooled = pooled_single_session(&args.session_id);
     let outcome_slot: Arc<crate::sync::Mutex<Option<SingleHookDispatch>>> =
         Arc::new(crate::sync::Mutex::new(None));
-    let staging = args.staging.clone();
     let keeps = keeps_responses(&hand_over);
-    let run = args.run;
-    let context = args.context;
-    let hook_decl = args.hook_decl;
-    let crawl_request = &args.crawl_request;
-    let secret_headers = args.secret_headers;
-    let session_id = &args.session_id;
-    let attempt_num = args.attempt_num;
-    let lease_epoch = args.lease_epoch;
+    let args_ref = &args;
     let before_nav_cb = |page_id: PageId| {
         let outcome_slot = Arc::clone(&outcome_slot);
-        let staging = staging.clone();
+        let staging = args_ref.staging.clone();
         let deadline = hook_deadline.clone();
-        let handle_params = CrawlHookHandleParams {
-            run_id: run_id.clone(),
-            hook: hook_decl.name.clone(),
-            stage: hook_decl.stage.clone(),
-            crawl_request: crawl_request.clone(),
-            attempt: attempt_num,
-            lease_epoch,
-            record: None,
-            secret_headers: secret_headers.clone(),
-            tier: Some(FetchTier::Browser),
-            previous_error: None,
-            response: None,
-            page: Some(HookPageRef {
-                page_id: page_id.clone(),
-                session_id: session_id.clone(),
-            }),
-        };
+        let handle_params =
+            build_before_navigation_params(args_ref, run_id.clone(), page_id.clone());
+        let request_id = args_ref.crawl_request.id.clone();
+        let label = args_ref.crawl_request.label.clone();
+        let lease_epoch = args_ref.lease_epoch;
+        let run = args_ref.run;
+        let context = args_ref.context;
         Box::pin(async move {
             staging.set_active_page(
-                &crawl_request.id,
+                &request_id,
                 lease_epoch,
                 page_id,
                 FetchTier::Browser,
-                crawl_request.label.clone(),
+                label,
                 keeps,
             );
             let outcome = dispatch_single_hook(
@@ -624,7 +698,7 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
                 &mut DirectAskDrain,
             )
             .await;
-            staging.clear_active_page(&crawl_request.id, lease_epoch);
+            staging.clear_active_page(&request_id, lease_epoch);
             *outcome_slot.lock() = Some(outcome);
             Err(CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -639,10 +713,10 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
         .drive(args.tiers.browser_with_before_navigation(
             &hand_over,
             &pooled,
-            crawl_request,
+            &args.crawl_request,
             false,
             before_nav_arg,
-            context,
+            args.context,
         ))
         .await;
     drop(scope);
@@ -650,22 +724,7 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
 
     let taken = outcome_slot.lock().take();
     match taken {
-        Some(SingleHookDispatch::Answered(answer)) => {
-            classify_single_hook_answer(
-                args.run,
-                args.egress,
-                args.invariants,
-                args.datasets,
-                args.hook_decl,
-                &args.crawl_request,
-                args.secret_headers,
-                None,
-                answer,
-            )
-            .await
-        }
-        Some(SingleHookDispatch::TimedOut(error)) => Ok(HookEnd::Failed { error }),
-        Some(SingleHookDispatch::SendFailed(error)) => Err(error),
+        Some(dispatched) => finish_single_hook_dispatch(&args, None, dispatched).await,
         None => Err(open_result.err().unwrap_or_else(|| {
             CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -675,10 +734,6 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single pre-handler inspection uniting document found, status rules, and session.page_check"
-)]
 async fn check_page_before_handler(
     run: &Arc<CrawlRun>,
     tiers: &FetchTiers,
@@ -686,7 +741,6 @@ async fn check_page_before_handler(
     page_id: &PageId,
     response: Option<&PageResponse>,
     facts: Option<&PageFacts>,
-    handle_statuses: &BTreeSet<u16>,
     is_browser: bool,
 ) -> Option<AttemptEnd> {
     if is_browser {
@@ -709,6 +763,7 @@ async fn check_page_before_handler(
         }
     }
 
+    let handle_statuses = &hand_over.handle_statuses;
     if let Some(response) = response {
         if is_browser && !handle_statuses.contains(&response.status) && response.status == 429 {
             return Some(AttemptEnd::Blocked {
@@ -736,7 +791,7 @@ async fn check_page_before_handler(
                 });
             }
             Some(Judged::Failed(error)) => {
-                return Some(answer_to_attempt_end(failed(&error)));
+                return Some(judged_failure_to_attempt_end(&error));
             }
         }
     }
@@ -744,8 +799,8 @@ async fn check_page_before_handler(
     None
 }
 
-fn answer_to_attempt_end(answer: Answer) -> AttemptEnd {
-    match answer {
+fn judged_failure_to_attempt_end(error: &CallError) -> AttemptEnd {
+    match failed(error) {
         Answer::Failed(failure) => classify_attempt_error((*failure).into()),
         Answer::Refused(reason) => AttemptEnd::Skipped {
             reason,
@@ -761,7 +816,13 @@ fn answer_to_attempt_end(answer: Answer) -> AttemptEnd {
                 message: Some(message),
             }
         }
-        _ => AttemptEnd::Returned,
+        Answer::Handled(_)
+        | Answer::SourceRead(_)
+        | Answer::Unchanged
+        | Answer::Gone
+        | Answer::LeaseEnded
+        | Answer::ClientGone
+        | Answer::Released => classify_attempt_error(call_error_to_attempt_end_error(error)),
     }
 }
 
@@ -896,7 +957,7 @@ impl From<AttemptFailure> for AttemptEndError {
 
 /// Maps a browser-open error on a single-attempt call into [`AttemptEnd`],
 /// letting setup and cancellation errors propagate as [`CallError`] (ADR 0105).
-pub(crate) fn single_browser_error_end(
+fn single_browser_error_end(
     recorded: &BrowserStop,
     error: CallError,
 ) -> Result<AttemptEnd, CallError> {
@@ -924,3 +985,6 @@ pub(crate) fn single_browser_error_end(
         &error,
     )))
 }
+
+#[cfg(test)]
+mod tests;

@@ -25,7 +25,9 @@ use tokio_util::sync::CancellationToken;
 use super::recording::{
     record_cut_in_run_state, record_lend_audit, record_lend_end_audit, record_open_in_run_state,
 };
-use super::{AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart, bind};
+use super::{
+    AsyncCallback, BoundLend, DetachedCallback, LendEndpoint, LendHandle, LendStart, bind,
+};
 use crate::cdp::driver::OtherCodeGuard;
 use crate::errors::page_closed;
 use crate::pool::Hold;
@@ -460,27 +462,16 @@ impl LendCoordinator {
             .as_ref()
             .map(|r| r.work_item_id.clone())
             .filter(|id| !id.is_empty());
-        let lease_signal = attach_reservation.as_ref().map(|r| r.signal.clone());
-        let shared_host = !context.navigator(&page.run.identity).reads_files();
-        let (on_detached, on_target_detached, on_lent_target_closed) = self.lend_callbacks(
-            &cdp_endpoint_id,
-            page,
-            &params.page_id,
-            work_item_id.clone(),
-        );
-
-        let bound = bind(LendStart {
-            endpoint_id: cdp_endpoint_id.0.clone(),
-            page_id: params.page_id.clone(),
-            page: page.clone(),
-            shared_host,
-            work_item_id: work_item_id.clone(),
-            lease_signal,
-            on_detached,
-            on_target_detached,
-            on_lent_target_closed,
-        })
-        .await?;
+        let bound = self
+            .bind_lend_endpoint(
+                &cdp_endpoint_id,
+                &params.page_id,
+                page,
+                context,
+                work_item_id.clone(),
+                attach_reservation.as_ref(),
+            )
+            .await?;
 
         self.sessions.check_lend(&params.page_id, page, &value)?;
 
@@ -544,6 +535,34 @@ impl LendCoordinator {
             url,
             headers,
         })
+    }
+
+    async fn bind_lend_endpoint(
+        &self,
+        cdp_endpoint_id: &CdpEndpointId,
+        page_id: &PageId,
+        page: &OpenPage,
+        context: &CallContext,
+        work_item_id: Option<String>,
+        reservation: Option<&AttachReservation>,
+    ) -> Result<BoundLend, CallError> {
+        let lease_signal = reservation.map(|r| r.signal.clone());
+        let shared_host = !context.navigator(&page.run.identity).reads_files();
+        let (on_detached, on_target_detached, on_lent_target_closed) =
+            self.lend_callbacks(cdp_endpoint_id, page, page_id, work_item_id.clone());
+
+        bind(LendStart {
+            endpoint_id: cdp_endpoint_id.0.clone(),
+            page_id: page_id.clone(),
+            page: page.clone(),
+            shared_host,
+            work_item_id,
+            lease_signal,
+            on_detached,
+            on_target_detached,
+            on_lent_target_closed,
+        })
+        .await
     }
 
     fn lend_callbacks(

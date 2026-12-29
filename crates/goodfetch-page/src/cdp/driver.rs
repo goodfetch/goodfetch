@@ -2690,6 +2690,20 @@ impl BorrowedBrowser {
     pub(crate) fn is_stopped(&self) -> bool {
         self.close_browser.is_cancelled() || self.owner.child_token().is_cancelled()
     }
+
+    /// Whether this Borrowed browser has stopped or its underlying CDP
+    /// connection has closed.
+    pub(crate) fn is_lost(&self) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        if let Some(browser) = self.connected.get()
+            && browser.connection.is_closed()
+        {
+            return true;
+        }
+        matches!(&self.source, BorrowedOrigin::Relayed { connection, .. } if connection.is_closed())
+    }
 }
 
 impl Drop for BorrowedBrowser {
@@ -3581,12 +3595,13 @@ impl Drop for OpeningTarget<'_> {
 }
 
 impl SessionDriver<Behind> {
-    /// Whether its browser is one of the pool's whose connection ended: it
-    /// quit or crashed, whether or not its pool has heard yet.
+    /// Whether its browser's connection ended: a launched browser quit or
+    /// crashed, or a borrowed/relayed browser stopped or lost its connection,
+    /// whether or not its pool has heard yet.
     pub(crate) fn browser_lost(&self) -> bool {
         match &self.browser {
             Behind::Launched(browser) => browser.is_lost(),
-            Behind::Borrowed(_) => false,
+            Behind::Borrowed(browser) => browser.is_lost(),
         }
     }
 }

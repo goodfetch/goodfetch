@@ -147,6 +147,11 @@ impl FakeCrawlerBrowser {
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
         let mut state = self.state.lock().await;
 
+        if method == "Storage.getCookies" {
+            let id = cmd.get("id").cloned().unwrap_or_else(|| json!(0));
+            return json!({ "id": id, "result": { "cookies": [] } }).to_string();
+        }
+
         let exchange = state.cdp.handle_raw(raw);
         let reply = exchange
             .messages
@@ -1288,6 +1293,242 @@ fn run_borrow_refuses_a_second_run_on_the_same_browser_with_browser_borrowed() {
 
             client.cancel(second_borrow).await;
             let _ = client.wait_reply(second_borrow).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            let _ = client
+                .call("run.finish", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R1 blocker 5: in a 2-page borrowed context sharing one
+/// Session, ending borrow 1 must make `SessionDriver::browser_lost()` report
+/// `true` for the stopped relay so `SeatShared::seated_in` re-seats onto the
+/// live sibling relay instead of failing `session.new_page` / `session.cookies`
+/// with `page_crashed`.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.new_page`, `operation:session.cookies`
+#[test]
+fn closing_first_borrowed_page_reseats_shared_session_onto_live_sibling_relay() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            // Two tabs in the same default browser context.
+            let browser = FakeCrawlerBrowser::new(2, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
+
+            let (borrow_1, ready_1) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_id = ready_1["session_id"].as_str().unwrap().to_owned();
+
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_2 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_2["session_id"], json!(session_id));
+
+            // Close borrow 1 so the Session's initial relayed BorrowedBrowser stops.
+            client.cancel(borrow_1).await;
+            let ended_1 = client.wait_reply(borrow_1).await;
+            assert!(
+                ended_1.get("result").is_some()
+                    || ended_1["error"]["data"]["code"] == json!("call_cancelled"),
+                "expected BorrowEnded or call_cancelled on cancel: {ended_1}"
+            );
+
+            // Session operations must re-seat onto borrow 2's live relay rather
+            // than hitting the stopped borrow 1 relay with `page_crashed`.
+            let cookies = client
+                .call("session.cookies", json!({ "session_id": session_id }))
+                .await;
+            assert!(
+                cookies.get("result").is_some(),
+                "session.cookies must succeed via live sibling relay: {cookies}"
+            );
+
+            let new_page = client
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await;
+            assert!(
+                new_page.get("result").is_some(),
+                "session.new_page must succeed via live sibling relay: {new_page}"
+            );
+
+            client.cancel(borrow_2).await;
+            let _ = client.wait_reply(borrow_2).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R1 blocker 6 & 7:
+/// - `chromium-headless-shell` is accepted by `check_borrow_browser`;
+/// - `setup_borrow` failing in `attach_relayed_page` after `open_relayed_session`
+///   must unregister its dead `BorrowedBrowser` and release its browser claim;
+/// - aborting a Run with an active borrow and immediately resuming the same
+///   `run_id` + borrowing again must keep the resumed Run's claim intact so a
+///   second Run is still refused with `browser_borrowed`.
+///
+/// Covers: `story:5-70`, `operation:run.borrow`, `error:browser_borrowed`
+#[test]
+fn setup_borrow_error_cleans_up_and_abort_resume_preserves_unique_claim() {
+    const SECOND_RUN: &str = "run_borrow_after_resume_other";
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            for run_id in [RUN, SECOND_RUN] {
+                let started = client.call("run.start", json!({ "run_id": run_id })).await;
+                assert!(started.get("result").is_some(), "{started}");
+            }
+
+            let browser = FakeCrawlerBrowser::new(1, 0);
+            let target_1 = browser.target(0).await;
+
+            // 1. First establish a healthy borrow with `chromium-headless-shell`
+            //    to verify browser-name alignment with Python/TS.
+            let (borrow_1, ready_1) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "browser": "chromium-headless-shell",
+                        "target_id": target_1,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            let session_id = ready_1["session_id"].as_str().unwrap().to_owned();
+
+            // 2. Start a second borrow in the SAME context with a nonexistent
+            //    target_id so `open_relayed_session` succeeds and registers a
+            //    second `BorrowedBrowser` on the Seat, then `attach_relayed_page`
+            //    fails. The failed setup must unregister its dead browser and
+            //    release its claim.
+            let bad_id = client
+                .send_request(
+                    "run.borrow",
+                    json!({
+                        "run_id": RUN,
+                        "browser": "chromium-headless-shell",
+                        "browser_context_id": ready_1["browser_context_id"],
+                        "target_id": "nonexistent-target-id",
+                    }),
+                )
+                .await;
+            client.relays.insert(bad_id, browser.clone().into());
+            client.grant_credits(bad_id, 64).await;
+            let bad_reply =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(bad_id))
+                    .await
+                    .expect("failed setup_borrow must reply promptly");
+            assert!(
+                bad_reply.get("error").is_some(),
+                "expected attach error for nonexistent target: {bad_reply}"
+            );
+
+            // End the healthy borrow 1: if the failed borrow leaked its claim or
+            // its dead BorrowedBrowser in Seat::relayed_browsers, SECOND_RUN
+            // would still be refused with `browser_borrowed` or re-seating would
+            // see the leaked entry.
+            client.cancel(borrow_1).await;
+            let _ = client.wait_reply(borrow_1).await;
+
+            // Session's relayed browser is now gone, and the claim count is 0,
+            // so SECOND_RUN can claim the browser cleanly.
+            let (other_borrow, other_ready) = client
+                .start_borrow(
+                    json!({ "run_id": SECOND_RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            assert!(other_ready["session_id"].is_string());
+            client.cancel(other_borrow).await;
+            let _ = client.wait_reply(other_borrow).await;
+
+            // 3. Re-borrow on RUN, abort RUN while borrow is active, immediately
+            //    resume the SAME RUN ID and borrow again: the old borrow's
+            //    teardown must never decrement the resumed Run's fresh claim.
+            let (pre_abort_borrow, pre_abort_ready) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_ne!(
+                pre_abort_ready["session_id"].as_str(),
+                Some(session_id.as_str())
+            );
+
+            let aborted = client.call("run.abort", json!({ "run_id": RUN })).await;
+            assert!(
+                aborted.get("result").is_some(),
+                "run.abort failed: {aborted}"
+            );
+            let pre_abort_reply = client.wait_reply(pre_abort_borrow).await;
+            assert!(
+                pre_abort_reply.get("result").is_some(),
+                "aborted borrow should resolve cleanly: {pre_abort_reply}"
+            );
+
+            // Immediately resume the same Run ID and open a fresh borrow.
+            let resumed = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(resumed.get("result").is_some(), "resume failed: {resumed}");
+
+            let (post_resume_borrow, _post_ready) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+
+            // SECOND_RUN must still be refused with `browser_borrowed`.
+            let conflict_id = client
+                .send_request("run.borrow", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client.relays.insert(conflict_id, browser.clone().into());
+            client.grant_credits(conflict_id, 64).await;
+            let conflict =
+                tokio::time::timeout(Duration::from_secs(5), client.wait_reply(conflict_id))
+                    .await
+                    .expect("expected immediate browser_borrowed refusal after resume");
+            assert_eq!(
+                conflict["error"]["data"]["code"],
+                json!("browser_borrowed"),
+                "resumed Run's claim must remain active: {conflict}"
+            );
+
+            client.cancel(post_resume_borrow).await;
+            let _ = client.wait_reply(post_resume_borrow).await;
             let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
             let _ = client
                 .call("run.finish", json!({ "run_id": SECOND_RUN }))

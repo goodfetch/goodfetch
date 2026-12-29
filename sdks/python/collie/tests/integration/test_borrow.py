@@ -23,11 +23,13 @@ TypeScript's `borrow.test.ts` is its twin.
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import logging
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, urlparse
@@ -818,3 +820,86 @@ def test_sync_collie_run_borrow_raises_capability_unavailable(
             run.borrow(_SyncPage())
         assert "AsyncCollie" in str(exc_info.value)
         run.finish()
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-148", "operation:run.borrow", "operation:page.goto")
+async def test_page_only_fallback_http_navigation_completes_under_fetch_enable(
+    env: Mapping[str, str],
+    test_env: TestEnv,
+) -> None:
+    """Regression for #1329 R1 blocker 1: page-only fallback HTTP navigation.
+
+    When a borrowed page exposes only a page-level CDP session (no browser-level
+    session, e.g. `context.browser` absent), navigating via `page.goto()` over
+    HTTP triggers `Fetch.requestPaused` under the engine's default interception.
+    Python's `_PAGE_FALLBACK_EVENTS` must forward `Fetch.requestPaused` so the
+    navigation completes instead of hanging until timeout.
+    """
+    chrome_exe = _find_chrome_executable(test_env.home)
+    chrome = await _DebuggedChrome.launch(chrome_exe)
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = (
+                b"<!doctype html><html><head><title>Page-Only HTTP OK</title></head>"
+                b"<body><h1>Page-Only Relay</h1></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        async with anyio.create_task_group() as cdp_tg:
+            control = await _RealCdpSession.connect(chrome.ws_url, cdp_tg)
+            try:
+                created = cast(
+                    "dict[str, Any]",
+                    await control.send("Target.createTarget", {"url": "about:blank"}),
+                )
+                target_id = str(created["targetId"])
+                page_ws = (
+                    chrome.ws_url.split("/devtools/browser/")[0]
+                    + f"/devtools/page/{target_id}"
+                )
+
+                class _PageOnlyCtx:
+                    """Context without `.browser` to exercise page-only relay mode."""
+
+                    async def new_cdp_session(self, page: object) -> _RealCdpSession:
+                        del page
+                        return await _RealCdpSession.connect(page_ws, cdp_tg)
+
+                class _PageOnlyPage:
+                    @property
+                    def context(self) -> _PageOnlyCtx:
+                        return _PageOnlyCtx()
+
+                async with await AsyncCollie.connect(env=env) as collie:
+                    run = await collie.start(
+                        settings={"egress": {"private_ranges": ["127.0.0.1/32"]}},
+                    )
+                    async with await run.borrow(_PageOnlyPage()) as borrowed:
+                        with anyio.fail_after(15.0):
+                            await borrowed.goto(f"http://127.0.0.1:{port}/index.html")
+                        title = await borrowed.evaluate("() => document.title")
+                        assert title == "Page-Only HTTP OK"
+                    await run.finish()
+            finally:
+                await control.detach()
+                cdp_tg.cancel_scope.cancel()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+        await chrome.close()

@@ -536,4 +536,327 @@ describe("run.borrow() unit relay", () => {
     // Closing an already crawler-closed borrowed Page is idempotent.
     await page.close();
   });
+
+  test("aborting a queued or in-flight borrow prevents late dispatch and awaits teardown", async () => {
+    // 1. Queued borrow behind max_calls_in_flight=1: aborting before dispatch
+    //    removes it from the queue so `run.borrow` is never sent to the engine.
+    const engine = playedEngine();
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+    });
+    const hello = await engine.next();
+    expect(hello["method"]).toBe("hello");
+    engine.send({
+      id: hello["id"],
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.0.0",
+        engine_instance: "0123456789abcdef",
+        max_calls_in_flight: 1,
+      },
+    });
+    const connection = await opening;
+    onTestFinished(async () => {
+      engine.end();
+      await connection.close().catch(() => undefined);
+    });
+    const run = await startPlayedRun(engine, connection);
+
+    // Occupy the single in-flight slot with an unanswered call.
+    const blockerCall = connection.call("config.explain", {});
+    const blockerMsg = await engine.next();
+    expect(blockerMsg["method"]).toBe("config.explain");
+
+    const queuedCdp = new FakeCdpSession(() => ({}));
+    const queuedAbort = new AbortController();
+    const queuedBorrow = failure(
+      run.borrow(
+        {
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => queuedCdp,
+        },
+        { signal: queuedAbort.signal },
+      ),
+    );
+
+    // Give startBorrow time to open CDP and enqueue `run.borrow` behind blocker.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const abortReason = new Error("caller aborted queued borrow");
+    queuedAbort.abort(abortReason);
+    expect(await queuedBorrow).toBe(abortReason);
+    expect(queuedCdp.detached).toBe(true);
+
+    // Release the blocker and make another call: the engine must NOT receive
+    // the aborted `run.borrow` ahead of it.
+    engine.send({ id: blockerMsg["id"], result: { keys: [] } });
+    await blockerCall;
+
+    const probeCall = connection.call("config.explain", {});
+    const nextMsg = await engine.next();
+    expect(nextMsg["method"]).toBe("config.explain");
+    engine.send({ id: nextMsg["id"], result: { keys: [] } });
+    await probeCall;
+
+    // 2. In-flight borrow aborted during setup waits for engine BorrowEnded
+    //    (so RelayedBrowserClaim is dropped) before rejecting.
+    const inFlightCdp = new FakeCdpSession(() => ({}));
+    const inFlightAbort = new AbortController();
+    let inFlightSettled = false;
+    const inFlightBorrow = failure(
+      run.borrow(
+        {
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => inFlightCdp,
+        },
+        { signal: inFlightAbort.signal },
+      ),
+    ).finally(() => {
+      inFlightSettled = true;
+    });
+
+    const inFlightReq = await engine.next();
+    expect(inFlightReq["method"]).toBe("run.borrow");
+    const creditMsg = await engine.next();
+    expect(creditMsg["method"]).toBe("$/credit");
+
+    const inFlightReason = new Error("caller aborted in-flight borrow");
+    inFlightAbort.abort(inFlightReason);
+
+    const cancelMsg = await engine.next();
+    expect(cancelMsg["method"]).toBe("$/cancel");
+    expect(paramsOf(cancelMsg)["id"]).toBe(inFlightReq["id"]);
+
+    // Must NOT have settled before the engine replies with BorrowEnded.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(inFlightSettled).toBe(false);
+
+    engine.send({ id: inFlightReq["id"], result: { reason: "cancelled" } });
+    expect(await inFlightBorrow).toBe(inFlightReason);
+    expect(inFlightCdp.detached).toBe(true);
+  });
+
+  test("ignores unrelated Target.detachedFromTarget, suppresses synthetic nested command acks, and maps early close to ClosedError", async () => {
+    const { engine, connection } = await openPlayedConnection();
+    const run = await startPlayedRun(engine, connection);
+
+    const lookupSession = new FakeCdpSession(() => ({
+      targetInfo: { targetId: "T-MAIN", browserContextId: "CTX-1" },
+    }));
+    const browserSession = new FakeCdpSession((method, params, session) => {
+      if (method === "Target.attachToTarget") {
+        return { sessionId: "SID-MAIN" };
+      }
+      if (method === "Target.sendMessageToTarget" && params !== undefined) {
+        const sid = params["sessionId"];
+        const rawMsg = params["message"];
+        if (sid === "SID-MAIN" && typeof rawMsg === "string") {
+          const inner = parseJsonRecord(rawMsg);
+          if (inner["method"] === "Target.sendMessageToTarget" && isRecord(inner["params"])) {
+            // Simulate Chrome answering the outer wrapper with its synthetic id,
+            // plus answering the inner child command with the engine's real id.
+            session.emit("Target.receivedMessageFromTarget", {
+              sessionId: "SID-MAIN",
+              message: JSON.stringify({ id: inner["id"], result: {} }),
+            });
+            const childMsg = parseJsonRecord(String(inner["params"]["message"]));
+            session.emit("Target.receivedMessageFromTarget", {
+              sessionId: "SID-MAIN",
+              message: JSON.stringify({
+                method: "Target.receivedMessageFromTarget",
+                params: {
+                  sessionId: inner["params"]["sessionId"],
+                  message: JSON.stringify({ id: childMsg["id"], result: { ok: true } }),
+                },
+              }),
+            });
+          }
+        }
+      }
+      return {};
+    });
+
+    const pwPage = {
+      context: () => ({
+        newCDPSession: async () => lookupSession,
+        browser: () => ({
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => browserSession,
+        }),
+      }),
+    };
+
+    const borrowing = run.borrow(pwPage);
+    const req = await engine.next();
+    const borrowId = req["id"];
+    expect((await engine.next())["method"]).toBe("$/credit");
+    engine.send({ method: "$/credit", params: { id: borrowId, credits: 64 } });
+
+    // Engine attaches to T-MAIN -> borrowedPageSessionId = "SID-MAIN".
+    engine.send({
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({
+          id: 1,
+          method: "Target.attachToTarget",
+          params: { targetId: "T-MAIN", flatten: true },
+        }),
+      },
+    });
+    const attachReplyMsg = await engine.next();
+    expect(attachReplyMsg["method"]).toBe("$/borrow_frame");
+    expect(parseJsonRecord(String(paramsOf(attachReplyMsg)["frame"]))).toEqual({
+      id: 1,
+      result: { sessionId: "SID-MAIN" },
+    });
+    expect((await engine.next())["method"]).toBe("$/credit");
+
+    engine.send({
+      method: "$/borrow_ready",
+      params: {
+        id: borrowId,
+        session_id: "sess-1",
+        page_id: "page-main",
+        browser_context_id: "CTX-1",
+      },
+    });
+    const page = await borrowing;
+
+    // 1. An unrelated CDP session (e.g., DevTools or crawler's own session) on
+    //    the SAME targetId "T-MAIN" detaches: must NOT end the active borrow!
+    browserSession.emit("Target.detachedFromTarget", {
+      sessionId: "SID-UNRELATED",
+      targetId: "T-MAIN",
+    });
+    const detachFwd = await engine.next();
+    expect(detachFwd["method"]).toBe("$/borrow_frame");
+    expect(paramsOf(detachFwd)["end"]).toBeUndefined();
+
+    // 2. Child frame attaches under SID-MAIN, receives a nested command whose
+    //    wrapper ack must NOT be forwarded as an unsolicited frame, then detaches
+    //    (cleaning parentSessions).
+    browserSession.emit("Target.receivedMessageFromTarget", {
+      sessionId: "SID-MAIN",
+      message: JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId: "SID-CHILD", targetInfo: { targetId: "T-CHILD" } },
+      }),
+    });
+    expect((await engine.next())["method"]).toBe("$/borrow_frame");
+
+    engine.send({
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({
+          id: 42,
+          sessionId: "SID-CHILD",
+          method: "Runtime.evaluate",
+          params: { expression: "1+1" },
+        }),
+      },
+    });
+
+    // Only the real child reply (id: 42, sessionId: "SID-CHILD") should be
+    // forwarded — NOT the synthetic wrapper ack.
+    let childReplyFrame: Readonly<Record<string, unknown>> | undefined;
+    let sawCredit = false;
+    while (childReplyFrame === undefined || !sawCredit) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/borrow_frame") {
+        childReplyFrame = parseJsonRecord(String(paramsOf(msg)["frame"]));
+      } else if (msg["method"] === "$/credit") {
+        sawCredit = true;
+      }
+    }
+    expect(childReplyFrame["id"]).toBe(42);
+    expect(childReplyFrame["sessionId"]).toBe("SID-CHILD");
+
+    // Detach SID-CHILD inside SID-MAIN: must clean up parentSessions and NOT end borrow.
+    browserSession.emit("Target.receivedMessageFromTarget", {
+      sessionId: "SID-MAIN",
+      message: JSON.stringify({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "SID-CHILD" },
+      }),
+    });
+    const childDetach = await engine.next();
+    expect(childDetach["method"]).toBe("$/borrow_frame");
+    expect(paramsOf(childDetach)["end"]).toBeUndefined();
+
+    // Now detach SID-MAIN itself -> MUST enqueue end:true!
+    browserSession.emit("Target.detachedFromTarget", {
+      sessionId: "SID-MAIN",
+      targetId: "T-MAIN",
+    });
+    let sawEnd = false;
+    while (!sawEnd) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/borrow_frame" && paramsOf(msg)["end"] === true) {
+        sawEnd = true;
+      }
+    }
+    engine.send({ id: borrowId, result: { reason: "browser_closed" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await failure(page.content())).toBeInstanceOf(ClosedError);
+
+    // 3. Page closing before $/borrow_ready resolves maps to ClosedError (not raw Error).
+    const earlyCloseCdp = new FakeCdpSession(() => ({}));
+    const earlyBorrow = failure(
+      run.borrow({
+        browserType: () => ({ name: () => "chromium" }),
+        newBrowserCDPSession: async () => earlyCloseCdp,
+      }),
+    );
+    const earlyReq = await engine.next();
+    expect(earlyReq["method"]).toBe("run.borrow");
+    expect((await engine.next())["method"]).toBe("$/credit");
+    engine.send({ id: earlyReq["id"], result: { reason: "browser_closed" } });
+    expect(await earlyBorrow).toBeInstanceOf(ClosedError);
+    expect(earlyCloseCdp.detached).toBe(true);
+
+    // 4. Browser without newBrowserCDPSession still checks browserType() on rawBrowser
+    //    (e.g. a Firefox page whose browser lacks newBrowserCDPSession).
+    const partialFirefoxBrowser: {
+      browserType(): { name(): string };
+      newBrowserCDPSession(): Promise<FakeCdpSession>;
+    } = {
+      browserType: () => ({ name: () => "firefox" }),
+      newBrowserCDPSession: async () => {
+        throw new Error("should not open CDP on firefox");
+      },
+    };
+    Reflect.deleteProperty(partialFirefoxBrowser, "newBrowserCDPSession");
+    const partialFirefoxPage = {
+      context: () => ({
+        newCDPSession: async () => {
+          throw new Error("should not open CDP on firefox");
+        },
+        browser: () => partialFirefoxBrowser,
+      }),
+    };
+    const partialFf = failure(run.borrow(partialFirefoxPage));
+    const ffReq = await engine.next();
+    expect(ffReq["method"]).toBe("run.borrow");
+    expect(paramsOf(ffReq)).toEqual({ run_id: "run-1", browser: "firefox" });
+    engine.send({
+      id: ffReq["id"],
+      error: {
+        code: -32000,
+        message: "Firefox exposes no CDP",
+        data: {
+          code: "borrow_requires_cdp",
+          group: "program",
+          retryable: false,
+          browser: "firefox",
+          fix: "Borrow a Chromium-family browser",
+        },
+      },
+    });
+    expect(await partialFf).toBeInstanceOf(BorrowRequiresCDPError);
+  });
 });

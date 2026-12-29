@@ -27,6 +27,7 @@ from goodfetch_collie_client.generated.errors import (
     CapabilityUnavailableError,
     ClosedError,
 )
+from goodfetch_collie_client.generated.models import ConfigExplainParams
 from goodfetch_collie_client.portal import PrivateLoop
 from goodfetch_collie_client.run import AsyncRun, Run
 
@@ -774,3 +775,427 @@ def test_sync_run_borrow_raises_capability_unavailable_naming_async_collie() -> 
         loop.call(_teardown)
     finally:
         loop.stop()
+
+
+@pytest.mark.anyio
+async def test_cancel_while_queued_behind_max_calls_in_flight_does_not_deadlock() -> (
+    None
+):
+    """Cancelling AsyncRun.borrow() while queued exits cleanly on asyncio and Trio."""
+    engine = _PlayedEngine()
+    conn_holder: list[ClientConnection] = []
+
+    async def _answer_hello() -> None:
+        hello = await engine.next_msg()
+        assert hello["method"] == "hello"
+        engine.send_json(
+            {
+                "id": hello["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef",
+                    "max_calls_in_flight": 1,
+                },
+            }
+        )
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_answer_hello)
+            conn_holder.append(
+                await ClientConnection.open(
+                    engine, needs="collie", error_classes=ERROR_CLASSES
+                )
+            )
+        connection = conn_holder[0]
+        run = await _start_played_run(engine, connection)
+
+        blocker_id_box: list[Any] = []
+        blocker_started = anyio.Event()
+
+        async def _run_blocker() -> None:
+            await connection.call("config.explain", ConfigExplainParams())
+
+        async def _read_blocker() -> None:
+            msg = await engine.next_msg()
+            assert msg["method"] == "config.explain"
+            blocker_id_box.append(msg["id"])
+            blocker_started.set()
+
+        queued_cdp = _FakeCdpSession(lambda _m, _p, _s: {})
+
+        class _Browser:
+            async def new_browser_cdp_session(self) -> _FakeCdpSession:
+                return queued_cdp
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_blocker)
+            tg.start_soon(_read_blocker)
+            await blocker_started.wait()
+
+            # Start borrow while max_calls_in_flight=1 is occupied, then cancel
+            # it immediately via CancelScope: must NOT deadlock waiting for
+            # sent_event.wait(), and must unqueue run.borrow unsent.
+            with anyio.fail_after(3.0):
+                with anyio.CancelScope() as borrow_scope:
+
+                    async def _cancel_soon() -> None:
+                        for _ in range(10):
+                            await anyio.lowlevel.checkpoint()
+                        borrow_scope.cancel()
+
+                    tg.start_soon(_cancel_soon)
+                    await run.borrow(_Browser())
+            assert borrow_scope.cancelled_caught is True
+            assert queued_cdp.detached is True
+
+            # Unblock the in-flight call and verify a subsequent call arrives
+            # next (the cancelled queued run.borrow was never dispatched).
+            engine.send_json({"id": blocker_id_box[0], "result": {"keys": []}})
+
+        async def _answer_probe() -> None:
+            msg = await engine.next_msg()
+            assert msg["method"] == "config.explain"
+            engine.send_json({"id": msg["id"], "result": {"keys": []}})
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_answer_probe)
+            await connection.call("config.explain", ConfigExplainParams())
+    finally:
+        await engine.aclose()
+        if conn_holder:
+            with contextlib.suppress(Exception):
+                await conn_holder[0].close()
+
+
+@pytest.mark.anyio
+async def test_unrelated_detach_nested_acks_page_fallback_fetch_and_early_close() -> (
+    None
+):
+    """Regressions for blockers 1, 4, and 7 in Python borrow.py."""
+    engine, connection = await _open_played_connection()
+    try:
+        run = await _start_played_run(engine, connection)
+
+        lookup_cdp = _FakeCdpSession(
+            lambda _m, _p, _s: {
+                "targetInfo": {"targetId": "T-MAIN", "browserContextId": "CTX-1"}
+            }
+        )
+
+        def _browser_handler(
+            method: str,
+            params: dict[str, Any] | None,
+            session: _FakeCdpSession,
+        ) -> object:
+            if method == "Target.attachToTarget":
+                return {"sessionId": "SID-MAIN"}
+            if method == "Target.sendMessageToTarget" and params is not None:
+                sid = params.get("sessionId")
+                raw_msg = params.get("message")
+                if sid == "SID-MAIN" and isinstance(raw_msg, str):
+                    inner = json.loads(raw_msg)
+                    if inner.get("method") == "Target.sendMessageToTarget":
+                        session.emit(
+                            "Target.receivedMessageFromTarget",
+                            {
+                                "sessionId": "SID-MAIN",
+                                "message": json.dumps(
+                                    {"id": inner["id"], "result": {}}
+                                ),
+                            },
+                        )
+                        child_msg = json.loads(inner["params"]["message"])
+                        session.emit(
+                            "Target.receivedMessageFromTarget",
+                            {
+                                "sessionId": "SID-MAIN",
+                                "message": json.dumps(
+                                    {
+                                        "method": "Target.receivedMessageFromTarget",
+                                        "params": {
+                                            "sessionId": inner["params"]["sessionId"],
+                                            "message": json.dumps(
+                                                {
+                                                    "id": child_msg["id"],
+                                                    "result": {"ok": True},
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ),
+                            },
+                        )
+            return {}
+
+        browser_cdp = _FakeCdpSession(_browser_handler)
+
+        class _Browser:
+            async def new_browser_cdp_session(self) -> _FakeCdpSession:
+                return browser_cdp
+
+        class _Ctx:
+            @property
+            def browser(self) -> _Browser:
+                return _Browser()
+
+            async def new_cdp_session(self, page: object) -> _FakeCdpSession:
+                del page
+                return lookup_cdp
+
+        class _Page:
+            @property
+            def context(self) -> _Ctx:
+                return _Ctx()
+
+        bid_box: list[Any] = []
+
+        async def _drive_attach() -> None:
+            req = await engine.next_msg()
+            assert req["method"] == "run.borrow"
+            bid = req["id"]
+            bid_box.append(bid)
+            credit = await engine.next_msg()
+            assert credit["method"] == "$/credit"
+            engine.send_json(
+                {"method": "$/credit", "params": {"id": bid, "credits": 64}}
+            )
+            engine.send_json(
+                {
+                    "method": "$/borrow_command",
+                    "params": {
+                        "id": bid,
+                        "frame": json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Target.attachToTarget",
+                                "params": {"targetId": "T-MAIN", "flatten": True},
+                            }
+                        ),
+                    },
+                }
+            )
+            got_reply = False
+            while not got_reply:
+                msg = await engine.next_msg()
+                if msg["method"] == "$/borrow_frame":
+                    frame = json.loads(msg["params"]["frame"])
+                    assert frame == {"id": 1, "result": {"sessionId": "SID-MAIN"}}
+                    got_reply = True
+            engine.send_json(
+                {
+                    "method": "$/borrow_ready",
+                    "params": {
+                        "id": bid,
+                        "session_id": "sess-1",
+                        "page_id": "page-main",
+                        "browser_context_id": "CTX-1",
+                    },
+                }
+            )
+
+        borrowed: Any = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_drive_attach)
+            borrowed = await run.borrow(_Page())
+        assert borrowed is not None
+        bid = bid_box[0]
+
+        # 1. Unrelated CDP session on T-MAIN detaches: must NOT enqueue end=True.
+        browser_cdp.emit(
+            "Target.detachedFromTarget",
+            {"sessionId": "SID-UNRELATED", "targetId": "T-MAIN"},
+        )
+        while True:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame":
+                assert msg["params"].get("end") is not True
+                break
+
+        # 2. Child attaches under SID-MAIN, receives nested command (synthetic
+        #    wrapper ack suppressed), then detaches.
+        browser_cdp.emit(
+            "Target.receivedMessageFromTarget",
+            {
+                "sessionId": "SID-MAIN",
+                "message": json.dumps(
+                    {
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "SID-CHILD",
+                            "targetInfo": {"targetId": "T-CHILD"},
+                        },
+                    }
+                ),
+            },
+        )
+        while True:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame":
+                break
+
+        engine.send_json(
+            {
+                "method": "$/borrow_command",
+                "params": {
+                    "id": bid,
+                    "frame": json.dumps(
+                        {
+                            "id": 42,
+                            "sessionId": "SID-CHILD",
+                            "method": "Runtime.evaluate",
+                            "params": {"expression": "1+1"},
+                        }
+                    ),
+                },
+            }
+        )
+        while True:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame":
+                frame = json.loads(msg["params"]["frame"])
+                assert frame["id"] == 42
+                assert frame["sessionId"] == "SID-CHILD"
+                break
+
+        browser_cdp.emit(
+            "Target.receivedMessageFromTarget",
+            {
+                "sessionId": "SID-MAIN",
+                "message": json.dumps(
+                    {
+                        "method": "Target.detachedFromTarget",
+                        "params": {"sessionId": "SID-CHILD"},
+                    }
+                ),
+            },
+        )
+        while True:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame":
+                assert msg["params"].get("end") is not True
+                break
+
+        # Now SID-MAIN detaches -> MUST enqueue end=True.
+        browser_cdp.emit(
+            "Target.detachedFromTarget",
+            {"sessionId": "SID-MAIN", "targetId": "T-MAIN"},
+        )
+        saw_end = False
+        while not saw_end:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame" and msg["params"].get("end") is True:
+                saw_end = True
+        engine.send_json({"id": bid, "result": {"reason": "browser_closed"}})
+        for _ in range(5):
+            await anyio.lowlevel.checkpoint()
+        with pytest.raises(ClosedError):
+            await borrowed.content()
+
+        # 3. Page-only fallback mode forwards Fetch.requestPaused, Fetch.authRequired,
+        #    and Target.detachedFromTarget.
+        page_only_cdp = _FakeCdpSession(
+            lambda m, _p, _s: (
+                {"targetInfo": {"targetId": "T-PO", "browserContextId": "CTX-PO"}}
+                if m == "Target.getTargetInfo"
+                else {}
+            )
+        )
+
+        class _PageOnlyCtx:
+            async def new_cdp_session(self, page: object) -> _FakeCdpSession:
+                del page
+                return page_only_cdp
+
+        class _PageOnlyPage:
+            @property
+            def context(self) -> _PageOnlyCtx:
+                return _PageOnlyCtx()
+
+        po_bid_box: list[Any] = []
+
+        async def _accept_page_only() -> None:
+            req = await engine.next_msg()
+            assert req["method"] == "run.borrow"
+            po_bid = req["id"]
+            po_bid_box.append(po_bid)
+            engine.send_json(
+                {"method": "$/credit", "params": {"id": po_bid, "credits": 64}}
+            )
+            engine.send_json(
+                {
+                    "method": "$/borrow_ready",
+                    "params": {
+                        "id": po_bid,
+                        "session_id": "sess-po",
+                        "page_id": "page-po",
+                        "browser_context_id": "CTX-PO",
+                    },
+                }
+            )
+
+        po_borrowed: Any = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_accept_page_only)
+            po_borrowed = await run.borrow(_PageOnlyPage())
+        assert po_borrowed is not None
+
+        for ev_name in (
+            "Fetch.requestPaused",
+            "Fetch.authRequired",
+            "Target.detachedFromTarget",
+        ):
+            page_only_cdp.emit(ev_name, {"requestId": "req-1"})
+        seen_methods: set[str] = set()
+        while len(seen_methods) < 3:
+            msg = await engine.next_msg()
+            if msg["method"] == "$/borrow_frame" and "frame" in msg["params"]:
+                frame = json.loads(msg["params"]["frame"])
+                if isinstance(frame.get("method"), str):
+                    seen_methods.add(frame["method"])
+        assert seen_methods == {
+            "Fetch.requestPaused",
+            "Fetch.authRequired",
+            "Target.detachedFromTarget",
+        }
+
+        async def _close_po() -> None:
+            while True:
+                msg = await engine.next_msg()
+                if msg["method"] == "$/cancel" and msg["params"]["id"] == po_bid_box[0]:
+                    engine.send_json(
+                        {"id": po_bid_box[0], "result": {"reason": "cancelled"}}
+                    )
+                    return
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_close_po)
+            await po_borrowed.close()
+
+        # 4. Stream ending before $/borrow_ready maps to ClosedError (not RuntimeError).
+        early_cdp = _FakeCdpSession(lambda _m, _p, _s: {})
+
+        class _EarlyBrowser:
+            async def new_browser_cdp_session(self) -> _FakeCdpSession:
+                return early_cdp
+
+        async def _end_early() -> None:
+            while True:
+                msg = await engine.next_msg()
+                if msg["method"] == "run.borrow":
+                    engine.send_json(
+                        {"id": msg["id"], "result": {"reason": "browser_closed"}}
+                    )
+                    return
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_end_early)
+            with pytest.raises(ClosedError):
+                await run.borrow(_EarlyBrowser())
+        assert early_cdp.detached is True
+    finally:
+        await engine.aclose()
+        with contextlib.suppress(Exception):
+            await connection.close()

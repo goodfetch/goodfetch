@@ -118,9 +118,34 @@ class _SyncPupPage:
         return _SyncCdp()
 
 
+class _AsyncPwContextNoBrowser:
+    async def new_cdp_session(self, page: object) -> _AsyncCdp:
+        del page
+        return _AsyncCdp()
+
+
+class _AsyncPwPageNoBrowser:
+    @property
+    def context(self) -> _AsyncPwContextNoBrowser:
+        return _AsyncPwContextNoBrowser()
+
+
+class _SyncPwContextNoBrowser:
+    def new_cdp_session(self, page: object) -> _SyncCdp:
+        del page
+        return _SyncCdp()
+
+
+class _SyncPwPageNoBrowser:
+    @property
+    def context(self) -> _SyncPwContextNoBrowser:
+        return _SyncPwContextNoBrowser()
+
+
 async def check_async_borrow(
     run: AsyncRun,
     pw_page: _AsyncPwPage,
+    pw_page_no_browser: _AsyncPwPageNoBrowser,
     pup_page: _AsyncPupPage,
     pw_browser: _AsyncPwBrowser,
     pup_browser: _AsyncPupBrowser,
@@ -129,6 +154,7 @@ async def check_async_borrow(
 ) -> None:
     """AsyncRun.borrow narrows pages to AsyncPage and browsers to AsyncSession."""
     assert_type(await run.borrow(pw_page), AsyncPage)
+    assert_type(await run.borrow(pw_page_no_browser), AsyncPage)
     assert_type(await run.borrow(pup_page), AsyncPage)
     assert_type(await run.borrow(any_page), AsyncPage)
     assert_type(await run.borrow(pw_browser), AsyncSession)
@@ -141,6 +167,7 @@ async def check_async_borrow(
 def check_sync_borrow(
     run: Run,
     pw_page: _SyncPwPage,
+    pw_page_no_browser: _SyncPwPageNoBrowser,
     pup_page: _SyncPupPage,
     pw_browser: _SyncPwBrowser,
     pup_browser: _SyncPupBrowser,
@@ -149,6 +176,7 @@ def check_sync_borrow(
 ) -> None:
     """Sync Run.borrow narrows pages to Page and browsers to Session."""
     assert_type(run.borrow(pw_page), Page)
+    assert_type(run.borrow(pw_page_no_browser), Page)
     assert_type(run.borrow(pup_page), Page)
     assert_type(run.borrow(any_page), Page)
     assert_type(run.borrow(pw_browser), Session)

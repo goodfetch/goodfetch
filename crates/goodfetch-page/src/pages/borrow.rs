@@ -37,28 +37,74 @@ use crate::trace;
 const BORROW_INPUT_ROOM: usize = 64;
 
 /// RAII claim on a relayed browser's default context ID in `Sessions`'s
-/// engine-wide borrowed-browser table. Dropping it releases the claim even
-/// when `setup_borrow` fails or is cancelled mid-flight.
+/// engine-wide borrowed-browser table. Carries a unique [`BorrowedClaimToken`]
+/// so a delayed `Drop` can never decrement a freshly claimed borrow after the
+/// same `RunId` resumes, and uses `lock_on_drop` per ADR 0148.
 struct RelayedBrowserClaim {
     sessions: crate::sessions::Sessions,
     run_id: goodfetch_protocol::run::RunId,
     key: String,
+    token: crate::sessions::BorrowedClaimToken,
+    released: bool,
+}
+
+impl RelayedBrowserClaim {
+    /// Releases the claim eagerly on normal shutdown so any interrupted lock
+    /// surfaces normally instead of only on `Drop`.
+    fn release(mut self) {
+        self.released = true;
+        self.sessions
+            .release_relayed_browser_claim(&self.run_id, &self.key, self.token);
+    }
 }
 
 impl Drop for RelayedBrowserClaim {
     fn drop(&mut self) {
-        self.sessions
-            .release_relayed_browser_claim(&self.run_id, &self.key);
+        if !self.released {
+            self.sessions.release_relayed_browser_claim_on_drop(
+                &self.run_id,
+                &self.key,
+                self.token,
+            );
+        }
     }
 }
 
-/// Output of `Pages::setup_borrow`, keeping the RAII browser claim alive for
-/// the full lifetime of the `run.borrow` call.
+/// RAII guard unregistering a relayed `BorrowedBrowser` from its Session's
+/// `Seat::relayed_browsers` if `setup_borrow` fails or is cancelled after
+/// `open_relayed_session` registered it.
+struct RelayedBrowserRegistration {
+    sessions: crate::sessions::Sessions,
+    session_id: goodfetch_protocol::page::SessionId,
+    browser: Arc<BorrowedBrowser>,
+    released: bool,
+}
+
+impl RelayedBrowserRegistration {
+    fn release(mut self) {
+        self.released = true;
+        self.sessions
+            .release_relayed_browser(&self.session_id, &self.browser);
+    }
+}
+
+impl Drop for RelayedBrowserRegistration {
+    fn drop(&mut self) {
+        if !self.released {
+            self.sessions
+                .release_relayed_browser_on_drop(&self.session_id, &self.browser);
+        }
+    }
+}
+
+/// Output of `Pages::setup_borrow`, keeping the RAII browser claim and seat
+/// registration alive for the full lifetime of the `run.borrow` call.
 struct SetupBorrow {
     session_id: goodfetch_protocol::page::SessionId,
     page_id: Option<goodfetch_protocol::page::PageId>,
     browser_context_id: String,
     browser_claim: RelayedBrowserClaim,
+    browser_registration: RelayedBrowserRegistration,
 }
 
 /// Registers the `run.borrow` handler.
@@ -139,6 +185,7 @@ impl Pages {
             page_id,
             browser_context_id,
             browser_claim,
+            browser_registration,
         } = match setup_result {
             Ok(ready) => ready,
             Err(error) => {
@@ -190,10 +237,9 @@ impl Pages {
         {
             self.sessions.mark_borrowed_page_closed(pid).await;
         }
-        self.sessions
-            .release_relayed_browser(&session_id, &borrowed_browser);
+        browser_registration.release();
         borrowed_browser.stop().await;
-        drop(browser_claim);
+        browser_claim.release();
         Ok(BorrowEnded {
             reason: reason.to_owned(),
         })
@@ -252,13 +298,15 @@ impl Pages {
                     )
                 }
             };
-        let key = self
+        let (key, token) = self
             .sessions
             .claim_relayed_browser(&params.run_id, &default_browser_context_id)?;
         let browser_claim = RelayedBrowserClaim {
             sessions: self.sessions.clone(),
             run_id: params.run_id.clone(),
             key,
+            token,
+            released: false,
         };
         let session_id = self
             .sessions
@@ -270,6 +318,12 @@ impl Pages {
                 context,
             )
             .await?;
+        let browser_registration = RelayedBrowserRegistration {
+            sessions: self.sessions.clone(),
+            session_id: session_id.clone(),
+            browser: Arc::clone(borrowed_browser),
+            released: false,
+        };
         let page_id = match &params.target_id {
             Some(target_id) => Some(
                 self.sessions
@@ -288,6 +342,7 @@ impl Pages {
             page_id,
             browser_context_id,
             browser_claim,
+            browser_registration,
         })
     }
 
@@ -468,7 +523,7 @@ fn check_borrow_browser(browser: Option<&str>) -> Result<(), CallError> {
     let lower = browser.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "" | "chromium" | "chrome" | "edge" | "brave" | "msedge"
+        "" | "chromium" | "chromium-headless-shell" | "chrome" | "edge" | "brave" | "msedge"
     ) {
         return Ok(());
     }

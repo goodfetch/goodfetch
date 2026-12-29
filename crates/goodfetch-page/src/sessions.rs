@@ -126,6 +126,7 @@ use tracing::Instrument as _;
 
 use crate::sync::AsyncMutex as Mutex;
 
+pub(crate) use self::index::BorrowedClaimToken;
 use self::index::{HeldPages, Index, RelayedOpen};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
 pub(crate) use self::lifecycle::PageEvent;
@@ -379,10 +380,11 @@ struct Session {
     /// its source kind so `session.save_identity` refuses it with
     /// `session_not_savable` and names the import that works instead.
     borrowed_source: Option<&'static str>,
-    /// Engine-wide borrowed browser claim key held by this Session until close
-    /// (set eagerly for `running_browser` and `/devtools/browser/<id>` `cdp_url`,
-    /// or lazily once an `http(s)://` `cdp_url` reaches a single browser).
-    borrowed_browser_key: crate::sync::Mutex<Option<String>>,
+    /// Engine-wide borrowed browser claim `(key, token)` held by this Session
+    /// until close (set eagerly for `running_browser` and
+    /// `/devtools/browser/<id>` `cdp_url`, or lazily once an `http(s)://`
+    /// `cdp_url` reaches a single browser).
+    borrowed_browser_key: crate::sync::Mutex<Option<(String, index::BorrowedClaimToken)>>,
     /// Set once a Borrowed browser Session has claimed any underlying single
     /// browser instance and activated its external-driver guard (or confirmed
     /// none is required).
@@ -644,7 +646,7 @@ struct OpenSessionInit {
     fingerprint: Option<FingerprintPlan>,
     human_input: Option<human_input::Plan>,
     interception: Arc<SessionInterception>,
-    borrowed_browser_key: Option<String>,
+    borrowed_browser_key: Option<(String, index::BorrowedClaimToken)>,
     identity: SessionIdentityInit,
     pool_id: Option<SessionId>,
     window: Window,
@@ -1060,7 +1062,7 @@ impl Session {
             .is_some_and(|target| !target.cdp_url.exclusive)
     }
 
-    fn take_borrowed_browser_key(&self) -> Option<String> {
+    fn take_borrowed_browser_key(&self) -> Option<(String, index::BorrowedClaimToken)> {
         self.borrowed_browser_key.lock().take()
     }
 
@@ -2371,9 +2373,9 @@ impl Sessions {
     }
 
     fn release_borrowed_browser_key(&self, open: &Session) {
-        if let Some(key) = open.take_borrowed_browser_key() {
+        if let Some((key, token)) = open.take_borrowed_browser_key() {
             self.index
-                .release_borrowed_browser(open.run.identity.id(), &key);
+                .release_borrowed_browser(open.run.identity.id(), &key, token);
         }
     }
 
@@ -3247,12 +3249,13 @@ impl Sessions {
 
     /// Claims a relayed browser (identified by its browser-wide default context
     /// ID) for `run_id` so a second Run borrowing the same browser fails with
-    /// `browser_borrowed` (ADRs 0056 and 0089).
+    /// `browser_borrowed` (ADRs 0056 and 0089). Returns `(key, token)` so only
+    /// this exact claim can release it.
     pub(crate) fn claim_relayed_browser(
         &self,
         run_id: &RunId,
         default_browser_context_id: &str,
-    ) -> Result<String, CallError> {
+    ) -> Result<(String, index::BorrowedClaimToken), CallError> {
         self.index.claim_borrowed_key(
             run_id,
             format!("client_browser:{default_browser_context_id}"),
@@ -3260,10 +3263,26 @@ impl Sessions {
         )
     }
 
-    /// Releases one relayed-browser claim held by `run_id` when a `run.borrow`
-    /// call ends or fails setup.
-    pub(crate) fn release_relayed_browser_claim(&self, run_id: &RunId, key: &str) {
-        self.index.release_borrowed_browser(run_id, key);
+    /// Releases one relayed-browser claim held by `run_id` on normal exit.
+    pub(crate) fn release_relayed_browser_claim(
+        &self,
+        run_id: &RunId,
+        key: &str,
+        token: index::BorrowedClaimToken,
+    ) {
+        self.index.release_borrowed_browser(run_id, key, token);
+    }
+
+    /// Releases one relayed-browser claim from `Drop` using `lock_on_drop`
+    /// so unwinding past an interrupted lock never aborts (ADR 0148).
+    pub(crate) fn release_relayed_browser_claim_on_drop(
+        &self,
+        run_id: &RunId,
+        key: &str,
+        token: index::BorrowedClaimToken,
+    ) {
+        self.index
+            .release_borrowed_browser_on_drop(run_id, key, token);
     }
 
     /// Unregisters one `run.borrow()` relayed browser from `session` when that
@@ -3275,6 +3294,18 @@ impl Sessions {
     ) {
         if let Some(open) = self.index.session(session) {
             open.seat.release_relayed_browser(browser);
+        }
+    }
+
+    /// Unregisters one `run.borrow()` relayed browser from `session` from
+    /// `Drop` using `lock_on_drop` (ADR 0148).
+    pub(crate) fn release_relayed_browser_on_drop(
+        &self,
+        session: &SessionId,
+        browser: &Arc<crate::cdp::driver::BorrowedBrowser>,
+    ) {
+        if let Some(open) = self.index.session_on_drop(session) {
+            open.seat.release_relayed_browser_on_drop(browser);
         }
     }
 

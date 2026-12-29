@@ -40,6 +40,7 @@ import anyio
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.generated.errors import (
     BorrowRequiresCDPError,
+    ClosedError,
     SettingInvalidError,
 )
 from goodfetch_collie_client.goodfetch_error import runtime_message
@@ -101,6 +102,8 @@ _PAGE_FALLBACK_EVENTS: tuple[str, ...] = (
     "Page.javascriptDialogClosed",
     "Page.lifecycleEvent",
     "Page.windowOpen",
+    "Fetch.requestPaused",
+    "Fetch.authRequired",
     "Network.requestWillBeSent",
     "Network.responseReceived",
     "Network.loadingFinished",
@@ -113,6 +116,7 @@ _PAGE_FALLBACK_EVENTS: tuple[str, ...] = (
     "DOM.documentUpdated",
     "Inspector.detached",
     "Inspector.targetCrashed",
+    "Target.detachedFromTarget",
 )
 
 
@@ -160,22 +164,12 @@ class AsyncBorrowableContext(Protocol):
         """Opens a CDP session attached to `page`."""
         ...
 
-    @property
-    def browser(self) -> AsyncBorrowableBrowser | None:
-        """Owning browser when available, or `None`."""
-        ...
-
 
 class BorrowableContext(Protocol):
     """Minimal sync Playwright browser-context shape for `Run.borrow(page)`."""
 
     def new_cdp_session(self, page: Never) -> BorrowableCDPSession:
         """Opens a CDP session attached to `page`."""
-        ...
-
-    @property
-    def browser(self) -> BorrowableBrowser | None:
-        """Owning browser when available, or `None`."""
         ...
 
 
@@ -800,7 +794,11 @@ async def start_borrow(
     unsubscribes: list[Callable[[], None]] = []
     attached_targets: dict[str, str] = {}
     parent_sessions: dict[str, str] = {}
+    synthetic_nested_ids: set[int] = set()
+    next_nested_id = 1_000_000_000
     borrowed_page_session_id: str | None = None
+    driver_started = anyio.Event()
+    stream_scope_box: list[anyio.CancelScope | None] = [None]
 
     def _enqueue_frame(frame: str) -> None:
         if relay_ended or end_queued:
@@ -817,11 +815,15 @@ async def start_borrow(
             frame_send.send_nowait(("end", ""))
 
     async def _send_nested_command(target_session_id: str, payload: str) -> None:
+        nonlocal next_nested_id
         parent = parent_sessions.get(target_session_id)
         if parent is not None:
+            wrapper_id = next_nested_id
+            next_nested_id += 1
+            synthetic_nested_ids.add(wrapper_id)
             wrapped = json.dumps(
                 {
-                    "id": 0,
+                    "id": wrapper_id,
                     "method": "Target.sendMessageToTarget",
                     "params": {"sessionId": target_session_id, "message": payload},
                 }
@@ -1008,6 +1010,15 @@ async def start_borrow(
                 with contextlib.suppress(ValueError):
                     parsed_msg = object_members(json.loads(message))
                     if parsed_msg is not None:
+                        response_id = parsed_msg.get("id")
+                        if (
+                            isinstance(response_id, int)
+                            and not isinstance(response_id, bool)
+                            and parsed_msg.get("method") is None
+                            and response_id in synthetic_nested_ids
+                        ):
+                            synthetic_nested_ids.discard(response_id)
+                            return
                         inner_method = parsed_msg.get("method")
                         inner_params = object_members(parsed_msg.get("params"))
                         if (
@@ -1017,6 +1028,14 @@ async def start_borrow(
                         ):
                             parent_sessions[cast("str", inner_params["sessionId"])] = (
                                 sid
+                            )
+                        elif (
+                            inner_method == "Target.detachedFromTarget"
+                            and inner_params is not None
+                            and isinstance(inner_params.get("sessionId"), str)
+                        ):
+                            parent_sessions.pop(
+                                cast("str", inner_params["sessionId"]), None
                             )
                         elif (
                             inner_method == "Target.receivedMessageFromTarget"
@@ -1072,7 +1091,8 @@ async def start_borrow(
                             if isinstance(sid, str) and isinstance(tid, str):
                                 attached_targets[sid] = tid
                                 if (
-                                    opened.target_info is not None
+                                    borrowed_page_session_id is None
+                                    and opened.target_info is not None
                                     and tid == opened.target_info.target_id
                                 ):
                                     borrowed_page_session_id = sid
@@ -1080,24 +1100,19 @@ async def start_borrow(
                             sid_raw = members.get("sessionId")
                             sid = sid_raw if isinstance(sid_raw, str) else None
                             tid_raw = members.get("targetId")
-                            tid = (
-                                tid_raw
-                                if isinstance(tid_raw, str)
-                                else (
-                                    attached_targets.get(sid)
-                                    if sid is not None
-                                    else None
-                                )
-                            )
+                            tid = tid_raw if isinstance(tid_raw, str) else None
                             if sid is not None:
                                 attached_targets.pop(sid, None)
-                            if opened.target_info is not None and (
-                                (
+                                parent_sessions.pop(sid, None)
+                            detached_borrowed = opened.target_info is not None and (
+                                sid == borrowed_page_session_id
+                                if sid is not None
+                                else (
                                     tid is not None
                                     and tid == opened.target_info.target_id
                                 )
-                                or (sid is not None and sid == borrowed_page_session_id)
-                            ):
+                            )
+                            if detached_borrowed:
                                 borrowed_page_session_id = None
                                 _enqueue_end()
 
@@ -1266,7 +1281,15 @@ async def start_borrow(
 
     async def _cancel_pump() -> None:
         await cancel_requested.wait()
-        await sent_event.wait()
+        if not sent_event.is_set():
+            # Request is still queued behind `max_calls_in_flight` (or not yet
+            # written): cancel the `connection.stream()` scope directly so
+            # `_rpc.Channel.stream` unqueues it unsent instead of waiting
+            # forever on `sent_event`.
+            scope = stream_scope_box[0]
+            if scope is not None:
+                scope.cancel()
+            return
         call_id = call_id_box[0]
         if call_id is not None and not relay_ended:
             with contextlib.suppress(Exception):
@@ -1275,15 +1298,20 @@ async def start_borrow(
     async def _driver() -> None:
         nonlocal relay_ended
         _register_cdp_listeners()
+        driver_started.set()
         try:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(_frame_pump)
                 tg.start_soon(_command_pump, tg)
                 tg.start_soon(_cancel_pump)
                 try:
-                    await connection.stream(
-                        "run.borrow", wire_params, _on_notified, sent=_on_sent
-                    )
+                    with anyio.CancelScope() as stream_scope:
+                        stream_scope_box[0] = stream_scope
+                        if cancel_requested.is_set() and not sent_event.is_set():
+                            stream_scope.cancel()
+                        await connection.stream(
+                            "run.borrow", wire_params, _on_notified, sent=_on_sent
+                        )
                 except BaseException as error:
                     if not ready_event.is_set():
                         setup_error.append(error)
@@ -1291,11 +1319,22 @@ async def start_borrow(
                     else:
                         _logger.debug("run.borrow stream ended with error: %s", error)
                 finally:
+                    stream_scope_box[0] = None
                     if not ready_event.is_set():
+                        fix = (
+                            "Borrow an open page or browser and keep it open"
+                            " until `run.borrow()` resolves."
+                        )
                         setup_error.append(
-                            RuntimeError(
-                                "run.borrow ended before the engine announced"
-                                " $/borrow_ready"
+                            ClosedError(
+                                runtime_message(
+                                    "the borrowed page or browser closed before"
+                                    " the borrow attached",
+                                    operation="run.borrow",
+                                    fix=fix,
+                                ),
+                                operation="run.borrow",
+                                fix=fix,
                             )
                         )
                         ready_event.set()
@@ -1311,7 +1350,9 @@ async def start_borrow(
                     undo()
                 unsubscribes.clear()
                 frame_send.close()
+                frame_recv.close()
                 cmd_send.close()
+                cmd_recv.close()
                 credit_send.close()
                 credit_recv.close()
                 await _detach_quietly(opened.session)
@@ -1328,6 +1369,11 @@ async def start_borrow(
     except BaseException:
         cancel_requested.set()
         with anyio.CancelScope(shield=True):
+            await driver_started.wait()
+            if not sent_event.is_set():
+                scope = stream_scope_box[0]
+                if scope is not None:
+                    scope.cancel()
             await done_event.wait()
         raise
 

@@ -4913,11 +4913,19 @@ async fn borrowed_browser_reopen_conflict(
     let open4 = reopened.index.session(&s4).expect("s4 reopened");
 
     let s1_reopen_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
-    let s1_key = open1.borrowed_browser_key.lock().clone();
+    let s1_key = open1
+        .borrowed_browser_key
+        .lock()
+        .as_ref()
+        .map(|(key, _)| key.clone());
     let s1_ext_driver = open1.external_driver.get().is_some();
 
     let s2_reopen_err = open2.reopen_failed.get().map(|e| e.code().to_owned());
-    let s2_key = open2.borrowed_browser_key.lock().clone();
+    let s2_key = open2
+        .borrowed_browser_key
+        .lock()
+        .as_ref()
+        .map(|(key, _)| key.clone());
     let s2_ext_driver = open2.external_driver.get().is_some();
     let s2_get_err = reopened
         .get_cookies(&s2, &context)
@@ -4926,18 +4934,26 @@ async fn borrowed_browser_reopen_conflict(
         .map(|e| e.code().to_owned());
 
     let s3_reopen_err = open3.reopen_failed.get().map(|e| e.code().to_owned());
-    let s3_key = open3.borrowed_browser_key.lock().clone();
+    let s3_key = open3
+        .borrowed_browser_key
+        .lock()
+        .as_ref()
+        .map(|(key, _)| key.clone());
     let s3_ext_driver = open3.external_driver.get().is_some();
 
     let s4_reopen_err = open4.reopen_failed.get().map(|e| e.code().to_owned());
-    let s4_key = open4.borrowed_browser_key.lock().clone();
+    let s4_key = open4
+        .borrowed_browser_key
+        .lock()
+        .as_ref()
+        .map(|(key, _)| key.clone());
     let s4_ext_driver = open4.external_driver.get().is_some();
 
     let (shared_owner, shared_count, failed_claimed) = {
         let entries = reopened.index.entries();
         let shared = entries.borrowed_browsers.get(&shared_key);
-        let owner = shared.map(|(owner, _)| owner.as_str().to_owned());
-        let count = shared.map(|(_, count)| *count);
+        let owner = shared.map(|entry| entry.owner.as_str().to_owned());
+        let count = shared.map(|entry| entry.claims.len());
         let failed = entries.borrowed_browsers.contains_key(&failed_key);
         (owner, count, failed)
     };
@@ -7890,5 +7906,95 @@ fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
         poisoned_read.is_err(),
         "subsequent reads must panic instead of reading interrupted membership state"
     );
+    rt.block_on(owner.stop());
+}
+
+/// Regression for #1329 R1 blocker 6 (ADR 0148 + unique claim tokens):
+/// - `release_borrowed_browser_on_drop` does not double-panic/abort when the
+///   membership lock was interrupted by a panic;
+/// - releasing a stale claim token from an earlier Run epoch never decrements
+///   or removes a newer claim held by the same `RunId` after `run_ended` +
+///   immediate resume.
+#[test]
+fn borrowed_browser_claim_token_isolation_and_drop_on_interrupted_lock() {
+    struct DropReleaser {
+        index: super::Index,
+        run_id: RunId,
+        key: String,
+        token: super::BorrowedClaimToken,
+    }
+    impl Drop for DropReleaser {
+        fn drop(&mut self) {
+            self.index
+                .release_borrowed_browser_on_drop(&self.run_id, &self.key, self.token);
+        }
+    }
+
+    let owner =
+        goodfetch_engine::tasks::TaskOwner::root(goodfetch_engine::tasks::BlockingPolicy::Inline);
+    let index = super::Index::owned(owner.state_owner());
+    let run1 = RunId::parse("run-borrow-epoch-1").unwrap();
+    let run2 = RunId::parse("run-borrow-epoch-2").unwrap();
+    let key = "client_browser:DEFAULT".to_owned();
+
+    // Claim 1 before run_ended (simulates borrow before `run.abort`).
+    let (claimed_key_1, stale_token) = index
+        .claim_borrowed_key(&run1, key.clone(), "client_browser")
+        .expect("initial claim");
+    assert_eq!(claimed_key_1, key);
+
+    // Run ends: clears all claims for `run1`.
+    let _ = index.run_ended(&run1);
+
+    // Same `run1` immediately resumes and acquires fresh claim 2.
+    let (_claimed_key_2, fresh_token) = index
+        .claim_borrowed_key(&run1, key.clone(), "client_browser")
+        .expect("resumed claim");
+    assert_ne!(stale_token, fresh_token);
+
+    // Delayed Drop of the old borrow releases `stale_token`: must NOT affect
+    // `fresh_token`!
+    index.release_borrowed_browser_on_drop(&run1, &key, stale_token);
+
+    // A second Run must still be refused with `browser_borrowed`.
+    let err = index
+        .claim_borrowed_key(&run2, key.clone(), "client_browser")
+        .expect_err("stale release must not drop fresh claim");
+    assert_eq!(err.code(), "browser_borrowed");
+
+    // Releasing `fresh_token` frees the browser for `run2`.
+    index.release_borrowed_browser(&run1, &key, fresh_token);
+    let (_, run2_token) = index
+        .claim_borrowed_key(&run2, key.clone(), "client_browser")
+        .expect("run2 claims once fresh token released");
+
+    // Now poison the membership lock and verify `release_borrowed_browser_on_drop`
+    // does not double-panic/abort while unwinding (ADR 0148): `lock_on_drop`
+    // returns `None` when `std::thread::panicking()` is true and still panics
+    // outside an unwind so interrupted state is never silently ignored.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = index.entries();
+        panic!("simulated panic while holding membership lock");
+    }));
+    assert!(panicked.is_err());
+
+    let unwind_with_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _releaser = DropReleaser {
+            index: index.clone(),
+            run_id: run2.clone(),
+            key: key.clone(),
+            token: run2_token,
+        };
+        panic!("unrelated panic unwinding past interrupted membership lock");
+    }));
+    assert!(
+        unwind_with_drop.is_err(),
+        "unwinding must propagate original panic without double-panic abort"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(owner.stop());
 }

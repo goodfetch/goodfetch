@@ -1321,8 +1321,13 @@ class AsyncRun(AsyncRunMembers):
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
-        Take turns driving the page (ADR 0114): do not interleave Playwright or
-        Puppeteer commands on the same page while a Collie call is in flight.
+        Turn-taking rule (ADR 0114): on a borrowed page, the program and Collie
+        take turns — await each Collie call before the crawler's own driver acts
+        on that page again. The other driver's keystrokes, pointer moves, DOM
+        writes within a document, and same-document navigations are invisible to
+        Collie; an AI verb whose document a navigation it did not start replaces
+        fails with `page_navigated_during_call`. `borrow()` has no `exclusive`
+        option; `exclusive` stays a `cdp_url` declaration.
 
         Keeps: the Effect journal, Plans, Success checks, Usage, and Limits.
         Loses: the Guard's guarantee, typed Secrets (`secret_input_refused`),
@@ -1669,8 +1674,13 @@ class Run(RunMembers):
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
-        Take turns driving the page (ADR 0114): do not interleave Playwright or
-        Puppeteer commands on the same page while a Collie call is in flight.
+        Turn-taking rule (ADR 0114): on a borrowed page, the program and Collie
+        take turns — await each Collie call before the crawler's own driver acts
+        on that page again. The other driver's keystrokes, pointer moves, DOM
+        writes within a document, and same-document navigations are invisible to
+        Collie; an AI verb whose document a navigation it did not start replaces
+        fails with `page_navigated_during_call`. `borrow()` has no `exclusive`
+        option; `exclusive` stays a `cdp_url` declaration.
 
         Keeps: the Effect journal, Plans, Success checks, Usage, and Limits.
         Loses: the Guard's guarantee, typed Secrets (`secret_input_refused`),

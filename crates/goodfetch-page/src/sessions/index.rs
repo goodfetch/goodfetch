@@ -40,6 +40,17 @@ pub(super) struct Index {
     watched: WatchedTabs,
 }
 
+/// Opaque unique token identifying one borrowed-browser claim in [`Entries`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BorrowedClaimToken(u64);
+
+/// Active claims on a single borrowed browser target owned by one Run.
+#[derive(Debug)]
+pub(super) struct BorrowedBrowserClaims {
+    pub(super) owner: RunId,
+    /// Active claim tokens for this browser under `owner`.
+    pub(super) claims: std::collections::BTreeSet<BorrowedClaimToken>,
+}
 /// Outcome of [`Index::open_relayed_session`].
 pub(super) enum RelayedOpen {
     /// An existing non-stopped relayed Session already maps this browser context.
@@ -72,10 +83,15 @@ pub(super) struct Entries {
     /// raises, by its ID with its Run's, until its Run ends (ADR 0148).
     panicked: BTreeMap<SessionId, (RunId, CallError)>,
     /// Borrowed browsers currently held by live Runs, keyed by canonical target
-    /// identity (`running_browser` data dir or normalized `cdp_url`), with
-    /// `(owning_run_id, open_session_count)` so a second Run is refused with
-    /// `browser_borrowed` (ADR 0056; ticket #742).
-    pub(super) borrowed_browsers: BTreeMap<String, (RunId, usize)>,
+    /// identity (`running_browser` data dir, normalized `cdp_url`, or relayed
+    /// `client_browser:<default_context_id>`), tracking the owning Run and each
+    /// active claim's unique [`BorrowedClaimToken`] so a second Run is refused
+    /// with `browser_borrowed` and a stale claim's release can never decrement
+    /// a newer claim after the same Run resumes (ADR 0056; ticket #742).
+    pub(super) borrowed_browsers: BTreeMap<String, BorrowedBrowserClaims>,
+    /// Monotonic counter for [`BorrowedClaimToken`], mutated solely under the
+    /// membership mutex.
+    next_borrowed_claim_token: u64,
     /// Per-Run registries of staged upload files in `<run_folder>/uploads/`
     /// (ADRs 0056 and 0085), shared across every `run.upload_file`,
     /// `locator.set_input_files`, and `file_chooser.set_files` call of a Run.
@@ -101,7 +117,7 @@ impl Entries {
         &mut self,
         run_id: &RunId,
         target: &BorrowedTarget,
-    ) -> Result<Option<String>, CallError> {
+    ) -> Result<Option<(String, BorrowedClaimToken)>, CallError> {
         let Some(key) = borrowed_browser_key(target) else {
             return Ok(None);
         };
@@ -114,13 +130,16 @@ impl Entries {
         run_id: &RunId,
         key: String,
         source_kind: &str,
-    ) -> Result<String, CallError> {
-        if let Some((owner, count)) = self.borrowed_browsers.get_mut(&key) {
-            if owner != run_id {
+    ) -> Result<(String, BorrowedClaimToken), CallError> {
+        self.next_borrowed_claim_token += 1;
+        let token = BorrowedClaimToken(self.next_borrowed_claim_token);
+        if let Some(entry) = self.borrowed_browsers.get_mut(&key) {
+            if entry.owner != *run_id {
                 return Err(CallError::new(
                     &goodfetch_protocol::page::session::BROWSER_BORROWED,
                     format!(
-                        "Browser `{key}` is already borrowed by Run `{owner}`; finish that Run or import cookies via `installed_browser` or `state_file`."
+                        "Browser `{key}` is already borrowed by Run `{}`; finish that Run or import cookies via `installed_browser` or `state_file`.",
+                        entry.owner
                     ),
                     &goodfetch_protocol::page::session::BrowserBorrowedDetails {
                         target: key,
@@ -130,19 +149,26 @@ impl Entries {
                     },
                 ));
             }
-            *count += 1;
-            return Ok(key);
+            entry.claims.insert(token);
+            return Ok((key, token));
         }
-        self.borrowed_browsers
-            .insert(key.clone(), (run_id.clone(), 1));
-        Ok(key)
+        let mut claims = std::collections::BTreeSet::new();
+        claims.insert(token);
+        self.borrowed_browsers.insert(
+            key.clone(),
+            BorrowedBrowserClaims {
+                owner: run_id.clone(),
+                claims,
+            },
+        );
+        Ok((key, token))
     }
 
-    fn release_borrowed_browser(&mut self, run_id: &RunId, key: &str) {
-        let remove = if let Some((owner, count)) = self.borrowed_browsers.get_mut(key) {
-            if owner == run_id {
-                *count = count.saturating_sub(1);
-                *count == 0
+    fn release_borrowed_browser(&mut self, run_id: &RunId, key: &str, token: BorrowedClaimToken) {
+        let remove = if let Some(entry) = self.borrowed_browsers.get_mut(key) {
+            if entry.owner == *run_id {
+                entry.claims.remove(&token);
+                entry.claims.is_empty()
             } else {
                 false
             }
@@ -303,20 +329,39 @@ impl Index {
         Some((id, open))
     }
 
-    /// Claims `key` for `run_id` in the engine-wide borrowed-browser table.
+    /// Claims `key` for `run_id` in the engine-wide borrowed-browser table,
+    /// returning `(key, token)` so only this exact claim can release it.
     pub(super) fn claim_borrowed_key(
         &self,
         run_id: &RunId,
         key: String,
         source_kind: &str,
-    ) -> Result<String, CallError> {
+    ) -> Result<(String, BorrowedClaimToken), CallError> {
         self.entries().claim_borrowed_key(run_id, key, source_kind)
     }
 
-    /// Releases `key` held by `run_id` from the engine-wide borrowed-browser
-    /// table.
-    pub(super) fn release_borrowed_browser(&self, run_id: &RunId, key: &str) {
-        self.entries().release_borrowed_browser(run_id, key);
+    /// Releases `token` for `key` held by `run_id` from the engine-wide
+    /// borrowed-browser table.
+    pub(super) fn release_borrowed_browser(
+        &self,
+        run_id: &RunId,
+        key: &str,
+        token: BorrowedClaimToken,
+    ) {
+        self.entries().release_borrowed_browser(run_id, key, token);
+    }
+
+    /// Releases `token` for `key` from a `Drop` implementation without
+    /// panicking on an interrupted lock (ADR 0148).
+    pub(super) fn release_borrowed_browser_on_drop(
+        &self,
+        run_id: &RunId,
+        key: &str,
+        token: BorrowedClaimToken,
+    ) {
+        if let Some(mut entries) = self.entries.lock_on_drop() {
+            entries.release_borrowed_browser(run_id, key, token);
+        }
     }
 
     /// Returns the existing [`RunUploads`](crate::uploads::RunUploads) registry
@@ -372,6 +417,14 @@ impl Index {
         self.entries().sessions.get(session).cloned()
     }
 
+    /// The open Session `session`, safe to call from `Drop` without panicking
+    /// on an interrupted lock (ADR 0148).
+    pub(super) fn session_on_drop(&self, session: &SessionId) -> Option<Arc<Session>> {
+        self.entries
+            .lock_on_drop()
+            .and_then(|entries| entries.sessions.get(session).cloned())
+    }
+
     /// Atomically verifies `identity`'s Run is still live, claims `borrowed`
     /// if present, builds the [`Session`] via `build`, and indexes it under
     /// `session`. Notifies [`WatchedTabs`] strictly outside the lock.
@@ -380,7 +433,7 @@ impl Index {
         identity: &RunIdentity,
         session: &SessionId,
         borrowed: Option<&BorrowedTarget>,
-        build: impl FnOnce(&RunSessions, Option<String>) -> (Arc<Session>, T),
+        build: impl FnOnce(&RunSessions, Option<(String, BorrowedClaimToken)>) -> (Arc<Session>, T),
     ) -> Result<(Arc<Session>, T), CallError> {
         let result = {
             let mut entries = self.entries();
@@ -464,8 +517,8 @@ impl Index {
                     && let Some(target) = open.recorded_source_base.borrowed.as_ref()
                 {
                     match entries.claim_borrowed_browser(run_id, target) {
-                        Ok(Some(key)) => {
-                            open.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
+                        Ok(Some(claim)) => {
+                            open.borrowed_browser_key = crate::sync::Mutex::new(Some(claim));
                             if target.cdp_url.exclusive {
                                 let _ = open.borrowed_browser_verified.set(());
                             } else {
@@ -527,7 +580,7 @@ impl Index {
         &self,
         session: &SessionId,
         open: &Session,
-        borrowed_key: Option<String>,
+        borrowed_claim: Option<(String, BorrowedClaimToken)>,
         record_closed: bool,
     ) {
         let (removed_session, removed_holders) = {
@@ -535,8 +588,8 @@ impl Index {
             if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
                 runs.closed.insert(open.position);
             }
-            if let Some(key) = borrowed_key {
-                entries.release_borrowed_browser(open.run.identity.id(), &key);
+            if let Some((key, token)) = borrowed_claim {
+                entries.release_borrowed_browser(open.run.identity.id(), &key, token);
             }
             entries.remove_session_entries(session, open)
         };
@@ -557,7 +610,9 @@ impl Index {
             let mut entries = self.entries();
             let runs = entries.runs.remove(run);
             let removed_uploads = entries.uploads.remove(run);
-            entries.borrowed_browsers.retain(|_, (r, _)| r != run);
+            entries
+                .borrowed_browsers
+                .retain(|_, claim| claim.owner != *run);
 
             let crashed_keys: Vec<PageId> = entries
                 .crashed

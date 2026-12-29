@@ -1836,16 +1836,17 @@ impl Seat {
             .and_then(|browser| browser.reached_browser_key())
     }
 
-    /// Whether all of this Seat's Borrowed browsers have stopped.
+    /// Whether all of this Seat's Borrowed browsers have stopped or lost their
+    /// connection.
     pub(crate) fn is_borrowed_stopped(&self) -> bool {
         let relayed = lock(&self.shared.relayed_browsers);
         if !relayed.is_empty() {
-            return relayed.iter().all(|browser| browser.is_stopped());
+            return relayed.iter().all(|browser| browser.is_lost());
         }
         self.shared
             .borrowed
             .as_ref()
-            .is_some_and(|browser| browser.is_stopped())
+            .is_some_and(|browser| browser.is_lost())
     }
 
     /// Registers an additional `run.borrow()` relayed browser sharing this
@@ -1858,6 +1859,15 @@ impl Seat {
     /// Unregisters a `run.borrow()` relayed browser when that borrow call ends.
     pub(crate) fn release_relayed_browser(&self, browser: &Arc<BorrowedBrowser>) {
         lock(&self.shared.relayed_browsers).retain(|b| !Arc::ptr_eq(b, browser));
+    }
+
+    /// Unregisters a `run.borrow()` relayed browser from `Drop` using
+    /// `lock_on_drop` so unwinding past an interrupted lock never aborts
+    /// (ADR 0148).
+    pub(crate) fn release_relayed_browser_on_drop(&self, browser: &Arc<BorrowedBrowser>) {
+        if let Some(mut relayed) = self.shared.relayed_browsers.lock_on_drop() {
+            relayed.retain(|b| !Arc::ptr_eq(b, browser));
+        }
     }
 
     /// Attaches to an existing page target on a specific `run.borrow()` relayed
@@ -2312,7 +2322,7 @@ impl SeatShared {
             // in the same context, re-seat on a live sibling relayed browser.
             let live_sibling = lock(&self.relayed_browsers)
                 .iter()
-                .find(|b| !b.is_stopped())
+                .find(|b| !b.is_lost())
                 .cloned();
             if let Some(borrowed) = live_sibling {
                 let driver = Arc::new(SessionDriver::new(
@@ -2340,7 +2350,7 @@ impl SeatShared {
         if let Some(borrowed) = &self.borrowed {
             let active = lock(&self.relayed_browsers)
                 .iter()
-                .find(|b| !b.is_stopped())
+                .find(|b| !b.is_lost())
                 .cloned()
                 .unwrap_or_else(|| Arc::clone(borrowed));
             let driver = Arc::new(SessionDriver::new(

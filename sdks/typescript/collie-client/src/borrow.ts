@@ -10,6 +10,7 @@ import type { ClientConnection, Stream } from "./client-connection.ts";
 import { isRecord, type MessageId } from "./framing.ts";
 import {
   BorrowRequiresCDPError,
+  ClosedError,
   SettingInvalidError,
   type PageId,
   type SessionId,
@@ -47,6 +48,7 @@ const PAGE_FALLBACK_EVENTS: readonly string[] = [
   "Runtime.executionContextsCleared",
   "Runtime.consoleAPICalled",
   "Fetch.requestPaused",
+  "Fetch.authRequired",
   "Network.requestWillBeSent",
   "Network.responseReceived",
   "Network.loadingFinished",
@@ -268,6 +270,7 @@ function isChromiumFamily(name: string): boolean {
   return (
     lower === "" ||
     lower === "chromium" ||
+    lower === "chromium-headless-shell" ||
     lower === "chrome" ||
     lower === "edge" ||
     lower === "brave" ||
@@ -282,10 +285,11 @@ function parseTarget(target: unknown): ParsedTarget {
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified `context` is a function.
       const ctx: unknown = (target["context"] as () => unknown).call(target);
       if (isRecord(ctx) && typeof ctx["newCDPSession"] === "function") {
+        let rawBrowser: unknown;
         let browser: BorrowablePlaywrightBrowser | undefined;
         if (typeof ctx["browser"] === "function") {
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified `browser` is a function.
-          const rawBrowser: unknown = (ctx["browser"] as () => unknown).call(ctx);
+          rawBrowser = (ctx["browser"] as () => unknown).call(ctx);
           if (isRecord(rawBrowser) && typeof rawBrowser["newBrowserCDPSession"] === "function") {
             // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified Playwright Browser shape.
             browser = rawBrowser as unknown as BorrowablePlaywrightBrowser;
@@ -298,15 +302,16 @@ function parseTarget(target: unknown): ParsedTarget {
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified Playwright Context shape.
           context: ctx as unknown as BorrowablePlaywrightContext,
           browser,
-          browserName: browserTypeName(browser),
+          browserName: browserTypeName(rawBrowser),
         };
       }
     }
     if (typeof target["createCDPSession"] === "function") {
+      let rawBrowser: unknown;
       let browser: BorrowablePuppeteerBrowser | undefined;
       if (typeof target["browser"] === "function") {
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified `browser` is a function.
-        const rawBrowser: unknown = (target["browser"] as () => unknown).call(target);
+        rawBrowser = (target["browser"] as () => unknown).call(target);
         if (isRecord(rawBrowser) && typeof rawBrowser["target"] === "function") {
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified Puppeteer Browser shape.
           browser = rawBrowser as unknown as BorrowablePuppeteerBrowser;
@@ -317,7 +322,7 @@ function parseTarget(target: unknown): ParsedTarget {
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- verified Puppeteer Page shape.
         page: target as unknown as BorrowablePuppeteerPage,
         browser,
-        browserName: browserTypeName(browser),
+        browserName: browserTypeName(rawBrowser),
       };
     }
     if (typeof target["newBrowserCDPSession"] === "function") {
@@ -595,6 +600,8 @@ export async function startBorrow(
   const cleanupCallbacks: Array<() => void> = [];
   const attachedTargets = new Map<string, string>();
   const parentSessions = new Map<string, string>();
+  const syntheticNestedIds = new Set<number>();
+  let nextNestedId = 1_000_000_000;
   let borrowedPageSessionId: string | undefined;
 
   const notifyEnded = (): void => {
@@ -637,8 +644,11 @@ export async function startBorrow(
   const sendNestedCommand = async (targetSessionId: string, payload: string): Promise<void> => {
     const parent = parentSessions.get(targetSessionId);
     if (parent !== undefined) {
+      const wrapperId = nextNestedId;
+      nextNestedId += 1;
+      syntheticNestedIds.add(wrapperId);
       const wrapped = JSON.stringify({
-        id: 0,
+        id: wrapperId,
         method: "Target.sendMessageToTarget",
         params: { sessionId: targetSessionId, message: payload },
       });
@@ -823,20 +833,38 @@ export async function startBorrow(
     const forwardTargetMessage = (sid: string, message: string): void => {
       try {
         const parsedMsg: unknown = JSON.parse(message);
-        if (isRecord(parsedMsg) && isRecord(parsedMsg["params"])) {
-          const method = parsedMsg["method"];
+        if (isRecord(parsedMsg)) {
+          const responseId = parsedMsg["id"];
           if (
-            method === "Target.attachedToTarget" &&
-            typeof parsedMsg["params"]["sessionId"] === "string"
+            typeof responseId === "number" &&
+            parsedMsg["method"] === undefined &&
+            syntheticNestedIds.delete(responseId)
           ) {
-            parentSessions.set(parsedMsg["params"]["sessionId"], sid);
-          } else if (
-            method === "Target.receivedMessageFromTarget" &&
-            typeof parsedMsg["params"]["sessionId"] === "string" &&
-            typeof parsedMsg["params"]["message"] === "string"
-          ) {
-            forwardTargetMessage(parsedMsg["params"]["sessionId"], parsedMsg["params"]["message"]);
             return;
+          }
+          if (isRecord(parsedMsg["params"])) {
+            const method = parsedMsg["method"];
+            if (
+              method === "Target.attachedToTarget" &&
+              typeof parsedMsg["params"]["sessionId"] === "string"
+            ) {
+              parentSessions.set(parsedMsg["params"]["sessionId"], sid);
+            } else if (
+              method === "Target.detachedFromTarget" &&
+              typeof parsedMsg["params"]["sessionId"] === "string"
+            ) {
+              parentSessions.delete(parsedMsg["params"]["sessionId"]);
+            } else if (
+              method === "Target.receivedMessageFromTarget" &&
+              typeof parsedMsg["params"]["sessionId"] === "string" &&
+              typeof parsedMsg["params"]["message"] === "string"
+            ) {
+              forwardTargetMessage(
+                parsedMsg["params"]["sessionId"],
+                parsedMsg["params"]["message"],
+              );
+              return;
+            }
           }
         }
       } catch {
@@ -861,27 +889,27 @@ export async function startBorrow(
           const info = payload["targetInfo"];
           if (typeof sid === "string" && isRecord(info) && typeof info["targetId"] === "string") {
             attachedTargets.set(sid, info["targetId"]);
-            if (info["targetId"] === opened.targetInfo?.targetId) {
+            if (
+              borrowedPageSessionId === undefined &&
+              info["targetId"] === opened.targetInfo?.targetId
+            ) {
               borrowedPageSessionId = sid;
             }
           }
         }
         if (eventName === "Target.detachedFromTarget" && isRecord(payload)) {
           const sid = typeof payload["sessionId"] === "string" ? payload["sessionId"] : undefined;
-          const tid =
-            typeof payload["targetId"] === "string"
-              ? payload["targetId"]
-              : sid === undefined
-                ? undefined
-                : attachedTargets.get(sid);
+          const tid = typeof payload["targetId"] === "string" ? payload["targetId"] : undefined;
           if (sid !== undefined) {
             attachedTargets.delete(sid);
+            parentSessions.delete(sid);
           }
-          if (
+          const detachedBorrowed =
             opened.targetInfo !== undefined &&
-            ((tid !== undefined && tid === opened.targetInfo.targetId) ||
-              (sid !== undefined && sid === borrowedPageSessionId))
-          ) {
+            (sid !== undefined
+              ? sid === borrowedPageSessionId
+              : tid !== undefined && tid === opened.targetInfo.targetId);
+          if (detachedBorrowed) {
             borrowedPageSessionId = undefined;
             enqueueEnd();
           }
@@ -947,7 +975,13 @@ export async function startBorrow(
   };
   const readyPromise = readyDeferred.promise;
 
+  let dispatched = false;
+  const setupAbort = new AbortController();
   const stream = connection.stream("run.borrow", wireParams, {
+    signal: setupAbort.signal,
+    onDispatch: () => {
+      dispatched = true;
+    },
     notified: (method, rawParams) => {
       if (!isRecord(rawParams)) return;
       if (method === "$/credit") {
@@ -1003,7 +1037,18 @@ export async function startBorrow(
     async () => {
       await finishCleanup();
       if (!readySettled) {
-        rejectReady(new Error("run.borrow ended before the engine announced $/borrow_ready"));
+        rejectReady(
+          new ClosedError(
+            runtimeMessage("the borrowed page or browser closed before the borrow attached", {
+              operation: "run.borrow",
+              fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
+            }),
+            {
+              operation: "run.borrow",
+              fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
+            },
+          ),
+        );
       }
       return undefined;
     },
@@ -1017,7 +1062,14 @@ export async function startBorrow(
   void streamSettled.catch(() => undefined);
 
   const onSetupAbort = (): void => {
-    if (!cancelSent && streamId !== undefined) {
+    if (!dispatched) {
+      // Queued behind `max_calls_in_flight` or `hello`: aborting the stream
+      // removes it from the channel queue unsent so it can never dispatch late.
+      setupAbort.abort(signal?.reason);
+    } else if (!cancelSent && streamId !== undefined) {
+      // Already sent to the engine: send `$/cancel` without detaching the
+      // channel waiter so `streamSettled` waits for the engine's `BorrowEnded`
+      // reply (which drops `RelayedBrowserClaim`).
       cancelSent = true;
       stream.notify?.("$/cancel", { id: streamId });
     }
@@ -1034,10 +1086,13 @@ export async function startBorrow(
     ready = await readyPromise;
   } catch (error) {
     signal?.removeEventListener("abort", onSetupAbort);
-    if (!cancelSent && !relayEnded && streamId !== undefined) {
+    if (!dispatched) {
+      setupAbort.abort(error);
+    } else if (!cancelSent && !relayEnded && streamId !== undefined) {
       cancelSent = true;
       stream.notify?.("$/cancel", { id: streamId });
     }
+    await streamSettled;
     await finishCleanup();
     throw error;
   }

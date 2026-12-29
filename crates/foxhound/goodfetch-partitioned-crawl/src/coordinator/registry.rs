@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::{CallError, ResumePurpose};
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
 use goodfetch_protocol::home::{RUN_FILE, RUNS};
@@ -19,13 +19,19 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{RUN_BUSY, RUN_NOT_FOUND, RunDetails, RunId};
 use serde_json::{Map, Value};
 
-use super::balance::{self, ForwardingUpdate};
-use super::forwarder::{ForwardDurabilityPolicy, ForwarderHandle, ForwardingSources};
+use super::balance::{self, ForwardingUpdate, report_domain_bytes_for_record};
+use super::forwarder::{
+    DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
+    ForwardingSources,
+};
 use super::handoff_table::{DomainHandoffTable, OutboundHandoffKey, OutboundHandoffPhase};
+use super::start_gate::{
+    AdmittedOutcome, DropOpeningOutcome, PartitionStartGate, UnprepareOutcome,
+};
 use super::{
-    Incoming, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL, MAX_PARTITION_RUN_ENTRIES,
-    MAX_PREPARED_ENTRIES, PENDING_PARTITION_START_TTL, PREPARED_TTL, PendingPartitionStart,
-    PreparedPartition, StartTicket, State, epoch_millis, start_conflict,
+    ForwarderFor, Incoming, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL,
+    MAX_PARTITION_RUN_ENTRIES, MAX_PREPARED_ENTRIES, PENDING_PARTITION_START_TTL, PREPARED_TTL,
+    PendingPartitionStart, PreparedPartition, StartTicket, State, epoch_millis, start_conflict,
 };
 use crate::handoff::{
     FencedDomainMove, ForwardStatusResponse, lookup_run_folder_in_index,
@@ -39,40 +45,18 @@ use crate::store::{
 };
 use crate::sync::RwLock;
 
-/// One slot owns the Run from preparation through the Engine's open. A
-/// confirmed release keeps only a short-lived receipt for a lost reply.
+/// One slot owns the Run from preparation through the Engine's open via a
+/// single [`PartitionStartGate`]. A confirmed release keeps only a short-lived
+/// receipt for a lost reply.
 pub(super) struct MemberStart {
-    pub(super) crawl_id: RunId,
-    pub(super) admission: Option<StartTicket>,
-    pub(super) phase: StartPhase,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OpeningState {
-    /// Pre-launch (before `attach_forwarder`) for all starts, and post-attach
-    /// for ticketed starts (where `StartAdmission` holds the driver until
-    /// `release_start`). `unprepare_member` cancels with 0 requests spent.
-    Cancellable { cancelled: bool },
-    /// Post-attach for unticketed (`admission: None`) starts: no
-    /// `StartAdmission` barrier exists, so `start_partition` launches unheld.
-    /// `unprepare_member(None)` returns `removed: false` and `admitted()`
-    /// returns `true`.
-    UnheldLaunched,
-}
-
-pub(super) enum StartPhase {
-    Prepared(PreparedPartition, tokio::time::Instant),
-    Opening(OpeningState),
-    Waiting(tokio::time::Instant),
-    Released(tokio::time::Instant),
+    pub(super) gate: Arc<PartitionStartGate>,
+    pub(super) attached: Option<Arc<ForwarderHandle>>,
 }
 
 pub(super) struct OpeningPartition {
     registry: Arc<RwLock<CrawlRegistry>>,
-    run_id: RunId,
-    ticket: Option<StartTicket>,
+    gate: Arc<PartitionStartGate>,
     attached: Option<Arc<ForwarderHandle>>,
-    inserted_held_domains: Vec<(String, u64)>,
     settled: bool,
 }
 
@@ -82,84 +66,59 @@ impl OpeningPartition {
     }
 
     pub(super) fn record_inserted_held_domains(&mut self, inserted: Vec<(String, u64)>) {
-        self.inserted_held_domains = inserted;
+        self.gate.record_held_domains(inserted);
     }
 
-    pub(super) fn inserted_held_domains(&self) -> &[(String, u64)] {
-        &self.inserted_held_domains
+    pub(super) fn take_inserted_held_domains(&mut self) -> Vec<(String, u64)> {
+        self.gate.take_held_domains()
     }
 
     pub(super) fn finish_ended(mut self) {
         self.settled = true;
+        self.gate.finish_ended();
         let mut registry = self.registry.write();
-        if registry.prepared.get(&self.run_id).is_some_and(|entry| {
-            entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
-        }) {
-            registry.prepared.remove(&self.run_id);
+        if registry
+            .prepared
+            .get(self.gate.run_id())
+            .is_some_and(|entry| Arc::ptr_eq(&entry.gate, &self.gate))
+        {
+            registry.prepared.remove(self.gate.run_id());
         }
     }
 
     pub(super) fn admitted(mut self, now: tokio::time::Instant) -> bool {
         self.settled = true;
-        let (admitted, cancel_handle) = {
-            let mut registry = self.registry.write();
-            let matches_open = registry
-                .prepared
-                .get(&self.run_id)
-                .is_some_and(|entry| entry.admission == self.ticket);
-            let (admitted, cancel_handle) = if matches_open {
-                match registry.prepared.get_mut(&self.run_id) {
-                    Some(entry)
-                        if matches!(
-                            entry.phase,
-                            StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
-                        ) =>
-                    {
-                        if entry.admission.is_some() {
-                            entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
-                        } else {
-                            registry.prepared.remove(&self.run_id);
-                        }
-                        (true, None)
-                    }
-                    Some(entry)
-                        if matches!(
-                            entry.phase,
-                            StartPhase::Opening(OpeningState::UnheldLaunched)
-                        ) =>
-                    {
-                        registry.prepared.remove(&self.run_id);
-                        (true, None)
-                    }
-                    Some(entry)
-                        if matches!(
-                            entry.phase,
-                            StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
-                        ) =>
-                    {
-                        let handle = self
-                            .ticket
-                            .as_ref()
-                            .and_then(|_| registry.active_forwarders.get(&self.run_id).cloned());
-                        registry.prepared.remove(&self.run_id);
-                        (false, handle)
-                    }
-                    _ => (false, None),
-                }
-            } else {
-                (false, None)
-            };
-            if !admitted && !self.inserted_held_domains.is_empty() {
+        let run_id = self.gate.run_id();
+        let mut registry = self.registry.write();
+        let matches_open = registry
+            .prepared
+            .get(run_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.gate, &self.gate));
+        if !matches_open {
+            let held_domains = self.gate.take_held_domains();
+            if !held_domains.is_empty() {
                 registry
                     .handoffs
-                    .remove_unmodified_incoming_holds(&self.run_id, &self.inserted_held_domains);
+                    .remove_unmodified_incoming_holds(run_id, &held_domains);
             }
-            (admitted, cancel_handle)
-        };
-        if let Some((handle, ticket)) = cancel_handle.zip(self.ticket.as_ref()) {
-            let _ = handle.cancel_start(ticket);
+            return false;
         }
-        admitted
+        match self.gate.admitted(now) {
+            AdmittedOutcome::KeepWaiting => true,
+            AdmittedOutcome::RemoveUnheld => {
+                registry.prepared.remove(run_id);
+                true
+            }
+            AdmittedOutcome::Cancelled { held_domains } => {
+                registry.prepared.remove(run_id);
+                if !held_domains.is_empty() {
+                    registry
+                        .handoffs
+                        .remove_unmodified_incoming_holds(run_id, &held_domains);
+                }
+                false
+            }
+        }
     }
 }
 
@@ -168,57 +127,57 @@ impl Drop for OpeningPartition {
         if self.settled {
             return;
         }
+        let outcome = self.gate.drop_opening_on_drop();
+        let run_id = self.gate.run_id();
         let detached = {
             let Some(mut registry) = self.registry.write_if_live() else {
                 return;
             };
-            let is_unheld_launched = registry
+            let removed_entry = if registry
                 .prepared
-                .get(&self.run_id)
-                .filter(|entry| {
-                    entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
-                })
-                .map(|entry| {
-                    matches!(
-                        entry.phase,
-                        StartPhase::Opening(OpeningState::UnheldLaunched)
-                    )
-                });
-            if is_unheld_launched.is_some() {
-                registry.prepared.remove(&self.run_id);
-            }
-            if is_unheld_launched == Some(true) {
-                None
+                .get(run_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.gate, &self.gate))
+            {
+                registry.prepared.remove(run_id)
             } else {
-                let owns_current =
-                    registry
-                        .active_forwarders
-                        .get(&self.run_id)
-                        .is_some_and(|current| {
-                            self.attached
-                                .as_ref()
-                                .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                                || self
-                                    .ticket
+                None
+            };
+            match outcome {
+                DropOpeningOutcome::Rollback { held_domains } => {
+                    let owned_attached = removed_entry
+                        .and_then(|entry| entry.attached)
+                        .or_else(|| self.attached.take());
+                    let owns_current =
+                        registry
+                            .active_forwarders
+                            .get(run_id)
+                            .is_some_and(|current| {
+                                owned_attached
                                     .as_ref()
-                                    .is_some_and(|ticket| current.has_start_ticket_on_drop(ticket))
-                        });
-                let detached = if owns_current {
-                    registry.active_forwarders.remove(&self.run_id)
-                } else {
-                    self.attached.take()
-                };
-                if !self.inserted_held_domains.is_empty() {
-                    registry.handoffs.remove_unmodified_incoming_holds(
-                        &self.run_id,
-                        &self.inserted_held_domains,
-                    );
+                                    .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                                    || self
+                                        .attached
+                                        .as_ref()
+                                        .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                            });
+                    let detached = if owns_current {
+                        registry.forwarder_gates.remove(run_id);
+                        registry.active_forwarders.remove(run_id)
+                    } else {
+                        owned_attached.or_else(|| self.attached.take())
+                    };
+                    if !held_domains.is_empty() {
+                        registry
+                            .handoffs
+                            .remove_unmodified_incoming_holds(run_id, &held_domains);
+                    }
+                    detached
                 }
-                detached
+                DropOpeningOutcome::RemoveUnheld | DropOpeningOutcome::Noop => None,
             }
         };
         if let Some(handle) = detached {
-            handle.cancel_on_drop();
+            handle.stop_forwarding();
         }
     }
 }
@@ -284,6 +243,11 @@ pub(super) struct CrawlRegistry {
     /// Active per-Partition link forwarder handles keyed by Partition Run ID
     /// (#4478, #5142), bounded by [`MAX_PARTITION_RUN_ENTRIES`].
     pub(super) active_forwarders: BTreeMap<RunId, Arc<ForwarderHandle>>,
+    /// Unified [`PartitionStartGate`] associated with each live ticketed/opening
+    /// entry in `active_forwarders`, kept in sync with `active_forwarders` so
+    /// failed-start checks and replacement guards read one owner without probing
+    /// `ForwarderHandle::state` (#5205).
+    pub(super) forwarder_gates: BTreeMap<RunId, Arc<PartitionStartGate>>,
     /// Short-lived fail-closed markers for freshly registered Partition Run
     /// IDs awaiting Phase 2 `crawl.start`, bounded by
     /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
@@ -333,7 +297,7 @@ impl CrawlRegistry {
             .min()
     }
 
-    fn allows_live_failed_start_removal(
+    pub(super) fn allows_live_failed_start_removal(
         &self,
         crawl_id: &RunId,
         failed_token: Option<&str>,
@@ -347,25 +311,29 @@ impl CrawlRegistry {
             return false;
         }
         for entry in self.prepared.values() {
-            if entry.crawl_id != *crawl_id {
+            if entry.gate.crawl_id() != crawl_id {
                 continue;
             }
-            let blocks = match entry.phase {
-                StartPhase::Opening(_) => true,
-                StartPhase::Released(deadline) => deadline > now,
-                StartPhase::Prepared(_, deadline) | StartPhase::Waiting(deadline) => {
-                    deadline > now
-                        && entry.admission.as_ref().map(|ticket| ticket.token.as_str())
-                            != failed_token
-                }
+            if entry
+                .gate
+                .blocks_failed_start_in_prepared(failed_token, now)
+            {
+                return false;
+            }
+        }
+        for (run_id, handle) in &self.active_forwarders {
+            if handle.crawl_id() != crawl_id || !handle.is_running() {
+                continue;
+            }
+            let blocks = match self.forwarder_gates.get(run_id) {
+                Some(gate) => gate.blocks_failed_start_as_forwarder(failed_token, now),
+                None => true,
             };
             if blocks {
                 return false;
             }
         }
-        !self.active_forwarders.values().any(|handle| {
-            handle.crawl_id() == crawl_id && handle.blocks_failed_start_removal(failed_token, now)
-        })
+        true
     }
 
     /// Removes all in-memory state associated with `crawl_id`. When `guard` is
@@ -403,9 +371,8 @@ impl CrawlRegistry {
                 true
             }
         });
-        self.prepared.retain(|_, entry| {
-            entry.crawl_id != *crawl_id || matches!(entry.phase, StartPhase::Opening(_))
-        });
+        self.prepared
+            .retain(|_, entry| entry.gate.crawl_id() != crawl_id || entry.gate.is_opening());
         self.pending_partition_starts
             .retain(|_, entry| entry.crawl_id != *crawl_id);
         for part_id in &part_ids {
@@ -426,6 +393,7 @@ impl CrawlRegistry {
     fn detach_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
         let mut removed = Vec::new();
         for part_id in part_ids {
+            self.forwarder_gates.remove(part_id);
             if let Some(handle) = self.active_forwarders.remove(part_id) {
                 removed.push(handle);
             }
@@ -442,6 +410,7 @@ impl CrawlRegistry {
                 .is_some_and(|handle| handle.is_finished())
                 && let Some(handle) = self.active_forwarders.remove(part_id)
             {
+                self.forwarder_gates.remove(part_id);
                 removed.push(handle);
             }
         }
@@ -462,7 +431,7 @@ impl CrawlRegistry {
 
         let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
         for entry in self.prepared.values() {
-            registry_protected.insert(entry.crawl_id.clone());
+            registry_protected.insert(entry.gate.crawl_id().clone());
         }
         for entry in self.pending_partition_starts.values() {
             registry_protected.insert(entry.crawl_id.clone());
@@ -1238,14 +1207,28 @@ impl State {
     ) {
         let detached = {
             let mut registry = self.registry.write();
+            let entry_attached = registry
+                .prepared
+                .get(part_run_id)
+                .filter(|entry| entry.gate.matches_ticket(failed_ticket))
+                .and_then(|entry| entry.attached.clone());
+            let gate_matches = failed_ticket.is_some()
+                && registry
+                    .forwarder_gates
+                    .get(part_run_id)
+                    .is_some_and(|gate| gate.matches_ticket(failed_ticket));
             let matches = registry
                 .active_forwarders
                 .get(part_run_id)
                 .is_some_and(|current| {
                     Arc::ptr_eq(current, failed_handle)
-                        || failed_ticket.is_some_and(|ticket| current.has_start_ticket(ticket))
+                        || entry_attached
+                            .as_ref()
+                            .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                        || gate_matches
                 });
             let detached = if matches {
+                registry.forwarder_gates.remove(part_run_id);
                 registry.active_forwarders.remove(part_run_id)
             } else {
                 None
@@ -1272,14 +1255,28 @@ impl State {
     ) {
         let detached = {
             let mut registry = self.registry.write();
+            let entry_attached = registry
+                .prepared
+                .get(part_run_id)
+                .filter(|entry| entry.gate.matches_ticket(ticket))
+                .and_then(|entry| entry.attached.clone());
+            let gate_matches = ticket.is_some()
+                && registry
+                    .forwarder_gates
+                    .get(part_run_id)
+                    .is_some_and(|gate| gate.matches_ticket(ticket));
             let matches = registry
                 .active_forwarders
                 .get(part_run_id)
                 .is_some_and(|current| {
                     Arc::ptr_eq(current, attached_handle)
-                        || ticket.is_some_and(|t| current.has_start_ticket(t))
+                        || entry_attached
+                            .as_ref()
+                            .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                        || gate_matches
                 });
             if matches {
+                registry.forwarder_gates.remove(part_run_id);
                 registry.active_forwarders.remove(part_run_id)
             } else {
                 None
@@ -1858,12 +1855,7 @@ impl State {
         prepared: &mut BTreeMap<RunId, MemberStart>,
         now: tokio::time::Instant,
     ) {
-        prepared.retain(|_, entry| match entry.phase {
-            StartPhase::Prepared(_, deadline)
-            | StartPhase::Waiting(deadline)
-            | StartPhase::Released(deadline) => deadline > now,
-            StartPhase::Opening(_) => true,
-        });
+        prepared.retain(|_, entry| entry.gate.retain_in_prepared(now));
     }
 
     fn sweep_expired_pending_partition_starts(
@@ -1934,12 +1926,20 @@ impl State {
             .is_some_and(|entry| entry.member == local_member)
     }
 
+    pub(super) fn has_prepared_ticket(&self, run_id: &RunId, ticket: Option<&StartTicket>) -> bool {
+        self.registry
+            .read()
+            .prepared
+            .get(run_id)
+            .is_some_and(|entry| entry.gate.matches_ticket(ticket))
+    }
+
     pub(super) fn is_partition_opening_or_unregistering(&self, run_id: &RunId) -> bool {
         let registry = self.registry.read();
         if registry
             .prepared
             .get(run_id)
-            .is_some_and(|entry| matches!(entry.phase, StartPhase::Opening(_)))
+            .is_some_and(|entry| entry.gate.is_opening())
         {
             return true;
         }
@@ -1959,11 +1959,10 @@ impl State {
     // ticket observed before that read, never one published in the meantime.
     pub(super) fn admitted_ticket(&self, id: &RunId) -> Option<StartTicket> {
         let registry = self.registry.read();
-        let entry = registry.prepared.get(id)?;
-        match entry.phase {
-            StartPhase::Waiting(_) | StartPhase::Released(_) => entry.admission.clone(),
-            StartPhase::Prepared(..) | StartPhase::Opening(_) => None,
-        }
+        registry
+            .prepared
+            .get(id)
+            .and_then(|entry| entry.gate.admitted_ticket())
     }
 
     pub(super) fn insert_prepared(
@@ -1984,17 +1983,10 @@ impl State {
         Self::sweep_expired_prepared(&mut registry.prepared, now);
         if let Some(existing) = registry.prepared.get(&prepared.run_id) {
             // Retransmission never changes the seeds or extends the first deadline.
-            if admission.is_some() && existing.admission == admission {
+            if admission.is_some() && existing.gate.matches_ticket(admission.as_ref()) {
                 return Ok(());
             }
-            let replaceable = match existing.phase {
-                StartPhase::Opening(_) => false,
-                StartPhase::Prepared(..) => admission.is_none() && existing.admission.is_none(),
-                StartPhase::Waiting(_) | StartPhase::Released(_) => {
-                    previous.is_some() && existing.admission.as_ref() == previous
-                }
-            };
-            if !replaceable {
+            if !existing.gate.can_be_replaced(admission.is_some(), previous) {
                 return Err(start_conflict(
                     prepared.run_id,
                     "Partition is already prepared",
@@ -2004,7 +1996,7 @@ impl State {
             // Completed decisions must never occupy an active preparation's place.
             registry
                 .prepared
-                .retain(|_, entry| !matches!(entry.phase, StartPhase::Released(_)));
+                .retain(|_, entry| !entry.gate.is_released());
         }
         if !registry.prepared.contains_key(&prepared.run_id)
             && registry.prepared.len() >= MAX_PREPARED_ENTRIES
@@ -2020,12 +2012,13 @@ impl State {
                 },
             ));
         }
+        let run_id = prepared.run_id.clone();
+        let gate = PartitionStartGate::new(prepared, admission, expires_at);
         registry.prepared.insert(
-            prepared.run_id.clone(),
+            run_id,
             MemberStart {
-                crawl_id: prepared.crawl_id.clone(),
-                admission,
-                phase: StartPhase::Prepared(prepared, expires_at),
+                gate,
+                attached: None,
             },
         );
         Ok(())
@@ -2033,30 +2026,11 @@ impl State {
 
     pub(super) fn release_start(&self, run_id: &RunId, ticket: &StartTicket) -> bool {
         let now = self.monotonic_now();
-        let mut registry = self.registry.write();
-        let CrawlRegistry {
-            prepared,
-            active_forwarders,
-            ..
-        } = &mut *registry;
-        let Some(entry) = prepared.get_mut(run_id) else {
-            return false;
+        let gate = {
+            let registry = self.registry.read();
+            registry.prepared.get(run_id).map(|e| Arc::clone(&e.gate))
         };
-        if entry.admission.as_ref() != Some(ticket) {
-            return false;
-        }
-        match entry.phase {
-            StartPhase::Released(deadline) => now < deadline,
-            StartPhase::Waiting(_)
-                if active_forwarders
-                    .get(run_id)
-                    .is_some_and(|handle| handle.release_start(ticket, now)) =>
-            {
-                entry.phase = StartPhase::Released(now + PREPARED_TTL);
-                true
-            }
-            _ => false,
-        }
+        gate.is_some_and(|gate| gate.release(ticket, now))
     }
 
     pub(super) fn take_prepared(
@@ -2077,30 +2051,22 @@ impl State {
             unregistering,
             ..
         } = &mut *registry;
-        let entry = prepared.get_mut(run_id)?;
-        if unregistering.as_ref() == Some(&entry.crawl_id)
-            || entry.admission.as_ref().map(|ticket| ticket.token.as_str()) != token
-            || !matches!(entry.phase, StartPhase::Prepared(..))
+        let entry = prepared.get(run_id)?;
+        if unregistering.as_ref() == Some(entry.gate.crawl_id()) || !entry.gate.matches_token(token)
         {
             return None;
         }
-        let StartPhase::Prepared(prepared_part, _) = std::mem::replace(
-            &mut entry.phase,
-            StartPhase::Opening(OpeningState::Cancellable { cancelled: false }),
-        ) else {
-            unreachable!("invariant: the preparation is held under the registry write lock")
-        };
-        let admission = entry.admission.clone();
+        let prepared_part = entry.gate.take_prepared()?;
+        let gate = Arc::clone(&entry.gate);
+        let admission = gate.ticket().cloned();
         pending_partition_starts.remove(run_id);
         Some((
             prepared_part,
-            admission.clone(),
+            admission,
             OpeningPartition {
                 registry: Arc::clone(&self.registry),
-                run_id: run_id.clone(),
-                ticket: admission,
+                gate,
                 attached: None,
-                inserted_held_domains: Vec::new(),
                 settled: false,
             },
         ))
@@ -2114,60 +2080,36 @@ impl State {
             }
         }
         let now = self.monotonic_now();
-        let (removed, cancel_handle) = {
-            let mut registry = self.registry.write();
-            Self::sweep_expired_prepared(&mut registry.prepared, now);
-            Self::sweep_expired_pending_partition_starts(
-                &mut registry.pending_partition_starts,
-                now,
-            );
-            let CrawlRegistry {
-                prepared,
-                pending_partition_starts,
-                active_forwarders,
-                ..
-            } = &mut *registry;
-            match prepared.get_mut(run_id) {
-                Some(entry) if entry.admission.as_ref() != ticket => (false, None),
-                Some(entry) => match &mut entry.phase {
-                    StartPhase::Prepared(..) => {
+        let mut registry = self.registry.write();
+        Self::sweep_expired_prepared(&mut registry.prepared, now);
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        let CrawlRegistry {
+            prepared,
+            pending_partition_starts,
+            ..
+        } = &mut *registry;
+        match prepared.get(run_id) {
+            Some(entry) if !entry.gate.matches_ticket(ticket) => false,
+            Some(entry) => match entry.gate.unprepare() {
+                UnprepareOutcome::RemoveEntry => {
+                    prepared.remove(run_id);
+                    pending_partition_starts.remove(run_id);
+                    true
+                }
+                UnprepareOutcome::KeepOpeningCancelled => {
+                    pending_partition_starts.remove(run_id);
+                    true
+                }
+                UnprepareOutcome::NotRemoved { remove_entry } => {
+                    if remove_entry {
                         prepared.remove(run_id);
-                        pending_partition_starts.remove(run_id);
-                        (true, None)
                     }
-                    StartPhase::Opening(OpeningState::Cancellable { cancelled }) => {
-                        if *cancelled {
-                            return false;
-                        }
-                        *cancelled = true;
-                        let handle = ticket.and_then(|_| active_forwarders.get(run_id).cloned());
-                        pending_partition_starts.remove(run_id);
-                        (true, handle)
-                    }
-                    StartPhase::Opening(OpeningState::UnheldLaunched) | StartPhase::Released(_) => {
-                        (false, None)
-                    }
-                    StartPhase::Waiting(_) => {
-                        if !ticket.is_some_and(|ticket| {
-                            active_forwarders
-                                .get(run_id)
-                                .is_some_and(|handle| handle.cancel_start(ticket))
-                        }) {
-                            return false;
-                        }
-                        prepared.remove(run_id);
-                        pending_partition_starts.remove(run_id);
-                        (true, None)
-                    }
-                },
-                None if ticket.is_some() => (false, None),
-                None => (pending_partition_starts.remove(run_id).is_some(), None),
-            }
-        };
-        if let Some((handle, ticket)) = cancel_handle.zip(ticket) {
-            let _ = handle.cancel_start(ticket);
+                    false
+                }
+            },
+            None if ticket.is_some() => false,
+            None => pending_partition_starts.remove(run_id).is_some(),
         }
-        removed
     }
 
     pub(super) fn domain_keys_for(
@@ -2257,6 +2199,7 @@ impl State {
         self: Arc<Self>,
         run_id: RunId,
         settings: &goodfetch_engine::settings::Resolved,
+        purpose: ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
         let policy = ForwardDurabilityPolicy::from_resolved(settings);
         Box::pin(async move {
@@ -2285,7 +2228,38 @@ impl State {
                 Some(slot.clone()),
             )
             .await?;
-            self.set_durability_policy(run_id, policy);
+            let (record, partition_idx) = self.partition_of(&run_id).unwrap_or((crawl, index));
+            let durability = ForwardDurabilityPolicy {
+                report_domain_bytes: report_domain_bytes_for_record(&record),
+                ..policy
+            };
+            self.set_durability_policy(run_id.clone(), durability);
+            if purpose == ResumePurpose::Standalone
+                && let Some((peer, clock, task_starter)) = self.reconciler_handles()
+            {
+                let domain_keys = self.domain_keys_for(&record, &run_id, &Map::new());
+                let run_folder = self.run_folder(&run_id).or_else(|| {
+                    self.per_major()
+                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
+                });
+                let map_handle = self.live_map_handle(&record.crawl_id, record.map);
+                let _router = self.attach_forwarder_with_handles(
+                    ForwarderTarget {
+                        crawl_id: record.crawl_id,
+                        local_partition: partition_idx,
+                        local_run_id: run_id,
+                        map: map_handle,
+                        domain_keys,
+                        run_folder,
+                        durability,
+                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    peer,
+                    clock,
+                    task_starter,
+                    &ForwarderFor::StandaloneResume,
+                );
+            }
             Ok(())
         })
     }

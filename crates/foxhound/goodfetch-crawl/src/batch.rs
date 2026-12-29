@@ -17,8 +17,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunId;
 
 use crate::batch_ledger::CursorRejection;
-use crate::redeclare::Redeclared;
-use crate::serving::Crawls;
+use crate::start::CrawlRuntime;
 
 pub(crate) use start::{
     BatchStartInit, BatchStartResult, finish as finish_start, prepare as prepare_start,
@@ -27,12 +26,12 @@ pub(crate) use start::{
 /// Returns the RPC handlers for `batch.append`, `batch.deliver`,
 /// `batch.snapshot`, and `batch.retry` (`batch.start` is wired in `start.rs`
 /// alongside `crawl.start` and `crawl.read`).
-pub(crate) fn handlers(crawls: &Crawls, redeclared: Redeclared) -> [Handler; 4] {
+pub(crate) fn handlers(runtime: &CrawlRuntime) -> [Handler; 4] {
     [
-        append::handler(crawls.clone()),
+        append::handler(runtime.crawls().clone()),
         deliver::handler(),
         snapshot::handler(),
-        retry::handler(crawls.clone(), redeclared),
+        retry::handler(runtime.clone()),
     ]
 }
 

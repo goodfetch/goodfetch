@@ -1247,7 +1247,6 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
-    register_resume_context_observer(&state);
 
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
         "lead",
@@ -2817,7 +2816,6 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
-    register_resume_context_observer(&state);
 
     let allow_delivery = Arc::new(Mutex::new(false));
     let allow_delivery_peer = Arc::clone(&allow_delivery);

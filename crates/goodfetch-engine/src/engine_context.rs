@@ -210,6 +210,21 @@ impl GroupHostHandles {
     }
 }
 
+/// Why a Run is being resumed when [`GroupMembershipHook::prepare_resume`]
+/// runs, so Partition contributions distinguish a Partition `crawl.start`
+/// carrying its own explicit attachment from standalone `run.resume`,
+/// `run.retry_failed`, or startup auto-resume (#5205).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePurpose {
+    /// A Partition `crawl.start` resuming an interrupted Partition Run or
+    /// Checkpoint, which attaches its Partition forwarder explicitly when
+    /// spawning the resumed driver.
+    PartitionStart,
+    /// Standalone `run.resume`, `run.retry_failed`, `batch.retry`, raw
+    /// `crawl.start`, or Group member startup auto-resume.
+    Standalone,
+}
+
 /// Contribution callback invoked when Daemon group membership changes or when a
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
@@ -219,6 +234,7 @@ pub trait GroupMembershipHook: Send + Sync {
         &self,
         run_id: &RunId,
         settings: &Resolved,
+        purpose: ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
     /// Atomically bind the complete typed host bundle (contributed stores,

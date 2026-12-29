@@ -16,24 +16,22 @@ use crate::batch_ledger::{
     CallerAuthority, authorize_batch, positions_for_work_items, read_meta,
     work_item_ids_for_positions,
 };
-use crate::redeclare::Redeclared;
 use crate::retry::{RetryContext, RetrySteps, retry_or_reopen, unwritten};
 use crate::run_state::Asking;
-use crate::serving::Crawls;
+use crate::start::CrawlRuntime;
 use crate::work_items::{self, Changed};
 
 /// Returns the RPC handler for `batch.retry`.
-pub(crate) fn handler(crawls: Crawls, redeclared: Redeclared) -> Handler {
+pub(crate) fn handler(runtime: CrawlRuntime) -> Handler {
     Handler::new(&BATCH_RETRY, move |params, context| {
-        retry_batch(params, context, crawls.clone(), redeclared.clone())
+        retry_batch(params, context, runtime.clone())
     })
 }
 
 async fn retry_batch(
     params: BatchRetryParams,
     context: CallContext,
-    crawls: Crawls,
-    redeclared: Redeclared,
+    runtime: CrawlRuntime,
 ) -> Result<BatchRetried, CallError> {
     let caller = CallerAuthority::from_context(&context);
     let run_id = params.run_id.clone();
@@ -51,8 +49,7 @@ async fn retry_batch(
             operation: &BATCH_RETRY,
             run_id,
             context,
-            crawls: &crawls,
-            redeclared: &redeclared,
+            runtime: &runtime,
         },
         params,
         |p| (p.settings, p.project),

@@ -179,6 +179,7 @@ impl GroupMembershipHook for RecordingMembershipHook {
         &self,
         _run_id: &RunId,
         _settings: &Resolved,
+        _purpose: crate::ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
         Box::pin(async { Ok(()) })
     }

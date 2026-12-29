@@ -14,6 +14,7 @@ mod handoff_table;
 mod handoff_tests;
 mod peer_handlers;
 mod registry;
+mod start_gate;
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -92,10 +93,8 @@ use self::peer_handlers::{
     ForwardLinksHandler, PrepareMemberHandler, ReadRecordsHandler, RegisterHandler,
     ReleaseMemberHandler, UnprepareMemberHandler, UnregisterHandler,
 };
-use self::registry::{
-    CrawlRegistry, MemberStart, OpeningPartition, OpeningState, StartPhase, UnregisterOutcome,
-    store_error,
-};
+use self::registry::{CrawlRegistry, OpeningPartition, UnregisterOutcome, store_error};
+use self::start_gate::{AttachOutcome, PartitionStartGate};
 use crate::aggregation::{
     aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
     running_placeholder, sum_usage,
@@ -759,6 +758,7 @@ impl State {
 
     fn evict_forwarders_if_full(
         forwarders: &mut BTreeMap<RunId, Arc<ForwarderHandle>>,
+        forwarder_gates: &mut BTreeMap<RunId, Arc<PartitionStartGate>>,
         run_id: &RunId,
     ) -> Vec<Arc<ForwarderHandle>> {
         if forwarders.contains_key(run_id) || forwarders.len() < MAX_PARTITION_RUN_ENTRIES {
@@ -773,6 +773,7 @@ impl State {
             .map(|(k, _)| k.clone())
             .collect();
         for key in drop_keys {
+            forwarder_gates.remove(&key);
             if let Some(handle) = forwarders.remove(&key) {
                 evicted.push(handle);
             }
@@ -786,6 +787,7 @@ impl State {
             let Some(victim) = victim else {
                 break;
             };
+            forwarder_gates.remove(&victim);
             if let Some(handle) = forwarders.remove(&victim) {
                 evicted.push(handle);
             }
@@ -800,14 +802,25 @@ impl State {
         context: &CallContext,
         purpose: &ForwarderFor,
     ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
-        let run_id = target.local_run_id.clone();
-        let prepared = prepare_forwarder(
+        self.attach_forwarder_with_handles(
             target,
-            Arc::clone(self),
             peer,
-            context.engine().task_starter().clone(),
             context.engine().clock(),
-        );
+            context.engine().task_starter().clone(),
+            purpose,
+        )
+    }
+
+    fn attach_forwarder_with_handles(
+        self: &Arc<Self>,
+        target: ForwarderTarget,
+        peer: Arc<dyn GroupPeer>,
+        clock: Clock,
+        starter: TaskStarter,
+        purpose: &ForwarderFor,
+    ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
+        let run_id = target.local_run_id.clone();
+        let prepared = prepare_forwarder(target, Arc::clone(self), peer, starter, clock);
         let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
         let handle = Arc::clone(prepared.handle());
         let register = matches!(
@@ -815,17 +828,18 @@ impl State {
             ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume
         );
         let (previous, _evicted) = {
-            let clock = context.engine().clock();
             let now = clock.now();
             let mut registry = self.registry.write();
-            let evicted = Self::evict_forwarders_if_full(&mut registry.active_forwarders, &run_id);
             let CrawlRegistry {
                 prepared: prepared_starts,
                 active_forwarders,
+                forwarder_gates,
                 forwarder_seq,
                 ..
             } = &mut *registry;
-            match purpose {
+            let evicted =
+                Self::evict_forwarders_if_full(active_forwarders, forwarder_gates, &run_id);
+            let attached_gate = match purpose {
                 ForwarderFor::Start {
                     ticket,
                     max_replaceable_seq,
@@ -835,53 +849,62 @@ impl State {
                         drop(evicted);
                         return None;
                     };
-                    if entry.admission != *ticket
-                        || !matches!(
-                            entry.phase,
-                            StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
-                        )
+                    if !entry.gate.matches_ticket(ticket.as_ref()) {
+                        drop(registry);
+                        drop(evicted);
+                        return None;
+                    }
+                    if active_forwarders
+                        .get(&run_id)
+                        .is_some_and(|previous| previous.attached_seq() > *max_replaceable_seq)
+                        || forwarder_gates
+                            .get(&run_id)
+                            .is_some_and(|prev_gate| prev_gate.blocks_start(ticket.as_ref(), now))
                     {
                         drop(registry);
                         drop(evicted);
                         return None;
                     }
-                    if active_forwarders.get(&run_id).is_some_and(|previous| {
-                        previous.blocks_start(ticket.as_ref(), now)
-                            || previous.attached_seq() > *max_replaceable_seq
-                    }) {
+                    let Some(outcome) = entry.gate.attach_forwarder(now) else {
                         drop(registry);
                         drop(evicted);
                         return None;
+                    };
+                    match outcome {
+                        AttachOutcome::Hold(waiter) => {
+                            prepared.handle().set_start_waiter(waiter);
+                        }
+                        AttachOutcome::LaunchUnheld => {}
                     }
-                    if let Some(ticket) = ticket.clone() {
-                        prepared.handle().hold_start(ticket, clock);
-                    } else {
-                        entry.phase = StartPhase::Opening(OpeningState::UnheldLaunched);
-                    }
+                    entry.attached = Some(Arc::clone(&handle));
+                    Some(Arc::clone(&entry.gate))
                 }
                 ForwarderFor::StartResume(ticket) => {
                     if let Some(previous) = active_forwarders.get(&run_id) {
-                        if let Some(ticket) = ticket
-                            && let Some(MemberStart {
-                                admission: Some(opening_ticket),
-                                phase: StartPhase::Opening(OpeningState::Cancellable { cancelled }),
-                                ..
-                            }) = prepared_starts.get(&run_id)
-                            && opening_ticket == ticket
-                        {
-                            prepared
-                                .handle()
-                                .inherit_opening_start(previous, ticket, *cancelled, now);
-                        } else {
-                            previous.clear_start_admission();
-                        }
+                        previous.clear_start_waiter();
+                    }
+                    if let Some(ticket) = ticket
+                        && let Some(entry) = prepared_starts.get_mut(&run_id)
+                        && let Some(waiter) = entry.gate.waiter_for_start_resume(ticket, now)
+                    {
+                        prepared.handle().set_start_waiter(waiter);
+                        entry.attached = Some(Arc::clone(&handle));
+                        Some(Arc::clone(&entry.gate))
+                    } else {
+                        None
                     }
                 }
                 ForwarderFor::StandaloneResume => {
                     if let Some(previous) = active_forwarders.get(&run_id) {
-                        previous.clear_start_admission();
+                        previous.clear_start_waiter();
                     }
+                    None
                 }
+            };
+            if let Some(gate) = attached_gate {
+                forwarder_gates.insert(run_id.clone(), gate);
+            } else {
+                forwarder_gates.remove(&run_id);
             }
             *forwarder_seq = forwarder_seq.wrapping_add(1);
             handle.set_attached_seq(*forwarder_seq);
@@ -1204,48 +1227,6 @@ impl State {
     }
 }
 
-fn register_resume_context_observer(state: &Arc<State>) {
-    let resume_state = Arc::downgrade(state);
-    state
-        .runtime
-        .on_call_context(Arc::new(move |run_id, context, resolved| {
-            let Some(resume_state) = resume_state.upgrade() else {
-                return;
-            };
-            if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
-                && let Some(peer) = context.engine().group_peer()
-            {
-                let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
-                let durability = ForwardDurabilityPolicy {
-                    report_domain_bytes: report_domain_bytes_for_record(&record),
-                    ..ForwardDurabilityPolicy::from_resolved(resolved)
-                };
-                resume_state.set_durability_policy(run_id.clone(), durability);
-                let run_folder = resume_state.run_folder(run_id).or_else(|| {
-                    resume_state
-                        .per_major()
-                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
-                });
-                let map_handle = resume_state.live_map_handle(&record.crawl_id, record.map);
-                let _router = resume_state.attach_forwarder(
-                    ForwarderTarget {
-                        crawl_id: record.crawl_id,
-                        local_partition: partition_idx,
-                        local_run_id: run_id.clone(),
-                        map: map_handle,
-                        domain_keys,
-                        run_folder,
-                        durability,
-                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                    },
-                    peer,
-                    context,
-                    &ForwarderFor::StandaloneResume,
-                );
-            }
-        }));
-}
-
 /// What Foxhound's Partitioned crawl crate adds to the engine (ADRs 0054,
 /// 0087 and 0088).
 pub fn contribution(runtime: CrawlRuntime) -> Contribution {
@@ -1253,7 +1234,6 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
 }
 
 fn contribution_for_state(state: &Arc<State>) -> Contribution {
-    register_resume_context_observer(state);
     let contribution = Contribution::new("goodfetch-partitioned-crawl")
         .with_user_store(&STORE)
         .with_run_state_tables(RUN_STATE_TABLES)
@@ -1770,11 +1750,12 @@ async fn start_prepared_partition(
     {
         Ok(started) => started,
         Err(error) => {
+            let held_domains = opening.take_inserted_held_domains();
             state.cleanup_failed_partition_start(
                 &part_run_id,
                 &attached_handle,
                 admission.as_ref(),
-                opening.inserted_held_domains(),
+                &held_domains,
             );
             return Err(error);
         }

@@ -49,7 +49,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
-    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
+    checkpoint_interval, client_start_preflight, resume_run_with, run_error, run_id, run_layer,
     start_error,
 };
 use goodfetch_engine::run_state::run_row;
@@ -59,7 +59,7 @@ use goodfetch_engine::runs::{
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
-use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
+use goodfetch_engine::{CallContext, CallError, Contribution, Handler, ResumePurpose};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
@@ -107,7 +107,7 @@ use crate::partition::{
 use crate::policy::crawl_domain_policy;
 use crate::preflight::{self, PreflightMode, ValidatedPreflight};
 use crate::push;
-use crate::redeclare::{BoundDelivery, Redeclared};
+use crate::redeclare::{BoundDelivery, PendingDelivery, Redeclared};
 use crate::retry;
 use crate::run_state;
 use crate::seeding;
@@ -115,13 +115,6 @@ use crate::servable;
 use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
-
-/// Callback invoked when a crawl resumes with its [`CallContext`] and resolved
-/// settings so sibling contributions (such as `goodfetch-partitioned-crawl`)
-/// can attach runtime forwarders under the Engine's authoritative settings
-/// resolution (#4504, #5141).
-pub type CallContextObserver =
-    Arc<dyn Fn(&RunId, &CallContext, &goodfetch_engine::settings::Resolved) + Send + Sync>;
 
 /// A place in a live Partition's mailbox for a hold on incoming domains.
 /// Dropping it unused releases the place without fencing any domain.
@@ -160,73 +153,6 @@ impl IncomingHold {
     }
 }
 
-#[derive(Clone, Default)]
-struct StartResumeAttachments(Arc<crate::sync::Mutex<StartResumeState>>);
-
-#[derive(Default)]
-struct StartResumeState {
-    next_token: u64,
-    staged: Vec<StagedStartResume>,
-}
-
-struct StagedStartResume {
-    token: u64,
-    run_id: RunId,
-    call: CallContext,
-    attach: StartResumeAttach,
-}
-
-struct StartResumeGuard {
-    attachments: StartResumeAttachments,
-    token: u64,
-    active: bool,
-}
-
-impl Drop for StartResumeGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if let Some(mut state) = self.attachments.0.lock_on_drop() {
-            state.staged.retain(|entry| entry.token != self.token);
-        }
-    }
-}
-
-impl StartResumeAttachments {
-    fn stage(
-        &self,
-        run_id: RunId,
-        call: CallContext,
-        attach: StartResumeAttach,
-    ) -> StartResumeGuard {
-        let mut state = self.0.lock();
-        state.next_token = state.next_token.wrapping_add(1);
-        let token = state.next_token;
-        state.staged.push(StagedStartResume {
-            token,
-            run_id,
-            call,
-            attach,
-        });
-        StartResumeGuard {
-            attachments: self.clone(),
-            token,
-            active: true,
-        }
-    }
-
-    fn take(&self, run_id: &RunId, call: &CallContext) -> Option<StartResumeAttach> {
-        let mut state = self.0.lock();
-        let index = state
-            .staged
-            .iter()
-            .position(|entry| entry.run_id == *run_id && entry.call.same_call(call))?;
-        Some(state.staged.swap_remove(index).attach)
-    }
-}
-
 /// Shared runtime handle for Foxhound's crawl contribution, allowing
 /// `goodfetch-partitioned-crawl` to start Partition Runs, route forwarded links
 /// through Run-state admission, flush Run-state batches before handoff, and
@@ -238,8 +164,6 @@ pub struct CrawlRuntime {
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
-    context_observer: Arc<OnceLock<CallContextObserver>>,
-    start_resume_attachments: StartResumeAttachments,
     feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
@@ -260,10 +184,54 @@ impl CrawlRuntime {
             sinks,
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
-            context_observer: Arc::new(OnceLock::new()),
-            start_resume_attachments: StartResumeAttachments::default(),
             feed_row_source,
         }
+    }
+
+    pub(crate) fn crawls(&self) -> &Crawls {
+        &self.crawls
+    }
+
+    pub(crate) fn redeclared(&self) -> &Redeclared {
+        &self.redeclared
+    }
+
+    /// Synchronously installs the driver's opening barrier and spawns
+    /// `drive_resumed_crawl` with any explicitly bound redeclarations (#5205).
+    pub(crate) fn spawn_resumed_crawl(
+        &self,
+        run: goodfetch_engine::runs::RunParts,
+        context: CallContext,
+        settings: RunSettings,
+        bound: Option<BoundDelivery>,
+    ) {
+        let identity = run.identity.clone();
+        identity.spawn(self.drive_resumed_crawl_future(run, context, settings, bound));
+    }
+
+    fn drive_resumed_crawl_future(
+        &self,
+        run: goodfetch_engine::runs::RunParts,
+        context: CallContext,
+        settings: RunSettings,
+        bound: Option<BoundDelivery>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let crawls = self.crawls.clone();
+        let tiers = self.tiers.clone();
+        let sinks = self.sinks;
+        let feed_row_source = Arc::clone(&self.feed_row_source);
+        let opening = crawls.begin_opening(run.identity.id().clone());
+        Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
+            run,
+            context,
+            settings,
+            sinks,
+            bound,
+            crawls,
+            tiers,
+            opening,
+            feed_row_source,
+        }))
     }
 
     /// Replaces the [`crate::feed_staging::FeedRowSource`] used to parse feed
@@ -272,13 +240,6 @@ impl CrawlRuntime {
     pub fn with_feed_row_source(mut self, source: crate::feed_staging::FeedRowSource) -> Self {
         self.feed_row_source = source;
         self
-    }
-
-    /// Registers a [`CallContextObserver`] notified whenever a crawl resumes
-    /// through the engine's driver (including automatic group Run resume on
-    /// Worker Daemon restart before any local RPC arrives, #4504).
-    pub fn on_call_context(&self, observer: CallContextObserver) {
-        let _ = self.context_observer.set(observer);
     }
 
     /// Starts one Partition Run of a Partitioned crawl with its own
@@ -904,8 +865,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let serving = crawls.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
-    let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
-        batch::handlers(&crawls, runtime.redeclared.clone());
+    let [batch_append, batch_deliver, batch_snapshot, batch_retry] = batch::handlers(runtime);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -953,7 +913,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
         .with_handler(read_failed_requests)
-        .with_handler(retry::handler(crawls.clone(), runtime.redeclared.clone()))
+        .with_handler(retry::handler(runtime.clone()))
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_handler(crate::quality_compare::handler())
@@ -965,12 +925,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
 fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
-    let sinks = runtime.sinks;
-    let context_observer = Arc::clone(&runtime.context_observer);
-    let start_resume_attachments = runtime.start_resume_attachments.clone();
-    let redeclaring = runtime.redeclared.clone();
-    let resuming = crawls.clone();
-    let feed_row_source = Arc::clone(&runtime.feed_row_source);
+    let driver_runtime = runtime.clone();
     contribution
         .with_run_state_tables(work_items::TABLES)
         .with_run_state_tables(batch_ledger::TABLES)
@@ -982,7 +937,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_report_part(Arc::new(crate::report::CrawlParts))
         .with_report_part(Arc::new(crate::completeness::StoppedParts))
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
-        .with_run_of_call(Arc::new(tiers.clone()))
+        .with_run_of_call(Arc::new(tiers))
         .with_attempt_staging(Arc::new(crawls))
         .with_sampled_folder(
             goodfetch_engine::StorageHolds::from_shared_type(
@@ -998,29 +953,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {
-                if let Some(attach) = start_resume_attachments.take(run.identity.id(), &context) {
-                    attach(run.identity.id(), &context);
-                } else if let Some(observer) = context_observer.get() {
-                    observer(run.identity.id(), &context, settings.resolved());
-                }
-                let bound = redeclaring.bind_for_call(run.identity.id(), &context);
-                let (crawls, tiers, feed_row_source) = (
-                    resuming.clone(),
-                    tiers.clone(),
-                    Arc::clone(&feed_row_source),
-                );
-                let opening = crawls.begin_opening(run.identity.id().clone());
-                Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
-                    run,
-                    context,
-                    settings,
-                    sinks,
-                    bound,
-                    crawls,
-                    tiers,
-                    opening,
-                    feed_row_source,
-                }))
+                driver_runtime.drive_resumed_crawl_future(run, context, settings, None)
             }),
             DRIVING,
         )
@@ -1477,9 +1410,7 @@ async fn start_from_checkpoint(
         setup.recording,
         budget,
         own_sinks,
-        runtime.redeclared,
-        &runtime.crawls,
-        &runtime.start_resume_attachments,
+        &runtime,
         setup.declarations,
         setup.existing_seeds,
         setup.unpacked.start_resume_attach,
@@ -1565,9 +1496,7 @@ async fn resume_from_checkpoint(
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
     own_sinks: BTreeSet<String>,
-    redeclared: Redeclared,
-    crawls: &Crawls,
-    start_resume_attachments: &StartResumeAttachments,
+    runtime: &CrawlRuntime,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
     start_resume_attach: Option<StartResumeAttach>,
@@ -1578,9 +1507,7 @@ async fn resume_from_checkpoint(
         recording,
         budget,
         own_sinks,
-        redeclared,
-        crawls,
-        start_resume_attachments,
+        runtime,
         kept,
         hooks,
         seeds: existing_seeds.unwrap_or_default(),
@@ -1931,16 +1858,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         recording,
         partition,
         context,
-        runtime:
-            CrawlRuntime {
-                crawls,
-                tiers,
-                sinks,
-                redeclared,
-                start_resume_attachments,
-                feed_row_source,
-                ..
-            },
+        runtime,
         own_sinks,
         budget,
         egress,
@@ -1951,6 +1869,13 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
     match started {
         Started::New(run) => {
             recording.attach(&context, run.identity.id(), true, Some(run.state.clone()));
+            let CrawlRuntime {
+                crawls,
+                tiers,
+                sinks,
+                feed_row_source,
+                ..
+            } = runtime;
             Box::pin(start_new(StartNewArgs {
                 run,
                 context: &context,
@@ -1987,9 +1912,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 recording,
                 budget,
                 own_sinks,
-                redeclared,
-                crawls: &crawls,
-                start_resume_attachments: &start_resume_attachments,
+                runtime: &runtime,
                 kept,
                 hooks,
                 seeds: existing_seeds.unwrap_or_default(),
@@ -1999,8 +1922,15 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         }
         Started::Ended(ended) => {
             let (kept, hooks) = declarations.into_kept();
-            redeclared
-                .keep(&ended.run_id, kept.into_tuple(), hooks, own_sinks, &crawls)
+            runtime
+                .redeclared
+                .keep(
+                    &ended.run_id,
+                    kept.into_tuple(),
+                    hooks,
+                    own_sinks,
+                    &runtime.crawls,
+                )
                 .await;
             budget.limits.give(&ended, &context).await?;
             Ok(CrawlStarted {
@@ -2306,9 +2236,7 @@ struct ResumeFromStartArgs<'a> {
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
     own_sinks: BTreeSet<String>,
-    redeclared: Redeclared,
-    crawls: &'a Crawls,
-    start_resume_attachments: &'a StartResumeAttachments,
+    runtime: &'a CrawlRuntime,
     kept: KeptDeclarations,
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
@@ -2316,10 +2244,11 @@ struct ResumeFromStartArgs<'a> {
 }
 
 /// Resumes the Run (from its local run file or `checkpoint`), handing its
-/// prepared Response recording and Run Limits to [`resume_run`] so Limits are
-/// installed and the recording is attached with live `RunState` bound only
-/// after exclusive Run ownership is acquired and before the resumed driver
-/// starts.
+/// prepared Response recording and Run Limits to [`resume_run_with`] so Limits
+/// are installed, the recording is attached with live `RunState` bound, any
+/// explicit Partition start-resume attachment runs synchronously, and staged
+/// redeclarations bind directly only after exclusive Run ownership is acquired
+/// and before the resumed driver starts (#5205).
 async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
     let ResumeFromStartArgs {
         target:
@@ -2338,25 +2267,27 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
                 timeout,
             },
         own_sinks,
-        redeclared,
-        crawls,
-        start_resume_attachments,
+        runtime,
         kept,
         hooks,
         seeds,
-        start_resume_attach,
+        mut start_resume_attach,
     } = args;
     let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
     // checked as no start's (ADR 0104's note of #2912). Stage directly under a
     // unique per-activation token so concurrent `crawl.start` calls and
     // `run.retry_failed` claims cannot overwrite or steal it.
-    let pending = redeclared
-        .keep_for_resume(&run_id, kept.into_tuple(), hooks, own_sinks, crawls)
+    let mut pending = runtime
+        .redeclared
+        .keep_for_resume(
+            &run_id,
+            kept.into_tuple(),
+            hooks,
+            own_sinks,
+            &runtime.crawls,
+        )
         .await;
-    if let Some(pending) = &pending {
-        pending.attach_call(context.clone());
-    }
     // When resuming from a Checkpoint, skip `hooks::undeclared` only when the
     // start kept its declarations AND declared Hooks in code (ADR 0104's note
     // of #3541): a Checkpoint of a crawl with no Hooks still passes
@@ -2372,10 +2303,13 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
         path,
         rollback: None,
     });
-    let opening_guard = crawls.begin_opening(run_id.clone());
-    let start_resume_guard = start_resume_attach
-        .map(|attach| start_resume_attachments.stage(run_id.clone(), context.clone(), attach));
-    let resume_outcome = resume_run(
+    let purpose = if start_resume_attach.is_some() {
+        ResumePurpose::PartitionStart
+    } else {
+        ResumePurpose::Standalone
+    };
+    let opening_guard = runtime.crawls.begin_opening(run_id.clone());
+    let resume_outcome = resume_run_with(
         context,
         from_checkpoint,
         ResumeSource::Start(Box::new(StartResume {
@@ -2389,23 +2323,29 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             limits,
         })),
         Vec::new(),
+        purpose,
+        |_driver, run, context, settings| {
+            if let Some(attach) = start_resume_attach.take() {
+                attach(run.identity.id(), &context);
+            }
+            let bound = pending.take().and_then(PendingDelivery::bind);
+            runtime.spawn_resumed_crawl(run, context, settings, bound);
+        },
     )
     .await;
-    drop(start_resume_guard);
     let resumed = match resume_outcome {
         Ok(resumed) => {
-            // `with_driver` already installed the driver's own token-keyed
-            // opening barrier and bound its redeclared activation token
-            // synchronously before `resume_run` returned `StartedAs::Resumed`,
-            // so finishing this caller's guard leaves the driver's barrier
-            // armed until `Crawls::open` (or early exit) while releasing
-            // immediately on `Ended`.
+            // `spawn_resumed_crawl` already installed the driver's own
+            // token-keyed opening barrier and bound its redeclared activation
+            // token synchronously before `resume_run_with` returned
+            // `StartedAs::Resumed`, so finishing this caller's guard leaves
+            // the driver's barrier armed until `Crawls::open` (or early exit)
+            // while releasing immediately on `Ended`.
             opening_guard.finish();
             if let Some(pending) = pending {
                 match resumed.started_as {
-                    StartedAs::Resumed => pending.commit(),
                     StartedAs::Ended => pending.move_to_kept(),
-                    StartedAs::New => pending.cancel(),
+                    StartedAs::Resumed | StartedAs::New => pending.cancel(),
                 }
             }
             resumed

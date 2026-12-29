@@ -20,7 +20,6 @@ use std::sync::Arc;
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Datasets;
-use goodfetch_engine::CallContext;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
@@ -66,12 +65,6 @@ struct StagedEntry {
     own_sinks: BTreeSet<String>,
 }
 
-struct CallTokenBinding {
-    run_id: RunId,
-    call: CallContext,
-    token: ActivationToken,
-}
-
 #[derive(Default)]
 struct State {
     /// Kept by `crawl.start` on an ended crawl, available to be claimed by at
@@ -81,10 +74,6 @@ struct State {
     /// unique [`ActivationToken`] so concurrent callers never overwrite one
     /// another.
     delivering: BTreeMap<ActivationToken, StagedEntry>,
-    /// Associates an in-flight RPC call (`run_id`, `CallContext`) with its
-    /// staged [`ActivationToken`] so `.with_driver` binds the winning
-    /// activation synchronously during exclusive `Resumed::New` launch.
-    call_tokens: Vec<CallTokenBinding>,
     /// Synchronously bound to a spawned resumed driver, waiting for
     /// `drive_resumed_crawl` to inspect effective Datasets and `own_sinks`,
     /// commit via [`Redeclared::record`], or restore via
@@ -169,11 +158,11 @@ impl Drop for Claim {
 /// Declarations staged in `delivering` under one [`ActivationToken`] while
 /// `crawl.start` or a retry reopen attempts to activate a Run.
 ///
-/// Calling [`Self::commit`] marks the resume started so the spawned driver
-/// owns the bound entry; [`Self::move_to_kept`] moves only this token's entry
-/// to `kept` when the Run had already ended; [`Self::cancel`] (or dropping
-/// without committing) removes only this token's staged entry and never
-/// disturbs another caller or an already-bound driver.
+/// Calling [`Self::bind`] synchronously transfers ownership of this token's
+/// entry into a driver-owned [`BoundDelivery`]; [`Self::move_to_kept`] moves
+/// only this token's entry to `kept` when the Run had already ended;
+/// [`Self::cancel`] (or dropping without binding) removes only this token's
+/// staged entry and never disturbs another caller or an already-bound driver.
 pub(crate) struct PendingDelivery {
     redeclared: Redeclared,
     run_id: RunId,
@@ -182,30 +171,22 @@ pub(crate) struct PendingDelivery {
 }
 
 impl PendingDelivery {
-    /// Associates this staged entry with the active RPC `call` so
-    /// [`Redeclared::bind_for_call`] binds this exact token synchronously when
-    /// exclusive `Resumed::New` activation invokes the Crawl driver.
-    pub(crate) fn attach_call(&self, call: CallContext) {
-        self.redeclared.lock().call_tokens.push(CallTokenBinding {
-            run_id: self.run_id.clone(),
-            call,
-            token: self.token,
-        });
-    }
-
-    /// Marks the resume as started so the spawned driver owns its bound entry,
-    /// cleaning up any leftover call binding or unbound staging entry for this
-    /// token only.
-    pub(crate) fn commit(mut self) {
+    /// Synchronously transfers this staged entry into a driver-owned
+    /// [`BoundDelivery`] during exclusive `Resumed::New` launch, disarming
+    /// this pending handle's drop guard.
+    pub(crate) fn bind(mut self) -> Option<BoundDelivery> {
         if !self.active {
-            return;
+            return None;
         }
         self.active = false;
         let mut state = self.redeclared.lock();
-        state
-            .call_tokens
-            .retain(|binding| binding.token != self.token);
-        let _ = state.delivering.remove(&self.token);
+        let entry = state.delivering.remove(&self.token)?;
+        state.bound.insert(self.token, entry);
+        Some(BoundDelivery {
+            redeclared: self.redeclared.clone(),
+            token: self.token,
+            active: true,
+        })
     }
 
     /// Moves only this token's staged declarations to `kept` when the resume
@@ -236,9 +217,6 @@ impl PendingDelivery {
         }
         self.active = false;
         let mut state = self.redeclared.lock();
-        state
-            .call_tokens
-            .retain(|binding| binding.token != self.token);
         state.delivering.remove(&self.token)
     }
 }
@@ -252,9 +230,6 @@ impl Drop for PendingDelivery {
         let Some(mut state) = self.redeclared.0.lock_on_drop() else {
             return;
         };
-        state
-            .call_tokens
-            .retain(|binding| binding.token != self.token);
         let _ = state.delivering.remove(&self.token);
     }
 }
@@ -433,28 +408,6 @@ impl Redeclared {
         })
     }
 
-    /// Synchronously binds the winning activation's staged entry matching
-    /// `(run_id, call)` into a driver-owned [`BoundDelivery`].
-    pub(crate) fn bind_for_call(
-        &self,
-        run_id: &RunId,
-        call: &CallContext,
-    ) -> Option<BoundDelivery> {
-        let mut state = self.lock();
-        let index = state
-            .call_tokens
-            .iter()
-            .position(|binding| binding.run_id == *run_id && binding.call.same_call(call))?;
-        let token = state.call_tokens.swap_remove(index).token;
-        let entry = state.delivering.remove(&token)?;
-        state.bound.insert(token, entry);
-        Some(BoundDelivery {
-            redeclared: self.clone(),
-            token,
-            active: true,
-        })
-    }
-
     /// Reads the effective redeclared Dataset names and Run-layer Sink names
     /// for a driver-bound `token` without consuming it.
     fn bound_sink_inputs(
@@ -558,7 +511,7 @@ mod tests {
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_support::TestEnv;
 
-    use super::{ActivationToken, BoundDelivery, Kept, PendingDelivery, Redeclared};
+    use super::{ActivationToken, Kept, PendingDelivery, Redeclared};
     use crate::serving::Crawls;
     use crate::{code_free, hooks, labels};
 
@@ -569,16 +522,8 @@ mod tests {
     }
 
     impl Redeclared {
-        fn bind_token(&self, token: ActivationToken) -> Option<BoundDelivery> {
-            let mut state = self.lock();
-            state.call_tokens.retain(|binding| binding.token != token);
-            let entry = state.delivering.remove(&token)?;
-            state.bound.insert(token, entry);
-            Some(BoundDelivery {
-                redeclared: self.clone(),
-                token,
-                active: true,
-            })
+        fn has_delivering(&self, token: ActivationToken) -> bool {
+            self.lock().delivering.contains_key(&token)
         }
     }
 
@@ -670,8 +615,7 @@ mod tests {
 
             let pending = first.unwrap().deliver(sinks(&["retry_sink"])).unwrap();
             let token = pending.token();
-            let bound = redeclared.bind_token(token).unwrap();
-            pending.commit();
+            let bound = pending.bind().unwrap();
             assert_eq!(
                 bound.sink_inputs(),
                 (Some(sinks(&["items"])), sinks(&["run_sink", "retry_sink"]),)
@@ -725,8 +669,7 @@ mod tests {
                 .unwrap()
                 .deliver(BTreeSet::new())
                 .unwrap();
-            let bound = redeclared.bind_token(pending.token()).unwrap();
-            pending.commit();
+            let bound = pending.bind().unwrap();
             let recorded = bound.record(&state).await;
             assert_eq!(hook_names(&recorded), ["second"]);
         });
@@ -758,8 +701,7 @@ mod tests {
                 .unwrap()
                 .deliver(BTreeSet::new())
                 .unwrap();
-            let bound = redeclared.bind_token(pending.token()).unwrap();
-            pending.commit();
+            let bound = pending.bind().unwrap();
             let recorded = bound.record(&state).await;
             assert_eq!(hook_names(&recorded), ["stamp"]);
         });
@@ -787,7 +729,7 @@ mod tests {
             let cancelled_token = pending.token();
             assert!(redeclared.claim(&run_id).is_none());
             pending.cancel();
-            assert!(redeclared.bind_token(cancelled_token).is_none());
+            assert!(!redeclared.has_delivering(cancelled_token));
 
             // Dropping an uncommitted delivery also cleans up `delivering`.
             let dropped = redeclared
@@ -802,7 +744,7 @@ mod tests {
                 .unwrap();
             let dropped_token = dropped.token();
             drop(dropped);
-            assert!(redeclared.bind_token(dropped_token).is_none());
+            assert!(!redeclared.has_delivering(dropped_token));
 
             // Moving to `kept` when a resume finds the Run already ended lets
             // a later retry claim the declarations without leaking `delivering`.
@@ -818,7 +760,7 @@ mod tests {
                 .unwrap();
             let ended_token = ended.token();
             ended.move_to_kept();
-            assert!(redeclared.bind_token(ended_token).is_none());
+            assert!(!redeclared.has_delivering(ended_token));
 
             let pending = redeclared
                 .claim(&run_id)
@@ -826,8 +768,7 @@ mod tests {
                 .deliver(BTreeSet::new())
                 .unwrap();
             let first_token = pending.token();
-            let bound = redeclared.bind_token(first_token).unwrap();
-            pending.commit();
+            let bound = pending.bind().unwrap();
             // A driver that fails before `record` returns only its token's entry to `kept`.
             bound.restore();
             assert_eq!(
@@ -840,8 +781,7 @@ mod tests {
                 .unwrap()
                 .deliver(BTreeSet::new())
                 .unwrap();
-            let bound = redeclared.bind_token(pending.token()).unwrap();
-            pending.commit();
+            let bound = pending.bind().unwrap();
             assert_eq!(
                 bound.sink_inputs(),
                 (Some(sinks(&["items"])), sinks(&["ended_sink"]))
@@ -883,8 +823,7 @@ mod tests {
 
             // Loser cancels before winner binds; winner's token stays intact.
             loser.cancel();
-            let bound_winner = redeclared.bind_token(winner.token()).unwrap();
-            winner.commit();
+            let bound_winner = winner.bind().unwrap();
             assert_eq!(
                 bound_winner.sink_inputs(),
                 (Some(sinks(&["winner_ds"])), sinks(&["winner_sink"]))

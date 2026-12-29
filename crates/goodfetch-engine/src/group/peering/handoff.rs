@@ -588,8 +588,45 @@ impl Peering {
                 })
                 .await
             {
-                Ok(Resumed::New { .. }) => {
-                    resumed_ids.push(row.run_id);
+                Ok(Resumed::New { run, .. }) => {
+                    let mut prepared_ok = true;
+                    if let Some(settings) = &resume_settings {
+                        for hook in self.services.group_membership_hooks().iter() {
+                            if let Err(error) = hook
+                                .prepare_resume(
+                                    run.identity.id(),
+                                    settings.resolved(),
+                                    crate::engine_context::ResumePurpose::Standalone,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    run_id = %row.run_id,
+                                    %error,
+                                    "failed to prepare resumed Run on startup; pausing Run"
+                                );
+                                if let Err(stop_err) = runs
+                                    .stop(
+                                        row.run_id.clone(),
+                                        goodfetch_protocol::run::StopReason::Pause,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(
+                                        run_id = %row.run_id,
+                                        error = %stop_err,
+                                        "could not stop Run after startup resume preparation failed"
+                                    );
+                                }
+                                prepared_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if prepared_ok {
+                        resumed_ids.push(row.run_id);
+                    }
                 }
                 Ok(Resumed::Live { .. } | Resumed::Unchanged { .. }) => {}
                 Err(error) => {

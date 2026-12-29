@@ -98,14 +98,7 @@ impl PeerExtensionHandler for PrepareMemberHandler {
             let id = &request.prepared.run_id;
             let previous = state.admitted_ticket(id);
             if let Some(path) = state.live_folder(id).await {
-                if ticket.is_some()
-                    && state
-                        .registry
-                        .read()
-                        .prepared
-                        .get(id)
-                        .is_some_and(|entry| entry.admission == ticket)
-                {
+                if ticket.is_some() && state.has_prepared_ticket(id, ticket.as_ref()) {
                     return Ok(answer);
                 }
                 return Err(partition_in_use(id, &path));

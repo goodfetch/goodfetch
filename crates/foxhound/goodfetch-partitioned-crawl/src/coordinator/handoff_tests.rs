@@ -1913,27 +1913,46 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let id = &slot.run_id;
         pause_after_first_request(&mut client, &map, "init").await;
 
-        // Part A: start_prepared_partition attaches StartAdmission on active_forwarders
+        // Part A: start_prepared_partition attaches StartWaiter on active_forwarders
         // and is dropped/cancelled before transitioning to Waiting.
         client.prepare(slot, &map, "abandoned").await;
-        let (_, ticket, opening) = state.take_prepared(id, Some("abandoned")).unwrap();
+        let (_, ticket, mut opening) = state.take_prepared(id, Some("abandoned")).unwrap();
         let ticket = ticket.expect("ticketed start");
-        let previous = {
-            let clock = ctx.engine().clock();
-            let registry = state.registry.read();
-            let handle = Arc::clone(
-                registry
-                    .active_forwarders
-                    .get(id)
-                    .expect("paused forwarder present"),
-            );
-            handle.hold_start(ticket.clone(), clock);
-            handle
-        };
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+        let (_router, attached) = state
+            .attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 0,
+                    local_run_id: id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                Arc::clone(&peer),
+                &ctx,
+                &super::ForwarderFor::Start {
+                    ticket: Some(ticket.clone()),
+                    max_replaceable_seq: state.forwarder_seq(),
+                },
+            )
+            .expect("ticketed opening attaches forwarder");
+        opening.record_attached(&attached);
+        let decision_rx = attached
+            .start_waiter()
+            .expect("ticketed start attaches StartWaiter")
+            .subscribe_decision();
         drop(opening);
+        assert_eq!(
+            *decision_rx.borrow(),
+            super::start_gate::GateDecision::Cancelled,
+            "OpeningPartition::drop must cancel its PartitionStartGate"
+        );
         assert!(
-            !previous.release_start(&ticket, state.monotonic_now()),
-            "OpeningPartition::drop must cancel its ticket's StartAdmission"
+            !state.release_start(id, &ticket),
+            "OpeningPartition::drop must prevent release_start"
         );
         assert!(
             !state.registry.read().active_forwarders.contains_key(id),
@@ -1946,36 +1965,48 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             "OpeningPartition::drop must release active_protected_crawls protection"
         );
 
-        // Part B: Even if an orphaned Waiting StartAdmission remains on active_forwarders
+        // Part B: Even if an orphaned Waiting StartWaiter remains on active_forwarders
         // while prepared is NOT in Opening (e.g. a resumed driver exited early before
         // wait_for_start), standalone run.resume must clear it and NOT inherit it.
         {
             let clock = ctx.engine().clock();
-            previous.hold_start(
-                super::StartTicket {
-                    sender: "lead".to_owned(),
-                    epoch: LeadEpoch::new(1),
-                    token: "orphan".to_owned(),
+            let orphan_ticket = super::StartTicket {
+                sender: "lead".to_owned(),
+                epoch: LeadEpoch::new(1),
+                token: "orphan".to_owned(),
+            };
+            let orphan_gate = super::start_gate::PartitionStartGate::new(
+                PreparedPartition {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    partition: 0,
+                    run_id: id.clone(),
+                    map: map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
                 },
-                clock,
+                Some(orphan_ticket),
+                clock.now() + super::PREPARED_TTL,
             );
+            assert!(orphan_gate.take_prepared().is_some());
+            let super::start_gate::AttachOutcome::Hold(waiter) =
+                orphan_gate.attach_forwarder(clock.now()).unwrap()
+            else {
+                panic!("ticketed orphan gate must yield a waiter");
+            };
+            attached.set_start_waiter(waiter);
             state
                 .registry
                 .write()
                 .active_forwarders
-                .insert(id.clone(), Arc::clone(&previous));
+                .insert(id.clone(), Arc::clone(&attached));
         }
         let resumed = client
             .call("run.resume", standalone_resume_params(id))
             .await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
         assert!(
-            !previous.has_start_ticket(&super::StartTicket {
-                sender: "lead".to_owned(),
-                epoch: LeadEpoch::new(1),
-                token: "orphan".to_owned(),
-            }),
-            "standalone run.resume must clear stale previous.admission"
+            attached.start_waiter().is_none(),
+            "standalone run.resume must clear stale previous StartWaiter"
         );
         let report = client.call("run.report", json!({"run_id": id})).await;
         assert_eq!(
@@ -2123,24 +2154,38 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let paused = client.call("run.pause", json!({"run_id": id})).await;
         assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
 
-        // Part B: Unprepare during Opening AFTER a forwarder holds StartAdmission
-        // cancels the attached handle immediately, and a resumed handle inherits
-        // that Cancelled decision instead of running unheld.
+        // Part B: Unprepare during Opening AFTER a forwarder holds StartWaiter
+        // cancels the gate immediately, and a StartResume forwarder clones the
+        // same gate's waiter and observes Cancelled instead of running unheld.
         client.prepare(slot, &map, "t3").await;
-        let (_, ticket3, opening3) = state.take_prepared(id, Some("t3")).unwrap();
+        let (_, ticket3, mut opening3) = state.take_prepared(id, Some("t3")).unwrap();
         let ticket3 = ticket3.expect("ticketed start");
-        let attached = {
-            let clock = ctx.engine().clock();
-            let registry = state.registry.read();
-            let handle = Arc::clone(
-                registry
-                    .active_forwarders
-                    .get(id)
-                    .expect("forwarder present"),
-            );
-            handle.hold_start(ticket3.clone(), clock);
-            handle
-        };
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+        let (_router3, attached) = state
+            .attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 0,
+                    local_run_id: id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                Arc::clone(&peer),
+                &ctx,
+                &super::ForwarderFor::Start {
+                    ticket: Some(ticket3.clone()),
+                    max_replaceable_seq: state.forwarder_seq(),
+                },
+            )
+            .expect("ticketed opening attaches forwarder");
+        opening3.record_attached(&attached);
+        let decision_rx3 = attached
+            .start_waiter()
+            .expect("attached start waiter present")
+            .subscribe_decision();
         let cancelled3 = client.extensions[super::PEER_UNPREPARE_MEMBER]
             .handle(
                 super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
@@ -2149,24 +2194,41 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
             .await
             .unwrap();
         assert_eq!(cancelled3["removed"], true, "{cancelled3}");
+        assert_eq!(
+            *decision_rx3.borrow(),
+            super::start_gate::GateDecision::Cancelled,
+            "unprepare_member during Opening must cancel PartitionStartGate immediately"
+        );
         assert!(
-            !attached.release_start(&ticket3, state.monotonic_now()),
-            "unprepare_member during Opening must cancel the attached handle's StartAdmission"
+            !state.release_start(id, &ticket3),
+            "unprepare_member during Opening must block release_start"
         );
-        let task_starter = ctx.engine().task_starter().clone();
-        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-        let (resumed_handle, _stop_rx) = ForwarderHandle::for_target(
-            RunId::parse("binding").unwrap(),
-            0,
-            id.clone(),
-            1024,
-            &state,
-            &peer,
-            task_starter,
+        let (_resumed_router, resumed_handle) = state
+            .attach_forwarder(
+                super::forwarder::ForwarderTarget {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    local_partition: 0,
+                    local_run_id: id.clone(),
+                    map: state.live_map_handle(&RunId::parse("binding").unwrap(), map.clone()),
+                    domain_keys: Arc::new(goodfetch_frontier::DomainKeys::default()),
+                    run_folder: None,
+                    durability: super::forwarder::ForwardDurabilityPolicy::default(),
+                    delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                },
+                peer,
+                &ctx,
+                &super::ForwarderFor::StartResume(Some(ticket3.clone())),
+            )
+            .expect("StartResume attaches resumed handle");
+        let resumed_waiter = resumed_handle
+            .start_waiter()
+            .expect("StartResume shares the opening gate's StartWaiter");
+        assert!(resumed_waiter.has_ticket(&ticket3));
+        assert_eq!(
+            *resumed_waiter.subscribe_decision().borrow(),
+            super::start_gate::GateDecision::Cancelled
         );
-        resumed_handle.inherit_opening_start(&attached, &ticket3, true, state.monotonic_now());
-        assert!(resumed_handle.has_start_ticket(&ticket3));
-        assert!(!resumed_handle.release_start(&ticket3, state.monotonic_now()));
+        assert!(!state.release_start(id, &ticket3));
         assert!(!opening3.admitted(state.monotonic_now()));
         assert!(!state.registry.read().prepared.contains_key(id));
 
@@ -6478,7 +6540,26 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             token: "orphan-opening".to_owned(),
         };
         if let Some(prev) = state.registry.read().active_forwarders.get(id).cloned() {
-            prev.hold_start(orphan_ticket.clone(), state.clock().unwrap());
+            let clock = state.clock().unwrap();
+            let orphan_gate = super::start_gate::PartitionStartGate::new(
+                PreparedPartition {
+                    crawl_id: RunId::parse("binding").unwrap(),
+                    partition: 0,
+                    run_id: id.clone(),
+                    map: map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                },
+                Some(orphan_ticket.clone()),
+                clock.now() + super::PREPARED_TTL,
+            );
+            assert!(orphan_gate.take_prepared().is_some());
+            let super::start_gate::AttachOutcome::Hold(waiter) =
+                orphan_gate.attach_forwarder(clock.now()).unwrap()
+            else {
+                panic!("ticketed orphan gate must yield a waiter");
+            };
+            prev.set_start_waiter(waiter);
         }
         let standalone = client.call("run.resume", standalone_resume_params(id)).await;
         assert_eq!(standalone["result"]["started_as"], "resumed", "{standalone}");
@@ -6490,7 +6571,7 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             .cloned()
             .expect("standalone resume must attach a forwarder");
         assert!(
-            !active.release_start(&orphan_ticket, state.monotonic_now()),
+            active.start_waiter().is_none(),
             "standalone run.resume must never inherit an opening StartTicket"
         );
         let stale_release = client.release(id, "orphan-opening").await;
@@ -11116,7 +11197,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 "StandaloneResume must replace H_start with its own handle"
             );
             assert!(
-                !h_resume.has_start_ticket(&ticket),
+                h_resume.start_waiter().is_none(),
                 "standalone run.resume must NEVER steal crawl.start's StartTicket"
             );
             assert!(
@@ -11787,6 +11868,10 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
                 )
                 .expect("ticketed Opening attaches forwarder");
             opening.record_attached(&handle);
+            let decision_rx = handle
+                .start_waiter()
+                .expect("ticketed start attaches StartWaiter")
+                .subscribe_decision();
             drop(opening);
 
             assert!(
@@ -11800,7 +11885,11 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
                 "unsettled OpeningPartition::drop must release active_protected_crawls protection"
             );
             assert!(!state.registry.read().prepared.contains_key(pre_id));
-            assert!(!handle.release_start(&ticket, state.monotonic_now()));
+            assert_eq!(
+                *decision_rx.borrow(),
+                super::start_gate::GateDecision::Cancelled
+            );
+            assert!(!state.release_start(pre_id, &ticket));
             for _ in 0..1_000 {
                 if handle.is_finished() {
                     break;

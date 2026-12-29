@@ -233,6 +233,15 @@ pub trait LeaseCheck: Debug + Send + Sync {
         let _ = session_id;
         Box::pin(async { Ok(None) })
     }
+
+    /// Binds a raw CDP attach (`page.lend()`, ADR 0003) on a non-pooled
+    /// Session (such as a page opened via `run.new_page` from an HTTP-tier
+    /// handler) to this work item's lease without reserving a Session pool
+    /// slot. Fails with `attach_ended` if the lease already ended; outside
+    /// a crawl handler returns `Ok(None)`.
+    fn bind_attach_lease(&self) -> Result<Option<AttachReservation>, CallError> {
+        Ok(None)
+    }
 }
 
 /// A wait for a navigation gate's permit, under way until dropped.

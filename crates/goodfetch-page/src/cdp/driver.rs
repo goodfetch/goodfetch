@@ -1159,6 +1159,41 @@ impl Browser {
         }
     }
 
+    /// Queues a raw CDP command `method` with `params` on `session` in
+    /// submission order without waiting for its reply, checking the page's
+    /// in-memory lease before queueing (ADRs 0085, 0089, 0140).
+    async fn start_raw(
+        &self,
+        session: Option<&TargetSession>,
+        method: String,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<RawCdpReply, CallError> {
+        let limit = self.deadlines.command_limit(call);
+        let method: Cow<'static, str> = Cow::Owned(method);
+        let result = match self.leased_method(method.clone()) {
+            Ok(()) => {
+                self.counted();
+                self.connection
+                    .start_raw_ordered(method, session, params, limit)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(failure) => return Err(self.failed(call, &failure).await),
+        };
+        let browser = self.clone();
+        let call = call.clone();
+        Ok(Box::pin(async move {
+            match answer.await {
+                Ok(returned) => Ok(returned),
+                Err(failure) => Err(browser.failed(&call, &failure).await),
+            }
+        }))
+    }
+
     /// Sends a raw CDP command `method` with `params` on `session` without
     /// checking the page's in-memory lease, for engine-owned teardown cleanup
     /// after an attempt's lease ends (ADR 0089).
@@ -4200,6 +4235,11 @@ pub(crate) enum RawCdpTarget<'a> {
     Session(&'a str),
 }
 
+/// Pending answer to a raw CDP command already queued in submission order by
+/// [`PageDriver::start_raw_cdp`].
+pub(crate) type RawCdpReply =
+    Pin<Box<dyn Future<Output = Result<serde_json::Value, CallError>> + Send>>;
+
 /// Access and browser-context metadata of a [`PageDriver`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PageAccessInfo<'a> {
@@ -4283,6 +4323,22 @@ impl PageDriver {
         let session = self.resolve_raw_target(target);
         self.browser
             .send_raw(session.as_ref(), method, params, call)
+            .await
+    }
+
+    /// Queues a raw CDP command on `target` in submission order without waiting
+    /// for its reply, returning a [`RawCdpReply`] future that resolves to the
+    /// browser's answer (ADRs 0085, 0089).
+    pub(crate) async fn start_raw_cdp(
+        &self,
+        target: RawCdpTarget<'_>,
+        method: String,
+        params: serde_json::Value,
+        call: &Call,
+    ) -> Result<RawCdpReply, CallError> {
+        let session = self.resolve_raw_target(target);
+        self.browser
+            .start_raw(session.as_ref(), method, params, call)
             .await
     }
 
@@ -5343,8 +5399,11 @@ impl PageDriver {
                     "lent target was not adopted before returning to caller",
                 ));
             };
-            if let Some(url) = navigate_url
-                && let Err(error) = self
+            if let Some(url) = navigate_url {
+                let nav_call = Call::Navigation {
+                    url: url.to_owned(),
+                };
+                if let Err(error) = self
                     .browser
                     .send(
                         Some(&adopted_session),
@@ -5355,17 +5414,18 @@ impl PageDriver {
                             frame_id: None,
                             referrer_policy: None,
                         },
-                        call,
+                        &nav_call,
                     )
                     .await
-            {
-                if let Some(target_id) = created_target {
-                    let _ = self
-                        .browser
-                        .send_unleased(None, &target::CloseTargetParams { target_id })
-                        .await;
+                {
+                    if let Some(target_id) = created_target {
+                        let _ = self
+                            .browser
+                            .send_unleased(None, &target::CloseTargetParams { target_id })
+                            .await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         }
         Ok(answer)

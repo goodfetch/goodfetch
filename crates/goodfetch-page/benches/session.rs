@@ -4387,6 +4387,17 @@ pub(crate) fn engine_with_pins(
     engine_with_pins_and_gate(metrics, launcher, pins, None, false)
 }
 
+/// Like [`engine`], equipping pool pages with `gate` (navigation gate, lease
+/// check, and pooled lend reservation; #775, #2381).
+#[cfg(test)]
+pub(crate) fn engine_with_gate(
+    metrics: Metrics,
+    launcher: Launcher,
+    gate: RecordingGate,
+) -> Engine {
+    engine_with_pins_and_gate(metrics, launcher, Vec::new(), Some(gate), false)
+}
+
 /// Like [`engine_with_pins`], optionally equipping pool pages with `gate`
 /// (navigation gate, lease check, and response observer; #2381) or
 /// [`CharsetDocReader`] (#4698).

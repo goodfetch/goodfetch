@@ -5203,6 +5203,14 @@ impl Sessions {
         page.check_usable(id)
     }
 
+    /// Whether `session` belongs to a crawl's Session pool (as opposed to a
+    /// Run's default or user-opened Session).
+    pub(crate) fn is_pooled(&self, session: &SessionId) -> bool {
+        self.index
+            .session(session)
+            .is_some_and(|open| open.life.pooled())
+    }
+
     /// Transitions `session` from `Open` to `Lent` for `page.lend()` (ADR 0089).
     /// Refuses a quarantined Session with `session_reserved`, a `stealth`
     /// Session without `stealth.allow_runtime` with `capability_unavailable`,

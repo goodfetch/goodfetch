@@ -19,6 +19,8 @@
     reason = "the test's proxy thread, outside the engine, says it held a request (ADR 0060)"
 )]
 
+mod lending;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

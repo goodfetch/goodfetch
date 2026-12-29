@@ -440,6 +440,20 @@ impl Pages {
         }
     }
 
+    async fn reserve_handler_lend(
+        &self,
+        page: &OpenPage,
+    ) -> Result<Option<AttachReservation>, CallError> {
+        let Some(lease) = page.lease() else {
+            return Ok(None);
+        };
+        if self.sessions.is_pooled(&page.session) {
+            lease.reserve_session_for_attach(&page.session.0).await
+        } else {
+            lease.bind_attach_lease()
+        }
+    }
+
     async fn open_lend(
         &self,
         params: PageLendParams,
@@ -449,16 +463,7 @@ impl Pages {
         let value = page.driver.value();
         self.sessions.check_lend(&params.page_id, page, &value)?;
         let pool_hold = page.hold(PageHold::Held);
-
-        // In a crawl handler, reserve the Session at once, wait for any other
-        // work items on the Session (counting against the requesting lease),
-        // refuse a second attach with `session_reserved`, and fail with
-        // `attach_ended` if the lease ends first (ADR 0003).
-        let mut reservation = if let Some(lease) = page.lease() {
-            lease.reserve_session_for_attach(&page.session.0).await?
-        } else {
-            None
-        };
+        let mut reservation = self.reserve_handler_lend(page).await?;
 
         // Effect window counts bodies as sent from the start of page.lend and
         // for any Effect opened while lent (ADR 0106, #749).

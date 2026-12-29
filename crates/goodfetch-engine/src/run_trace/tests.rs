@@ -1094,6 +1094,154 @@ fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
     assert!(!stopped_env.folder().join(RUN_TRACE_REQUESTS).exists());
 }
 
+/// `page.ungated_request` masks Secrets, spawns zero tasks per entry
+/// (`C5.spawns == 0`, `E5.spawns == 0`), opens its file once per Run
+/// (`E5.file_opens == 0`), skips building when tracing is off
+/// (`trace.keep: never` / stopped -> `E5.formatting_off == 0`), and appears in
+/// `run.timeline` (ADRs 0047, 0089, 0140; #775).
+#[test]
+fn ungated_request_records_masked_entries_without_spawning_and_skips_when_stopped() {
+    use goodfetch_protocol::page::PageId;
+    use goodfetch_protocol::run_trace::TraceKeep;
+
+    use crate::run_trace::{
+        RunTraceParts, TimelineRead, UNGATED_REQUEST, UngatedRequest, UngatedRequestReason,
+        read_timeline,
+    };
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let active = trace(&owner, &env, Redaction::On, &work);
+    let requests = RequestLog::new(&active);
+
+    goodfetch_test_support::runtime().block_on(async {
+        // Start the Run's single trace writer once (`E5.run_spawns == 1`), then
+        // verify every ungated entry adds zero tasks (`C5.spawns == 0`,
+        // `E5.spawns == 0`) and zero per-entry file opens (`E5.file_opens == 0`).
+        active.start().await.unwrap();
+        crate::tasks::counting_starts(work.clone(), Row::InterceptedSpawns, async {
+            for idx in 1..=3 {
+                requests
+                    .ungated_request_with(|| UngatedRequest {
+                        page_id: Some(PageId(format!("p-{idx}"))),
+                        url: format!("https://site.test/path-{idx}?p=pa%20ss%22w%2Frd%3E%3F9~"),
+                        method: "GET".to_owned(),
+                        ungated: true,
+                        reason: UngatedRequestReason::InterceptionMissed,
+                    })
+                    .await;
+            }
+        })
+        .await;
+        owner.stop().await;
+    });
+
+    assert_eq!(
+        [
+            Row::RunTraceRunSpawns,
+            Row::RunTraceSpawns,
+            Row::RunTraceRunFileOpens,
+            Row::RunTraceFileOpens,
+            Row::RunTraceFormattingOff,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedEntries,
+        ]
+        .map(|row| work.read(row)),
+        // `RunTraceRunFileOpens == 2`: once for creating `trace/`, once for opening `requests.jsonl`.
+        [1, 0, 2, 0, 0, 0, 0, 3]
+    );
+
+    let written: Vec<serde_json::Value> =
+        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(written.len(), 3);
+    for (idx, entry) in written.iter().enumerate() {
+        assert_eq!(entry["event"], UNGATED_REQUEST);
+        assert_eq!(entry["data"]["page_id"], format!("p-{}", idx + 1));
+        assert_eq!(
+            entry["data"]["url"],
+            format!("https://site.test/path-{}?p=%proxy.password%", idx + 1)
+        );
+        assert_eq!(entry["data"]["method"], "GET");
+        assert_eq!(entry["data"]["ungated"], true);
+        assert_eq!(entry["data"]["reason"], "interception_missed");
+    }
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(10),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.steps.len(), 3);
+    assert_eq!(timeline.steps[0].name.as_deref(), Some(UNGATED_REQUEST));
+    assert_eq!(
+        timeline.steps[0].outcome.as_deref(),
+        Some("interception_missed")
+    );
+
+    // `trace.keep: never`: closure never runs (`E5.formatting_off == 0`), zero
+    // file opens, zero spawns, zero entries.
+    let off_env = TestEnv::new();
+    let off_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let off_work = CountedWork::default();
+    let off_trace = RunTrace::new_for_run(RunTraceParts {
+        owner: Arc::clone(&off_owner),
+        run_folder: off_env.folder(),
+        mask: joined(Redaction::On),
+        work: off_work.clone(),
+        logs_provenance: false,
+        trace_keep: TraceKeep::Never,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+    let off_log = RequestLog::new(&off_trace);
+    let mut formatted = 0u64;
+    goodfetch_test_support::runtime().block_on(async {
+        off_log
+            .ungated_request_with(|| {
+                formatted += 1;
+                UngatedRequest {
+                    page_id: Some(PageId("p-off".to_owned())),
+                    url: "https://site.test/off".to_owned(),
+                    method: "GET".to_owned(),
+                    ungated: true,
+                    reason: UngatedRequestReason::InterceptionMissed,
+                }
+            })
+            .await;
+        off_owner.stop().await;
+    });
+    assert_eq!(formatted, 0);
+    assert_eq!(
+        [
+            Row::RunTraceRunSpawns,
+            Row::RunTraceSpawns,
+            Row::RunTraceRunFileOpens,
+            Row::RunTraceFileOpens,
+            Row::RunTraceFormattingOff,
+            Row::InterceptedSpawns,
+            Row::InterceptedEntries,
+        ]
+        .map(|row| off_work.read(row)),
+        [0, 0, 0, 0, 0, 0, 0]
+    );
+    assert!(!off_env.folder().join(RUN_TRACE_REQUESTS).exists());
+}
+
 #[test]
 fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
     use goodfetch_protocol::run_trace::{TimelineKind, TraceKeep};

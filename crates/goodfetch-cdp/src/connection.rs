@@ -654,6 +654,60 @@ impl Connection {
         ))))
     }
 
+    /// Queues raw CDP command `method` with JSON `params` on `session` (the
+    /// browser's own when `None`) in submission order without waiting for its
+    /// reply, returning an [`Answer`] whose `timeout` runs from this call.
+    ///
+    /// Unlike [`Connection::send_raw`], queueing finishes before this method
+    /// returns so callers such as the Lent page WebSocket loop can multiplex
+    /// events and follow-up commands while a navigation command waits on a
+    /// Politeness permit, without losing wire submission order.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Disconnected`] if the driver stopped, or
+    /// [`Failure::TimedOut`] if queueing did not finish within `timeout`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves either leaves the command
+    /// unqueued or queued once; once it returns `Ok(answer)`, the command is
+    /// already in the driver's queue and will be written in order.
+    pub async fn start_raw_ordered(
+        &self,
+        method: impl Into<Cow<'static, str>>,
+        session: Option<&SessionId>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Answer<Value>, Failure> {
+        let method = method.into();
+        let deadline =
+            (timeout < Duration::from_hours(8760)).then(|| tokio::time::sleep(timeout).deadline());
+        let (request, mut waiting) = self.request(method.clone(), session, &params);
+        match deadline {
+            Some(at) => tokio::time::timeout_at(at, self.queue(request))
+                .await
+                .unwrap_or(Err(Failure::TimedOut {
+                    method: method.clone(),
+                }))?,
+            None => self.queue(request).await?,
+        }
+        let work = self.work.clone();
+        let span = tracing::trace_span!("cdp_command", cdp.method = method.as_ref());
+        let answer = async move {
+            let bytes = match deadline {
+                Some(at) => tokio::time::timeout_at(at, waiting.answer())
+                    .await
+                    .unwrap_or(Err(Failure::TimedOut {
+                        method: method.clone(),
+                    }))?,
+                None => waiting.answer().await?,
+            };
+            decode_answer(&work, method, &bytes)
+        };
+        Ok(Answer::new(answer.instrument(span)))
+    }
+
     /// The framed request of `method` on `session` with `params` encoded once
     /// straight into its wire bytes, and its caller's wait for its answer.
     fn request<P: Serialize + ?Sized>(

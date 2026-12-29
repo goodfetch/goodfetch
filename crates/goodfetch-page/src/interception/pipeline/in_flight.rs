@@ -24,8 +24,9 @@ use goodfetch_engine::sync::StateOwner;
 use tokio::sync::oneshot;
 
 use super::cached;
+use super::gated_navs::{GatedNavs, UngatedHop};
 use crate::cdp::driver::NavigationGuard;
-use crate::cdp::{NetworkId, PausedId, PausedRequest};
+use crate::cdp::{NetworkId, PausedId, PausedRequest, RedirectHop};
 use crate::interception::{PageState, lock};
 use crate::page_value::Permit;
 use crate::proxy::ProxyPermit;
@@ -409,6 +410,7 @@ struct NetworkRequests {
     secret_headers: BTreeMap<String, SecretHeaderDomains>,
     navigation_guards: NavigationGuards,
     in_flight_requests: BTreeMap<String, InFlightRequest>,
+    gated_navs: GatedNavs,
 }
 
 struct ActiveHop {
@@ -769,6 +771,38 @@ impl InFlightState {
             .cloned()
     }
 
+    pub(super) fn note_paused_main_document(&self, network_id: &str, method: &str) {
+        self.lock()
+            .network
+            .gated_navs
+            .note_paused(network_id, method);
+    }
+
+    pub(super) fn note_sent_main_document(
+        &self,
+        network_id: &str,
+        url: &str,
+        method: &str,
+        redirect: Option<&RedirectHop>,
+    ) -> Option<UngatedHop> {
+        self.lock()
+            .network
+            .gated_navs
+            .note_sent(network_id, url, method, redirect)
+    }
+
+    pub(super) fn finish_main_document_response(
+        &self,
+        network_id: &str,
+        url: &str,
+        from_network: bool,
+    ) -> Option<UngatedHop> {
+        self.lock()
+            .network
+            .gated_navs
+            .finish_response(network_id, url, from_network)
+    }
+
     // ── Active hop & authentication operations ──────────────────────────────
 
     pub(super) fn document(&self) -> Arc<str> {
@@ -877,6 +911,7 @@ impl InFlightState {
         guard.network.in_flight_requests.clear();
         guard.network.recorded_responses.clear();
         guard.network.secret_headers.clear();
+        guard.network.gated_navs.clear();
         ClearOnCloseOutcome {
             carried,
             released: ReleasedOnClose {
@@ -900,6 +935,7 @@ impl InFlightState {
         let carried_redirect = guard.network.carried_redirects.remove(network_id);
         guard.network.in_flight_requests.remove(network_id);
         guard.network.secret_headers.remove(network_id);
+        guard.network.gated_navs.remove(network_id);
         let permit = guard.active_hop.take_permit_matching(Some(network_id));
         let proxy_permit = guard
             .active_hop

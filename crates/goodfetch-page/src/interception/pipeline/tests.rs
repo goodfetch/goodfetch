@@ -6486,3 +6486,288 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         (h, ())
     });
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run trace file after the in-process engine stops"
+)]
+fn run_ungated_dispatch_scenario(
+    settings: Map<String, Value>,
+    with_gate: bool,
+) -> (Vec<Value>, goodfetch_counted_work::CountedWork, u64) {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::home::RUN_TRACE_REQUESTS;
+    use goodfetch_test_client::HomeLayout;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let run_id = live.run.identity.id().as_str().to_owned();
+        let work = live.run.identity.metrics().counted_work().clone();
+        let (driver, mut played, mut connection) = played_page();
+        let driver = if with_gate {
+            driver.with_value(
+                PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+                live.run.identity.clock(),
+            )
+        } else {
+            driver
+        };
+        let frame_id = driver.main_frame().as_str().to_owned();
+        let cell = watch::Sender::new(PageId("page-ungated-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = Arc::new(page_context(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+        ));
+        let paused_events = CdpPage::of(&driver).paused_events(true);
+        if !live.run.trace.is_stopped() {
+            // Start the Run's one writer actor before measuring per-entry
+            // `C5.spawns`, matching a live Run's steady state (`E5.run_spawns`).
+            live.run.trace.start().await.unwrap();
+        }
+        let dispatch_task = tokio::spawn(goodfetch_engine::tasks::counting_starts(
+            work.clone(),
+            Row::InterceptedSpawns,
+            Arc::clone(&context).dispatch(paused_events),
+        ));
+
+        let send_req = |req_id: &str, url: &str, redirect: Option<(&str, u16, bool)>| {
+            let mut params = json!({
+                "requestId": req_id,
+                "loaderId": "loader-1",
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "no-referrer",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": frame_id,
+            });
+            if let Some((from_url, status, from_network)) = redirect {
+                params["redirectResponse"] = json!({
+                    "url": from_url,
+                    "status": status,
+                    "statusText": "Found",
+                    "headers": { "Location": url },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 64.0,
+                    "securityState": "neutral",
+                    "fromDiskCache": !from_network,
+                    "fromServiceWorker": false,
+                });
+            }
+            event("Network.requestWillBeSent", params)
+        };
+        let send_resp = |req_id: &str, url: &str, from_network: bool, from_sw: bool| {
+            event(
+                "Network.responseReceived",
+                json!({
+                    "requestId": req_id,
+                    "loaderId": "loader-1",
+                    "timestamp": 1.1,
+                    "type": "Document",
+                    "response": {
+                        "url": url,
+                        "status": 200,
+                        "statusText": "OK",
+                        "headers": { "content-type": "text/html" },
+                        "mimeType": "text/html",
+                        "charset": "utf-8",
+                        "connectionReused": false,
+                        "connectionId": 1.0,
+                        "encodedDataLength": 64.0,
+                        "securityState": "neutral",
+                        "fromDiskCache": !from_network && !from_sw,
+                        "fromServiceWorker": from_sw,
+                    },
+                    "hasExtraInfo": false,
+                    "frameId": frame_id,
+                }),
+            )
+        };
+
+        let mut ungated_spawns = 0_u64;
+        tokio::select! {
+            biased;
+            () = async {
+                // 1. Ungated single request (interception saw no `Fetch.requestPaused`).
+                assert!(played.send(&[
+                    send_req("net-single", "https://site.test/ungated", None),
+                    send_resp("net-single", "https://site.test/ungated", true, false),
+                ]).await);
+
+                // 2. Ungated 2-hop redirect chain.
+                assert!(played.send(&[
+                    send_req("net-redir", "https://site.test/hop-1", None),
+                    send_req("net-redir", "https://site.test/hop-2", Some(("https://site.test/hop-1", 302, true))),
+                    send_resp("net-redir", "https://site.test/hop-2", true, false),
+                ]).await);
+
+                // 3. Service Worker / disk cache response: never flagged ungated.
+                assert!(played.send(&[
+                    send_req("net-sw", "https://site.test/sw", None),
+                    send_resp("net-sw", "https://site.test/sw", false, true),
+                    send_req("net-cache", "https://site.test/cache", None),
+                    send_resp("net-cache", "https://site.test/cache", false, false),
+                ]).await);
+
+                // Sample `C5.spawns` across all ungated + cached events before
+                // step 4 sends a waiting gated navigation (which spawns 1 task
+                // in `Answering::take(waits=true)` for `NavigationGate::admit`).
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                ungated_spawns = work.read(Row::InterceptedSpawns);
+
+                // 4. Normal gated navigation (`Fetch.requestPaused` seen): never flagged ungated.
+                assert!(played.send(&[
+                    send_req("net-gated", "https://site.test/gated", None),
+                    event(
+                        "Fetch.requestPaused",
+                        json!({
+                            "requestId": "fetch-gated-1",
+                            "request": {
+                                "url": "https://site.test/gated",
+                                "method": "GET",
+                                "headers": {},
+                                "initialPriority": "VeryHigh",
+                                "referrerPolicy": "no-referrer",
+                            },
+                            "frameId": frame_id,
+                            "resourceType": "Document",
+                            "networkId": "net-gated",
+                        }),
+                    ),
+                ]).await);
+                let cont = played.command().await;
+                assert_eq!(cont["method"], "Fetch.continueRequest");
+                assert!(played.send(&[
+                    answer(&cont, json!({})),
+                    send_resp("net-gated", "https://site.test/gated", true, false),
+                ]).await);
+            } => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        // Close the connection so `dispatch_task` drains every buffered event cleanly.
+        drop(played);
+        connection.await;
+        dispatch_task.await.unwrap();
+        drop(context);
+        drop(events);
+        drop(driver);
+        drop(live);
+        engine.await;
+
+        let path = HomeLayout::of(env.home()).run_trace(&run_id, RUN_TRACE_REQUESTS);
+        let entries = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => panic!("reading {path:?}: {err}"),
+        };
+        (entries, work, ungated_spawns)
+    })
+}
+
+/// On a gated page, every main-frame HTTP(S) navigation hop that reaches the
+/// network without passing interception is recorded in `trace/requests.jsonl`
+/// as `page.ungated_request` with zero tasks spawned per entry (`C5.spawns`,
+/// `E5.spawns`) and zero file opens per entry (`C5.file_opens`, `E5.file_opens`);
+/// gated navigations, cached/service-worker responses, ungated pages, and
+/// `trace.keep: "never"` (`E5.formatting_off`) produce zero false entries or
+/// extra work (ADRs 0047, 0089, 0140; #775).
+#[test]
+fn pipeline_records_ungated_main_frame_navigations_in_run_trace_within_b2_bounds() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::run_trace::UNGATED_REQUEST;
+
+    // 1. Gated page with tracing on: 3 ungated hops recorded, 0 per-entry spawns/opens.
+    let (entries, work, ungated_spawns) = run_ungated_dispatch_scenario(Map::new(), true);
+    let ungated: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["event"] == UNGATED_REQUEST)
+        .collect();
+    let urls: Vec<&str> = ungated
+        .iter()
+        .map(|entry| entry["data"]["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://site.test/ungated",
+            "https://site.test/hop-1",
+            "https://site.test/hop-2",
+        ],
+        "expected exactly the three ungated hops: {entries:?}"
+    );
+    for entry in &ungated {
+        assert_eq!(entry["data"]["page_id"], "page-ungated-1");
+        assert_eq!(entry["data"]["method"], "GET");
+        assert_eq!(entry["data"]["ungated"], true);
+        assert_eq!(entry["data"]["reason"], "interception_missed");
+    }
+    assert_eq!(
+        (
+            ungated_spawns,
+            [
+                Row::InterceptedFileOpens,
+                Row::RunTraceFileOpens,
+                Row::RunTraceSpawns,
+                Row::RunTraceFormattingOff,
+            ]
+            .map(|row| work.read(row)),
+        ),
+        (0, [0, 0, 0, 0])
+    );
+
+    // 2. Gated page with `trace.keep: "never"`: zero trace entries, zero formatting/opens/spawns.
+    let trace_off = Map::from_iter([("trace".to_owned(), json!({ "keep": "never" }))]);
+    let (off_entries, off_work, off_ungated_spawns) =
+        run_ungated_dispatch_scenario(trace_off, true);
+    assert!(
+        off_entries.is_empty(),
+        "trace.keep=never must write no entries: {off_entries:?}"
+    );
+    assert_eq!(
+        (
+            off_ungated_spawns,
+            [
+                Row::InterceptedFileOpens,
+                Row::RunTraceRunFileOpens,
+                Row::RunTraceFileOpens,
+                Row::RunTraceRunSpawns,
+                Row::RunTraceSpawns,
+                Row::RunTraceFormattingOff,
+            ]
+            .map(|row| off_work.read(row)),
+        ),
+        (0, [0, 0, 0, 0, 0, 0])
+    );
+
+    // 3. Ungated (Collie program) page: records no `page.ungated_request`.
+    let (program_entries, _, _) = run_ungated_dispatch_scenario(Map::new(), false);
+    assert!(
+        program_entries
+            .iter()
+            .all(|entry| entry["event"] != UNGATED_REQUEST),
+        "program page without a gate must not log page.ungated_request: {program_entries:?}"
+    );
+}

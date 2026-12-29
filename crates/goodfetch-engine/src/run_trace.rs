@@ -83,7 +83,9 @@ use goodfetch_protocol::home::{
     RUN_TRACE_SEGMENT_PREFIX, RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
-use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
+use goodfetch_protocol::page::{
+    PageId, RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest,
+};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::run_trace::{NoTraceMark, TraceKeep};
 use jiff::Timestamp;
@@ -1481,6 +1483,38 @@ pub struct TransportResend {
     pub reused: bool,
 }
 
+/// Name of the Run trace request-log note recording a main-frame navigation on
+/// a gated page that interception no longer saw (ADRs 0047, 0086, 0089;
+/// issues #720 and #775).
+pub const UNGATED_REQUEST: &str = "page.ungated_request";
+
+/// Closed reason enum for [`UngatedRequest`] (ADRs 0047 and 0089).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UngatedRequestReason {
+    /// Interception no longer saw the request before the browser sent it over
+    /// the network (for example, a raw CDP session disabled `Fetch`).
+    InterceptionMissed,
+}
+
+/// Payload of a `page.ungated_request` line in `trace/requests.jsonl`
+/// (ADRs 0047, 0086, 0089).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UngatedRequest {
+    /// The Page ID whose request went ungated, when the sender is a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<PageId>,
+    /// The URL of the request that interception did not see.
+    pub url: String,
+    /// The HTTP method of the request.
+    pub method: String,
+    /// Always `true`, marking that the request went past the navigation gate
+    /// ungated.
+    pub ungated: bool,
+    /// Closed reason why the request went ungated.
+    pub reason: UngatedRequestReason,
+}
+
 /// The Run trace's request log, through the Run's writer.
 #[derive(Clone, Debug)]
 pub struct RequestLog {
@@ -1507,6 +1541,24 @@ impl RequestLog {
     /// spawns when stopped).
     pub fn transport_resend(&self, resend: &TransportResend) {
         self.line_now(TRANSPORT_RESEND, resend);
+    }
+
+    /// Lazily builds and records a request on a gated page that interception
+    /// no longer saw (`page.ungated_request`, ADRs 0047 and 0089) straight to
+    /// the Run's single writer without spawning a task per entry (`C5.spawns`,
+    /// `E5.spawns`, `E5.file_opens`), and without calling `build` when
+    /// diagnostic tracing is stopped (`E5.formatting_off`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting to enqueue; any line already placed in
+    /// the writer's mailbox is still written.
+    pub async fn ungated_request_with(&self, build: impl FnOnce() -> UngatedRequest) {
+        if self.trace.is_stopped() {
+            return;
+        }
+        let request = build();
+        self.enqueue_line(UNGATED_REQUEST, &request).await;
     }
 
     /// Records that a request no call waited for failed, without waiting,
@@ -1578,6 +1630,59 @@ impl RequestLog {
                 tracing::warn!(%error, "the Run trace did not take a line of its request log");
             }
         });
+    }
+
+    /// Encodes and enqueues one request-log line straight to the Run's single
+    /// writer actor without spawning a task per entry (`C5.spawns == 0`,
+    /// `E5.spawns == 0`, `E5.file_opens == 0`). Starts the writer once on
+    /// `E5.run_spawns` if it has not yet started.
+    async fn enqueue_line(&self, name: &str, data: &impl Serialize) {
+        if self.trace.is_stopped() {
+            return;
+        }
+        let line = match self.line(name, data) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::warn!(%error, "a line of the Run trace's request log cannot be encoded");
+                return;
+            }
+        };
+        if let Some(mirror) = &self.trace.0.mirror {
+            mirror.send(Log::Requests.file(), &line).await;
+        }
+        let entry = Entry::Append {
+            log: Log::Requests,
+            line,
+            written: None,
+        };
+        let writer = match self.trace.0.writer.get() {
+            Some(writer) => writer,
+            None => match self.trace.writer().await {
+                Ok(writer) => writer,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the Run trace's writer cannot start for a line of its request log"
+                    );
+                    return;
+                }
+            },
+        };
+        match writer.try_send(entry) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    "a line of the request log is not in the Run trace: its Run has ended"
+                );
+            }
+            Err(TrySendError::Full(entry)) => {
+                if writer.send(entry).await.is_err() {
+                    tracing::debug!(
+                        "a line of the request log is not in the Run trace: its Run has ended"
+                    );
+                }
+            }
+        }
     }
 
     /// Records `event` with its `data`, as the event stream carries it, such

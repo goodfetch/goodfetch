@@ -30,7 +30,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RequestLog;
+use goodfetch_engine::run_trace::{RequestLog, UngatedRequest, UngatedRequestReason};
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::tasks;
 use goodfetch_protocol::hook::is_allowed_crawl_secret_header;
@@ -78,10 +78,12 @@ use crate::paused_body;
 use crate::proxy::ProxyPermit;
 
 mod cached;
+mod gated_navs;
 mod in_flight;
 #[cfg(test)]
 mod tests;
 
+use self::gated_navs::UngatedHop;
 use self::in_flight::{
     AuthScope, FetchEndTaken, Fetching, InFlightRequest, InFlightState, LoadingFailedOutcome,
     ResponseTaken,
@@ -292,9 +294,19 @@ impl PageContext {
                         frame.as_deref(),
                         document,
                         redirect,
-                    );
+                    )
+                    .await;
                 }
                 InterceptionEvent::LoadingFailed(failed) => self.loading_failed(&failed),
+                InterceptionEvent::ResponseReceived {
+                    network_id,
+                    url,
+                    frame,
+                    from_network,
+                } => {
+                    self.response_received(&network_id, &url, frame.as_deref(), from_network)
+                        .await;
+                }
                 InterceptionEvent::ResponseExtra {
                     network_id,
                     set_cookie,
@@ -328,6 +340,13 @@ impl PageContext {
         let at_response = paused.at_response();
         if !at_response && self.main_document(&paused) {
             self.record_navigation_guard(&paused);
+            if matches!(self.sender, Sender::Page(_))
+                && self.driver.value().gate().is_some()
+                && let Some(network_id) = paused.network_id()
+            {
+                self.in_flight
+                    .note_paused_main_document(network_id.as_str(), paused.method());
+            }
         }
         self.received(&paused);
         if at_response && let Some(waiting) = self.in_flight.take_fetching(paused.id()) {
@@ -2459,10 +2478,13 @@ impl PageContext {
         }
     }
 
-    /// Tracks in-flight requests and checks `redirectResponse` hops when CDP
-    /// `Fetch` is off on a clean relayed page so 3xx redirects to disallowed
-    /// schemes still raise `egress_refused` (`rule: "scheme"`; ADRs 0017, 0120).
-    fn request_sent(
+    /// Tracks main-frame HTTP(S) navigations on gated pages so any hop
+    /// interception no longer sees is recorded as ungated in the Run trace
+    /// (ADRs 0047, 0089; issues #720 and #775), and checks `redirectResponse`
+    /// hops when CDP `Fetch` is off on a clean relayed page so 3xx redirects to
+    /// disallowed schemes still raise `egress_refused` (`rule: "scheme"`;
+    /// ADRs 0017, 0120).
+    async fn request_sent(
         &self,
         network_id: String,
         url: String,
@@ -2471,11 +2493,23 @@ impl PageContext {
         document: bool,
         redirect: Option<RedirectHop>,
     ) {
+        let main_document =
+            self.sender.is_pages() && document && frame == Some(self.driver.main_frame().as_str());
+        if matches!(self.sender, Sender::Page(_))
+            && main_document
+            && self.driver.value().gate().is_some()
+            && let Some(ungated) = self.in_flight.note_sent_main_document(
+                &network_id,
+                &url,
+                &method,
+                redirect.as_ref(),
+            )
+        {
+            self.record_ungated(ungated).await;
+        }
         if self.state.is_fetch_active() {
             return;
         }
-        let main_document =
-            self.sender.is_pages() && document && frame == Some(self.driver.main_frame().as_str());
         if let Some(hop) = redirect
             && let Some(refused) =
                 hops::redirect(&hop.url, hop.status, hop.location.as_deref(), &self.policy)
@@ -2496,6 +2530,45 @@ impl PageContext {
                 main_document,
             },
         );
+    }
+
+    /// Checks whether a main-frame document's network response on a gated page
+    /// reached the site without passing interception, recording it in the Run
+    /// trace as ungated if so (ADRs 0047, 0089; issues #720 and #775).
+    async fn response_received(
+        &self,
+        network_id: &str,
+        url: &str,
+        frame: Option<&str>,
+        from_network: bool,
+    ) {
+        if !matches!(self.sender, Sender::Page(_))
+            || frame != Some(self.driver.main_frame().as_str())
+            || self.driver.value().gate().is_none()
+        {
+            return;
+        }
+        if let Some(ungated) =
+            self.in_flight
+                .finish_main_document_response(network_id, url, from_network)
+        {
+            self.record_ungated(ungated).await;
+        }
+    }
+
+    /// Records an ungated main-frame navigation hop in the Run trace's request
+    /// log with zero tasks spawned per entry and zero formatting when tracing
+    /// is off (ADR 0140's C5 and E5).
+    async fn record_ungated(&self, hop: UngatedHop) {
+        self.log
+            .ungated_request_with(|| UngatedRequest {
+                page_id: self.sender.page_id(),
+                url: hop.url,
+                method: hop.method,
+                ungated: true,
+                reason: UngatedRequestReason::InterceptionMissed,
+            })
+            .await;
     }
 
     /// Checks a 3xx `Location` reported on `Network.responseReceivedExtraInfo`

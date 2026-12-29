@@ -1130,6 +1130,12 @@ impl LeaseCheck for Lease {
     > {
         self.0.lease.reserve_session_for_attach(session_id)
     }
+
+    fn bind_attach_lease(
+        &self,
+    ) -> Result<Option<goodfetch_engine::lease::AttachReservation>, CallError> {
+        self.0.lease.bind_attach_lease()
+    }
 }
 
 /// A lease check for a page opening whose `(crawl_request_id, lease_epoch)`
@@ -1205,6 +1211,12 @@ impl LeaseCheck for EndedLease {
     > {
         let error = self.attach_ended_error(LeaseEnded::Released);
         Box::pin(std::future::ready(Err(error)))
+    }
+
+    fn bind_attach_lease(
+        &self,
+    ) -> Result<Option<goodfetch_engine::lease::AttachReservation>, CallError> {
+        Err(self.attach_ended_error(LeaseEnded::Released))
     }
 }
 

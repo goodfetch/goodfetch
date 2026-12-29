@@ -50,6 +50,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::session_counts::session::{
     Client, Page, RUN, Wire, answered_with, dependencies, devtools_listener, engine,
+    engine_with_gate,
 };
 
 const PAGES_RANGE: &str = "192.0.2.0/24";
@@ -557,6 +558,17 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                 json!({ "identifier": format!("script-{next_script}") }),
                 Vec::new(),
             )
+        } else if matches!(
+            method,
+            "Browser.resetPermissions"
+                | "Browser.grantPermissions"
+                | "Emulation.clearDeviceMetricsOverride"
+                | "Emulation.clearGeolocationOverride"
+                | "Emulation.setEmulatedMedia"
+                | "Emulation.setScriptExecutionDisabled"
+                | "Network.emulateNetworkConditions"
+        ) {
+            (json!({}), Vec::new())
         } else if session_id.is_some_and(|sid| !session_to_target.contains_key(sid)) {
             // Synthetic OOP iframe / popup sessions injected directly by a test
             // were not created through `Target.attachToTarget`; answer their
@@ -3159,4 +3171,125 @@ fn spare_close_emits_debug_log_with_reason_and_ids() {
         }),
         "expected tracing::debug! line for Spare page close with reason, session_id, page_id:\n{logged}"
     );
+}
+
+/// With `crawl.browser.page_reuse` on, a page lent during its attempt is closed
+/// rather than released as a Spare page — both when the lend ended cleanly
+/// (`cdp_endpoint.close`) before release and when the lend is still open at
+/// release — so the Session's next request opens a fresh target (ADRs 0089 and
+/// 0143; #775 / #2182).
+#[test]
+fn a_page_lent_during_its_attempt_is_closed_rather_than_reused_as_a_spare_page() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let spy = BrowserSpy::default();
+    let gate = goodfetch_recording_gate::RecordingGate::new();
+    gate.allow_lend();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let eng = engine_with_gate(Metrics::none(), launcher, gate);
+        let (network, dialer) = transport::in_memory();
+        let served = serve_spy(listener, spy.clone());
+        let client_fut = async {
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(base_settings()).await;
+
+            // Case 1: lend ends cleanly via `cdp_endpoint.close` BEFORE the
+            // attempt returns and releases the page under `page_reuse: true`.
+            let p1 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-lent-clean", "page_reuse": true }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p1")
+                .to_owned();
+            assert_eq!(spy.created(), 1);
+
+            let lent1 = client
+                .call("page.lend", &json!({ "page_id": p1 }))
+                .await;
+            let ep1 = lent1["cdp_endpoint_id"]
+                .as_str()
+                .expect("cdp_endpoint_id for p1")
+                .to_owned();
+            let _ = client
+                .call("cdp_endpoint.close", &json!({ "cdp_endpoint_id": ep1 }))
+                .await;
+
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "live" }),
+                )
+                .await;
+            spy.wait_for_closes(1).await;
+            assert_eq!(
+                spy.closed_target_ids(),
+                vec![spy.target_id(0)],
+                "cleanly ended lent page must be closed rather than parked as a Spare page"
+            );
+
+            // Next request in the same Session opens a fresh target (no Spare page was parked).
+            let p2 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-lent-clean", "page_reuse": true }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p2")
+                .to_owned();
+            assert_eq!(spy.created(), 2);
+
+            // Case 2: lend is still open when release runs -> release drains
+            // the lend and closes the target rather than parking a Spare page.
+            let p3 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-lent-active", "page_reuse": true }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p3")
+                .to_owned();
+            assert_eq!(spy.created(), 3);
+            let _lent3 = client
+                .call("page.lend", &json!({ "page_id": p3 }))
+                .await;
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p3, "reuse": true, "healthy": true, "spare_page": "live" }),
+                )
+                .await;
+            spy.wait_for_closes(2).await;
+
+            let _ = client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p2, "reuse": false, "healthy": true }),
+                )
+                .await;
+            client.close().await;
+        };
+        let deps = dependencies(home.path());
+        let ran = async {
+            tokio::join!(
+                eng.run_attached(Network::InMemory(network), deps),
+                client_fut,
+            )
+        };
+        tokio::pin!(ran);
+        let (engine_ended, ()) = tokio::select! {
+            ran = &mut ran => ran,
+            () = served => ran.await,
+        };
+        engine_ended.expect("invariant: engine ran cleanly");
+    });
 }

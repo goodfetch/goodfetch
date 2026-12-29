@@ -14,8 +14,9 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::sync::{Mutex, MutexGuard};
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, HandlerPages, Kept, Navigation, NavigationGate,
-    ObservedResponse, Observer, PageValue, Permit, Refusal, ResponseObserver, Sending,
+    Admission, DocumentJudgment, DocumentResponse, HandlerPages, Kept, LendCommit, Navigation,
+    NavigationGate, ObservedResponse, Observer, Opening, PageValue, Permit, Refusal,
+    ResponseObserver, Sending,
 };
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::page::{PageId, SessionId, SitePreference};
@@ -48,6 +49,8 @@ struct Rules {
     kept: Option<Kept>,
     /// Whether it reads the bodies of the documents it judges.
     reads_bodies: bool,
+    /// Whether `reserve_for_lend` grants pooled-Session lends.
+    allows_lend: bool,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +133,11 @@ impl RecordingGate {
         lock(&self.shared.rules)
             .held
             .push((part.to_owned(), duration));
+    }
+
+    /// Grants pooled-Session lend reservations in `NavigationGate::reserve_for_lend`.
+    pub fn allow_lend(&self) {
+        lock(&self.shared.rules).allows_lend = true;
     }
 
     /// Stops holding the requests `hold` held for `part`: those asked from
@@ -253,6 +261,13 @@ impl NavigationGate for RecordingGate {
 
     fn reads_document_body(&self) -> bool {
         lock(&self.shared.rules).reads_bodies
+    }
+
+    fn reserve_for_lend(&self, _session: SessionId) -> Opening<'_, Option<LendCommit>> {
+        let allowed = lock(&self.shared.rules).allows_lend;
+        let commit: Option<LendCommit> =
+            allowed.then(|| Box::pin(std::future::ready(Ok(()))) as LendCommit);
+        Box::pin(std::future::ready(commit))
     }
 }
 

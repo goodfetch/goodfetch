@@ -304,6 +304,9 @@ pub(crate) struct RedirectHop {
     pub(crate) url: String,
     pub(crate) status: u16,
     pub(crate) location: Option<String>,
+    /// Whether the redirect response came over the network (rather than disk
+    /// cache, prefetch cache, service worker, or an internal redirect).
+    pub(crate) from_network: bool,
 }
 
 /// What the interception follows of a page's events.
@@ -331,6 +334,15 @@ pub(crate) enum InterceptionEvent {
     },
     /// A request failed.
     LoadingFailed(LoadingFailed),
+    /// A main-frame or subframe document's response arrived on a page (only
+    /// decoded on pages where `PageEvents` already decodes
+    /// `Network.responseReceived`, adding zero `C1.event_decodes`).
+    ResponseReceived {
+        network_id: String,
+        url: String,
+        frame: Option<String>,
+        from_network: bool,
+    },
     /// Extra response headers from `Network.responseReceivedExtraInfo`:
     /// `Set-Cookie` values (omitted from `Fetch.requestPaused.responseHeaders`)
     /// and any 3xx `Location` header for non-`Fetch` redirect scheme checks.
@@ -391,10 +403,12 @@ impl InterceptionEvents {
                 let redirect = sent.redirect_response.map(|response| {
                     let status = u16::try_from(response.status).unwrap_or(0);
                     let location = header_first(&response.headers, "location");
+                    let from_network = cdp_response::from_the_network(&response);
                     RedirectHop {
                         url: response.url,
                         status,
                         location,
+                        from_network,
                     }
                 });
                 return Some(InterceptionEvent::RequestSent {
@@ -408,6 +422,18 @@ impl InterceptionEvents {
             }
             if let Some(failed) = event.read::<network::LoadingFailedEvent>() {
                 return Some(InterceptionEvent::LoadingFailed(LoadingFailed(failed)));
+            }
+            if self.loads
+                && let Some(received) = event.read::<network::ResponseReceivedEvent>()
+                && received.r#type == network::ResourceType::Document
+            {
+                let from_network = cdp_response::from_the_network(&received.response);
+                return Some(InterceptionEvent::ResponseReceived {
+                    network_id: received.request_id,
+                    url: received.response.url,
+                    frame: received.frame_id,
+                    from_network,
+                });
             }
             if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>() {
                 let set_cookie: Vec<String> = extra

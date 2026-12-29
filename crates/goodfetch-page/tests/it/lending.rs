@@ -2338,3 +2338,465 @@ fn reconciled_get_targets_popup_auto_attaches_and_announces_once_without_duplica
     });
     fake.shutdown();
 }
+
+/// Ending a Lent page attach releases paused requests (`Fetch.disable`),
+/// disables session `Target.setAutoAttach`, resumes paused child targets
+/// (`Runtime.runIfWaitingForDebugger`, even when the worker target is absent
+/// from browser-level `Target.getTargets`), disables `Debugger` and `Runtime`,
+/// and detaches child sessions before their parent session (ADR 0089; #775).
+///
+/// Covers: `operation:page.lend`
+#[test]
+fn lend_teardown_releases_paused_fetch_requests_and_paused_child_targets() {
+    type CleanupCommand = (Option<String>, String, Value);
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let recorded_cleanup: Arc<std::sync::Mutex<Vec<CleanupCommand>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook_log = Arc::clone(&recorded_cleanup);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            let sid = cmd.session_id.clone();
+            if matches!(
+                cmd.method.as_str(),
+                "Fetch.enable"
+                    | "Fetch.disable"
+                    | "Debugger.enable"
+                    | "Debugger.disable"
+                    | "Runtime.runIfWaitingForDebugger"
+                    | "Target.setAutoAttach"
+                    | "Target.detachFromTarget"
+            ) {
+                hook_log.lock().unwrap().push((
+                    sid.clone(),
+                    cmd.method.clone(),
+                    cmd.params.clone(),
+                ));
+            }
+            match cmd.method.as_str() {
+                "Fetch.enable"
+                | "Fetch.disable"
+                | "Debugger.enable"
+                | "Debugger.disable"
+                | "Runtime.runIfWaitingForDebugger" => CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                },
+                "Target.setAutoAttach" if sid.is_some() => {
+                    let enable = cmd
+                        .params
+                        .get("autoAttach")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut messages = vec![cdp_ok_reply(cmd, &json!({}))];
+                    if enable {
+                        // Emit a dedicated-worker child target paused with
+                        // `waitingForDebugger: true` (absent from browser-level
+                        // `Target.getTargets`, matching Chromium workers).
+                        messages.push(json!({
+                            "sessionId": sid,
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "CLIENT-WORKER-SID",
+                                "waitingForDebugger": true,
+                                "targetInfo": {
+                                    "targetId": "worker-target-1",
+                                    "type": "worker",
+                                    "title": "blob:worker",
+                                    "url": "blob:https://site.test/worker",
+                                    "attached": true,
+                                },
+                            },
+                        }));
+                    }
+                    CdpPipeAction::Respond {
+                        messages,
+                        close_transport: false,
+                    }
+                }
+                "Target.detachFromTarget"
+                    if cmd.params.get("sessionId").and_then(Value::as_str)
+                        == Some("CLIENT-WORKER-SID") =>
+                {
+                    CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                        close_transport: false,
+                    }
+                }
+                _ => CdpPipeAction::Forward,
+            }
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("ws connects");
+
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let client_sid = attached["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Enable Fetch, Debugger, and session-level Target.setAutoAttach
+            // (which delivers a child worker paused with waitingForDebugger: true).
+            let (fetch_on, _) =
+                ws_send_and_recv(&mut ws, 3, "Fetch.enable", Some(&client_sid), json!({})).await;
+            assert!(fetch_on.get("result").is_some(), "{fetch_on}");
+            let (dbg_on, _) = ws_send_and_recv(
+                &mut ws,
+                4,
+                "Debugger.enable",
+                Some(&client_sid),
+                json!({}),
+            )
+            .await;
+            assert!(dbg_on.get("result").is_some(), "{dbg_on}");
+            let (auto_on, auto_events) = ws_send_and_recv(
+                &mut ws,
+                5,
+                "Target.setAutoAttach",
+                Some(&client_sid),
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                }),
+            )
+            .await;
+            assert!(auto_on.get("result").is_some(), "{auto_on}");
+            let mut saw_worker = auto_events.iter().any(|e| {
+                e["method"] == "Target.attachedToTarget"
+                    && e["params"]["sessionId"] == "CLIENT-WORKER-SID"
+            });
+            while !saw_worker {
+                let msg = ws.next().await.expect("ws open").expect("ws frame");
+                if let Message::Text(text) = msg {
+                    let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if parsed["method"] == "Target.attachedToTarget"
+                        && parsed["params"]["sessionId"] == "CLIENT-WORKER-SID"
+                    {
+                        saw_worker = true;
+                    }
+                }
+            }
+
+            // Clear log before ending the attach so we inspect teardown commands cleanly.
+            recorded_cleanup.lock().unwrap().clear();
+
+            // End the attach without releasing Fetch, Debugger, or the paused worker.
+            let (closed, _) =
+                ws_send_and_recv(&mut ws, 6, "Browser.close", None, json!({})).await;
+            assert!(closed.get("result").is_some(), "{closed}");
+            drop(ws);
+
+            let cleanup = recorded_cleanup.lock().unwrap().clone();
+            let pos =
+                |pred: &dyn Fn(&CleanupCommand) -> bool| cleanup.iter().position(pred);
+            let auto_off = pos(&|(sid, m, p)| {
+                sid.as_deref() == Some(client_sid.as_str())
+                    && m == "Target.setAutoAttach"
+                    && p["autoAttach"] == json!(false)
+            })
+            .unwrap_or_else(|| panic!("expected Target.setAutoAttach(false): {cleanup:?}"));
+            let fetch_off = pos(&|(sid, m, _)| {
+                sid.as_deref() == Some(client_sid.as_str()) && m == "Fetch.disable"
+            })
+            .unwrap_or_else(|| panic!("expected Fetch.disable on client_sid: {cleanup:?}"));
+            let worker_resumed = pos(&|(sid, m, _)| {
+                sid.as_deref() == Some("CLIENT-WORKER-SID")
+                    && m == "Runtime.runIfWaitingForDebugger"
+            })
+            .unwrap_or_else(|| {
+                panic!("expected Runtime.runIfWaitingForDebugger on worker: {cleanup:?}")
+            });
+            let dbg_off = pos(&|(sid, m, _)| {
+                sid.as_deref() == Some(client_sid.as_str()) && m == "Debugger.disable"
+            })
+            .unwrap_or_else(|| panic!("expected Debugger.disable on client_sid: {cleanup:?}"));
+            let detach_worker = pos(&|(s, m, p)| {
+                s.as_deref() == Some(client_sid.as_str())
+                    && m == "Target.detachFromTarget"
+                    && p["sessionId"] == json!("CLIENT-WORKER-SID")
+            })
+            .unwrap_or_else(|| panic!("expected worker detach on parent session: {cleanup:?}"));
+            let detach_parent = pos(&|(_, m, p)| {
+                m == "Target.detachFromTarget" && p["sessionId"] == json!(client_sid)
+            })
+            .unwrap_or_else(|| panic!("expected parent detach: {cleanup:?}"));
+
+            assert!(
+                auto_off < fetch_off
+                    && fetch_off < worker_resumed
+                    && worker_resumed < dbg_off
+                    && dbg_off < detach_worker
+                    && detach_worker < detach_parent,
+                "teardown must release auto-attach, Fetch, paused worker, Debugger, then detach child before parent: {cleanup:?}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// A lent `Page.navigate` waiting longer than `timeout.action` (for example,
+/// during a Politeness permit wait) uses `Call::Navigation` rather than
+/// `timeout.action` and does not head-of-line block follow-up commands such as
+/// `Runtime.evaluate`, `Page.stopLoading`, or `Browser.close` (ADR 0089; #775).
+///
+/// Covers: `operation:page.lend`
+#[test]
+fn lent_slow_navigation_does_not_head_of_line_block_followup_commands() {
+    type HeldNav = (u64, Option<String>);
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let held_nav: Arc<std::sync::Mutex<Option<HeldNav>>> = Arc::new(std::sync::Mutex::new(None));
+    let hook_held = Arc::clone(&held_nav);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| match cmd.method.as_str() {
+            "Page.navigate" if cmd.params["url"] == json!("https://site.test/slow-permit") => {
+                *hook_held.lock().unwrap() = Some((cmd.id.unwrap(), cmd.session_id.clone()));
+                CdpPipeAction::Withhold
+            }
+            "Page.stopLoading" => {
+                let mut messages = vec![cdp_ok_reply(cmd, &json!({}))];
+                if let Some((nav_id, nav_sid)) = hook_held.lock().unwrap().take() {
+                    let mut nav_reply = json!({
+                        "id": nav_id,
+                        "result": {
+                            "frameId": "main",
+                            "errorText": "net::ERR_ABORTED",
+                        },
+                    });
+                    if let Some(sid) = nav_sid {
+                        nav_reply["sessionId"] = json!(sid);
+                    }
+                    messages.push(nav_reply);
+                }
+                CdpPipeAction::Respond {
+                    messages,
+                    close_transport: false,
+                }
+            }
+            "Runtime.evaluate" => CdpPipeAction::Respond {
+                messages: vec![cdp_ok_reply(
+                    cmd,
+                    &json!({ "result": { "type": "number", "value": 42 } }),
+                )],
+                close_transport: false,
+            },
+            _ => CdpPipeAction::Forward,
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": { "headless": false },
+                            // Deliberately shorter than our 350ms wait below so
+                            // `Page.navigate` proves it is NOT bounded by `timeout.action`.
+                            "timeout": { "action": 200 },
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("ws connects");
+
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Browser-level `Target.getTargetInfo` with omitted `targetId`
+            // (Playwright's `connectOverCDP` barrier) returns synthetic
+            // browser info, while a foreign `targetId` is still refused.
+            let (browser_info, _) =
+                ws_send_and_recv(&mut ws, 101, "Target.getTargetInfo", None, json!({})).await;
+            assert_eq!(
+                browser_info["result"]["targetInfo"]["type"],
+                json!("browser"),
+                "browser-level Target.getTargetInfo barrier: {browser_info}"
+            );
+            let (foreign_info, _) = ws_send_and_recv(
+                &mut ws,
+                102,
+                "Target.getTargetInfo",
+                None,
+                json!({ "targetId": "foreign-target" }),
+            )
+            .await;
+            assert!(
+                foreign_info["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("cdp_command_refused")),
+                "foreign targetId must still be refused: {foreign_info}"
+            );
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let client_sid = attached["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Send slow `Page.navigate` (id=10) without waiting for its reply.
+            let nav_frame = json!({
+                "id": 10,
+                "sessionId": client_sid,
+                "method": "Page.navigate",
+                "params": { "url": "https://site.test/slow-permit" },
+            });
+            ws.send(Message::Text(Utf8Bytes::from(nav_frame.to_string())))
+                .await
+                .unwrap();
+
+            // Wait past `timeout.action` (200 ms) so a `Call::Action` command
+            // would have timed out already.
+            Clock::system().sleep(Duration::from_millis(350)).await;
+
+            // Send `Runtime.evaluate` (id=11) while `Page.navigate` (id=10) is
+            // still pending: must answer immediately with 42 (no head-of-line stall).
+            let (eval_reply, early_events) = ws_send_and_recv(
+                &mut ws,
+                11,
+                "Runtime.evaluate",
+                Some(&client_sid),
+                json!({ "expression": "42" }),
+            )
+            .await;
+            assert_eq!(
+                eval_reply["result"]["result"]["value"],
+                json!(42),
+                "Runtime.evaluate must complete while Page.navigate is pending: {eval_reply}"
+            );
+            assert!(
+                !early_events.iter().any(|e| e.get("id") == Some(&json!(10))),
+                "Page.navigate must still be pending past timeout.action=200ms (not timed out): {early_events:?}"
+            );
+
+            // Send `Page.stopLoading` (id=12): resolves both id=12 and id=10 cleanly.
+            let stop_frame = json!({
+                "id": 12,
+                "sessionId": client_sid,
+                "method": "Page.stopLoading",
+                "params": {},
+            });
+            ws.send(Message::Text(Utf8Bytes::from(stop_frame.to_string())))
+                .await
+                .unwrap();
+            let mut got_nav = None;
+            let mut got_stop = None;
+            while got_nav.is_none() || got_stop.is_none() {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("stopLoading + aborted navigate reply within 5s")
+                    .expect("ws open")
+                    .expect("ws frame");
+                if let Message::Text(text) = msg {
+                    let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if parsed.get("id") == Some(&json!(10)) {
+                        got_nav = Some(parsed);
+                    } else if parsed.get("id") == Some(&json!(12)) {
+                        got_stop = Some(parsed);
+                    }
+                }
+            }
+            assert_eq!(
+                got_nav.as_ref().unwrap()["result"]["errorText"],
+                json!("net::ERR_ABORTED"),
+                "aborted navigation reply: {got_nav:?}"
+            );
+            assert!(
+                got_stop.as_ref().unwrap().get("result").is_some(),
+                "stopLoading reply: {got_stop:?}"
+            );
+
+            let (closed, _) =
+                ws_send_and_recv(&mut ws, 13, "Browser.close", None, json!({})).await;
+            assert!(closed.get("result").is_some());
+            drop(ws);
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

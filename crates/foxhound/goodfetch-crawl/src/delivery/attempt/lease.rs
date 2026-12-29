@@ -297,6 +297,25 @@ impl LeaseCheck for HandlerLease {
             )))
         })
     }
+
+    fn bind_attach_lease(&self) -> Result<Option<AttachReservation>, CallError> {
+        if let Err(ended) = self.lease.check() {
+            return Err(attach_ended_error(
+                ended.as_attach_reason(),
+                &self.request_id,
+            ));
+        }
+        let signal = self
+            .lease
+            .subscribe_attach(self.run.identity().owner())
+            .map_err(|ended| attach_ended_error(ended.as_attach_reason(), &self.request_id))?;
+        Ok(Some(AttachReservation::with_commit(
+            self.request_id.clone(),
+            signal,
+            None,
+            (),
+        )))
+    }
 }
 
 #[cfg(test)]

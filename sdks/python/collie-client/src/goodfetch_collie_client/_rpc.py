@@ -93,6 +93,7 @@ from goodfetch_collie_client.goodfetch_error import (
     GoodfetchError,
     in_call,
     mark_engine_reply,
+    mark_local_validation,
 )
 
 if TYPE_CHECKING:
@@ -205,8 +206,8 @@ def whole_bound(given: object, *, key: str, fix: str, layer: str | None = None) 
     details: dict[str, object] = {"key": key, "reason": reason}
     if layer is not None:
         details["layer"] = layer
-    raise SettingInvalidError(
-        f"`{key}` is not valid: {reason}", fix=fix, details=details
+    raise mark_local_validation(
+        SettingInvalidError(f"`{key}` is not valid: {reason}", fix=fix, details=details)
     )
 
 

@@ -20,6 +20,7 @@ from goodfetch_collie_client.generated.errors import (
     DaemonUnreachableError,
     SettingInvalidError,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 
 if TYPE_CHECKING:
     from anyio.abc import ByteStream
@@ -67,14 +68,16 @@ def parse_remote_address(
 
     def refused(why: str, *, shown: bool = True) -> SettingInvalidError:
         what = f"{url} {why}" if shown else why
-        return SettingInvalidError(
-            f"{source} {what}",
-            fix=(
-                f"Give {source} a TLS Daemon's address, wss://<host>[:<port>], "
-                "or a loopback Daemon's address, ws://<address>:<port> "
-                "(such as ws://127.0.0.1:7878)."
-            ),
-            details={"key": source, "reason": what},
+        return mark_local_validation(
+            SettingInvalidError(
+                f"{source} {what}",
+                fix=(
+                    f"Give {source} a TLS Daemon's address, wss://<host>[:<port>], "
+                    "or a loopback Daemon's address, ws://<address>:<port> "
+                    "(such as ws://127.0.0.1:7878)."
+                ),
+                details={"key": source, "reason": what},
+            )
         )
 
     try:

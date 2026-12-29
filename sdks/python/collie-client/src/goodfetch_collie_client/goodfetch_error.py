@@ -151,6 +151,7 @@ _Error = TypeVar("_Error", bound=BaseGoodfetchError)
 
 
 _ENGINE_REPLY_ERRORS: WeakSet[BaseGoodfetchError] = WeakSet()
+_LOCAL_VALIDATION_ERRORS: WeakSet[BaseGoodfetchError] = WeakSet()
 
 
 def mark_engine_reply(error: _Error) -> _Error:
@@ -162,6 +163,17 @@ def mark_engine_reply(error: _Error) -> _Error:
 def is_engine_reply_error(error: BaseException) -> bool:
     """Whether `error` originated from an engine JSON-RPC error reply."""
     return isinstance(error, BaseGoodfetchError) and error in _ENGINE_REPLY_ERRORS
+
+
+def mark_local_validation(error: _Error) -> _Error:
+    """Marks `error` as originating from client-side pre-send validation (ADR 0095)."""
+    _LOCAL_VALIDATION_ERRORS.add(error)
+    return error
+
+
+def is_local_validation_error(error: BaseException) -> bool:
+    """Whether `error` originated from client-side pre-send validation (ADR 0095)."""
+    return isinstance(error, BaseGoodfetchError) and error in _LOCAL_VALIDATION_ERRORS
 
 
 def runtime_message(
@@ -191,6 +203,10 @@ def in_call(error: _Error, operation: str) -> _Error:
     copied.args = (f"{operation}: {error}",)
     copied.operation = operation
     copied.__cause__ = error.__cause__
+    if error in _ENGINE_REPLY_ERRORS:
+        _ENGINE_REPLY_ERRORS.add(copied)
+    if error in _LOCAL_VALIDATION_ERRORS:
+        _LOCAL_VALIDATION_ERRORS.add(copied)
     return copied
 
 

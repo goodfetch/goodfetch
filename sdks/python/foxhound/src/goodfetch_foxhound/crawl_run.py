@@ -49,7 +49,10 @@ from goodfetch_collie_client.generated.models import (
     RunStopParams,
     StartedAs,
 )
-from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
+from goodfetch_collie_client.goodfetch_error import (
+    BaseGoodfetchError,
+    mark_local_validation,
+)
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner, wait_for
@@ -1865,14 +1868,16 @@ class CrawlRuns:
         plan = prepare_workers(handler_crawl, workers)
         target = None if plan is None else self._connection.worker_target
         if plan is not None and target is None:
-            raise CrawlNotImportableError(
-                "this Connection has no private endpoint or Daemon address for "
-                "extra worker processes",
-                fix=(
-                    "Connect to an Attached engine or a Daemon before starting a "
-                    "crawl with workers > 1."
-                ),
-                details={"module": plan.module, "export": plan.export},
+            raise mark_local_validation(
+                CrawlNotImportableError(
+                    "this Connection has no private endpoint or Daemon address for "
+                    "extra worker processes",
+                    fix=(
+                        "Connect to an Attached engine or a Daemon before starting a "
+                        "crawl with workers > 1."
+                    ),
+                    details={"module": plan.module, "export": plan.export},
+                )
             )
         sent_seeds = list(seeds)
         fields = _crawl_shape(crawl, sent_seeds)

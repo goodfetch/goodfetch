@@ -37,6 +37,7 @@ from goodfetch_collie_client.generated.models import (
     RunUsage,
     SecretHeader,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.portal import call_sync
 from goodfetch_collie_client.settings import settings_on_wire
 from goodfetch_collie_client.testing import (
@@ -739,9 +740,11 @@ def _build_run_hook_params(
         elif isinstance(record, dict):
             fields["record"] = dict(cast("dict[str, Any]", record))
         else:
-            raise ValueInvalidError(
-                "`record` must be a dict or Pydantic model.",
-                details={"field": "record", "hook": name},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    "`record` must be a dict or Pydantic model.",
+                    details={"field": "record", "hook": name},
+                )
             )
     if settings is not None:
         fields["settings"] = settings_on_wire(settings)
@@ -769,9 +772,11 @@ def _prepare_saved_response(
         try:
             raw_bytes = file_path.read_bytes()
         except OSError as error:
-            raise ValueInvalidError(
-                f"Could not read saved document `{file_path}`: {error}",
-                details={"path": str(file_path), "reason": str(error)},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    f"Could not read saved document `{file_path}`: {error}",
+                    details={"path": str(file_path), "reason": str(error)},
+                )
             ) from error
         content_type = saved.content_type
         if content_type is None and not _has_content_type_header(headers):

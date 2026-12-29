@@ -65,7 +65,11 @@ from goodfetch_collie_client.generated.operations import (
     AsyncCollieOperations,
 )
 from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
-from goodfetch_collie_client.goodfetch_error import GoodfetchError, runtime_message
+from goodfetch_collie_client.goodfetch_error import (
+    GoodfetchError,
+    mark_local_validation,
+    runtime_message,
+)
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.handlerless import target_on_wire
 from goodfetch_collie_client.host_logging import (
@@ -1726,19 +1730,21 @@ def prepare_recording_sync(
     if recording.mode == "strict_replay":
         if is_remote:
             if not recording.allow_remote_transfer:
-                raise ReplayNotAllowedError(
-                    "Strict replay refuses transferring a local Response "
-                    "recording to a remote engine unless "
-                    "`allow_remote_transfer=True` is explicitly set.",
-                    details={
-                        "reason": "remote_transfer_not_allowed",
-                        "service": "remote_engine",
-                        "fix": (
-                            "Run strict replay locally, or set "
-                            "`allow_remote_transfer=True` on `recording` to "
-                            "explicitly transfer the archive."
-                        ),
-                    },
+                raise mark_local_validation(
+                    ReplayNotAllowedError(
+                        "Strict replay refuses transferring a local Response "
+                        "recording to a remote engine unless "
+                        "`allow_remote_transfer=True` is explicitly set.",
+                        details={
+                            "reason": "remote_transfer_not_allowed",
+                            "service": "remote_engine",
+                            "fix": (
+                                "Run strict replay locally, or set "
+                                "`allow_remote_transfer=True` on `recording` to "
+                                "explicitly transfer the archive."
+                            ),
+                        },
+                    )
                 )
             return _read_recording_bytes_sync(recording)
         if recording.path and not Path(recording.path).is_absolute():
@@ -1757,10 +1763,12 @@ def _read_recording_bytes_sync(recording: Recording) -> tuple[Recording, str]:
         raw = Path(recording.path).read_bytes()
     except OSError as error:
         reason = str(error)
-        raise RecordingInvalidError(
-            f"Could not read the Response recording `{recording.path}`: {reason}",
-            details={"recording": recording.path, "reason": reason},
-            fix="Record the file again, or name another.",
+        raise mark_local_validation(
+            RecordingInvalidError(
+                f"Could not read the Response recording `{recording.path}`: {reason}",
+                details={"recording": recording.path, "reason": reason},
+                fix="Record the file again, or name another.",
+            )
         ) from error
     return recording, base64.b64encode(raw).decode("ascii")
 

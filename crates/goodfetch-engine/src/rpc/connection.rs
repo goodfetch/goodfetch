@@ -4549,11 +4549,60 @@ mod tests {
     #[test]
     #[expect(
         clippy::disallowed_methods,
-        reason = "test writes temporary operator policy file before engine startup"
+        reason = "test writes temporary operator policy and synthetic /proc files before engine startup"
     )]
     fn locally_coordinated_run_resume_and_report_stay_local_when_worker_has_higher_headroom() {
+        #[derive(Debug)]
+        struct AmpleDisk;
+
+        impl crate::governor::FilesystemSource for AmpleDisk {
+            fn identify(&self, _folder: &std::path::Path) -> Option<u64> {
+                Some(1)
+            }
+
+            fn read(
+                &self,
+                _folder: &std::path::Path,
+            ) -> Option<crate::governor::FilesystemReading> {
+                Some(crate::governor::FilesystemReading {
+                    size: 1 << 40,
+                    free: 1 << 39,
+                    inodes: None,
+                })
+            }
+        }
+
         let env_lead = TestEnv::new();
         let env_worker = TestEnv::new();
+        let proc = tempfile::TempDir::new().unwrap();
+        let cgroup = proc.path().join("cgroup");
+        for (rel, body) in [
+            (
+                "proc/meminfo",
+                "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n".to_owned(),
+            ),
+            ("proc/self/smaps_rollup", "Pss: 32768 kB\n".to_owned()),
+            (
+                "proc/self/stat",
+                "1 (engine) S 1 1 1 0 -1 0 0 0 0 0 0 0\n".to_owned(),
+            ),
+            ("proc/self/cgroup", "0::/pod.scope\n".to_owned()),
+            (
+                "proc/self/mountinfo",
+                format!(
+                    "48 22 0:30 / {} rw - cgroup2 cgroup2 rw\n",
+                    cgroup.display()
+                ),
+            ),
+            (
+                "cgroup/pod.scope/memory.max",
+                format!("{}\n", 256_u64 << 20),
+            ),
+        ] {
+            let path = proc.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
         let identity = Identity {
             product: Product::Foxhound,
             product_version: ProductVersion::parse("0.1.0").unwrap(),
@@ -4624,15 +4673,17 @@ mod tests {
                 );
 
             let mut lead = start_session_with(&env_lead, &identity, lead_composition).await;
+            let worker_system = crate::governor::System::linux_files(proc.path().join("proc"))
+                .with_filesystems(Arc::new(AmpleDisk));
             let mut worker = start_session_with_governor(
                 &env_worker,
                 &identity,
                 worker_composition,
-                Some(crate::governor::System::os()),
+                Some(worker_system),
             )
             .await;
 
-            // Ensure the worker's governor has sampled positive OS headroom
+            // Ensure the worker's governor has sampled positive synthetic headroom
             // before joining so its initial push_headroom report gives it
             // strictly higher headroom than the unsampled Lead (headroom 0).
             let mut worker_info = worker.engine_ctx.governor().system_info();

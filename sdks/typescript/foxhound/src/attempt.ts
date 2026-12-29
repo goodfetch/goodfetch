@@ -4,27 +4,15 @@
 // registration, `AttemptEndedError` construction, combined `AbortSignal`,
 // Payload decoding, single-point ending/error resolution, and `finally` cleanup
 // across both handler attempts and all Hook stages, plus context builders,
-// Hook result encoding, canonical Record comparison, and live seed-staging
-// delegates.
+// Hook result encoding, and canonical Record comparison.
 import {
   GoodfetchError,
   HookFailedError,
   ProgramError,
   type CallOptions,
-  type KeyValueStore,
-  type Page,
-  type Response,
   type Run,
 } from "@goodfetch/collie-client";
-import type {
-  Caller,
-  KeyValueStoreAttempt,
-  PageAttempt,
-  PageId,
-  PageResponse,
-  SecretHeader,
-  SessionId,
-} from "@goodfetch/collie-client/generated";
+import type { SecretHeader } from "@goodfetch/collie-client/generated";
 import {
   attemptStoreOf,
   ensureRunOpen,
@@ -35,14 +23,10 @@ import {
   thrownStack,
   timeoutOf,
   warnEntry,
-  type ClientConnection,
-  type Sequence,
 } from "@goodfetch/collie-client/runtime";
 import {
-  checkCrawlStartable,
   checkPayload,
   checkRecords,
-  checkSeedPayloads,
   declaredLabel,
   enqueueLinksOptions,
   handlerOf,
@@ -63,8 +47,6 @@ import {
   type CrawlRequest,
   type Label,
   type PageHookContext,
-  type PayloadThen,
-  type RequestOptions,
 } from "./crawl.ts";
 import { readCrawlRecords, readCrawlRejectedRecords, type CrawlReadHost } from "./crawl-reads.ts";
 import {
@@ -82,14 +64,12 @@ import {
   type CrawlRequestEnqueueLinksParams,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
-  type Enqueued,
   type FetchTier,
-  type FoxhoundOperationTypes,
   type HookPageRef,
   type Seed,
   type SeedAttempt,
 } from "./generated/index.ts";
-import { openSeedStream } from "./seed-stream.ts";
+import { addCrawlSeed, addCrawlSeeds, mergeSignals } from "./seed-stream.ts";
 
 /** Tracks live attempt `AbortController` instances for one Run so closing the Run aborts all of them. */
 export class ActiveAttempts {
@@ -119,146 +99,14 @@ export class ActiveAttempts {
   }
 }
 
-/** Injectable Collie runtime handle factories bound to one attempt. */
-export interface AttemptHandles {
-  readonly pageOf: (
-    pageId: PageId,
-    sessionId: SessionId,
-    signal: AbortSignal,
-    attempt: PageAttempt,
-  ) => Page;
-  readonly responseOf: (
-    pageId: PageId,
-    sessionId: SessionId,
-    signal: AbortSignal,
-    response: PageResponse,
-  ) => Response;
-  readonly keyValueStoreOf: (attempt: KeyValueStoreAttempt, signal: AbortSignal) => KeyValueStore;
-}
-
-/** Builds default `AttemptHandles` backed by Collie runtime factories on `run`. */
-export function runAttemptHandles(run: Run): AttemptHandles {
-  return {
-    pageOf: (pageId, sessionId, signal, attempt) => pageOf(run, pageId, sessionId, signal, attempt),
-    responseOf: (pageId, sessionId, signal, response) =>
-      responseOf(run, pageId, sessionId, signal, response),
-    keyValueStoreOf: (attempt, signal) => attemptStoreOf(run, attempt, signal),
-  };
-}
-
-/** Live seed-staging delegates used by `AttemptRun.addSeed` and `AttemptRun.addSeeds`. */
-export interface AttemptSeedDelegates {
-  readonly addSeed: (
-    seedOrUrl: Seed | string,
-    labelOrOptions: Label<object | undefined> | CallOptions | undefined,
-    rest: readonly unknown[],
-    attempt: SeedAttempt,
-    attemptSignal: AbortSignal,
-  ) => Promise<Enqueued>;
-  readonly addSeeds: (
-    source: Iterable<Seed> | AsyncIterable<Seed>,
-    options: CallOptions,
-    attempt: SeedAttempt,
-  ) => Sequence<Enqueued>;
-}
-
-/** Inputs to `addCrawlSeed`, shared by `CrawlRun.addSeed` and `AttemptRun.addSeed`. */
-export interface AddCrawlSeedInput {
-  readonly calls: Caller<FoxhoundOperationTypes>;
-  readonly runId: string;
-  readonly crawl: Crawl | undefined;
-  readonly ensureOpen: (operation: string) => void;
-  readonly seedOrUrl: Seed | string;
-  readonly labelOrOptions: Label<object | undefined> | CallOptions | undefined;
-  readonly rest: readonly unknown[];
-  readonly attempt: SeedAttempt | undefined;
-  readonly attemptSignal?: AbortSignal | undefined;
-}
-
-/** Inputs to `addCrawlSeeds`, shared by `CrawlRun.addSeeds` and `AttemptRun.addSeeds`. */
-export interface AddCrawlSeedsInput {
-  readonly connection: ClientConnection;
-  readonly runId: string;
-  readonly crawl: Crawl | undefined;
-  readonly ensureOpen: (operation: string) => void;
-  readonly source: Iterable<Seed> | AsyncIterable<Seed>;
-  readonly options: CallOptions;
-  readonly attempt: SeedAttempt | undefined;
-}
-
-/** Validates and submits one `run.add_seed` call, optionally staged under `attempt`. */
-export async function addCrawlSeed(input: AddCrawlSeedInput): Promise<Enqueued> {
-  warnEntry(foxhoundOperations, "run.add_seed");
-  input.attemptSignal?.throwIfAborted();
-  input.ensureOpen("run.add_seed");
-  let wireSeed: Seed;
-  let callOptions: CallOptions | undefined;
-  if (typeof input.seedOrUrl === "string") {
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- overload `(url, label, ...rest)` binds the second argument to a `Label`.
-    const label = input.labelOrOptions as Label<object | undefined>;
-    const name = input.crawl === undefined ? label.name : declaredLabel(input.crawl, label);
-    const given = payloadAndOptions<object | undefined, RequestOptions & CallOptions>(
-      label,
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `PayloadThen` types what follows `label` as its Payload and options.
-      input.rest as PayloadThen<object | undefined, RequestOptions & CallOptions>,
-    );
-    const payload = payloadOf(label, given.payload);
-    await checkPayload(label, payload.payload);
-    wireSeed = {
-      url: input.seedOrUrl,
-      label: name,
-      ...payload,
-      ...requestOptions(given.options ?? {}),
-    };
-    callOptions = given.options;
-  } else {
-    wireSeed = input.seedOrUrl;
-    if (input.crawl !== undefined) {
-      checkCrawlStartable(input.crawl, [wireSeed]);
-      await checkSeedPayloads(input.crawl, [wireSeed]);
-    }
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- overload `(seed, options?)` binds the second argument to `CallOptions`.
-    callOptions = input.labelOrOptions as CallOptions | undefined;
-  }
-  const signal = mergeSignals(input.attemptSignal, callOptions?.signal);
-  const mergedOptions: CallOptions = signal === undefined ? {} : { signal };
-  return input.calls.call(
-    "run.add_seed",
-    {
-      runId: input.runId,
-      seed: wireSeed,
-      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
-    },
-    mergedOptions,
-  );
-}
-
-/** Opens a `run.add_seeds` stream, optionally staged under `attempt`. */
-export function addCrawlSeeds(input: AddCrawlSeedsInput): Sequence<Enqueued> {
-  warnEntry(foxhoundOperations, "run.add_seeds");
-  input.ensureOpen("run.add_seeds");
-  return openSeedStream({
-    connection: input.connection,
-    runId: input.runId,
-    crawl: input.crawl,
-    attempt: input.attempt,
-    source: input.source,
-    signal: input.options.signal,
-  });
-}
-
-/** Configuration for constructing an `AttemptRunner` over either a live `Run` or injectable `handles`. */
-export type AttemptRunnerConfig = {
+/** Configuration for constructing an `AttemptRunner` over a live `Run`. */
+interface AttemptRunnerConfig {
   readonly runId: string;
   readonly crawl: Crawl | undefined;
   readonly crawlHost: CrawlReadHost;
+  readonly run: Run;
   readonly attempts?: ActiveAttempts | undefined;
-  readonly ensureOpen?: ((operation: string) => void) | undefined;
-  readonly seeds?: AttemptSeedDelegates | undefined;
-} & (
-  | { readonly run: Run; readonly handles?: AttemptHandles | undefined }
-  | { readonly run?: undefined; readonly handles: AttemptHandles }
-);
+}
 
 type HandlerEnding =
   | { readonly kind: "skipped"; readonly message: string }
@@ -366,60 +214,20 @@ async function runAttemptEnvelope<Ending, Value, Result>(input: {
   return input.resolve(ending !== undefined ? { kind: "ended", ending } : outcome);
 }
 
-/** Runs crawl handler and Hook attempts for one Run behind a narrow injectable seam. */
+/** Runs crawl handler and Hook attempts for one Run. */
 export class AttemptRunner {
   readonly #runId: string;
   readonly #crawl: Crawl | undefined;
   readonly #crawlHost: CrawlReadHost;
+  readonly #run: Run;
   readonly #attempts: ActiveAttempts;
-  readonly #handles: AttemptHandles;
-  readonly #ensureOpen: (operation: string) => void;
-  readonly #seeds: AttemptSeedDelegates;
 
   constructor(config: AttemptRunnerConfig) {
-    const run = config.run;
-    const ensureOpen: (operation: string) => void =
-      config.ensureOpen ??
-      (run === undefined
-        ? () => {}
-        : (operation) => {
-            ensureRunOpen(run, operation);
-          });
     this.#runId = config.runId;
     this.#crawl = config.crawl;
     this.#crawlHost = config.crawlHost;
+    this.#run = config.run;
     this.#attempts = config.attempts ?? new ActiveAttempts();
-    this.#handles = config.handles ?? (run !== undefined ? runAttemptHandles(run) : config.handles);
-    this.#ensureOpen = ensureOpen;
-    this.#seeds = config.seeds ?? {
-      addSeed: (seedOrUrl, labelOrOptions, rest, attempt, attemptSignal) =>
-        addCrawlSeed({
-          calls: config.crawlHost.calls,
-          runId: config.runId,
-          crawl: config.crawl,
-          ensureOpen,
-          seedOrUrl,
-          labelOrOptions,
-          rest,
-          attempt,
-          attemptSignal,
-        }),
-      addSeeds: (source, options, attempt) =>
-        addCrawlSeeds({
-          connection: config.crawlHost.connection,
-          runId: config.runId,
-          crawl: config.crawl,
-          ensureOpen,
-          source,
-          options,
-          attempt,
-        }),
-    };
-  }
-
-  /** Active-attempt registry owned or shared by this runner. */
-  get attempts(): ActiveAttempts {
-    return this.#attempts;
   }
 
   /** Answers one `crawl_request.handle` request from the engine. */
@@ -598,7 +406,8 @@ export class AttemptRunner {
       }
       case "after_response": {
         const pageRef = requireHookPage(request);
-        const response = this.#handles.responseOf(
+        const response = responseOf(
+          this.#run,
           pageRef.pageId,
           pageRef.sessionId,
           signal,
@@ -629,7 +438,7 @@ export class AttemptRunner {
       case "after_navigation":
       case "page_ready": {
         const pageRef = requireHookPage(request);
-        const page = this.#handles.pageOf(pageRef.pageId, pageRef.sessionId, signal, lease);
+        const page = pageOf(this.#run, pageRef.pageId, pageRef.sessionId, signal, lease);
         const ctx: PageHookContext = {
           request: crawlRequest,
           run,
@@ -675,36 +484,51 @@ export class AttemptRunner {
     }
   }
 
+  #ensureOpen(operation: string): void {
+    ensureRunOpen(this.#run, operation);
+  }
+
   #attemptRunOf(lease: SeedAttempt, signal: AbortSignal): AttemptRun {
     const runId = this.#runId;
+    const ensureOpen = (operation: string): void => {
+      this.#ensureOpen(operation);
+    };
     return {
       id: () => runId,
-      keyValueStore: this.#handles.keyValueStoreOf(lease, signal),
+      keyValueStore: attemptStoreOf(this.#run, lease, signal),
       records: (dataset, reading = {}) =>
-        readCrawlRecords(this.#crawlHost, runId, this.#ensureOpen, dataset, reading, "committed"),
+        readCrawlRecords(this.#crawlHost, runId, ensureOpen, dataset, reading, "committed"),
       rejectedRecords: (dataset, reading = {}) =>
-        readCrawlRejectedRecords(
-          this.#crawlHost,
-          runId,
-          this.#ensureOpen,
-          dataset,
-          reading,
-          "committed",
-        ),
+        readCrawlRejectedRecords(this.#crawlHost, runId, ensureOpen, dataset, reading, "committed"),
       addSeed: (
         seedOrUrl: Seed | string,
         labelOrOptions?: Label<object | undefined> | CallOptions,
         ...rest: unknown[]
-      ) => this.#seeds.addSeed(seedOrUrl, labelOrOptions, rest, lease, signal),
+      ) =>
+        addCrawlSeed({
+          calls: this.#crawlHost.calls,
+          runId,
+          crawl: this.#crawl,
+          ensureOpen,
+          seedOrUrl,
+          labelOrOptions,
+          rest,
+          attempt: lease,
+          attemptSignal: signal,
+        }),
       addSeeds: (source, seedOptions = {}) =>
-        this.#seeds.addSeeds(
+        addCrawlSeeds({
+          connection: this.#crawlHost.connection,
+          runId,
+          crawl: this.#crawl,
+          ensureOpen,
           source,
-          {
+          options: {
             ...seedOptions,
             signal: mergeSignals(signal, seedOptions.signal),
           },
-          lease,
-        ),
+          attempt: lease,
+        }),
     };
   }
 
@@ -718,11 +542,12 @@ export class AttemptRunner {
     const lease = { crawlRequestId: request.crawlRequest.id, leaseEpoch: request.leaseEpoch };
     const attempt = { runId: this.#runId, ...lease };
     const calls = this.#crawlHost.calls;
-    const handles = this.#handles;
+    const run = this.#run;
     const options: CallOptions = { signal };
     const pageId = request.pageId;
-    const page = handles.pageOf(pageId, request.session.id, signal, lease);
-    const mainResponse = handles.responseOf(
+    const page = pageOf(run, pageId, request.session.id, signal, lease);
+    const mainResponse = responseOf(
+      run,
       pageId,
       request.session.id,
       signal,
@@ -862,7 +687,7 @@ export class AttemptRunner {
           },
           callOpts,
         );
-        return handles.responseOf(pageId, request.session.id, signal, response);
+        return responseOf(run, pageId, request.session.id, signal, response);
       },
       keptResponses: async (url, callOptions = {}) => {
         warnEntry(foxhoundOperations, "crawl_request.kept_responses");
@@ -878,7 +703,7 @@ export class AttemptRunner {
           callOpts,
         );
         return listed.responses.map((response) =>
-          handles.responseOf(pageId, request.session.id, signal, response),
+          responseOf(run, pageId, request.session.id, signal, response),
         );
       },
     };
@@ -891,16 +716,6 @@ function retryRequested(message: string): RetryRequestedError {
     fix: "The request is retried under `crawl.retry.max`: raise it for more attempts.",
     details: { message },
   });
-}
-
-/** Combines two optional abort signals without allocating when at most one is set. */
-export function mergeSignals(
-  first: AbortSignal | undefined,
-  second: AbortSignal | undefined,
-): AbortSignal | undefined {
-  if (first === undefined) return second;
-  if (second === undefined) return first;
-  return AbortSignal.any([first, second]);
 }
 
 /** Internal sentinel thrown by a Hook's non-returning ending call (`skip`, `block`, `retry`, `drop`, `reject`). */

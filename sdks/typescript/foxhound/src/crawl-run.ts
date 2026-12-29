@@ -17,7 +17,7 @@ import {
   type RunHost,
   type Sequence,
 } from "@goodfetch/collie-client/runtime";
-import { ActiveAttempts, addCrawlSeed, addCrawlSeeds } from "./attempt.ts";
+import { ActiveAttempts } from "./attempt.ts";
 import type { Crawl, Dataset, DatasetRecord, Label, PayloadThen, RequestOptions } from "./crawl.ts";
 import {
   crawlRunHost,
@@ -48,6 +48,7 @@ import {
   type Seed,
 } from "./generated/index.ts";
 import { settingsOnWire } from "./generated/settings.ts";
+import { addCrawlSeed, addCrawlSeeds } from "./seed-stream.ts";
 
 /** What `retryFailed()` takes. */
 export interface RetryFailedOptions {
@@ -60,7 +61,7 @@ export interface RetryFailedOptions {
 }
 
 /** Internal construction options for `CrawlRun` lifecycle ownership. */
-export interface CrawlRunOptions {
+interface CrawlRunOptions {
   /** Whether the Run outlives its program (ADR 0102). */
   readonly detached?: boolean | undefined;
   /** Optional path where a recorded Response recording is saved when the Run ends. */

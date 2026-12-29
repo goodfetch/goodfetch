@@ -77,7 +77,11 @@ from goodfetch_collie_client.host_logging import (
 from goodfetch_collie_client.limits import Limits, limit_list
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE, ResumedEvents
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
-from goodfetch_collie_client.portal import closed_error
+from goodfetch_collie_client.portal import (
+    CONNECT_AGAIN,
+    CONNECTION_CLOSED,
+    closed_error,
+)
 from goodfetch_collie_client.run import AsyncRun, explain_params
 from goodfetch_collie_client.run_view import AsyncRunView
 from goodfetch_collie_client.secrets import (
@@ -132,11 +136,6 @@ CLOSE_TIMEOUT = 30.0
 
 EXIT_GRACE = 2.0
 """How long an ended transport waits for its engine's exit status, in seconds."""
-
-_CONNECT_AGAIN = "Connect again: a closed Connection never reopens."
-
-_CLOSED = "this Connection is closed"
-"""What failed, for a call on a closed Connection."""
 
 LOG = "$/log"
 """The notification that carries one of the engine's log events."""
@@ -480,9 +479,9 @@ class ClientConnection:
                 runtime_message(
                     "the Connection's link to the engine dropped, and reaching the"
                     " engine again failed within timeout.connect",
-                    fix=_CONNECT_AGAIN,
+                    fix=CONNECT_AGAIN,
                 ),
-                fix=_CONNECT_AGAIN,
+                fix=CONNECT_AGAIN,
             )
             error.__cause__ = cause
             return error
@@ -1367,7 +1366,8 @@ class ClientConnection:
             )
         if self._closing.started:
             return ClosedError(
-                runtime_message(_CLOSED, fix=_CONNECT_AGAIN), fix=_CONNECT_AGAIN
+                runtime_message(CONNECTION_CLOSED, fix=CONNECT_AGAIN),
+                fix=CONNECT_AGAIN,
             )
         exit_ = await self._exit_of_engine()
         how = exit_.signal or (
@@ -1843,9 +1843,9 @@ class _RedirectChannelOwner:
         return ClosedError(
             runtime_message(
                 "the redirected Group member closed the connection",
-                fix=_CONNECT_AGAIN,
+                fix=CONNECT_AGAIN,
             ),
-            fix=_CONNECT_AGAIN,
+            fix=CONNECT_AGAIN,
         )
 
     def notified(self, method: str, params: object) -> None:

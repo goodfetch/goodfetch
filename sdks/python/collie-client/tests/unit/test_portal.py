@@ -409,7 +409,6 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
             "portal.test.call_sync",
             "portal.test.open_sequence",
             "portal.test.close_sync",
-            "portal.test.extra_frames",
         }
     )
     dep_map = {"portal.test.deprecated": "Use the replacement."}
@@ -456,21 +455,6 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
                     warn=("portal.test.close_sync", exp_set, dep_map),
                 )
 
-            def _nested_call(self) -> int:
-                async def work() -> int:
-                    return 9
-
-                return call_sync(
-                    loop,
-                    "portal.test.extra_frames",
-                    work,
-                    warn=("portal.test.extra_frames", exp_set, dep_map),
-                    extra_frames=1,
-                )
-
-            def do_nested(self) -> int:
-                return self._nested_call()
-
         surface = _SyncSurface()
         this_file = inspect.getsourcefile(
             test_portal_helpers_attribute_warn_entry_to_caller_site
@@ -493,16 +477,12 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
             expected_close_line = frame.f_lineno + 1
             surface.do_close()
 
-            expected_nested_line = frame.f_lineno + 1
-            assert surface.do_nested() == 9
-
-        assert len(heard) == 5
+        assert len(heard) == 4
         assert [(w.category, w.filename, w.lineno) for w in heard] == [
             (ExperimentalWarning, this_file, expected_call_line),
             (DeprecationWarning, this_file, expected_dep_line),
             (ExperimentalWarning, this_file, expected_open_line),
             (ExperimentalWarning, this_file, expected_close_line),
-            (ExperimentalWarning, this_file, expected_nested_line),
         ]
     finally:
         loop.stop()

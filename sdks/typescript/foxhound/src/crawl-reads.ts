@@ -117,7 +117,7 @@ export interface FailedRequestsOptions {
  * has committed when it is sent, then ends, as a handler's `ctx.run` reads,
  * whose Run cannot end while the handler holds its request (ADR 0103).
  */
-export type Reach = "follows" | "committed";
+type Reach = "follows" | "committed";
 
 /** What a sequence's stream is opened with. */
 type Opened = Parameters<SequenceOptions<unknown>["open"]>[0];

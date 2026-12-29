@@ -25,18 +25,18 @@ from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 import anyio
 
+from goodfetch_collie_client._portal import call_on_loop, close_sync
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, wait_for
-from goodfetch_collie_client.portal import call_sync, close_sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import Self
 
+    from goodfetch_collie_client._portal import PrivateLoop
     from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.listeners import Order, Streams
-    from goodfetch_collie_client.portal import PrivateLoop
 
 __all__ = ["AsyncSequence", "Sequence"]
 
@@ -338,7 +338,6 @@ class Sequence(Generic[_Item_co]):
         self._loop = loop
         self._sequence = sequence
         self._stopped = stopped
-        self._on_closed: Callable[[str], Exception] = lambda _: stopped()
         self._release = weakref.finalize(self, _close_on, loop, sequence)
         self._release.atexit = False
 
@@ -357,11 +356,10 @@ class Sequence(Generic[_Item_co]):
                 attempt ended (ADR 0093), raised in the same way.
         """
         try:
-            return call_sync(
+            return call_on_loop(
                 self._loop,
-                "",
                 self._sequence.__anext__,
-                closed=self._on_closed,
+                self._stopped,
             )
         except StopAsyncIteration:
             raise StopIteration from None

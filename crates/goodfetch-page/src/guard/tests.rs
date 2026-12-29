@@ -5524,3 +5524,145 @@ fn fallback_child_frame_scroll_sets_visible_frame_center_anchor() {
         assert_eq!(work.read(Row::CdpPendingOrphans), 0);
     });
 }
+
+/// Standalone `DISARM` and `STANDALONE_SETTLED` (invoked for
+/// `ActiveGuardTarget::Context` outside a kept guard bundle) must bundle
+/// `STATE_JS` (`_sd` and `_SK`) so `PendingDisarm::disarm_now` and
+/// `PageOwner::pool_state_changed` can diff `document.cookie` and
+/// `localStorage` instead of always reporting `state_changed: false` (#1615).
+#[test]
+fn standalone_disarm_bundles_state_diff_helpers() {
+    let disarm: &str = &super::check::DISARM;
+    assert!(
+        disarm.contains("goodfetch.guard.state"),
+        "standalone DISARM must include STATE_JS symbol key: {disarm}"
+    );
+    assert!(
+        disarm.contains("function _sd("),
+        "standalone DISARM must define _sd() so disarm() can report state_changed: {disarm}"
+    );
+    assert!(
+        disarm.contains("function disarm("),
+        "standalone DISARM must define disarm(): {disarm}"
+    );
+
+    let settled: &str = &super::check::STANDALONE_SETTLED;
+    assert!(
+        settled.contains("goodfetch.guard.state"),
+        "STANDALONE_SETTLED must include STATE_JS symbol key: {settled}"
+    );
+    assert!(
+        settled.contains("function _sd("),
+        "STANDALONE_SETTLED must define _sd(): {settled}"
+    );
+}
+
+/// `PendingDisarm::disarm_now` on `ActiveGuardTarget::Context` must send the
+/// standalone `DISARM` script (containing `_sd`) and propagate
+/// `state_changed: true` as well as treating `WorldGone` conservatively (#1615).
+#[test]
+fn pending_disarm_context_sends_state_diff_script_and_propagates_change() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let target = crate::page_reads::ActiveGuardTarget::Context {
+            session: crate::cdp::TargetSession("child-session".to_owned()),
+            context: 42,
+        };
+        let disarm = super::PendingDisarm::new(driver.clone(), target);
+        let mut saw_state_js = false;
+
+        let changed = {
+            let fut = disarm.disarm_now();
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let func = command["params"]["functionDeclaration"]
+                            .as_str()
+                            .unwrap_or_default();
+                        if command["method"] == "Runtime.callFunctionOn" {
+                            saw_state_js = func.contains("goodfetch.guard.state")
+                                && func.contains("function _sd(");
+                        }
+                        let reply = replay::answer(
+                            &command,
+                            json!({ "result": { "type": "object", "value": { "state": "landed", "state_changed": true } } }),
+                        );
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        assert!(saw_state_js, "ActiveGuardTarget::Context must send DISARM with STATE_JS");
+        assert!(changed, "disarm_now must propagate state_changed: true on Context");
+        drop((driver, played));
+        connection.await;
+    });
+}
+
+/// `settled(turn)` must treat `Unanswered::WorldGone` conservatively as state
+/// potentially changed rather than `Unchanged` so actions whose target world
+/// vanished after input never skip pool Session persistence (#1615).
+#[test]
+fn settled_world_gone_is_conservative_not_unchanged() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            CdpPage::of(&driver),
+            driver.worlds().clone(),
+            "locator.press",
+            granted,
+        );
+
+        let result = {
+            let fut = super::settled(&mut turn);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => replay::answer(
+                                &command,
+                                json!({ "executionContextId": 1 }),
+                            ),
+                            "Runtime.evaluate" => replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-main" } }),
+                            ),
+                            "Runtime.callFunctionOn" => json!({
+                                "id": command["id"],
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Cannot find context with specified id"
+                                }
+                            }),
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        let changed = result.expect("WorldGone must not fail settled()");
+        assert!(
+            changed,
+            "Unanswered::WorldGone in settled() must be treated conservatively (not Unchanged)"
+        );
+        drop((turn, driver, played));
+        connection.await;
+    });
+}

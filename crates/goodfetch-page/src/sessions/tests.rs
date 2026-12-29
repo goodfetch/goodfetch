@@ -322,6 +322,12 @@ const POOL_SESSION_WRITE_CANCEL_SAFETY: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOL_SESSION_CANCEL_REVERT_AND_CONSENT_SCOPE: Operation = Operation {
+    name: "test.pool_session_cancel_revert_and_consent_scope",
+    description: "Verifies cancelled INSERT revert/identity-clear, unconfirmed consent scope non-mutation in persist_observed_pool_navigation, and persist_carried clearing last_visible_cookies.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -1040,6 +1046,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &POOL_SESSION_WRITE_CANCEL_SAFETY,
                     pool_session_write_cancel_safety,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_CANCEL_REVERT_AND_CONSENT_SCOPE,
+                    pool_session_cancel_revert_and_consent_scope,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -3317,7 +3327,7 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
 fn saved_state_keeps_last_durable_distinct_from_latest_observation() {
     let initial = crate::cdp::carried::Carried::default();
     let mut state = super::SavedState::seeded(initial.clone());
-    assert_eq!(state.last_durable, initial);
+    assert_eq!(state.last_durable.as_ref(), Some(&initial));
     assert_eq!(state.latest_observation, initial);
 
     let observed = crate::cdp::carried::Carried::from_captured_storage(
@@ -3329,11 +3339,11 @@ fn saved_state_keeps_last_durable_distinct_from_latest_observation() {
     );
     state.latest_observation = observed.clone();
     // Until SQLite confirms the write, `last_durable` stays at the prior state.
-    assert_eq!(state.last_durable, initial);
-    assert_ne!(state.last_durable, state.latest_observation);
+    assert_eq!(state.last_durable.as_ref(), Some(&initial));
+    assert_ne!(state.last_durable.as_ref(), Some(&state.latest_observation));
 
-    state.last_durable = observed.clone();
-    assert_eq!(state.last_durable, observed);
+    state.last_durable = Some(observed.clone());
+    assert_eq!(state.last_durable.as_ref(), Some(&observed));
 }
 
 /// `encode_session_source_blob` preserves `reimport_source_known`, explicit
@@ -5520,8 +5530,20 @@ async fn reimport_source_off_origin_survives_resume(
         .index
         .session(&opened2.session_id)
         .expect("s2 reopened");
-    let s1_durable = reopened1.saved_state.lock().await.last_durable.clone();
-    let s2_durable = reopened2.saved_state.lock().await.last_durable.clone();
+    let s1_durable = reopened1
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .clone()
+        .expect("reopened1 last_durable");
+    let s2_durable = reopened2
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .clone()
+        .expect("reopened2 last_durable");
 
     let s1_storage = s1_durable.storage_map();
     let s1_json: Value = serde_json::from_slice(&s1_durable.to_bytes().unwrap()).unwrap();
@@ -6517,7 +6539,14 @@ async fn reimport_source_additive_merge(
         .index
         .session(&opened.session_id)
         .expect("reopened");
-    let durable_map = reopened.saved_state.lock().await.last_durable.storage_map();
+    let durable_map = reopened
+        .saved_state
+        .lock()
+        .await
+        .last_durable
+        .as_ref()
+        .expect("reopened last_durable")
+        .storage_map();
     let latest_map = reopened
         .saved_state
         .lock()
@@ -8711,7 +8740,13 @@ async fn pool_session_state_persists_across_resume(
             let sid = sid.clone();
             async move {
                 let open = sessions2.index.session(&sid).expect("session open");
-                let durable = open.saved_state.lock().await.last_durable.clone();
+                let durable = open
+                    .saved_state
+                    .lock()
+                    .await
+                    .last_durable
+                    .clone()
+                    .expect("reopened last_durable");
                 let parsed: Value = serde_json::from_slice(&durable.to_bytes().unwrap()).unwrap();
                 parsed["cookies"]
                     .as_array()
@@ -10022,6 +10057,406 @@ fn cancelled_pool_session_write_keeps_has_persisted_row_true_so_retire_deletes_r
         &env,
         "test.pool_session_write_cancel_safety",
         json!({ "run_id": "pool-write-cancel-safety" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+}
+
+async fn pool_session_cancel_revert_and_consent_scope(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::storage::NewCookie;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let fake = start_fake_storage_cdp("https://app.example");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let carried_cookie = |value: &str| {
+        crate::cdp::carried::Carried::from_imported(crate::state_import::ImportedState {
+            cookies: vec![crate::state_import::ImportedCookie {
+                name: "tok".to_owned(),
+                value: value.to_owned(),
+                domain: "app.example".to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            }],
+            origins: Vec::new(),
+            virtual_authenticators: None,
+        })
+    };
+    let read_persisted = |pool_id: &SessionId| {
+        let state = run.state.clone();
+        let keys = browser.keys.clone();
+        let key = pool_id.0.clone();
+        let key_open = pool_id.0.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            let sealed: Option<super::Sealed> = state
+                .read(move |connection| {
+                    use rusqlite::OptionalExtension as _;
+                    connection
+                        .prepare_cached("SELECT state FROM pool_session_state WHERE pool_id = ?1")?
+                        .query_row(rusqlite::params![key], |row| row.get(0))
+                        .optional()
+                })
+                .await
+                .unwrap();
+            match sealed {
+                None => None,
+                Some(blob) => {
+                    let bytes = keys
+                        .open(&super::POOL_SESSION_STATE, &key_open, &blob)
+                        .await
+                        .unwrap();
+                    let payload: super::PersistedPoolSessionState =
+                        serde_json::from_slice(&bytes).unwrap();
+                    Some(payload)
+                }
+            }
+        }
+    };
+    let cancel_on_first_pending =
+        |open: Arc<super::Session>, carried: crate::cdp::carried::Carried| async move {
+            let mut saved = open.saved_state.lock().await;
+            let mut fut =
+                std::pin::pin!(super::write_pool_session_state(&open, carried, &mut saved));
+            let suspended = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(true),
+                Poll::Ready(_) => Poll::Ready(false),
+            })
+            .await;
+            assert!(
+                suspended,
+                "expected write_pool_session_state to suspend at write_deferred"
+            );
+        };
+
+    let outcome: Result<Value, CallError> = async {
+        sessions.reach(&browser, &context).await?;
+        let (identity, emulation) =
+            super::session_plans(&super::Values::default(), &browser.identity, None, &context)?;
+
+        // Pre-warm `run.keys` so `seal` completes before the first `Poll::Pending`
+        // at `write_deferred`.
+        let _ = browser
+            .keys
+            .seal(&super::POOL_SESSION_STATE, "warmup", b"{}")
+            .await
+            .unwrap();
+
+        // 1. Blocker 4 (anonymous pool): commit `c1`, cancel `INSERT c2-stale`,
+        // then revert to `c1` — must overwrite `c2-stale` on disk, not short-circuit.
+        let anon_pool = SessionId("revert.session-1".to_owned());
+        let anon_pos = sessions
+            .open_held_with_settings(
+                &browser,
+                &fresh_source(),
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: anon_pool.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let anon_sid = super::session_id(&run_id, anon_pos);
+        let anon_open = sessions.index.session(&anon_sid).expect("anon open");
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            super::write_pool_session_state(&anon_open, carried_cookie("c1"), &mut saved)
+                .await
+                .unwrap();
+        }
+        cancel_on_first_pending(Arc::clone(&anon_open), carried_cookie("c2-stale")).await;
+        let after_cancel_anon = read_persisted(&anon_pool)
+            .await
+            .expect("cancelled INSERT landed on disk");
+        assert_eq!(after_cancel_anon.carried, carried_cookie("c2-stale"));
+
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            super::write_pool_session_state(&anon_open, carried_cookie("c1"), &mut saved)
+                .await
+                .unwrap();
+        }
+        let after_revert_anon = read_persisted(&anon_pool)
+            .await
+            .expect("reverted row exists");
+        assert_eq!(
+            after_revert_anon.carried,
+            carried_cookie("c1"),
+            "reverting to prior last_durable after cancelled INSERT must overwrite stale row"
+        );
+
+        // 1b. Blocker 4 (cancelled DELETE): cancel `DELETE`, then re-insert `c1`.
+        cancel_on_first_pending(
+            Arc::clone(&anon_open),
+            crate::cdp::carried::Carried::default(),
+        )
+        .await;
+        assert!(
+            read_persisted(&anon_pool).await.is_none(),
+            "cancelled DELETE committed on disk"
+        );
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            super::write_pool_session_state(&anon_open, carried_cookie("c1"), &mut saved)
+                .await
+                .unwrap();
+        }
+        let after_reinsert = read_persisted(&anon_pool)
+            .await
+            .expect("re-insert after cancelled DELETE must write row");
+        assert_eq!(after_reinsert.carried, carried_cookie("c1"));
+
+        // 2. Blocker 4 (`pool_identity.is_some()`): start empty with Imported
+        // identity, cancel `INSERT c2-stale`, then clear back to empty — must
+        // overwrite `c2-stale` while preserving `identity`.
+        let id_pool = SessionId("identity-clear.session-1".to_owned());
+        let current_machine = context.runs().machine().await.unwrap();
+        let imported_empty_source = ResolvedSource {
+            opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+                carried: crate::cdp::carried::Carried::default(),
+                locale: Some("en-US".to_owned()),
+                timezone_id: Some("UTC".to_owned()),
+                machine_binding: current_machine,
+                warnings: Vec::new(),
+            })),
+            source_domains: None,
+            login_audit: None,
+            presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            reimport_source: None,
+            source_layer: Some(SettingsLayer::Run),
+        };
+        let id_pos = sessions
+            .open_held_with_settings(
+                &browser,
+                &imported_empty_source,
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: id_pool.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let id_sid = super::session_id(&run_id, id_pos);
+        let id_open = sessions.index.session(&id_sid).expect("identity pool open");
+        assert!(id_open.pool_identity.is_some());
+        let initial_id_row = read_persisted(&id_pool)
+            .await
+            .expect("initial identity row persisted");
+        assert!(initial_id_row.carried.is_empty());
+        assert!(initial_id_row.identity.is_some());
+
+        cancel_on_first_pending(Arc::clone(&id_open), carried_cookie("c2-stale")).await;
+        let after_cancel_id = read_persisted(&id_pool)
+            .await
+            .expect("cancelled INSERT on identity pool landed");
+        assert_eq!(after_cancel_id.carried, carried_cookie("c2-stale"));
+
+        {
+            let mut saved = id_open.saved_state.lock().await;
+            super::write_pool_session_state(
+                &id_open,
+                crate::cdp::carried::Carried::default(),
+                &mut saved,
+            )
+            .await
+            .unwrap();
+        }
+        let after_clear_id = read_persisted(&id_pool)
+            .await
+            .expect("identity row retained after clear");
+        assert!(
+            after_clear_id.carried.is_empty(),
+            "clearing identity pool to empty after cancelled INSERT must overwrite stale cookies: {:?}",
+            after_clear_id.carried
+        );
+        assert!(after_clear_id.identity.is_some());
+
+        // 3. Blocker 3: `persist_observed_pool_navigation` under unconfirmed
+        // consent scope must NOT mutate `saved.storage` or
+        // `saved.last_visible_cookies`, so repeating the same observation once
+        // scope is confirmed persists it cleanly.
+        let page_opened = sessions
+            .new_page(
+                &anon_sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        let open_page = sessions.page(&page_opened.page_id).await?;
+        anon_open
+            .accepted_consent
+            .lock()
+            .await
+            .mark_scope_unconfirmed("app.example");
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            let handled = super::persist_observed_pool_navigation(
+                &open_page,
+                &anon_open,
+                &mut saved,
+                crate::recovery::ObservedPoolState {
+                    origin: Some("https://app.example".to_owned()),
+                    cookie: String::new(),
+                    items: vec![("stuck_key".to_owned(), "stuck_val".to_owned())],
+                },
+                false,
+            )
+            .await;
+            assert!(handled);
+            assert!(
+                !saved.storage.contains_key("https://app.example"),
+                "unconfirmed consent scope must not mutate saved.storage"
+            );
+            assert!(
+                !saved.last_visible_cookies.contains_key("https://app.example"),
+                "unconfirmed consent scope must not mutate saved.last_visible_cookies"
+            );
+        }
+        let during_unconfirmed = read_persisted(&anon_pool).await.expect("prior row kept");
+        assert!(
+            during_unconfirmed.carried.storage_map().is_empty(),
+            "unconfirmed consent scope must withhold storage write"
+        );
+
+        *anon_open.accepted_consent.lock().await =
+            crate::consent_walls::ConsentAcceptedState::default();
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            let handled = super::persist_observed_pool_navigation(
+                &open_page,
+                &anon_open,
+                &mut saved,
+                crate::recovery::ObservedPoolState {
+                    origin: Some("https://app.example".to_owned()),
+                    cookie: String::new(),
+                    items: vec![("stuck_key".to_owned(), "stuck_val".to_owned())],
+                },
+                false,
+            )
+            .await;
+            assert!(handled);
+        }
+        let after_confirmed = read_persisted(&anon_pool)
+            .await
+            .expect("confirmed storage persisted");
+        assert_eq!(
+            after_confirmed
+                .carried
+                .storage_map()
+                .get("https://app.example"),
+            Some(&vec![("stuck_key".to_owned(), "stuck_val".to_owned())]),
+            "observing same storage after clearing unconfirmed scope must persist"
+        );
+
+        // 4. Tiny note 3: `persist_carried` (via `add_cookies`) clears
+        // `saved.last_visible_cookies` so subsequent inline diffs do not read stale cookies.
+        {
+            let mut saved = anon_open.saved_state.lock().await;
+            saved
+                .last_visible_cookies
+                .insert("https://app.example".to_owned(), "stale=1".to_owned());
+        }
+        sessions
+            .add_cookies(
+                &anon_sid,
+                vec![NewCookie {
+                    name: "added".to_owned(),
+                    value: "v2".to_owned(),
+                    url: None,
+                    domain: Some("app.example".to_owned()),
+                    path: Some("/".to_owned()),
+                    expires: None,
+                    http_only: Some(false),
+                    secure: Some(false),
+                    same_site: None,
+                }],
+                &context,
+            )
+            .await?;
+        assert!(
+            anon_open
+                .saved_state
+                .lock()
+                .await
+                .last_visible_cookies
+                .is_empty(),
+            "persist_carried must clear saved.last_visible_cookies"
+        );
+
+        Ok(json!({ "ok": true }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake.shutdown();
+    outcome
+}
+
+/// Regression for R3 Blockers 3 & 4 and `persist_carried`:
+/// - Cancelling `write_pool_session_state` mid-`write_deferred` (`INSERT` or `DELETE`)
+///   invalidates `last_durable`, so reverting to prior state or clearing an
+///   identity-backed pool to empty overwrites the stale SQLite row.
+/// - `persist_observed_pool_navigation` leaves `saved.storage` and
+///   `saved.last_visible_cookies` untouched when persistence is withheld by
+///   unconfirmed consent scope, so repeating the observation after confirmation persists.
+/// - `persist_carried` clears `saved.last_visible_cookies`.
+///
+/// Covers: `story:6-255`
+#[test]
+fn pool_session_cancel_revert_identity_clear_and_unconfirmed_consent_scope() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_cancel_revert_and_consent_scope",
+        json!({ "run_id": "pool-cancel-revert-consent" }),
     );
     assert!(reply.get("error").is_none(), "{reply}");
     assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");

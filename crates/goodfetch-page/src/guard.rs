@@ -288,7 +288,7 @@ static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
 /// Short invocation stubs called on the kept guard bundle handle (`objectId`).
 const CALL_DISARM: &str = "function(){return this.disarm()}";
 const CALL_SET_VALUE: &str = "function(value){return this.setValue(value)}";
-const CALL_SETTLED: &str = "function(){return this.settled()}";
+pub(crate) const CALL_SETTLED: &str = "function(){return this.settled()}";
 
 /// The longest one check waits in the page before it answers, so that a
 /// navigation that replaced the document, or the call's cancellation, is
@@ -704,14 +704,16 @@ impl PendingDisarm {
             ActiveGuardTarget::Bundle {
                 session: None,
                 object_id,
-            } => matches!(
-                CdpPage::of(&self.page)
-                    .call_on_handle_no_args::<DisarmOutcome>(&object_id, CALL_DISARM, false)
-                    .await,
+            } => match CdpPage::of(&self.page)
+                .call_on_handle_no_args::<DisarmOutcome>(&object_id, CALL_DISARM, false)
+                .await
+            {
                 Ok(Ok(Some(DisarmOutcome::Landed {
-                    state_changed: true
-                })))
-            ),
+                    state_changed: true,
+                }))) => true,
+                Err(not_taken) if not_taken.context_gone() => true,
+                _ => false,
+            },
             ActiveGuardTarget::Bundle {
                 session: Some(session),
                 object_id,
@@ -726,15 +728,15 @@ impl PendingDisarm {
                     .await,
                 Ok(Some(DisarmOutcome::Landed {
                     state_changed: true
-                }))
+                })) | Err(Unanswered::WorldGone)
             ),
             ActiveGuardTarget::Context { session, context } => matches!(
                 self.page
-                    .call_in_typed::<_, DisarmOutcome>(&session, context, DISARM, &())
+                    .call_in_typed::<_, DisarmOutcome>(&session, context, &DISARM, &())
                     .await,
                 Ok(Some(DisarmOutcome::Landed {
                     state_changed: true
-                }))
+                })) | Err(Unanswered::WorldGone)
             ),
         }
     }
@@ -754,7 +756,7 @@ impl Drop for PendingDisarm {
                 );
             }
             ActiveGuardTarget::Context { session, context } => {
-                self.page.call_in_best_effort(&session, context, DISARM);
+                self.page.call_in_best_effort(&session, context, &DISARM);
             }
         }
     }
@@ -817,35 +819,37 @@ pub(crate) enum ElementLanded {
 }
 
 /// Outcome of the guard's inline pool-state diff for a completed gesture (#1615).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PoolStateEffect {
-    /// No inline main-frame diff ran (e.g. text `fill`, `press_sequentially`,
-    /// `set_input_files`, `drag_to`, or child-frame/isolated gestures); caller
-    /// checks `PageOwner::pool_state_changed`.
-    #[default]
-    Unchecked,
+    /// No inline diff ran (e.g. text `fill`, `press_sequentially`,
+    /// `set_input_files`, or an interrupted `settled()` epilogue); caller
+    /// checks `PageOwner::pool_state_changed` against the action's active guard
+    /// target (or the main frame when `None`).
+    Unchecked(Option<Box<ActiveGuardTarget>>),
     /// Inline guard diff confirmed no `document.cookie` or `localStorage` change.
     Unchanged,
     /// Gesture mutated cookie/storage or committed a new document.
     Changed,
 }
 
+impl Default for PoolStateEffect {
+    fn default() -> Self {
+        Self::Unchecked(None)
+    }
+}
+
 impl PoolStateEffect {
-    pub(super) fn from_inline(state_changed: bool, checked: bool) -> Self {
+    pub(super) fn from_inline(
+        state_changed: bool,
+        checked: bool,
+        target: Option<Box<ActiveGuardTarget>>,
+    ) -> Self {
         if state_changed {
             Self::Changed
         } else if checked {
             Self::Unchanged
         } else {
-            Self::Unchecked
-        }
-    }
-
-    fn scoped_to(self, main_frame_checked: bool) -> Self {
-        match self {
-            Self::Changed => Self::Changed,
-            Self::Unchanged if main_frame_checked => Self::Unchanged,
-            Self::Unchanged | Self::Unchecked => Self::Unchecked,
+            Self::Unchecked(target)
         }
     }
 }
@@ -1450,7 +1454,6 @@ async fn attempt(
             }
             seen
         };
-        let main_frame_checked = request.locator.frames.is_empty() && !isolated_probed;
         match seen {
             Seen::Unsupported { accepts, found } => {
                 return Err(tracker.map_error(
@@ -1462,7 +1465,7 @@ async fn attempt(
             Seen::Done { state_changed } => {
                 return Ok((
                     Acted {
-                        pool_state: PoolStateEffect::from_inline(state_changed, main_frame_checked),
+                        pool_state: PoolStateEffect::from_inline(state_changed, true, None),
                         ..Acted::default()
                     },
                     None,
@@ -1479,6 +1482,7 @@ async fn attempt(
                     return Err(tracker.map_error(error, &request, budget.spent()));
                 }
                 tracker.mark_irrevocable();
+                let guard_target = turn.active_guard_target().map(Box::new);
                 let Some(set) = budget
                     .run_before_deadline(turn.set_file_input_files(files))
                     .await
@@ -1492,7 +1496,13 @@ async fn attempt(
                     }
                 };
                 if set {
-                    return Ok((Acted::default(), None));
+                    return Ok((
+                        Acted {
+                            pool_state: PoolStateEffect::Unchecked(guard_target),
+                            ..Acted::default()
+                        },
+                        None,
+                    ));
                 }
             }
             Seen::Selected {
@@ -1502,7 +1512,7 @@ async fn attempt(
                 return Ok((
                     Acted {
                         selected_values: values,
-                        pool_state: PoolStateEffect::from_inline(state_changed, main_frame_checked),
+                        pool_state: PoolStateEffect::from_inline(state_changed, true, None),
                         ..Acted::default()
                     },
                     None,
@@ -1566,6 +1576,7 @@ async fn attempt(
                 }
                 let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
+                let guard_target = turn.active_guard_target().map(Box::new);
                 let outcome = match budget
                     .track(perform_pointer(
                         page,
@@ -1605,7 +1616,8 @@ async fn attempt(
                             Acted {
                                 pool_state: PoolStateEffect::from_inline(
                                     state_changed,
-                                    checked_state && main_frame_checked,
+                                    checked_state,
+                                    guard_target,
                                 ),
                                 ..Acted::default()
                             },
@@ -1631,6 +1643,7 @@ async fn attempt(
                     return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
+                let guard_target = turn.active_guard_target().map(Box::new);
                 let outcome = match budget
                     .track(Box::pin(perform_focused(
                         page,
@@ -1656,7 +1669,9 @@ async fn attempt(
                 };
                 match outcome {
                     FocusedOutcome::Done(mut acted) => {
-                        acted.pool_state = acted.pool_state.scoped_to(main_frame_checked);
+                        if matches!(acted.pool_state, PoolStateEffect::Unchecked(None)) {
+                            acted.pool_state = PoolStateEffect::Unchecked(guard_target);
+                        }
                         return Ok((acted, None));
                     }
                     FocusedOutcome::Retry => {
@@ -1680,7 +1695,8 @@ async fn attempt(
                             Acted {
                                 pool_state: PoolStateEffect::from_inline(
                                     state_changed,
-                                    checked_state && main_frame_checked,
+                                    checked_state,
+                                    guard_target,
                                 ),
                                 ..Acted::default()
                             },
@@ -1695,7 +1711,7 @@ async fn attempt(
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
                 return Ok((
                     Acted {
-                        pool_state: PoolStateEffect::from_inline(false, main_frame_checked),
+                        pool_state: PoolStateEffect::Unchanged,
                         ..Acted::default()
                     },
                     None,
@@ -2202,7 +2218,7 @@ async fn perform_fill(
         tracker.mark_tentative();
         return match set_picked(turn, value).await? {
             PickedOutcome::Set { state_changed } => Ok(FocusedOutcome::Done(Acted {
-                pool_state: PoolStateEffect::from_inline(state_changed, true),
+                pool_state: PoolStateEffect::from_inline(state_changed, true, None),
                 ..Acted::default()
             })),
             PickedOutcome::GoneBeforeMutation => Ok(FocusedOutcome::Retry),
@@ -2671,7 +2687,8 @@ async fn settled(turn: &mut Turn) -> Result<bool, CallError> {
         .await
     {
         Ok(Some(answer)) => Ok(answer.state_changed),
-        Ok(None) | Err(Unanswered::WorldGone) => Ok(false),
+        Ok(None) => Ok(false),
+        Err(Unanswered::WorldGone) => Ok(true),
         Err(Unanswered::Failed(error)) => Err(error),
     }
 }
@@ -3308,7 +3325,7 @@ async fn translate_child_frame_seen(
         } => {
             let Some((ox, oy)) = cdp.child_frame_offset(owner_chain).await else {
                 let _ = page
-                    .call_in_typed::<_, DisarmOutcome>(session, ctx, DISARM, &())
+                    .call_in_typed::<_, DisarmOutcome>(session, ctx, &DISARM, &())
                     .await;
                 return None;
             };

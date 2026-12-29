@@ -3066,6 +3066,9 @@ fn installed_browser_label_preserves_locale_and_machine_binding_across_resume() 
 struct R3FixtureServer {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    unsol_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pause_nav_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pause_sd_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3087,111 +3090,208 @@ impl R3FixtureServer {
             .expect("set_nonblocking on loopback listener");
         let port = listener.local_addr().expect("local_addr").port();
         let stop = Arc::new(AtomicBool::new(false));
+        let unsol_gate = Arc::new(AtomicBool::new(false));
+        let pause_nav_gate = Arc::new(AtomicBool::new(false));
+        let pause_sd_gate = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let unsol_gate_t = Arc::clone(&unsol_gate);
+        let pause_nav_gate_t = Arc::clone(&pause_nav_gate);
+        let pause_sd_gate_t = Arc::clone(&pause_sd_gate);
 
         let handle = std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = [0_u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        if n == 0 {
-                            continue;
-                        }
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or_default();
-                        let path = first_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .split('?')
-                            .next()
-                            .unwrap_or("/");
-                        let cookie_header = req
-                            .lines()
-                            .find_map(|line| {
-                                let (k, v) = line.split_once(':')?;
-                                k.eq_ignore_ascii_case("cookie")
-                                    .then(|| v.trim().to_owned())
-                            })
-                            .unwrap_or_default();
+                        let stop_conn = Arc::clone(&stop_thread);
+                        let unsol_conn = Arc::clone(&unsol_gate_t);
+                        let pnav_conn = Arc::clone(&pause_nav_gate_t);
+                        let psd_conn = Arc::clone(&pause_sd_gate_t);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0_u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or_default();
+                            let path = first_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .split('?')
+                                .next()
+                                .unwrap_or("/");
+                            let cookie_header = req
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("cookie")
+                                        .then(|| v.trim().to_owned())
+                                })
+                                .unwrap_or_default();
+                            let wait_gate = |gate: &AtomicBool| {
+                                while !gate.load(Ordering::Acquire)
+                                    && !stop_conn.load(Ordering::Relaxed)
+                                {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            };
 
-                        let response = match path {
-                            "/inline-both" => {
-                                let body = r#"<!doctype html><html><body><script>document.cookie="inline_c=from_script; Path=/";localStorage.setItem("inline_ls","from_script");</script>inline-both</body></html>"#;
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            "/inline-ls-only" => {
-                                let body = r#"<!doctype html><html><body><script>localStorage.setItem("ls_only","from_ls_script");</script>inline-ls-only</body></html>"#;
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            "/gesture-page" => {
-                                let body = concat!(
-                                    "<!doctype html><html><body>",
-                                    r#"<button id="same-doc" type="button" onclick="document.cookie='click_c=same_doc; Path=/';localStorage.setItem('click_ls','same_doc');">Same</button>"#,
-                                    r#"<input id="text-field" type="text" oninput="localStorage.setItem('fill_ls', this.value);" />"#,
-                                    r#"<form method="POST" action="/form-login"><button id="submit-btn" type="submit">Submit</button></form>"#,
-                                    "</body></html>",
-                                );
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            "/form-login" => {
-                                "HTTP/1.1 302 Found\r\nSet-Cookie: form_c=from_form; Path=/; HttpOnly\r\nLocation: /after-form\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    .to_owned()
-                            }
-                            "/after-form" => {
-                                let body = "<!doctype html><html><body>after-form</body></html>";
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            "/redirect-cookie" => {
-                                "HTTP/1.1 302 Found\r\nSet-Cookie: redir_tok=from_302; Path=/; HttpOnly\r\nLocation: /redirect-dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    .to_owned()
-                            }
-                            "/redirect-dest" => {
-                                let body = "redirect-landed";
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            "/check-http-cookie" => {
-                                let body = format!("seen:{cookie_header}");
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Seen-Cookie: {cookie_header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                            _ => {
-                                let body = "<!doctype html><html><body>ready</body></html>";
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                            }
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
+                            let response = match path {
+                                "/inline-both" => {
+                                    let body = r#"<!doctype html><html><body><script>document.cookie="inline_c=from_script; Path=/";localStorage.setItem("inline_ls","from_script");</script>inline-both</body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/inline-ls-only" => {
+                                    let body = r#"<!doctype html><html><body><script>localStorage.setItem("ls_only","from_ls_script");</script>inline-ls-only</body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/gesture-page" => {
+                                    let body = concat!(
+                                        "<!doctype html><html><body>",
+                                        r#"<button id="same-doc" type="button" onclick="document.cookie='click_c=same_doc; Path=/';localStorage.setItem('click_ls','same_doc');">Same</button>"#,
+                                        r#"<input id="text-field" type="text" oninput="localStorage.setItem('fill_ls', this.value);" />"#,
+                                        r#"<form method="POST" action="/form-login"><button id="submit-btn" type="submit">Submit</button></form>"#,
+                                        "</body></html>",
+                                    );
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/iframe-host" => {
+                                    let body = r#"<!doctype html><html><body><iframe id="child" src="/iframe-child" style="width:400px;height:300px;border:0"></iframe></body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/iframe-child" => {
+                                    let body = concat!(
+                                        "<!doctype html><html><body>",
+                                        r#"<input id="if-fill" type="text" oninput="document.cookie='if_fill_c='+this.value+'; Path=/';localStorage.setItem('if_fill_ls',this.value);" />"#,
+                                        r#"<input id="if-clear" type="text" value="preset" oninput="if(this.value===''){document.cookie='if_clear_c=cleared; Path=/';localStorage.setItem('if_clear_ls','cleared');}" />"#,
+                                        r#"<input id="if-press" type="text" oninput="document.cookie='if_press_c='+this.value+'; Path=/';localStorage.setItem('if_press_ls',this.value);" />"#,
+                                        r#"<input id="if-file" type="file" onchange="document.cookie='if_file_c='+this.files[0].name+'; Path=/';localStorage.setItem('if_file_ls',this.files[0].name);" />"#,
+                                        "</body></html>",
+                                    );
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/unsol-redirect" => {
+                                    let body = r#"<!doctype html><html><body><script>window.addEventListener("load",()=>{fetch("/unsol-gate").then(()=>{window.location.href="/unsol-dest";});});</script>redirecting</body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/unsol-gate" => {
+                                    wait_gate(&unsol_conn);
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\ngo"
+                                        .to_owned()
+                                }
+                                "/unsol-dest" => {
+                                    let body = r#"<!doctype html><html><body><script>document.cookie="unsol_c=alive; Path=/";localStorage.setItem("unsol_ls","alive");</script>unsol-dest</body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/pause-nav-start" => {
+                                    let body = r#"<!doctype html><html><body><script>window.addEventListener("load",()=>{fetch("/pause-nav-gate").then(()=>{window.location.href="/pause-nav-dest";});});</script>waiting</body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/pause-nav-gate" => {
+                                    wait_gate(&pnav_conn);
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\ngo"
+                                        .to_owned()
+                                }
+                                "/pause-nav-dest" => {
+                                    let body = r#"<!doctype html><html><body><script>document.cookie="pnav_c=alive; Path=/";localStorage.setItem("pnav_ls","alive");</script><div id="pause-ready">ready</div></body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/pause-same-doc" => {
+                                    let body = r#"<!doctype html><html><body><div id="mutated" style="display:none">mutated</div><script>window.addEventListener("load",()=>{fetch("/pause-sd-gate").then(()=>{document.cookie="psd_c=alive; Path=/";localStorage.setItem("psd_ls","alive");document.getElementById("mutated").style.display="block";});});</script></body></html>"#;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/pause-sd-gate" => {
+                                    wait_gate(&psd_conn);
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\ngo"
+                                        .to_owned()
+                                }
+                                "/form-login" => {
+                                    "HTTP/1.1 302 Found\r\nSet-Cookie: form_c=from_form; Path=/; HttpOnly\r\nLocation: /after-form\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                }
+                                "/after-form" => {
+                                    let body = "<!doctype html><html><body>after-form</body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/redirect-cookie" => {
+                                    "HTTP/1.1 302 Found\r\nSet-Cookie: redir_tok=from_302; Path=/; HttpOnly\r\nLocation: /redirect-dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                }
+                                "/redirect-dest" => {
+                                    let body = "redirect-landed";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                "/check-http-cookie" => {
+                                    let body = format!("seen:{cookie_header}");
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Seen-Cookie: {cookie_header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                                _ => {
+                                    let body = "<!doctype html><html><body>ready</body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    )
+                                }
+                            };
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -3204,12 +3304,30 @@ impl R3FixtureServer {
         Self {
             port,
             stop,
+            unsol_gate,
+            pause_nav_gate,
+            pause_sd_gate,
             handle: Some(handle),
         }
     }
 
     fn url(&self, host: &str, path: &str) -> String {
         format!("http://{host}:{}{path}", self.port)
+    }
+
+    fn release_unsol(&self) {
+        self.unsol_gate
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn release_pause_nav(&self) {
+        self.pause_nav_gate
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn release_pause_sd(&self) {
+        self.pause_sd_gate
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3699,4 +3817,417 @@ fn atomic_label_sealing_fail_closed_resume_and_missing_kek_start() {
         );
         assert!(resumed.finished());
     }
+}
+
+/// Real-Chromium end-to-end regression for R3 Blockers 1 & 2 across `kill` +
+/// `run.resume` (ADR 0056, ADR 0092; #1615):
+/// - Same-origin `<iframe>` (`frame_locator`) `locator.fill`,
+///   `locator.press_sequentially`, and `locator.set_input_files`, plus
+///   selector-less `isolated_probed` `locator.clear` (`ActiveGuardTarget::Context`),
+///   each persisting `document.cookie` and `localStorage` across resume.
+/// - Unsolicited navigation (`window.location.href` observed via
+///   `page.wait_for_url` -> `judge_unjudged_once`) persisting `document.cookie`
+///   and `localStorage` across resume.
+/// - `page.pause` resolved by `PauseOutcome::Condition` (after navigation
+///   during pause) and by `PauseOutcome::Person { HandBack }` (after a
+///   same-document mutation during pause) persisting `document.cookie` and
+///   `localStorage` across resume.
+///
+/// Covers: `story:6-255`, `story:5-136`
+#[test]
+fn label_pool_persists_iframe_inputs_unsolicited_nav_and_pause_across_resume() {
+    const LOCAL_HOST: &str = "r4.local.test";
+    let env = TestEnv::new();
+    let server = R3FixtureServer::start();
+
+    let run_settings = json!({
+        "network": { "resolve": { LOCAL_HOST: ["127.0.0.1"] } },
+        "egress": { "private_ranges": [LOCAL_HOST, "127.0.0.1/32"] },
+        "fetch": { "tier": "browser" },
+        "session": { "pool": { "max_size": 1 } },
+        "run_state": { "durability": "full" },
+        "crawl": { "handler": { "concurrency": 1 } },
+    });
+
+    let labels = json!({
+        "if_fill": { "settings": { "session": { "source": null } } },
+        "if_clear": { "settings": { "session": { "source": null } } },
+        "if_press": { "settings": { "session": { "source": null } } },
+        "if_file": { "settings": { "session": { "source": null } } },
+        "unsol_nav": { "settings": { "session": { "source": null } } },
+        "pause_nav": { "settings": { "session": { "source": null } } },
+        "pause_sd": { "settings": { "session": { "source": null } } },
+    });
+    let seeds = [
+        // Phase 1 (7 mutation requests before kill):
+        json!({ "url": server.url(LOCAL_HOST, "/iframe-host?k=fill"), "label": "if_fill" }),
+        json!({ "url": server.url(LOCAL_HOST, "/iframe-host?k=clear"), "label": "if_clear" }),
+        json!({ "url": server.url(LOCAL_HOST, "/iframe-host?k=press"), "label": "if_press" }),
+        json!({ "url": server.url(LOCAL_HOST, "/iframe-host?k=file"), "label": "if_file" }),
+        json!({ "url": server.url(LOCAL_HOST, "/unsol-redirect"), "label": "unsol_nav" }),
+        json!({ "url": server.url(LOCAL_HOST, "/pause-nav-start"), "label": "pause_nav" }),
+        json!({ "url": server.url(LOCAL_HOST, "/pause-same-doc"), "label": "pause_sd" }),
+        // Phase 2 (7 verification requests after `kill` + `run.resume`):
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=if_fill"), "label": "if_fill" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=if_clear"), "label": "if_clear" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=if_press"), "label": "if_press" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=if_file"), "label": "if_file" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=unsol_nav"), "label": "unsol_nav" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=pause_nav"), "label": "pause_nav" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?v=pause_sd"), "label": "pause_sd" }),
+    ];
+    let run_id = "r4-iframe-unsol-pause-resume";
+    let child_frame = json!([{ "kind": "owner", "locator": { "selector": "#child" } }]);
+
+    let call_sync = |eng: &mut Attached, id: &str, method: &str, params: &Value| -> Value {
+        eng.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            let reply = eng.next().expect("engine reply");
+            if reply["id"] == id {
+                assert!(reply.get("error").is_none(), "`{method}` failed: {reply}");
+                return reply["result"].clone();
+            }
+        }
+    };
+
+    // Phase 1: complete all 7 mutation requests, then kill as soon as request 8 arrives.
+    let mut killed = cli_engine(&env);
+    killed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": labels,
+            "settings": run_settings,
+        },
+    }));
+    let mut seen_before = 0_usize;
+    let mut rpc_seq = 0_u64;
+    let mut progress_seq = 0_u64;
+    while seen_before < 8 {
+        let message = killed.next().expect("engine open before kill");
+        if message["method"] == "crawl_request.handle" {
+            seen_before += 1;
+            if seen_before == 8 {
+                break;
+            }
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"].as_str().unwrap();
+            let page_id = handle["page_id"].clone();
+            match label {
+                "if_fill" => {
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.fill",
+                        &json!({
+                            "locator": {
+                                "page_id": page_id,
+                                "selector": "#if-fill",
+                                "frames": child_frame,
+                            },
+                            "value": "typed_if",
+                        }),
+                    );
+                }
+                "if_clear" => {
+                    // Omit `frames` to exercise `isolated_probed` child-frame
+                    // fallback (`ActiveGuardTarget::Context` + `STANDALONE_SETTLED`).
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.clear",
+                        &json!({
+                            "locator": {
+                                "page_id": page_id,
+                                "selector": "#if-clear",
+                            },
+                        }),
+                    );
+                }
+                "if_press" => {
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.press_sequentially",
+                        &json!({
+                            "locator": {
+                                "page_id": page_id,
+                                "selector": "#if-press",
+                                "frames": child_frame,
+                            },
+                            "text": "seq_if",
+                        }),
+                    );
+                }
+                "if_file" => {
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.set_input_files",
+                        &json!({
+                            "locator": {
+                                "page_id": page_id,
+                                "selector": "#if-file",
+                                "frames": child_frame,
+                            },
+                            "files": [{
+                                "name": "proof.txt",
+                                "content_base64": "aGVsbG8=",
+                            }],
+                        }),
+                    );
+                }
+                "unsol_nav" => {
+                    server.release_unsol();
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "page.wait_for_url",
+                        &json!({
+                            "page_id": page_id,
+                            "url": { "kind": "glob", "pattern": "**/unsol-dest" },
+                        }),
+                    );
+                }
+                "pause_nav" => {
+                    rpc_seq += 1;
+                    let pause_id = format!("p1-pause-nav-{rpc_seq}");
+                    killed.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": pause_id,
+                        "method": "page.pause",
+                        "params": {
+                            "page_id": page_id,
+                            "reason": "Wait for navigation during pause",
+                            "until": {
+                                "kind": "visible",
+                                "locator": { "selector": "#pause-ready" },
+                            },
+                            "timeout": 15_000,
+                        },
+                    }));
+                    // Wait until `run.progress` confirms the pause is active before
+                    // unlocking the gated navigation so it strictly happens during pause.
+                    let mut released = false;
+                    let mut polling = false;
+                    let mut after: Option<u64> = None;
+                    loop {
+                        if !released && !polling {
+                            send_progress_poll(&mut killed, run_id, &mut progress_seq, after);
+                            polling = true;
+                        }
+                        let msg = killed.next().expect("engine open during pause_nav");
+                        if msg["id"] == pause_id {
+                            assert!(msg.get("error").is_none(), "pause_nav failed: {msg}");
+                            assert_eq!(msg["result"]["resolved_by"], json!("condition"));
+                            break;
+                        }
+                        if msg["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("progress-"))
+                            && let Some(result) = msg.get("result")
+                        {
+                            polling = false;
+                            after = result.get("position").and_then(Value::as_u64);
+                            let active = result
+                                .get("pauses")
+                                .and_then(Value::as_array)
+                                .is_some_and(|pauses| pauses.iter().any(|p| p["page"] == page_id));
+                            if active && !released {
+                                released = true;
+                                server.release_pause_nav();
+                            }
+                        }
+                    }
+                }
+                "pause_sd" => {
+                    rpc_seq += 1;
+                    let pause_id = format!("p1-pause-sd-{rpc_seq}");
+                    killed.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": pause_id,
+                        "method": "page.pause",
+                        "params": {
+                            "page_id": page_id,
+                            "reason": "Same-document mutation during pause",
+                            "timeout": 15_000,
+                        },
+                    }));
+                    let mut released = false;
+                    let mut polling = false;
+                    let mut after: Option<u64> = None;
+                    let mut wait_id: Option<String> = None;
+                    let mut answer_id: Option<String> = None;
+                    loop {
+                        if !released && !polling {
+                            send_progress_poll(&mut killed, run_id, &mut progress_seq, after);
+                            polling = true;
+                        }
+                        let msg = killed.next().expect("engine open during pause_sd");
+                        if msg["id"] == pause_id {
+                            assert!(msg.get("error").is_none(), "pause_sd failed: {msg}");
+                            assert_eq!(msg["result"]["resolved_by"], json!("person"));
+                            break;
+                        }
+                        if wait_id.as_deref() == msg["id"].as_str() {
+                            assert!(msg.get("error").is_none(), "wait_for failed: {msg}");
+                            rpc_seq += 1;
+                            let aid = format!("p1-ans-{rpc_seq}");
+                            killed.send(&json!({
+                                "jsonrpc": "2.0",
+                                "id": aid,
+                                "method": "page.pause_answer",
+                                "params": {
+                                    "page_id": page_id,
+                                    "answer": "hand_back",
+                                },
+                            }));
+                            answer_id = Some(aid);
+                        } else if answer_id.as_deref() == msg["id"].as_str() {
+                            assert_eq!(
+                                msg["result"]["accepted"],
+                                json!(true),
+                                "pause_answer rejected: {msg}"
+                            );
+                        } else if msg["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("progress-"))
+                            && let Some(result) = msg.get("result")
+                        {
+                            polling = false;
+                            after = result.get("position").and_then(Value::as_u64);
+                            let active = result
+                                .get("pauses")
+                                .and_then(Value::as_array)
+                                .is_some_and(|pauses| pauses.iter().any(|p| p["page"] == page_id));
+                            if active && !released {
+                                released = true;
+                                server.release_pause_sd();
+                                rpc_seq += 1;
+                                let wid = format!("p1-wait-mut-{rpc_seq}");
+                                killed.send(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": wid,
+                                    "method": "locator.wait_for",
+                                    "params": {
+                                        "locator": {
+                                            "page_id": page_id,
+                                            "selector": "#mutated",
+                                        },
+                                        "state": "visible",
+                                    },
+                                }));
+                                wait_id = Some(wid);
+                            }
+                        }
+                    }
+                }
+                other => panic!("unexpected phase 1 label: {other}"),
+            }
+            killed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    }
+    killed.kill();
+
+    // Phase 2: resume and verify every pool Session's cookies and localStorage.
+    let mut resumed = engine(&env);
+    resumed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "run.resume",
+        "params": { "run_id": run_id, "settings": run_settings },
+    }));
+    let mut finish_sent = false;
+    let mut results: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let finished = loop {
+        let message = resumed.next().expect("resumed engine open");
+        if message["id"] == "resume" {
+            assert!(
+                message.get("error").is_none(),
+                "run.resume failed: {message}"
+            );
+            if !finish_sent {
+                finish_sent = true;
+                resumed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+        } else if message["id"] == "finish" {
+            assert!(
+                message.get("error").is_none(),
+                "run.finish failed: {message}"
+            );
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let page_id = handle["page_id"].clone();
+            rpc_seq += 1;
+            let state = call_sync(
+                &mut resumed,
+                &format!("p2-eval-{rpc_seq}"),
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => ({ cookie: document.cookie, ls: Object.fromEntries(Object.entries(localStorage)) })",
+                }),
+            );
+            results.insert(label, state["value"].clone());
+            resumed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    };
+    assert!(resumed.finished());
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(results.len(), 7, "all 7 pools resumed: {results:?}");
+
+    let assert_persisted = |label: &str, cookie_kv: &str, ls_key: &str, ls_val: &str| {
+        let rec = &results[label];
+        assert!(
+            rec["cookie"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(cookie_kv),
+            "`{label}` lost cookie `{cookie_kv}` across resume: {rec}"
+        );
+        assert_eq!(
+            rec["ls"][ls_key],
+            json!(ls_val),
+            "`{label}` lost localStorage `{ls_key}={ls_val}` across resume: {rec}"
+        );
+    };
+
+    assert_persisted("if_fill", "if_fill_c=typed_if", "if_fill_ls", "typed_if");
+    assert_persisted("if_clear", "if_clear_c=cleared", "if_clear_ls", "cleared");
+    assert_persisted("if_press", "if_press_c=seq_if", "if_press_ls", "seq_if");
+    assert_persisted("if_file", "if_file_c=proof.txt", "if_file_ls", "proof.txt");
+    assert_persisted("unsol_nav", "unsol_c=alive", "unsol_ls", "alive");
+    assert_persisted("pause_nav", "pnav_c=alive", "pnav_ls", "alive");
+    assert_persisted("pause_sd", "psd_c=alive", "psd_ls", "alive");
 }

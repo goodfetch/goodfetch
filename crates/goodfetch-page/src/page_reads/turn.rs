@@ -33,6 +33,7 @@ pub(crate) struct Turn {
 /// turn's active target frame, captured when `during_epilogue` yields early on
 /// a started cross-document navigation so `guard::act` can disarm `hook.active`
 /// if the navigation ends without replacing the document (#4783).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActiveGuardTarget {
     /// Main or child frame with a kept guard bundle `objectId`.
     Bundle {

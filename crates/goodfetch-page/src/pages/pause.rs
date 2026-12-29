@@ -444,20 +444,22 @@ impl Pages {
         let (page, page_id, reason, until_text, started, gap, call_result) = self
             .run_pause_wait(params, form, PauseOrigin::Agent, None)
             .await?;
+        let text = (reason.as_deref(), until_text.as_deref());
         match call_result {
             Ok(PauseOutcome::Condition { waited }) => {
                 record_trace(
                     &page,
                     &page_id,
-                    reason.as_deref(),
-                    until_text.as_deref(),
+                    text.0,
+                    text.1,
                     "condition",
                     waited,
                     &gap,
                     json!({}),
                 )
                 .await;
-                self.judge_after_pause(&page, &page_id).await?;
+                self.finish_pause_state(&page, &page_id, PauseJudge::AfterPause, true)
+                    .await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
@@ -469,21 +471,12 @@ impl Pages {
                 person,
                 waited,
             }) => {
-                self.record_person_end(
-                    &page,
-                    &page_id,
-                    (reason.as_deref(), until_text.as_deref()),
-                    match answer {
-                        PauseAnswer::Done => "done",
-                        PauseAnswer::HandBack => "hand_back",
-                        PauseAnswer::Decline => "decline",
-                    },
-                    waited,
-                    &gap,
-                    (&person, None),
-                )
-                .await;
-                self.judge_after_pause(&page, &page_id).await?;
+                let ended = pause_answer_label(answer);
+                self.record_person_end(&page, &page_id, text, ended, waited, &gap, (&person, None))
+                    .await;
+                let persist = matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack);
+                self.finish_pause_state(&page, &page_id, PauseJudge::AfterPause, persist)
+                    .await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
@@ -495,16 +488,9 @@ impl Pages {
                 note,
                 waited,
             }) => {
-                self.record_person_end(
-                    &page,
-                    &page_id,
-                    (reason.as_deref(), until_text.as_deref()),
-                    "declined",
-                    waited,
-                    &gap,
-                    (&person, note.as_deref()),
-                )
-                .await;
+                let detail = (person.as_str(), note.as_deref());
+                self.record_person_end(&page, &page_id, text, "declined", waited, &gap, detail)
+                    .await;
                 Ok(AgentPauseOutcome::Declined {
                     person: Some(person),
                     note,
@@ -515,8 +501,8 @@ impl Pages {
                 record_trace(
                     &page,
                     &page_id,
-                    reason.as_deref(),
-                    until_text.as_deref(),
+                    text.0,
+                    text.1,
                     "timeout",
                     waited,
                     &gap,
@@ -526,15 +512,7 @@ impl Pages {
                 Ok(AgentPauseOutcome::TimedOut { waited })
             }
             Err(error) => {
-                record_stopped_error(
-                    &page,
-                    &page_id,
-                    (reason.as_deref(), until_text.as_deref()),
-                    started,
-                    &gap,
-                    &error,
-                )
-                .await;
+                record_stopped_error(&page, &page_id, text, started, &gap, &error).await;
                 Err(error)
             }
         }
@@ -724,9 +702,7 @@ impl Pages {
                     json!({}),
                 )
                 .await;
-                if judge == PauseJudge::AfterPause {
-                    self.judge_after_pause(page, page_id).await?;
-                }
+                self.finish_pause_state(page, page_id, judge, true).await?;
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
@@ -742,19 +718,19 @@ impl Pages {
                     page,
                     page_id,
                     (reason, until_text),
-                    match answer {
-                        PauseAnswer::Done => "done",
-                        PauseAnswer::HandBack => "hand_back",
-                        PauseAnswer::Decline => "decline",
-                    },
+                    pause_answer_label(answer),
                     waited,
                     gap,
                     (&person, None),
                 )
                 .await;
-                if judge == PauseJudge::AfterPause {
-                    self.judge_after_pause(page, page_id).await?;
-                }
+                self.finish_pause_state(
+                    page,
+                    page_id,
+                    judge,
+                    matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack),
+                )
+                .await?;
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
@@ -798,6 +774,25 @@ impl Pages {
                 Err(error)
             }
         }
+    }
+
+    /// Runs any deferred Page check and persists crawl pool Session state
+    /// after a Human pause completes (ADRs 0056 and 0092; #1615).
+    async fn finish_pause_state(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        judge: PauseJudge,
+        persist_pool: bool,
+    ) -> Result<(), CallError> {
+        if judge == PauseJudge::AfterPause {
+            self.judge_after_pause(page, page_id).await?;
+        }
+        if persist_pool && self.sessions.should_persist_pool_session(&page.session) {
+            let _ = page.owner.take_set_cookie_observed();
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
+        Ok(())
     }
 
     /// Runs the deferred Page check on the page left after a Human pause ends
@@ -1164,6 +1159,14 @@ async fn wait_deadline_opt(page: &OpenPage, deadline: Option<&Deadline>) {
     match deadline {
         Some(limit) => page.clock.sleep(limit.duration()).await,
         None => std::future::pending().await,
+    }
+}
+
+const fn pause_answer_label(answer: PauseAnswer) -> &'static str {
+    match answer {
+        PauseAnswer::Done => "done",
+        PauseAnswer::HandBack => "hand_back",
+        PauseAnswer::Decline => "decline",
     }
 }
 

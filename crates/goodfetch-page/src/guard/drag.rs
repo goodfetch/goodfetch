@@ -374,6 +374,7 @@ pub(super) async fn run(
             }
         };
 
+        let drop_target = turn.active_guard_target().map(Box::new);
         let mut watch = page.watch_gesture();
         Box::pin(watch.during(async {
             for (mx, my) in crate::cdp::pointer_moves((sx, sy), (tx, ty), DRAG_STEPS) {
@@ -390,18 +391,19 @@ pub(super) async fn run(
                 Some(res) => (res?, true),
                 None => (false, false),
             };
-        Ok((watch, drop_state_changed, drop_checked))
+        Ok((watch, drop_state_changed, drop_checked, drop_target))
     }
     .await;
 
     match target_result {
-        Ok((watch, drop_state_changed, drop_checked)) => {
+        Ok((watch, drop_state_changed, drop_checked, drop_target)) => {
             drop(turn);
             Ok((
                 Acted {
                     pool_state: super::PoolStateEffect::from_inline(
                         source_state_changed || drop_state_changed,
-                        drop_checked && request.locator.frames.is_empty(),
+                        drop_checked,
+                        drop_target,
                     ),
                     ..Acted::default()
                 },

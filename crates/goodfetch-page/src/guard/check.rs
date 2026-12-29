@@ -29,8 +29,8 @@ pub(crate) const STATE_JS: &str = r#"const _SK=Symbol.for("goodfetch.guard.state
 function _ss(){try{const o=location.origin;return JSON.stringify([o,document.cookie,o&&o!=="null"?Object.entries(localStorage).sort((x,y)=>x[0]<y[0]?-1:1):[]]);}catch{return null;}}
 function _sd(b){if(!arguments.length){b=globalThis[_SK];delete globalThis[_SK];}return b!==undefined&&b!==_ss();}"#;
 
-/// The disarm, which says where the gesture landed.
-pub(crate) const DISARM: &str = include_str!("disarm.js");
+/// The disarm source bundled into `GUARD_BUNDLE`.
+const DISARM_JS: &str = include_str!("disarm.js");
 
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
@@ -40,13 +40,28 @@ const BUNDLE_PARTS: [&str; 7] = [
     RESOLVE_JS,
     STATE_JS,
     CHECK,
-    DISARM,
+    DISARM_JS,
     SET_VALUE,
     "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){return _sd()?{state_changed:true}:undefined;},resolve:resolveLocator};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
 static GUARD_BUNDLE_BYTES: [u8; GUARD_BUNDLE_LEN] = build_compacted_bundle(&BUNDLE_PARTS);
+
+const STANDALONE_DISARM_PARTS: [&str; 4] =
+    ["function(){", STATE_JS, DISARM_JS, "return disarm();}"];
+const STANDALONE_DISARM_LEN: usize = compact_bundle_into(&STANDALONE_DISARM_PARTS, None);
+static STANDALONE_DISARM_BYTES: [u8; STANDALONE_DISARM_LEN] =
+    build_compacted_bundle(&STANDALONE_DISARM_PARTS);
+
+const STANDALONE_SETTLED_PARTS: [&str; 3] = [
+    "function(){",
+    STATE_JS,
+    "return _sd()?{state_changed:true}:undefined;}",
+];
+const STANDALONE_SETTLED_LEN: usize = compact_bundle_into(&STANDALONE_SETTLED_PARTS, None);
+static STANDALONE_SETTLED_BYTES: [u8; STANDALONE_SETTLED_LEN] =
+    build_compacted_bundle(&STANDALONE_SETTLED_PARTS);
 
 /// Compile-time compacted guard installer script stored in static read-only
 /// memory so bundle installation allocates zero heap memory for the source.
@@ -69,6 +84,22 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
     GuardBundle(match std::str::from_utf8(&GUARD_BUNDLE_BYTES) {
         Ok(source) => source,
         Err(_) => panic!("invariant: compacted guard bundle is valid UTF-8"),
+    });
+
+/// Standalone disarm function bundling `STATE_JS` (`_sd`) for
+/// `ActiveGuardTarget::Context` calls outside a kept guard bundle (#1615).
+pub(crate) static DISARM: GuardBundle =
+    GuardBundle(match std::str::from_utf8(&STANDALONE_DISARM_BYTES) {
+        Ok(source) => source,
+        Err(_) => panic!("invariant: compacted standalone disarm is valid UTF-8"),
+    });
+
+/// Standalone post-input state diff function bundling `STATE_JS` (`_sd`) for
+/// `ActiveGuardTarget::Context` calls outside a kept guard bundle (#1615).
+pub(crate) static STANDALONE_SETTLED: GuardBundle =
+    GuardBundle(match std::str::from_utf8(&STANDALONE_SETTLED_BYTES) {
+        Ok(source) => source,
+        Err(_) => panic!("invariant: compacted standalone settled is valid UTF-8"),
     });
 
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).

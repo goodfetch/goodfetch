@@ -18,7 +18,7 @@ how = "holds no value: defines the SQLite DDL for `batch_meta` (owner principal/
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/code_free.rs"
-how = "holds no value: a code-free crawl's extraction, the formats it asks for and which links it follows, or its declaration (its seeds, Labels, Datasets and the settings a Recipe may set), with any sensitive `session.source` / `session.pool.sources` fields (`cookie_header.header`, `cdp_url.url`) redacted to `[REDACTED]` before reaching SQLite (`labels::redact_settings_map`)"
+how = "holds no value: a code-free crawl's extraction, the formats it asks for and which links it follows, or its declaration (its seeds, Labels, Datasets and the settings a Recipe may set), with any sensitive `session.source` / `session.pool.sources` fields (`cookie_header.header`, `cdp_url.url`, `state_file.upload`) redacted to `[REDACTED]` before reaching SQLite (`labels::redact_settings_map`)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/hooks.rs"
@@ -26,7 +26,7 @@ how = "holds no value: the Hooks in code a crawl's latest start declared, in ord
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/labels.rs"
-how = "holds no value: the Labels a crawl declares, their Payloads' schemas and their `fetch.tier`, and whether the Run and each Label keep URL fragments; sensitive `session.source` / `session.pool.sources` fields (`cookie_header.header`, `cdp_url.url`) are redacted to `[REDACTED]` in plaintext `labels.declaration` and sealed under the Run's data key (`RunKeys::seal`) in `labels.sealed_declaration` (ADR 0015)"
+how = "holds no value: the Labels a crawl declares, their Payloads' schemas and their `fetch.tier`, and whether the Run and each Label keep URL fragments; sensitive `session.source` / `session.pool.sources` fields (`cookie_header.header`, `cdp_url.url`, `state_file.upload`) are redacted to `[REDACTED]` in plaintext `labels.declaration` and sealed under the Run's data key (`RunKeys::seal`) in `labels.sealed_declaration` (ADR 0015)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/tier_choice.rs"

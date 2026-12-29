@@ -1218,15 +1218,17 @@ struct PersistedPoolSessionState {
 /// The `localStorage` accumulated across origins a Session has visited,
 /// keeping the last durable snapshot confirmed in `page_sessions.state`
 /// distinct from the latest browser observation (#4784).
-#[derive(Default)]
 struct SavedState {
     storage: BTreeMap<String, Vec<(String, String)>>,
     /// Departed origins whose live `localStorage` has not yet been durably
     /// captured (#4784, #4785), surviving transient capture failures,
     /// `A -> B -> C` chains, tab close, and session-wide captures.
     pending_departed: BTreeSet<String>,
-    /// Snapshot last confirmed written to `page_sessions.state` in SQLite.
-    last_durable: Carried,
+    /// Snapshot last confirmed written to `page_sessions.state` or
+    /// `pool_session_state` in SQLite, or `None` while a deferred pool write
+    /// is in flight or was cancelled/failed with unknown on-disk state
+    /// (#4784, #1615).
+    last_durable: Option<Carried>,
     /// Latest snapshot observed from the live browser context.
     latest_observation: Carried,
     /// Last `document.cookie` string observed inline per origin on pooled
@@ -1240,12 +1242,25 @@ struct SavedState {
     has_persisted_row: bool,
 }
 
+impl Default for SavedState {
+    fn default() -> Self {
+        Self {
+            storage: BTreeMap::new(),
+            pending_departed: BTreeSet::new(),
+            last_durable: Some(Carried::default()),
+            latest_observation: Carried::default(),
+            last_visible_cookies: BTreeMap::new(),
+            has_persisted_row: false,
+        }
+    }
+}
+
 impl SavedState {
     fn seeded(initial: Carried) -> Self {
         Self {
             storage: initial.storage_map(),
             pending_departed: BTreeSet::new(),
-            last_durable: initial.clone(),
+            last_durable: Some(initial.clone()),
             latest_observation: initial,
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: true,
@@ -1259,11 +1274,23 @@ impl SavedState {
         Self {
             storage: initial.storage_map(),
             pending_departed: BTreeSet::new(),
-            last_durable: Carried::default(),
+            last_durable: Some(Carried::default()),
             latest_observation: initial,
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: false,
         }
+    }
+
+    fn last_durable_summary(&self) -> SessionStateSummary {
+        self.last_durable
+            .as_ref()
+            .map_or_else(SessionStateSummary::default, Carried::summary)
+    }
+
+    fn has_durable_state(&self) -> bool {
+        self.last_durable
+            .as_ref()
+            .is_some_and(|carried| !carried.is_empty())
     }
 }
 
@@ -4253,9 +4280,12 @@ impl Sessions {
             return Ok(());
         }
         match write_session_state(open, to_persist, &mut saved).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                saved.last_visible_cookies.clear();
+                Ok(())
+            }
             Err(stage) => {
-                let last_durable = saved.last_durable.summary();
+                let last_durable = saved.last_durable_summary();
                 let latest_observation = saved.latest_observation.summary();
                 drop(saved);
                 Err(self
@@ -4456,7 +4486,7 @@ fn is_sync_off(run: &BrowserRun) -> bool {
 async fn state_summaries(open: &Session) -> (SessionStateSummary, SessionStateSummary) {
     let saved = open.saved_state.lock().await;
     (
-        saved.last_durable.summary(),
+        saved.last_durable_summary(),
         saved.latest_observation.summary(),
     )
 }
@@ -4550,6 +4580,10 @@ async fn write_pool_session_state(
         if !saved.has_persisted_row {
             return Ok(());
         }
+        // Invalidate `last_durable` before awaiting `write_deferred` so a
+        // cancelled or failed DELETE never lets a subsequent write falsely
+        // short-circuit against stale in-memory state (#1615).
+        saved.last_durable = None;
         let pool_key = pool_id.0.clone();
         let written = open
             .run
@@ -4564,7 +4598,7 @@ async fn write_pool_session_state(
         return match written {
             Ok(()) => {
                 saved.has_persisted_row = false;
-                saved.last_durable = to_persist;
+                saved.last_durable = Some(to_persist);
                 saved.last_visible_cookies.clear();
                 open.pool_has_saved_state
                     .store(false, crate::sync::Ordering::Relaxed);
@@ -4576,7 +4610,7 @@ async fn write_pool_session_state(
             }
         };
     }
-    if saved.has_persisted_row && to_persist == saved.last_durable {
+    if saved.has_persisted_row && saved.last_durable.as_ref() == Some(&to_persist) {
         return Ok(());
     }
     let payload = PersistedPoolSessionState {
@@ -4596,9 +4630,11 @@ async fn write_pool_session_state(
             tracing::debug!(%error, "could not seal pool Session state");
             SessionPersistenceStage::Encryption
         })?;
-    // Mark conservatively before awaiting so cancelling the future after
-    // `write_deferred` enqueues the INSERT never skips a later DELETE (#1615).
+    // Mark conservatively and invalidate `last_durable` before awaiting so
+    // cancelling the future after `write_deferred` enqueues the INSERT never
+    // skips a later DELETE or short-circuits reverting to prior state (#1615).
     saved.has_persisted_row = true;
+    saved.last_durable = None;
     open.pool_has_saved_state
         .store(true, crate::sync::Ordering::Relaxed);
     let pool_key = pool_id.0.clone();
@@ -4617,7 +4653,7 @@ async fn write_pool_session_state(
         .await;
     match written {
         Ok(()) => {
-            saved.last_durable = to_persist;
+            saved.last_durable = Some(to_persist);
             Ok(())
         }
         Err(error) => {
@@ -4635,7 +4671,7 @@ async fn write_session_state(
     if open.life.pooled() {
         return write_pool_session_state(open, to_persist, saved).await;
     }
-    if to_persist == saved.last_durable {
+    if saved.last_durable.as_ref() == Some(&to_persist) {
         return Ok(());
     }
     let sealed = if to_persist.is_empty() {
@@ -4672,7 +4708,7 @@ async fn write_session_state(
     };
     match written {
         Ok(()) => {
-            saved.last_durable = to_persist;
+            saved.last_durable = Some(to_persist);
             Ok(())
         }
         Err(error) => {
@@ -4758,7 +4794,8 @@ fn storage_items_equal(left: &[(String, String)], right: &[(String, String)]) ->
 }
 
 /// Completes a crawl pool Session state write after checking consent scope and
-/// dropping unapproved domains (#1615).
+/// dropping unapproved domains (#1615). Returns `true` only when
+/// `write_session_state` confirmed `Ok(())`.
 async fn finish_pool_state_write(
     open: &Session,
     session: &SessionId,
@@ -4766,22 +4803,28 @@ async fn finish_pool_state_write(
     saved: &mut SavedState,
     clear_visible_cookies: bool,
     kind: &str,
-) {
+) -> bool {
     if open.accepted_consent.lock().await.has_unconfirmed_scope() {
-        return;
-    }
-    if clear_visible_cookies {
-        saved.last_visible_cookies.clear();
+        return false;
     }
     drop_unapproved_consent_domains(open, &mut to_persist).await;
-    if let Err(stage) = write_session_state(open, to_persist, saved).await {
-        tracing::warn!(
-            run_id = %open.run.identity.id(),
-            session_id = %session.0,
-            ?stage,
-            kind,
-            "could not persist pool Session state"
-        );
+    match write_session_state(open, to_persist, saved).await {
+        Ok(()) => {
+            if clear_visible_cookies {
+                saved.last_visible_cookies.clear();
+            }
+            true
+        }
+        Err(stage) => {
+            tracing::warn!(
+                run_id = %open.run.identity.id(),
+                session_id = %session.0,
+                ?stage,
+                kind,
+                "could not persist pool Session state"
+            );
+            false
+        }
     }
 }
 
@@ -4789,7 +4832,10 @@ async fn finish_pool_state_write(
 /// unchanged anonymous pages emit zero extra CDP commands and zero SQLite
 /// writes, `localStorage`-only mutations emit zero extra CDP commands, and
 /// cookie mutations or `Set-Cookie` responses use a single `Storage.getCookies`
-/// (#1615). Returns `true` when `observed` carried an origin and was handled.
+/// (#1615). Leaves `saved.storage`, `saved.last_visible_cookies`,
+/// `saved.pending_departed`, and `saved.latest_observation` untouched until
+/// `write_session_state` confirms `Ok(())`. Returns `true` when `observed`
+/// carried an origin and was handled.
 async fn persist_observed_pool_navigation(
     page: &OpenPage,
     open: &Session,
@@ -4805,7 +4851,6 @@ async fn persist_observed_pool_navigation(
     else {
         return false;
     };
-    saved.pending_departed.remove(&origin);
     let prior_items = saved.storage.get(&origin).map_or(&[][..], Vec::as_slice);
     let storage_changed = !storage_items_equal(prior_items, &items);
     let cookie_changed = match saved.last_visible_cookies.get(&origin) {
@@ -4817,39 +4862,79 @@ async fn persist_observed_pool_navigation(
                     .has_js_visible_cookie_for_origin(&origin)
         }
     };
-    if !saw_set_cookie && !cookie_changed && !storage_changed && saved.pending_departed.is_empty() {
+    let other_pending_departed = saved
+        .pending_departed
+        .iter()
+        .any(|departed| departed != &origin);
+    let durable_known = saved.last_durable.is_some();
+    if !saw_set_cookie
+        && !cookie_changed
+        && !storage_changed
+        && !other_pending_departed
+        && durable_known
+    {
+        saved.pending_departed.remove(&origin);
         saved.last_visible_cookies.insert(origin, cookie);
         return true;
     }
+    let mut candidate_storage = saved.storage.clone();
     if items.is_empty() {
-        saved.storage.remove(&origin);
+        candidate_storage.remove(&origin);
     } else {
-        saved.storage.insert(origin.clone(), items);
+        candidate_storage.insert(origin.clone(), items);
     }
-    saved.last_visible_cookies.insert(origin, cookie);
-    let to_persist = if !saw_set_cookie && !cookie_changed && saved.pending_departed.is_empty() {
-        let carried = crate::cdp::carried::Carried::from_captured_storage(
-            saved.latest_observation.clone(),
-            saved
-                .storage
+    let mut drained_departed = Vec::new();
+    let observed_carried =
+        if !saw_set_cookie && !cookie_changed && !other_pending_departed && durable_known {
+            crate::cdp::carried::Carried::from_captured_storage(
+                saved.latest_observation.clone(),
+                candidate_storage
+                    .iter()
+                    .map(|(o, vals)| (o.clone(), vals.clone()))
+                    .collect(),
+            )
+        } else {
+            let Ok(carried) = page.driver.capture_cookies_only(&candidate_storage).await else {
+                return true;
+            };
+            let pending: Vec<String> = saved
+                .pending_departed
                 .iter()
-                .map(|(o, vals)| (o.clone(), vals.clone()))
-                .collect(),
-        );
-        saved.latest_observation = carried.clone();
-        carried
-    } else {
-        let Ok(carried) = page.driver.capture_cookies_only(&saved.storage).await else {
-            return true;
+                .filter(|departed| departed.as_str() != origin.as_str())
+                .cloned()
+                .collect();
+            let Ok(mut drained) = capture_departed_origins(
+                open,
+                &mut candidate_storage,
+                &pending,
+                &mut drained_departed,
+                carried,
+            )
+            .await
+            else {
+                return true;
+            };
+            drained.inherit_extra_storage_from(&saved.latest_observation);
+            drained
         };
-        let Ok(mut drained) = drain_pending_departed(open, saved, carried).await else {
-            return true;
-        };
-        drained.inherit_extra_storage_from(&saved.latest_observation);
-        saved.latest_observation = drained.clone();
-        drained
-    };
-    finish_pool_state_write(open, &page.session, to_persist, saved, false, "navigation").await;
+    if finish_pool_state_write(
+        open,
+        &page.session,
+        observed_carried.clone(),
+        saved,
+        false,
+        "navigation",
+    )
+    .await
+    {
+        saved.storage = candidate_storage;
+        saved.pending_departed.remove(&origin);
+        for departed in drained_departed {
+            saved.pending_departed.remove(&departed);
+        }
+        saved.last_visible_cookies.insert(origin, cookie);
+        saved.latest_observation = observed_carried;
+    }
     true
 }
 
@@ -4882,29 +4967,29 @@ async fn capture_page_and_track_departed(
     Ok((carried, current_origin))
 }
 
-/// Drains every origin in `saved.pending_departed` by reading its live
-/// `localStorage` in the Session's browser context, removing an origin only on
-/// `Ok(Some(_))` and failing closed on `Ok(None)` or `Err` (#4784, #4785).
-async fn drain_pending_departed(
+/// Captures live `localStorage` for every origin in `pending`, updating
+/// `storage` and appending each captured origin to `drained`, failing closed
+/// on `Ok(None)` or `Err` (#4784, #4785, #1615).
+async fn capture_departed_origins(
     open: &Session,
-    saved: &mut SavedState,
+    storage: &mut BTreeMap<String, Vec<(String, String)>>,
+    pending: &[String],
+    drained: &mut Vec<String>,
     mut carried: Carried,
 ) -> Result<Carried, SessionPersistenceStage> {
-    if saved.pending_departed.is_empty() {
+    if pending.is_empty() {
         return Ok(carried);
     }
-    let pending: Vec<String> = saved.pending_departed.iter().cloned().collect();
-    let mut storage_updated = false;
+    let before = drained.len();
     for departed in pending {
-        match open.seat.capture_origin_local_storage(&departed).await {
+        match open.seat.capture_origin_local_storage(departed).await {
             Ok(Some(items)) => {
                 if items.is_empty() {
-                    saved.storage.remove(&departed);
+                    storage.remove(departed);
                 } else {
-                    saved.storage.insert(departed.clone(), items);
+                    storage.insert(departed.clone(), items);
                 }
-                saved.pending_departed.remove(&departed);
-                storage_updated = true;
+                drained.push(departed.clone());
             }
             Ok(None) => {
                 tracing::debug!(
@@ -4923,17 +5008,37 @@ async fn drain_pending_departed(
             }
         }
     }
-    if storage_updated {
+    if drained.len() > before {
         carried = crate::cdp::carried::Carried::from_captured_storage(
             carried,
-            saved
-                .storage
+            storage
                 .iter()
                 .map(|(origin, items)| (origin.clone(), items.clone()))
                 .collect(),
         );
     }
     Ok(carried)
+}
+
+/// Drains every origin in `saved.pending_departed` by reading its live
+/// `localStorage` in the Session's browser context, removing an origin only on
+/// `Ok(Some(_))` and failing closed on `Ok(None)` or `Err` (#4784, #4785).
+async fn drain_pending_departed(
+    open: &Session,
+    saved: &mut SavedState,
+    carried: Carried,
+) -> Result<Carried, SessionPersistenceStage> {
+    if saved.pending_departed.is_empty() {
+        return Ok(carried);
+    }
+    let pending: Vec<String> = saved.pending_departed.iter().cloned().collect();
+    let mut drained = Vec::with_capacity(pending.len());
+    let outcome =
+        capture_departed_origins(open, &mut saved.storage, &pending, &mut drained, carried).await;
+    for departed in drained {
+        saved.pending_departed.remove(&departed);
+    }
+    outcome
 }
 
 /// Captures `page`'s cookies and current-origin `localStorage`, refreshes any
@@ -5589,7 +5694,7 @@ impl Sessions {
             let carried = match capture_page_with_departed(&open, page, &mut saved).await {
                 Ok(captured) => captured,
                 Err(stage) => {
-                    let last_durable = saved.last_durable.summary();
+                    let last_durable = saved.last_durable_summary();
                     let latest_observation = saved.latest_observation.summary();
                     drop(saved);
                     return Err(self
@@ -5605,7 +5710,7 @@ impl Sessions {
                 }
             };
             if open.accepted_consent.lock().await.has_unconfirmed_scope() {
-                let last_durable = saved.last_durable.summary();
+                let last_durable = saved.last_durable_summary();
                 let latest_observation = saved.latest_observation.summary();
                 drop(saved);
                 return Err(self
@@ -5624,7 +5729,7 @@ impl Sessions {
             match write_session_state(&open, to_persist, &mut saved).await {
                 Ok(()) => Ok(()),
                 Err(stage) => {
-                    let last_durable = saved.last_durable.summary();
+                    let last_durable = saved.last_durable_summary();
                     let latest_observation = saved.latest_observation.summary();
                     drop(saved);
                     Err(self
@@ -6706,7 +6811,7 @@ impl Sessions {
             // Read the unpublished Session's durable saved state synchronously
             // before publishing so the membership lock never wraps an `.await`.
             let carried_non_empty = Arc::get_mut(&mut open.saved_state)
-                .is_some_and(|saved| !saved.get_mut().last_durable.is_empty());
+                .is_some_and(|saved| saved.get_mut().has_durable_state());
             if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
                 open.pages.mark_login_held();
             }
@@ -7930,9 +8035,10 @@ async fn delete_pool_session_state_if_persisted(open: &Session) -> Result<(), Ru
     if !saved.has_persisted_row {
         return Ok(());
     }
+    saved.last_durable = None;
     delete_pool_state_row(&open.run, pool_id).await?;
     saved.has_persisted_row = false;
-    saved.last_durable = Carried::default();
+    saved.last_durable = Some(Carried::default());
     saved.last_visible_cookies.clear();
     open.pool_has_saved_state
         .store(false, crate::sync::Ordering::Relaxed);

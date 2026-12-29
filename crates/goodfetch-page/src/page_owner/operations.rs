@@ -726,34 +726,69 @@ impl PageOwner {
 
     /// Returns whether a recent guarded gesture lacking a post-input guard
     /// call (e.g. text `fill`, `press_sequentially`, `set_input_files`, `drag`)
-    /// mutated `document.cookie` or `localStorage`, reading only the
-    /// already-cached main-frame guard bundle handle directly (0 world
-    /// creations, 0 `PageOwner` channel round trips; #1615).
-    pub(crate) async fn pool_state_changed(&self) -> bool {
+    /// mutated `document.cookie` or `localStorage`, checking the action's
+    /// active target frame (main frame, child iframe bundle, or isolated
+    /// context) directly (0 world creations, 0 `PageOwner` channel round trips;
+    /// #1615). Treats a vanished frame/context conservatively as changed.
+    pub(crate) async fn pool_state_changed(
+        &self,
+        target: Option<&crate::page_reads::ActiveGuardTarget>,
+        call_settled: &str,
+        standalone_settled: &str,
+    ) -> bool {
         #[derive(serde::Deserialize)]
         struct Settled {
             #[serde(default)]
             state_changed: bool,
         }
 
-        let main_frame = self.parts.browser.cdp.main_frame();
-        let Some(bundle) = self.parts.browser.worlds.peek_main_guard_bundle(main_frame) else {
-            return false;
+        let cdp = &self.parts.browser.cdp;
+        let called = match target {
+            Some(crate::page_reads::ActiveGuardTarget::Bundle {
+                session: None,
+                object_id,
+            }) => {
+                cdp.call_on_handle_no_args::<Settled>(object_id, call_settled, false)
+                    .await
+            }
+            Some(crate::page_reads::ActiveGuardTarget::Bundle {
+                session: Some(session),
+                object_id,
+            }) => {
+                cdp.call_on_handle_no_args_on::<Settled>(session, object_id, call_settled, false)
+                    .await
+            }
+            Some(crate::page_reads::ActiveGuardTarget::Context { session, context }) => {
+                cdp.call_in_world_on::<_, Settled>(session, *context, standalone_settled, &())
+                    .await
+            }
+            None => {
+                let main_frame = cdp.main_frame();
+                let Some(bundle) = self.parts.browser.worlds.peek_main_guard_bundle(main_frame)
+                else {
+                    return false;
+                };
+                cdp.call_on_handle_no_args::<Settled>(&bundle, call_settled, false)
+                    .await
+            }
         };
-        matches!(
-            self.parts
-                .browser
-                .cdp
-                .call_on_handle_no_args::<Settled>(
-                    &bundle,
-                    "function(){return this.settled()}",
-                    false,
-                )
-                .await,
+        let target_session = match target {
+            Some(
+                crate::page_reads::ActiveGuardTarget::Bundle {
+                    session: Some(session),
+                    ..
+                }
+                | crate::page_reads::ActiveGuardTarget::Context { session, .. },
+            ) => Some(session),
+            _ => None,
+        };
+        match called {
             Ok(Ok(Some(Settled {
-                state_changed: true
-            })))
-        )
+                state_changed: true,
+            }))) => true,
+            Err(not_taken) if cdp.is_frame_gone(target_session, &not_taken) => true,
+            _ => false,
+        }
     }
 
     /// Returns the Consent prompt runner's hidden selectors for extraction.

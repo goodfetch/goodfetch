@@ -3567,7 +3567,7 @@ impl Pages {
         if outcome.password_filled {
             page.page_check.login.note_password_filled();
         }
-        self.persist_pool_state_after_action(&locator.page_id, &page, outcome.pool_state)
+        self.persist_pool_state_after_action(&locator.page_id, &page, &outcome.pool_state)
             .await;
         self.sessions
             .persist_page_state(
@@ -3621,7 +3621,7 @@ impl Pages {
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        effect: guard::PoolStateEffect,
+        effect: &guard::PoolStateEffect,
     ) {
         if !self.sessions.should_persist_pool_session(&page.session) {
             return;
@@ -3632,9 +3632,16 @@ impl Pages {
                 true
             }
             guard::PoolStateEffect::Unchanged => page.owner.take_set_cookie_observed(),
-            guard::PoolStateEffect::Unchecked => {
+            guard::PoolStateEffect::Unchecked(target) => {
                 page.owner.take_set_cookie_observed()
-                    || page.owner.pool_state_changed().await
+                    || page
+                        .owner
+                        .pool_state_changed(
+                            target.as_deref(),
+                            guard::CALL_SETTLED,
+                            &guard::check::STANDALONE_SETTLED,
+                        )
+                        .await
                     || page.owner.take_set_cookie_observed()
             }
         };
@@ -4380,6 +4387,10 @@ impl Pages {
                     .await
                     .map_err(UnjudgedOutcome::Error)?;
                 page.owner.commit_cached_navigation().await;
+                if self.sessions.should_persist_pool_session(&page.session) {
+                    let _ = page.owner.take_set_cookie_observed();
+                    self.sessions.persist_pool_page_state(page_id).await;
+                }
                 self.sessions
                     .persist_page_state(
                         page,

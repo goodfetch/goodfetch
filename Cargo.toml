@@ -306,7 +306,7 @@ rmcp = { version = "3.12.0", default-features = false }
 # (spec #579): HTTP/1.1 and HTTP/2 over the engine's own rustls
 # configuration (no provider of its own, no system proxy), with none of its
 # content decoding, which the fetch driver does as Chrome does (ADR 0119).
-reqwest = { version = "0.13.5", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2"] }
 # The HTTP fetch tier's transport in HTTP-only `stealth` Sessions (spec #579,
 # ADR 0020): BoringSSL through `btls` and the `http2` fork, which send a
 # browser's TLS ClientHello and HTTP/2 settings, with its emulation profiles

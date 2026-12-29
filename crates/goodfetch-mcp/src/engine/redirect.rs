@@ -415,6 +415,10 @@ async fn wait_redirected(
     if let Some(reduced_ms) = first_dispatched_timeout_ms {
         patch_map_timeout(&mut redirect_payload.arguments, reduced_ms);
     }
+    // Preserve the exact first-dispatched wire timeout already stamped in
+    // `redirect_payload.arguments` instead of re-subtracting task-wakeup
+    // jitter on the single-call temporary link (ADR 0038 / #5219).
+    redirect_payload.meta.timeout_setting = None;
 
     let handshake_cancel = CancellationToken::new();
     {

@@ -402,7 +402,17 @@ impl Redirector {
             let (guard, _) = self
                 .open_channel(advertise_url, handshake_timeout, original)
                 .await?;
-            (guard, redirect_timeout, call_params)
+            // On a single-call temporary redirect link, engine-kept deadlines
+            // are already stamped in `call_params` (preserving first-dispatched
+            // T1); passing an engine-kept `Deadline` here would re-run
+            // `apply_queued_wire_timeout` and subtract task-wakeup jitter under
+            // CPU load (ADR 0038 / #5219). Client-kept deadlines without
+            // `client_expires_at` remain client-enforced.
+            let temp_link_timeout = match redirect_timeout {
+                Some(Deadline::Client(after)) => Some(Deadline::Client(after)),
+                _ => None,
+            };
+            (guard, temp_link_timeout, call_params)
         };
         let sender = guard.sender();
         let (reply_tx, reply_rx) = oneshot::channel();

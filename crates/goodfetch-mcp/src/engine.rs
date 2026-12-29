@@ -823,6 +823,13 @@ impl EngineLink {
         // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`
         // closes the temporary link.
         let temp_guard = TempLinkGuard::new(temp_link);
+        // Preserve the exact first-dispatched wire timeout already stamped in
+        // `saved_args` instead of re-subtracting task-wakeup jitter on the
+        // single-call temporary link (ADR 0038 / #5219).
+        let redirect_meta = CallMeta {
+            timeout_setting: None,
+            ..meta
+        };
         let redirected = temp_guard
             .link()
             .call_once(
@@ -831,7 +838,7 @@ impl EngineLink {
                 trace,
                 saved_progress,
                 sequence,
-                meta,
+                redirect_meta,
                 &cancel,
             )
             .await

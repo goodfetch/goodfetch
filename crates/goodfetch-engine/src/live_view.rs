@@ -24,19 +24,23 @@ mod grants;
 mod tests;
 
 use std::fmt;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::live_view::{
-    ENABLED, LiveViewInput, LiveViewPauseAnswer, LiveViewScreen, LiveViewTier,
+    ENABLED, LiveViewIceServer, LiveViewInput, LiveViewPauseAnswer, LiveViewScreen, LiveViewSignal,
+    LiveViewTier,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{PauseOrigin, RunId};
 use tokio::sync::watch;
 
 use crate::call_error::CallError;
+use crate::clock::Clock;
 use crate::settings::{Settings, get_or_default};
+use crate::tasks::TaskStarter;
 
 pub use channel::fuzz_viewer_message;
 pub(crate) use channel::{Admission, Channel, RelayedChannel, serve, serve_relayed};
@@ -402,4 +406,142 @@ impl fmt::Display for WatchFailure {
             Self::Unrecognized(failure) => write!(formatter, "the capture failed: {failure}"),
         }
     }
+}
+
+/// Why a viewer's Live view WebRTC peer failed (ADRs 0031, 0127 and 0130):
+/// what every ICE, DTLS, SDP, packet, socket, or VP8 encoder failure becomes
+/// at its translation point. Every variant causes the Live view driver to fall
+/// back to JPEG frames over the channel, never an error a person sees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebRtcFailure {
+    /// ICE connectivity was refused, timed out, or failed candidate checks.
+    IceFailed(Diagnosis),
+    /// The ICE connection dropped after connecting.
+    IceDisconnected,
+    /// The DTLS handshake or certificate fingerprint verification failed.
+    DtlsFailed(Diagnosis),
+    /// The remote SDP offer/answer or signalling state was rejected.
+    SdpRejected(Diagnosis),
+    /// RTP packetization, network packet parsing, or transport framing failed.
+    PacketFailed(Diagnosis),
+    /// Opening, reading, or writing the peer's UDP socket failed.
+    SocketFailed(Diagnosis),
+    /// Decoding the captured JPEG frame or encoding it to VP8 failed.
+    EncoderFailed(Diagnosis),
+    /// The remote peer closed its WebRTC connection.
+    PeerClosed,
+    /// A failure this engine does not recognize yet, logged at `warn` so it
+    /// can be classified and added to the translation table.
+    Unrecognized(Diagnosis),
+}
+
+impl fmt::Display for WebRtcFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IceFailed(reason) => write!(formatter, "WebRTC ICE failed: {reason}"),
+            Self::IceDisconnected => formatter.write_str("WebRTC ICE disconnected"),
+            Self::DtlsFailed(reason) => write!(formatter, "WebRTC DTLS failed: {reason}"),
+            Self::SdpRejected(reason) => write!(formatter, "WebRTC SDP rejected: {reason}"),
+            Self::PacketFailed(reason) => write!(formatter, "WebRTC packet failed: {reason}"),
+            Self::SocketFailed(reason) => write!(formatter, "WebRTC UDP socket failed: {reason}"),
+            Self::EncoderFailed(reason) => write!(formatter, "WebRTC VP8 encoder failed: {reason}"),
+            Self::PeerClosed => formatter.write_str("WebRTC peer closed"),
+            Self::Unrecognized(reason) => {
+                write!(formatter, "WebRTC failed with unrecognized error: {reason}")
+            }
+        }
+    }
+}
+
+/// Configuration handed to a [`WebRtcPeerFactory`] when a viewer initiates
+/// WebRTC negotiation on its Live view channel (ADRs 0031, 0043, 0059, 0060).
+#[derive(Clone, Debug)]
+pub struct WebRtcSessionConfig {
+    /// Configured ICE servers from `live_view.webrtc.ice_servers`. When empty,
+    /// the peer uses host candidates only and makes zero external connections.
+    pub ice_servers: Vec<LiveViewIceServer>,
+    /// Local IP address the channel's TCP socket was accepted on, used to bind
+    /// the UDP host candidate without probing external routes.
+    pub local_ip: Option<IpAddr>,
+    /// Maximum time allowed for ICE + DTLS connection before falling back to
+    /// JPEG (derived from `timeout.hello`, ADR 0059).
+    pub connect_timeout: Duration,
+    /// Engine clock used for `str0m` time and deadlines (ADR 0059).
+    pub clock: Clock,
+    /// Task starter used to run the single-threaded VP8 encoder actor through
+    /// `tasks` (ADR 0060).
+    pub tasks: TaskStarter,
+}
+
+/// An event produced by an active [`WebRtcPeer`] for its Live view channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebRtcEvent {
+    /// An outgoing WebRTC signalling message (`answer` or `candidate`) to send
+    /// on the channel.
+    Signal(LiveViewSignal),
+    /// ICE and DTLS connected; the channel should stream frames to
+    /// [`WebRtcPeer::send_frame`] instead of sending JPEG frames.
+    Connected,
+}
+
+/// One viewer's WebRTC video peer (ADRs 0031, 0087 and 0130).
+///
+/// Owned by a single Live view channel task. Any `Err(WebRtcFailure)` ends
+/// the peer and falls back cleanly to JPEG frames over the channel.
+pub trait WebRtcPeer: Send {
+    /// Accepts a viewer's WebRTC signal (`offer`, `answer`, or `candidate`).
+    ///
+    /// # Errors
+    ///
+    /// Any peer failure, causing the channel to fall back to JPEG.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the peer in an intermediate state; the
+    /// caller drops the peer when cancelling the channel.
+    fn accept_signal(&mut self, signal: LiveViewSignal) -> Watching<'_, Result<(), WebRtcFailure>>;
+
+    /// Waits for the next outgoing signal or connection state transition while
+    /// driving UDP I/O and `str0m` timers.
+    ///
+    /// # Errors
+    ///
+    /// Any peer failure, causing the channel to fall back to JPEG.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves loses no peer state; polling
+    /// again resumes driving the socket and timers.
+    fn poll_event(&mut self) -> Watching<'_, Result<WebRtcEvent, WebRtcFailure>>;
+
+    /// Encodes `jpeg` into VP8 and transmits it over the connected video track.
+    ///
+    /// # Errors
+    ///
+    /// Any encoder or peer failure, causing the channel to fall back to JPEG.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for this frame; the caller drops the
+    /// peer when cancelling the channel.
+    fn send_frame<'a>(&'a mut self, jpeg: &'a [u8]) -> Watching<'a, Result<(), WebRtcFailure>>;
+}
+
+/// Constructs a [`WebRtcPeer`] for one Live view channel (ADRs 0031, 0087 and
+/// 0130). Passed in by `goodfetch-live-view` in executable compositions and
+/// omitted from linked SDK engines.
+pub trait WebRtcPeerFactory: Send + Sync {
+    /// Opens a new WebRTC peer for a viewer initiating WebRTC negotiation.
+    ///
+    /// # Errors
+    ///
+    /// Any setup failure, causing the channel to fall back to JPEG.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cleans up any partially initialized peer.
+    fn open(
+        &self,
+        config: WebRtcSessionConfig,
+    ) -> Watching<'_, Result<Box<dyn WebRtcPeer>, WebRtcFailure>>;
 }

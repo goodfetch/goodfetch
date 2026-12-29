@@ -11,7 +11,8 @@ use crate::block_detection::Detector;
 use crate::{convert, pins, sample};
 
 /// What Collie's engine is composed of: the engine's own operations, then
-/// the contribution of each Collie crate.
+/// the contribution of each Collie crate. Linked SDK engines use this
+/// composition and omit `goodfetch-live-view` (ADRs 0031, 0087 and 0130).
 ///
 /// # Examples
 ///
@@ -22,6 +23,14 @@ use crate::{convert, pins, sample};
 /// ```
 pub fn composition() -> Composition {
     composition_with(ProgramPages)
+}
+
+/// What Collie's standalone executable is composed of: [`composition`] plus
+/// `goodfetch-live-view` for WebRTC VP8 Live view streaming (ADRs 0031, 0087
+/// and 0130).
+#[cfg(feature = "executable")]
+pub fn executable_composition() -> Composition {
+    composition().with(goodfetch_live_view::contribution())
 }
 
 /// What Collie's engine is composed of, as [`composition`], each page it

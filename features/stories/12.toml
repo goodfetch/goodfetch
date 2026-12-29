@@ -269,6 +269,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 39
+title = "As a person watching from another machine, I want the view relayed over WebRTC as VP8, falling back to JPEG frames over the channel, so that remote viewing works behind any network (ADRs 0031, 0130)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 46
 title = "As a person with a non-QWERTY layout or an IME, I want keys sent with both `code` and `key` and composition forwarded, so that I type my own language correctly (ADRs 0031, 0073)."
 milestone = "M3 Browser automation"

@@ -105,6 +105,8 @@ pub use batch::{
     AppendBatch, BatchRun, BatchView, ReadBatchDeliveries, ReadBatchSnapshot, RetryBatch,
     StartBatch,
 };
+#[cfg(feature = "executable")]
+pub use composition::executable_composition;
 pub use composition::{composition, composition_with};
 pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,

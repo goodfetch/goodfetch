@@ -37,3 +37,24 @@ fn foxhounds_composition_contains_all_of_collies() {
         (collie_contributions, vec![])
     );
 }
+
+#[test]
+fn linked_composition_omits_goodfetch_live_view() {
+    assert!(
+        !composition()
+            .contributions()
+            .any(|name| name == "goodfetch-live-view"),
+        "linked Foxhound SDK composition must not take goodfetch-live-view (ADR 0130)"
+    );
+}
+
+#[cfg(feature = "executable")]
+#[test]
+fn executable_composition_includes_goodfetch_live_view() {
+    assert!(
+        super::executable_composition()
+            .contributions()
+            .any(|name| name == "goodfetch-live-view"),
+        "Foxhound executable composition must include goodfetch-live-view (ADR 0130)"
+    );
+}

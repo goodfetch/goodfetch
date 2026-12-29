@@ -75,3 +75,24 @@ fn browser_host_composition_excludes_document_convert(
         "Browser host composition (single_session={single_session}, allow_raw_cdp={allow_raw_cdp}) must exclude document.convert (ADR 0096)"
     );
 }
+
+#[test]
+fn linked_composition_omits_goodfetch_live_view() {
+    assert!(
+        !composition()
+            .contributions()
+            .any(|name| name == "goodfetch-live-view"),
+        "linked SDK composition must not take goodfetch-live-view (ADR 0130)"
+    );
+}
+
+#[cfg(feature = "executable")]
+#[test]
+fn executable_composition_includes_goodfetch_live_view() {
+    assert!(
+        super::executable_composition()
+            .contributions()
+            .any(|name| name == "goodfetch-live-view"),
+        "Collie executable composition must include goodfetch-live-view (ADR 0130)"
+    );
+}

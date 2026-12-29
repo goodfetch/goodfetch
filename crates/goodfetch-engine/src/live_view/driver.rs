@@ -27,12 +27,12 @@ use super::control_lock::{ControlLockState, Holder, TakeOutcome};
 use super::grants::Grants;
 use super::{
     ControlTimings, LiveViewPauseResponder, SourceFrame, VideoOutput, ViewerRole, WatchFailure,
-    WatchedPause, WatchedSessions,
+    WatchedPause, WatchedSessions, WebRtcPeerFactory,
 };
 use crate::audit::AuditLog;
 use crate::call_error::CallError;
 use crate::clock::Clock;
-use crate::tasks::{OwnerKind, TaskOwner};
+use crate::tasks::{OwnerKind, TaskOwner, TaskStarter};
 
 /// How many consecutive `FellBehind` restarts a tier gets without publishing
 /// a frame before the driver falls back to the next tier.
@@ -61,6 +61,7 @@ pub(crate) struct LiveView(Arc<Inner>);
 
 struct Inner {
     sessions: Arc<[Arc<dyn WatchedSessions>]>,
+    webrtc: OnceLock<Arc<dyn WebRtcPeerFactory>>,
     owner: TaskOwner,
     clock: Clock,
     settings: Option<crate::settings::Settings>,
@@ -74,6 +75,13 @@ impl Inner {
         self.settings.as_ref().map_or_else(
             || crate::waits::Waits::catalog_defaults().live_view_start_within,
             |settings| settings.waits_now().live_view_start_within,
+        )
+    }
+
+    fn webrtc_connect_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().live_view_webrtc_connect_timeout,
+            |settings| settings.waits_now().live_view_webrtc_connect_timeout,
         )
     }
 }
@@ -217,6 +225,7 @@ pub(super) struct Frame {
     page: PageId,
     message: LiveViewEngineMessage,
     text: OnceLock<Utf8Bytes>,
+    jpeg: OnceLock<Option<Vec<u8>>>,
 }
 
 impl Frame {
@@ -233,6 +242,7 @@ impl Frame {
             page,
             message,
             text: OnceLock::new(),
+            jpeg: OnceLock::new(),
         }
     }
 
@@ -250,6 +260,19 @@ impl Frame {
                     .into()
             })
             .clone()
+    }
+
+    /// Its raw JPEG bytes, decoded from base64 on demand only when a WebRTC
+    /// viewer encodes the frame (zero cost for JPEG-only viewers).
+    pub(super) fn jpeg_bytes(&self) -> Option<&[u8]> {
+        self.jpeg
+            .get_or_init(|| match &self.message {
+                LiveViewEngineMessage::Frame { data, .. } => {
+                    data_encoding::BASE64.decode(data.as_bytes()).ok()
+                }
+                _ => None,
+            })
+            .as_deref()
     }
 }
 
@@ -284,6 +307,7 @@ impl LiveView {
         );
         Self(Arc::new(Inner {
             sessions,
+            webrtc: OnceLock::new(),
             owner: live_owner,
             clock,
             settings,
@@ -291,6 +315,32 @@ impl LiveView {
             watches,
             grants,
         }))
+    }
+
+    /// Attaches the executable's WebRTC peer factory (`goodfetch-live-view`,
+    /// ADRs 0031, 0087 and 0130). Linked SDK engines pass `None`.
+    pub(crate) fn with_webrtc(self, webrtc: Option<Arc<dyn WebRtcPeerFactory>>) -> Self {
+        if let Some(factory) = webrtc {
+            let _ = self.0.webrtc.set(factory);
+        }
+        self
+    }
+
+    /// The configured WebRTC peer factory, if this engine composition includes
+    /// `goodfetch-live-view`.
+    pub(super) fn webrtc_factory(&self) -> Option<Arc<dyn WebRtcPeerFactory>> {
+        self.0.webrtc.get().cloned()
+    }
+
+    /// A [`TaskStarter`] under this Live view's owner, used by WebRTC peers to
+    /// run their single-threaded VP8 encoder actors through `tasks` (ADR 0060).
+    pub(super) fn task_starter(&self) -> TaskStarter {
+        (*self.0.owner).clone()
+    }
+
+    /// Derived WebRTC ICE+DTLS connection timeout (ADR 0059).
+    pub(super) fn webrtc_connect_timeout(&self) -> Duration {
+        self.0.webrtc_connect_timeout()
     }
 
     /// Attaches the Daemon's Audit log so control-lock takeovers, hand-backs,
@@ -738,6 +788,25 @@ impl Viewing {
         self.sent = frame.number;
         self.unacknowledged = true;
         output.send(&frame).await
+    }
+
+    /// Returns the newest published frame whose number is greater than `after`
+    /// without mutating JPEG acknowledgement tracking (used by WebRTC video
+    /// output).
+    pub(super) fn newest_frame_after(&self, after: u64) -> Option<Arc<Frame>> {
+        self.showing
+            .borrow()
+            .frame
+            .clone()
+            .filter(|frame| frame.number > after)
+    }
+
+    /// Clears JPEG acknowledgement state when a viewer falls back from WebRTC
+    /// to JPEG so the newest captured frame is delivered immediately over the
+    /// channel.
+    pub(super) fn resume_jpeg_fallback(&mut self) {
+        self.unacknowledged = false;
+        self.sent = 0;
     }
 }
 

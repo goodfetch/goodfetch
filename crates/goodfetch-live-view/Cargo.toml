@@ -1,0 +1,39 @@
+[package]
+name = "goodfetch-live-view"
+description = "Live view WebRTC video streaming over str0m and single-threaded libvpx VP8 (ADRs 0031, 0060 and 0130)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+goodfetch-engine.workspace = true
+goodfetch-protocol.workspace = true
+# Referenced via `hwcodec_libvpx_src::VERSION` so third-party notices list
+# bundled libvpx (BSD-3-Clause, ADR 0018) alongside the static library built
+# in `build.rs`.
+hwcodec-libvpx-src.workspace = true
+# Sans-IO WebRTC (ICE, DTLS, SRTP, RTP VP8 packetizer) using pure-Rust
+# RustCrypto + dimpl DTLS (ADRs 0031 and 0130).
+str0m = { workspace = true, features = ["rust-crypto"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "macros"] }
+tracing.workspace = true
+# Decodes browser screencast JPEG frames to pixels before VP8 encoding.
+zune-jpeg.workspace = true
+goodfetch-workspace-hack.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+hwcodec-libvpx-src.workspace = true
+
+[dev-dependencies]
+goodfetch-test-support.workspace = true
+rstest.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

@@ -125,6 +125,12 @@ export type LiveViewInput =
       readonly points: readonly LiveViewPoint[];
     };
 
+/** One step of a channel's WebRTC negotiation, either way. */
+export type LiveViewSignal =
+  | { readonly step: "offer"; readonly sdp: string }
+  | { readonly step: "answer"; readonly sdp: string }
+  | { readonly step: "candidate"; readonly candidate: string };
+
 /** A message a viewer sends on the Live view channel. */
 export type LiveViewViewerMessage =
   | {
@@ -140,6 +146,10 @@ export type LiveViewViewerMessage =
   | {
       readonly kind: "acknowledge";
       readonly frame: number;
+    }
+  | {
+      readonly kind: "signal";
+      readonly signal: LiveViewSignal;
     }
   | {
       readonly kind: "input";
@@ -177,6 +187,10 @@ export type LiveViewEngineMessage =
       readonly kind: "tabs";
       readonly tabs: readonly LiveViewTab[];
       readonly shown: string | null;
+    }
+  | {
+      readonly kind: "signal";
+      readonly signal: LiveViewSignal;
     }
   | {
       readonly kind: "control";
@@ -362,6 +376,22 @@ function parsePause(raw: Record<string, unknown>): LiveViewPauseState | null {
   return state;
 }
 
+function parseSignal(raw: unknown): LiveViewSignal | null {
+  if (!isRecord(raw) || !isString(raw["step"])) {
+    return null;
+  }
+  switch (raw["step"]) {
+    case "offer":
+      return isString(raw["sdp"]) ? { step: "offer", sdp: raw["sdp"] } : null;
+    case "answer":
+      return isString(raw["sdp"]) ? { step: "answer", sdp: raw["sdp"] } : null;
+    case "candidate":
+      return isString(raw["candidate"]) ? { step: "candidate", candidate: raw["candidate"] } : null;
+    default:
+      return null;
+  }
+}
+
 /** Parses one JSON text frame from the engine; returns `null` when malformed or unrecognized. */
 export function parseEngineMessage(raw: string): LiveViewEngineMessage | null {
   let parsed: unknown;
@@ -409,6 +439,10 @@ export function parseEngineMessage(raw: string): LiveViewEngineMessage | null {
         return { kind: "tabs", tabs, shown: isString(shown) ? shown : null };
       }
       return null;
+    }
+    case "signal": {
+      const signal = parseSignal(parsed["signal"]);
+      return signal === null ? null : { kind: "signal", signal };
     }
     case "control": {
       if (!isControl(parsed["holder"])) {
@@ -563,6 +597,8 @@ export function serializeViewerMessage(message: LiveViewViewerMessage): string {
       });
     case "acknowledge":
       return JSON.stringify({ kind: "acknowledge", frame: message.frame });
+    case "signal":
+      return JSON.stringify({ kind: "signal", signal: message.signal });
     case "input":
       return JSON.stringify({ kind: "input", input: serializeInput(message.input) });
     case "control":

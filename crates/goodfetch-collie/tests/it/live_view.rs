@@ -842,3 +842,5 @@ fn headful_session_focus_window_command_brings_window_to_front() {
         "expected Page.bringToFront in CDP command log: {traced:?}"
     );
 }
+
+mod webrtc;

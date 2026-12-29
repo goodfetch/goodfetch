@@ -13,6 +13,7 @@ import {
   type LiveViewPauseState,
   type LiveViewReleaseReason,
   type LiveViewScreen,
+  type LiveViewSignal,
   type LiveViewTab,
   type LiveViewTier,
   type LiveViewViewerMessage,
@@ -78,6 +79,7 @@ export interface LiveViewChannelOptions {
   readonly onConnection?: ((detail: LiveViewConnectionEventDetail) => void) | undefined;
   readonly onControl?: ((detail: LiveViewControlEventDetail) => void) | undefined;
   readonly onSession?: ((detail: LiveViewSessionEventDetail) => void) | undefined;
+  readonly onSignal?: ((signal: LiveViewSignal) => void) | undefined;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -272,6 +274,7 @@ export class LiveViewChannel {
   readonly #onConnection: ((detail: LiveViewConnectionEventDetail) => void) | undefined;
   readonly #onControl: ((detail: LiveViewControlEventDetail) => void) | undefined;
   readonly #onSession: ((detail: LiveViewSessionEventDetail) => void) | undefined;
+  readonly #onSignal: ((signal: LiveViewSignal) => void) | undefined;
 
   #url: string;
   #token: string;
@@ -292,6 +295,7 @@ export class LiveViewChannel {
     this.#onConnection = options.onConnection;
     this.#onControl = options.onControl;
     this.#onSession = options.onSession;
+    this.#onSignal = options.onSignal;
   }
 
   /** Current connection status. */
@@ -333,6 +337,11 @@ export class LiveViewChannel {
   /** Sends an acknowledgement for a rendered frame number. */
   acknowledge(frame: number): void {
     this.#send({ kind: "acknowledge", frame });
+  }
+
+  /** Sends one step of WebRTC negotiation (`offer`, `answer`, or `candidate`). */
+  sendSignal(signal: LiveViewSignal): void {
+    this.#send({ kind: "signal", signal });
   }
 
   /** Updates the engine with the viewer's current viewport size. */
@@ -473,6 +482,9 @@ export class LiveViewChannel {
           tabs: message.tabs,
           shown: message.shown,
         });
+        break;
+      case "signal":
+        this.#onSignal?.(message.signal);
         break;
       case "control": {
         this.#holder = message.holder;

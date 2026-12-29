@@ -210,6 +210,9 @@ request_timeout = 30000
 [settings.live_view.grant]
 max_ttl = 30000
 
+[settings.live_view.webrtc]
+ice_servers = [{ urls = ["stun:stun.example.com:3478"] }]
+
 [settings.content]
 extractor = "dom_smoothie"
 

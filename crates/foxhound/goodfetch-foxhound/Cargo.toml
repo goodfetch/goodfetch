@@ -15,7 +15,7 @@ autobenches = false
 # entry, which Foxhound's starts from.
 # Its own commands, which take the command line's and the Export's
 # dependencies.
-executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-runtime", "dep:mimalloc", "dep:reqwest", "dep:schemars", "dep:secrecy", "dep:sha2", "dep:url", "goodfetch-collie/executable"]
+executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-live-view", "dep:goodfetch-runtime", "dep:mimalloc", "dep:reqwest", "dep:schemars", "dep:secrecy", "dep:sha2", "dep:url", "goodfetch-collie/executable"]
 # The program's OpenTelemetry context in each request it sends (ADR 0132),
 # read as Collie's SDK reads it, whose connection Foxhound's opens.
 opentelemetry = ["goodfetch-collie/opentelemetry"]
@@ -40,6 +40,9 @@ goodfetch-dataset.workspace = true
 goodfetch-partitioned-crawl.workspace = true
 goodfetch-engine.workspace = true
 goodfetch-fetch-tier.workspace = true
+# Live view WebRTC VP8 video streaming for Foxhound's executable (omitted from
+# linked SDK engines, ADRs 0031, 0087 and 0130).
+goodfetch-live-view = { workspace = true, optional = true }
 # A crawl's serve (ADR 0112): its handlers' futures, polled inside it, each
 # caught at a panic.
 futures-util = { workspace = true, features = ["alloc", "std"] }

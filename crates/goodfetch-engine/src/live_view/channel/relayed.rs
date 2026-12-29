@@ -84,7 +84,7 @@ pub(crate) async fn serve_relayed(
             }
         };
         if let Some(text) = incoming
-            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person, role).await
+            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person, role, None).await
             && send_relayed(&to_peer, &masks, &error_message(&answer))
                 .await
                 .is_err()

@@ -167,6 +167,7 @@ impl Engine {
                 metrics: metrics.clone(),
                 runs_of_calls: composition.runs_of_calls(),
                 watched_sessions: composition.watched_sessions(),
+                live_view_webrtc: composition.live_view_webrtc(),
                 attempt_stagings: composition.attempt_stagings(),
                 http_records_operation: composition.http_records_operation(),
             }),

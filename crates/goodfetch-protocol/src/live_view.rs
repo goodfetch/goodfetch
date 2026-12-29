@@ -865,12 +865,17 @@ pub enum LiveViewEngineMessage {
 }
 
 mod grants;
+mod webrtc;
 pub use grants::{
     LIVE_VIEW_CONTROL_HANDED_BACK, LIVE_VIEW_CONTROL_TAKEN, LIVE_VIEW_GRANT_ISSUED,
     LIVE_VIEW_GRANT_OPENED, LIVE_VIEW_GRANT_REVOKED, LIVE_VIEW_INPUT_ENDED,
     LIVE_VIEW_INPUT_STARTED, LiveViewGrant, LiveViewGrantId, LiveViewGrantMode,
     LiveViewGrantRevoked, SESSION_FOCUS_WINDOW, SESSION_GRANT_LIVE_VIEW, SESSION_REVOKE_LIVE_VIEW,
     SessionGrantLiveViewParams, SessionRevokeLiveViewParams, SessionWindowFocused,
+};
+pub use webrtc::{
+    IceServerScheme, LIVE_VIEW_ICE_SERVER_SHAPE, LiveViewIceServer, ParsedIceServerUrl,
+    WEBRTC_ICE_SERVERS, parse_ice_server_url,
 };
 
 /// The Live view's entries.
@@ -894,6 +899,7 @@ pub const ENTRIES: Entries = Entries {
         CONTROL_IDLE_RELEASE,
         CONTROL_REQUEST_TIMEOUT,
         GRANT_MAX_TTL,
+        WEBRTC_ICE_SERVERS,
     ],
     hook_stages: &[],
     shared_type_values: &[

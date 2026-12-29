@@ -399,6 +399,9 @@ const SPELLING: Spelling = {
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
+    webrtc: ["webrtc", {
+      iceServers: "ice_servers",
+    }],
   }],
   locator: ["locator", {
     testIdAttribute: "test_id_attribute",

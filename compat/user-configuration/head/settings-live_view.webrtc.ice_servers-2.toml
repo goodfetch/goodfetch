@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[settings.live_view.webrtc]
+ice_servers = [{ credential = "env:TURN_CREDENTIAL", urls = ["turns:turn.example.com:5349?transport=tcp"], username = "live-view" }]

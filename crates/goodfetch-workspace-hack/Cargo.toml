@@ -40,7 +40,7 @@ idna = { version = "1" }
 macro_magic = { version = "0.5", features = ["proc_support"] }
 memchr = { version = "2" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
-nom = { version = "7", default-features = false, features = ["std"] }
+nom-15128469a54ed75a = { package = "nom", version = "7", default-features = false, features = ["std"] }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }

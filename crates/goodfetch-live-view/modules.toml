@@ -1,0 +1,6 @@
+# Which of goodfetch-live-view's top-level modules may import which (ADR 0126).
+[modules]
+peer = ["stun", "translate", "vp8"]
+stun = []
+translate = ["vp8"]
+vp8 = []

@@ -89,6 +89,7 @@ brotli = { version = "9.0.0", default-features = false, features = ["std"] }
 # SQLite's VFS bindings, loading libclang at run time where the OS keeps it.
 bindgen = { version = "0.72.1", default-features = false, features = ["runtime"] }
 # Compound File Binary (OLE2 / `.doc` / `.xls` / `.msg`) reader (spec #4755-p2).
+cc = { version = "1.8.0", default-features = false }
 cfb = { version = "0.17.0", default-features = false }
 # A test's own seeded draws, such as a kill's moment (TESTING.md, Randomness:
 # chacha20, portable across versions).
@@ -223,6 +224,10 @@ goodfetch-foxhound = { path = "crates/foxhound/goodfetch-foxhound" }
 goodfetch-fetch-tier = { path = "crates/foxhound/goodfetch-fetch-tier" }
 # Foxhound's Frontier, its per-domain queues; only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
 goodfetch-frontier = { path = "crates/foxhound/goodfetch-frontier" }
+# Live view WebRTC VP8 video streaming over str0m and single-threaded libvpx;
+# linked by the executables alone, omitted from SDK crates' linked engines
+# (ADRs 0031, 0087 and 0130).
+goodfetch-live-view = { path = "crates/goodfetch-live-view" }
 # The Model provider interface every model call goes through (spec #602).
 goodfetch-model-provider = { path = "crates/goodfetch-model-provider" }
 # The MCP server shared by Collie and Foxhound (spec #608; ADRs 0070 and 0087).
@@ -490,6 +495,13 @@ pbkdf2 = { version = "0.12.2", default-features = false }
 # The Proving ground's stop test shrinks the buffers of the socket `serve`
 # writes its first line to, so the line's end waits until the test reads it.
 socket2 = { version = "0.6.5", default-features = false }
+# Bundled libvpx 1.15.2 upstream source tree (BSD-3-Clause) compiled by
+# `goodfetch-live-view` as a single-threaded VP8-only encoder (ADRs 0018, 0031, 0130).
+hwcodec-libvpx-src = { version = "0.1.0", default-features = false }
+# Sans-IO WebRTC (ICE, DTLS, SRTP, RTP VP8) for `goodfetch-live-view` (ADRs 0031, 0130).
+str0m = { version = "0.26.0", default-features = false }
+# JPEG decoder converting browser screencast frames to pixels for VP8 encoding.
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std"] }
 syn = { version = "3.0.9", default-features = false, features = ["full", "parsing", "printing"] }
 tar = { version = "0.4.46", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }

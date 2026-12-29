@@ -107,7 +107,7 @@ use crate::events::{Credits, Events};
 use crate::framing::{
     Call, DecodeError, Frame, Framer, Incoming, MAX_MESSAGE_BYTES, Received, decode,
 };
-use crate::live_view::{self, WatchedSessions};
+use crate::live_view::{self, WatchedSessions, WebRtcPeerFactory};
 use crate::log::{ConnectionLog, LogEvents};
 use crate::mask::{Masks, Scope};
 use crate::metrics::Metrics;
@@ -182,6 +182,9 @@ pub(crate) struct Dispatch {
     pub(crate) runs_of_calls: Arc<[Arc<dyn RunOfCall>]>,
     /// The Sessions a Daemon's Live view watches (ADR 0031).
     pub(crate) watched_sessions: Arc<[Arc<dyn WatchedSessions>]>,
+    /// The executable's Live view WebRTC peer factory, if composed (ADRs 0031,
+    /// 0087 and 0130).
+    pub(crate) live_view_webrtc: Option<Arc<dyn WebRtcPeerFactory>>,
     /// Where the attempts of each contribution's live Runs stage (ADR
     /// 0145).
     pub(crate) attempt_stagings: Arc<[Arc<dyn AttemptStaging>]>,
@@ -571,14 +574,20 @@ async fn accept_websocket(
     }
 }
 
-/// Serves the Live view channel `socket`, opened on `access`'s WebSocket
-/// within `opening`'s bounds and admitted under the settings they were set
-/// from, until it ends or its Daemon closes it; its refusal is recorded as
-/// the protocol's are.
-async fn watch(
+/// Accepted Live view WebSocket upgrade details passed to [`watch`].
+struct AcceptedLiveView {
     socket: LiveViewSocket,
     origin: Option<String>,
     origin_matches_daemon: bool,
+    local_ip: Option<std::net::IpAddr>,
+}
+
+/// Serves the Live view channel `accepted.socket`, opened on `access`'s
+/// WebSocket within `opening`'s bounds and admitted under the settings they
+/// were set from, until it ends or its Daemon closes it; its refusal is
+/// recorded as the protocol's are.
+async fn watch(
+    accepted: AcceptedLiveView,
     access: &Access,
     masks: Masks,
     opening: Option<(Opening, Arc<MachineSettings>)>,
@@ -609,11 +618,17 @@ async fn watch(
         deadline: opening.deadline,
         max_open_size: opening.max_size,
         group_router: engine.group_router(),
-        origin,
-        origin_matches_daemon,
+        origin: accepted.origin,
+        origin_matches_daemon: accepted.origin_matches_daemon,
+        local_ip: accepted.local_ip,
     };
     let closing = daemon.closing().clone();
-    let served = live_view::serve(channel, socket, async move { closing.closed().await }).await;
+    let served = live_view::serve(
+        channel,
+        accepted.socket,
+        async move { closing.closed().await },
+    )
+    .await;
     if let Err(reason) = served {
         engine.refusals().refused(Listener::LiveView, reason).await;
     }
@@ -712,6 +727,7 @@ pub(crate) async fn serve(
     engine: EngineContext,
 ) -> bool {
     let metrics = dispatch.metrics.clone();
+    let local_ip = connection.addresses().map(|addresses| addresses.local.ip());
     let serving = async {
         let (opening, machine) = Opening::of(&access, &engine).await.unzip();
         let carrying = carriage(connection, &access, &engine, opening);
@@ -739,9 +755,12 @@ pub(crate) async fn serve(
             }) => {
                 let opened = opening.zip(machine);
                 watch(
-                    *socket,
-                    origin,
-                    origin_matches_daemon,
+                    AcceptedLiveView {
+                        socket: *socket,
+                        origin,
+                        origin_matches_daemon,
+                        local_ip,
+                    },
                     &access,
                     dispatch.masks.clone(),
                     opened,
@@ -3636,6 +3655,7 @@ mod tests {
                     metrics: Metrics::default(),
                     runs_of_calls: Arc::from([]),
                     watched_sessions: Arc::from([]),
+                    live_view_webrtc: None,
                     attempt_stagings: Arc::from([]),
                     http_records_operation: None,
                 });
@@ -3765,6 +3785,7 @@ mod tests {
             metrics: Metrics::default(),
             runs_of_calls: Arc::from([]),
             watched_sessions: Arc::from([]),
+            live_view_webrtc: composition.live_view_webrtc(),
             attempt_stagings: Arc::from([]),
             http_records_operation: composition.http_records_operation(),
         })
@@ -4180,6 +4201,7 @@ mod tests {
                     metrics: Metrics::default(),
                     runs_of_calls: Arc::from([]),
                     watched_sessions: Arc::from([]),
+                    live_view_webrtc: None,
                     attempt_stagings: Arc::from([]),
                     http_records_operation: None,
                 });

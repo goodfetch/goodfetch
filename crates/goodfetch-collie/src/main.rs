@@ -30,7 +30,7 @@ fn main() -> ExitCode {
         // none, and never prints the age notice (ADR 0030).
         release_date: option_env!("GOODFETCH_RELEASE_DATE"),
         build_info: BUILD_INFO,
-        composition: goodfetch_collie::composition,
+        composition: goodfetch_collie::executable_composition,
         commands: OwnCommands::COLLIE,
         skills: Skills::COLLIE,
         starters: Starters::COLLIE,

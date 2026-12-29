@@ -47,7 +47,7 @@ use crate::controls::{Controls, Recorded};
 use crate::egress;
 use crate::engine_context::EngineContext;
 use crate::events::Events;
-use crate::live_view::{LiveView, WatchedSessions};
+use crate::live_view::{LiveView, WatchedSessions, WebRtcPeerFactory};
 use crate::log::ConnectionLog;
 use crate::needs_you::NeedsYouSource;
 use crate::politeness::PolitenessTables;
@@ -1163,6 +1163,7 @@ pub struct Contribution {
     secret_providers: Vec<(Provider, ProviderFactory)>,
     runs_of_calls: Vec<Arc<dyn RunOfCall>>,
     watched_sessions: Vec<Arc<dyn WatchedSessions>>,
+    live_view_webrtc: Option<Arc<dyn WebRtcPeerFactory>>,
     user_stores: Vec<&'static UserStoreKind>,
     control_stores: Vec<(&'static str, ControlStateMode)>,
     attempt_stagings: Vec<Arc<dyn AttemptStaging>>,
@@ -1182,6 +1183,7 @@ impl Contribution {
             secret_providers: Vec::new(),
             runs_of_calls: Vec::new(),
             watched_sessions: Vec::new(),
+            live_view_webrtc: None,
             attempt_stagings: Vec::new(),
             notification_dispatcher: None,
             trace_page_capturer: None,
@@ -1377,6 +1379,15 @@ impl Contribution {
     #[must_use]
     pub fn with_watched_sessions(mut self, sessions: Arc<dyn WatchedSessions>) -> Self {
         self.watched_sessions.push(sessions);
+        self
+    }
+
+    /// The same, providing the WebRTC video peer factory (`goodfetch-live-view`)
+    /// used by executable compositions for Live view streaming (ADRs 0031,
+    /// 0087 and 0130). Linked SDK engines omit this contribution.
+    #[must_use]
+    pub fn with_live_view_webrtc(mut self, factory: Arc<dyn WebRtcPeerFactory>) -> Self {
+        self.live_view_webrtc = Some(factory);
         self
     }
 
@@ -1701,6 +1712,15 @@ impl Composition {
             .iter()
             .flat_map(|contribution| contribution.watched_sessions.iter().cloned())
             .collect()
+    }
+
+    /// The Live view WebRTC peer factory passed in by an executable
+    /// composition, if any (ADRs 0031, 0087 and 0130).
+    pub(crate) fn live_view_webrtc(&self) -> Option<Arc<dyn WebRtcPeerFactory>> {
+        self.contributions
+            .iter()
+            .rev()
+            .find_map(|contribution| contribution.live_view_webrtc.clone())
     }
 
     /// Where the attempts of each contribution's live Runs stage, in

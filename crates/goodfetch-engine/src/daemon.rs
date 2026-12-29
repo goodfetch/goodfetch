@@ -1562,7 +1562,8 @@ fn live_view_of(
         clock,
         Some(serving.engine.settings().clone()),
     )
-    .with_audit(serving.engine.audit().clone());
+    .with_audit(serving.engine.audit().clone())
+    .with_webrtc(serving.dispatch.live_view_webrtc.clone());
     serving
         .engine
         .set_live_view_handle(Some(Arc::new(live_view.clone())));

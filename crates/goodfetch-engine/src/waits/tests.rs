@@ -53,6 +53,10 @@ fn catalog_defaults_preserve_every_existing_wait_duration() {
     assert_eq!(waits.http_shutdown_grace, Duration::from_secs(2));
     assert_eq!(waits.connection_linger, Duration::from_secs(2));
     assert_eq!(waits.live_view_start_within, Duration::from_secs(10));
+    assert_eq!(
+        waits.live_view_webrtc_connect_timeout,
+        Duration::from_secs(5)
+    );
     assert_eq!(waits.audit_prune_every, Duration::from_hours(24));
     assert_eq!(
         browser_cache_clean_up_cadence(Duration::from_hours(30 * 24)),
@@ -211,6 +215,7 @@ fn zero_duration_inputs_clamp_to_at_least_one_ms_and_preserve_initial_le_max() {
         waits.http_shutdown_grace,
         waits.connection_linger,
         waits.live_view_start_within,
+        waits.live_view_webrtc_connect_timeout,
         waits.audit_prune_every,
         waits.task_stop_told_after,
         waits.cpu_pool_keep_alive,

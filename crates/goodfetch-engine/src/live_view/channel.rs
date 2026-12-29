@@ -7,6 +7,7 @@
 //! passes the masks of the live Runs, as a Connection's do.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +20,8 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
     CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_GRANT_INVALID,
     LIVE_VIEW_VIEWER_LIMIT, LiveViewEnd, LiveViewEngineMessage, LiveViewGrantInvalidDetails,
-    LiveViewGrantMode, LiveViewGrantRefusalReason, LiveViewScreen, LiveViewTier,
-    LiveViewViewerLimitDetails, LiveViewViewerMessage, MAX_VIEWERS, TIER,
+    LiveViewGrantMode, LiveViewGrantRefusalReason, LiveViewIceServer, LiveViewScreen, LiveViewTier,
+    LiveViewViewerLimitDetails, LiveViewViewerMessage, MAX_VIEWERS, TIER, WEBRTC_ICE_SERVERS,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
@@ -32,7 +33,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 use super::grants::{GrantAuditTask, GrantOpenAttempt, GrantTable, OpenedGrant, grant_principal};
 use super::{
     ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
-    WatchFailure, Watching,
+    WatchFailure, Watching, WebRtcEvent, WebRtcFailure,
 };
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -40,6 +41,9 @@ use crate::endpoint::same_token;
 use crate::engine_context::{GroupRouter, LiveViewRelay, LiveViewRoute};
 use crate::mask::{Masks, Scope};
 use crate::settings::{Resolved, get_or_default};
+
+mod webrtc;
+use webrtc::{WebRtcContext, WebRtcState};
 
 /// What a Daemon's Live view settings say, read as a channel opens.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +58,8 @@ pub(crate) struct Admission {
     /// `live_view.control.*` timings resolved from machine settings (fallback
     /// when a Session provides no run/session-scoped timings).
     pub(super) control_timings: ControlTimings,
+    /// `live_view.webrtc.ice_servers`: empty means host candidates only (ADR 0043).
+    pub(super) ice_servers: Vec<LiveViewIceServer>,
 }
 
 impl Admission {
@@ -72,6 +78,10 @@ impl Admission {
             idle_release: get_or_default(resolved, &CONTROL_IDLE_RELEASE),
             request_timeout: get_or_default(resolved, &CONTROL_REQUEST_TIMEOUT),
         };
+        let ice_servers = resolved
+            .and_then(|resolved| resolved.effective(&WEBRTC_ICE_SERVERS))
+            .and_then(|effective| serde_json::from_value(effective.value.clone()).ok())
+            .unwrap_or_default();
         Self {
             max_viewers,
             limit: SettingLimit {
@@ -85,6 +95,7 @@ impl Admission {
                 _ => Tiers::Any,
             },
             control_timings,
+            ice_servers,
         }
     }
 }
@@ -122,6 +133,9 @@ pub(crate) struct Channel {
     /// Whether the handshake's `Origin` matched the Daemon's own authorities
     /// (required for the Daemon token and redirect tokens).
     pub(crate) origin_matches_daemon: bool,
+    /// Local IP address of the accepted channel TCP socket, used to bind a
+    /// WebRTC host-candidate UDP socket without probing external routes.
+    pub(crate) local_ip: Option<IpAddr>,
 }
 
 /// How a viewer's first message opens its channel.
@@ -228,6 +242,14 @@ where
         session,
         tier: viewing.tier(),
     };
+    let webrtc_context = WebRtcContext {
+        factory: channel.live_view.webrtc_factory(),
+        ice_servers: &channel.admission.ice_servers,
+        local_ip: channel.local_ip,
+        connect_timeout: channel.live_view.webrtc_connect_timeout(),
+        clock: channel.clock,
+        tasks: channel.live_view.task_starter(),
+    };
     let ending = run_session(
         &mut viewing,
         &mut sink,
@@ -235,6 +257,7 @@ where
         &channel.masks,
         (&person, role),
         opened,
+        &webrtc_context,
         closing,
         grant_close_rx,
     )
@@ -318,13 +341,16 @@ async fn run_session<S>(
     masks: &Masks,
     viewer: (&str, ViewerRole),
     opened: LiveViewEngineMessage,
+    webrtc: &WebRtcContext<'_>,
     closing: impl Future<Output = ()>,
     grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
 ) -> Ending
 where
     S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Send + Unpin,
 {
-    let watching = watch(viewing, sink, stream, masks, viewer.0, viewer.1, opened);
+    let watching = watch(
+        viewing, sink, stream, masks, viewer.0, viewer.1, opened, webrtc,
+    );
     tokio::select! {
         biased;
         () = closing => Ending::Told(LiveViewEngineMessage::Ended {
@@ -539,8 +565,20 @@ async fn wait_grant_close(close_rx: Option<oneshot::Receiver<LiveViewEnd>>) -> L
     }
 }
 
+enum WatchWake {
+    ViewingChanged,
+    WebRtc(Result<WebRtcEvent, WebRtcFailure>),
+    Incoming(Option<Vec<u8>>),
+    TooLarge,
+    Closed,
+}
+
 /// Watches the Session until the channel ends: `opened` first, then each
 /// change and each frame the viewer is due.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal watch loop receives its split socket, viewer identity, and WebRTC context"
+)]
 async fn watch<S>(
     viewing: &mut Viewing,
     sink: &mut SplitSink<S, Message>,
@@ -549,6 +587,7 @@ async fn watch<S>(
     person: &str,
     role: ViewerRole,
     opened: LiveViewEngineMessage,
+    webrtc_ctx: &WebRtcContext<'_>,
 ) -> Ending
 where
     S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Send + Unpin,
@@ -556,6 +595,7 @@ where
     if send(sink, masks, &opened).await.is_err() {
         return Ending::Gone;
     }
+    let mut webrtc = WebRtcState::Inactive;
     loop {
         for news in viewing.news() {
             if matches!(news, LiveViewEngineMessage::Ended { .. }) {
@@ -565,30 +605,63 @@ where
                 return Ending::Gone;
             }
         }
-        if viewing.send_due(&mut Output(sink)).await.is_err() {
-            return Ending::Gone;
-        }
-        let incoming = tokio::select! {
-            biased;
-            () = viewing.changed() => None,
-            message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => Some(text.as_bytes().to_vec()),
-                Some(Ok(Message::Binary(bytes))) => Some(bytes.to_vec()),
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => None,
-                Some(Err(Error::Capacity(_))) => {
-                    return Ending::Told(error_message(&CallError::protocol(
-                        ProtocolFailure::MessageTooLarge,
-                        "a Live view message is longer than a channel reads",
-                    )));
-                }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return Ending::Gone,
-            },
-        };
-        if let Some(bytes) = incoming
-            && let Some(answer) = received(viewing, &bytes, person, role).await
-            && send(sink, masks, &error_message(&answer)).await.is_err()
+        if webrtc
+            .send_due_frame(viewing, &mut Output(sink))
+            .await
+            .is_err()
         {
             return Ending::Gone;
+        }
+        let webrtc_active = webrtc.is_active();
+        let wake = tokio::select! {
+            biased;
+            event = webrtc.poll_event(), if webrtc_active => WatchWake::WebRtc(event),
+            () = viewing.changed() => WatchWake::ViewingChanged,
+            message = stream.next() => match message {
+                Some(Ok(Message::Text(text))) => WatchWake::Incoming(Some(text.as_bytes().to_vec())),
+                Some(Ok(Message::Binary(bytes))) => WatchWake::Incoming(Some(bytes.to_vec())),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => WatchWake::Incoming(None),
+                Some(Err(Error::Capacity(_))) => WatchWake::TooLarge,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => WatchWake::Closed,
+            },
+        };
+        match wake {
+            WatchWake::ViewingChanged | WatchWake::Incoming(None) => {}
+            WatchWake::TooLarge => {
+                return Ending::Told(error_message(&CallError::protocol(
+                    ProtocolFailure::MessageTooLarge,
+                    "a Live view message is longer than a channel reads",
+                )));
+            }
+            WatchWake::Closed => return Ending::Gone,
+            WatchWake::WebRtc(Ok(WebRtcEvent::Signal(signal))) => {
+                if send(sink, masks, &LiveViewEngineMessage::Signal { signal })
+                    .await
+                    .is_err()
+                {
+                    return Ending::Gone;
+                }
+            }
+            WatchWake::WebRtc(Ok(WebRtcEvent::Connected)) => {
+                webrtc.mark_connected();
+            }
+            WatchWake::WebRtc(Err(failure)) => {
+                webrtc.fall_back_to_jpeg(viewing, &failure);
+            }
+            WatchWake::Incoming(Some(bytes)) => {
+                if let Some(answer) = received(
+                    viewing,
+                    &bytes,
+                    person,
+                    role,
+                    Some((&mut webrtc, webrtc_ctx)),
+                )
+                .await
+                    && send(sink, masks, &error_message(&answer)).await.is_err()
+                {
+                    return Ending::Gone;
+                }
+            }
         }
     }
 }
@@ -600,6 +673,7 @@ async fn received(
     bytes: &[u8],
     person: &str,
     role: ViewerRole,
+    webrtc: Option<(&mut WebRtcState, &WebRtcContext<'_>)>,
 ) -> Option<CallError> {
     match read(bytes) {
         Ok(LiveViewViewerMessage::Screen { screen }) => {
@@ -608,6 +682,12 @@ async fn received(
         }
         Ok(LiveViewViewerMessage::Acknowledge { frame }) => {
             viewing.acknowledge(frame);
+            None
+        }
+        Ok(LiveViewViewerMessage::Signal { signal }) => {
+            if let Some((state, ctx)) = webrtc {
+                state.handle_signal(viewing, signal, ctx).await;
+            }
             None
         }
         Ok(LiveViewViewerMessage::Control { act }) => viewing.control(act, role).await,

@@ -31,7 +31,7 @@ fn main() -> ExitCode {
         // none, and never prints the age notice (ADR 0030).
         release_date: option_env!("GOODFETCH_RELEASE_DATE"),
         build_info: BUILD_INFO,
-        composition: goodfetch_foxhound::composition,
+        composition: goodfetch_foxhound::executable_composition,
         commands: goodfetch_foxhound::executable::COMMANDS,
         skills: goodfetch_foxhound::executable::SKILLS,
         starters: goodfetch_foxhound::executable::STARTERS,

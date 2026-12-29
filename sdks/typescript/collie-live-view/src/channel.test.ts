@@ -369,4 +369,54 @@ describe("LiveViewChannel", () => {
       channel.disconnect();
     },
   );
+
+  test(
+    "carries WebRTC offer/answer/candidate signals over the channel",
+    { tags: ["story:12-39"] },
+    async () => {
+      const server = await startWsServer();
+      const signals = createSignal<{
+        readonly step: string;
+        readonly sdp?: string;
+        readonly candidate?: string;
+      }>();
+
+      const channel = new LiveViewChannel({
+        url: server.url,
+        session: "ses-rtc",
+        token: "tok-rtc",
+        screen: { width: 1280, height: 720, devicePixelRatio: 1 },
+        onSignal: (signal) => signals.push(signal),
+      });
+
+      channel.open();
+      await server.waitForReceived(1);
+      server.send({ kind: "opened", session: "ses-rtc", tier: "screencast" });
+
+      channel.sendSignal({ step: "offer", sdp: "v=0\r\noffer-sdp" });
+      channel.sendSignal({
+        step: "candidate",
+        candidate: "candidate:1 1 UDP 2130706431 127.0.0.1 5000 typ host",
+      });
+      await server.waitForReceived(3);
+
+      expect(server.received[1]).toEqual({
+        kind: "signal",
+        signal: { step: "offer", sdp: "v=0\r\noffer-sdp" },
+      });
+      expect(server.received[2]).toEqual({
+        kind: "signal",
+        signal: {
+          step: "candidate",
+          candidate: "candidate:1 1 UDP 2130706431 127.0.0.1 5000 typ host",
+        },
+      });
+
+      server.send({ kind: "signal", signal: { step: "answer", sdp: "v=0\r\nanswer-sdp" } });
+      await signals.waitUntil((list) => list.length === 1);
+      expect(signals.items[0]).toEqual({ step: "answer", sdp: "v=0\r\nanswer-sdp" });
+
+      channel.disconnect();
+    },
+  );
 });

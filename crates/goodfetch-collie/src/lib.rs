@@ -68,6 +68,8 @@ pub mod testing;
 mod trace_context;
 
 pub use collie::Collie;
+#[cfg(feature = "executable")]
+pub use composition::executable_composition;
 pub use composition::{composition, composition_with};
 pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{

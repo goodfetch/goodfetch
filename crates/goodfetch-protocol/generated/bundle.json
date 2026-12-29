@@ -58862,6 +58862,50 @@
                       "auto",
                       "screencast"
                     ]
+                  },
+                  "webrtc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ice_servers": {
+                        "description": "STUN and TURN servers for a Daemon's Live view WebRTC peers: empty by default, so WebRTC uses host candidates only and makes no external network connection unless configured (ADR 0043). Each entry lists `urls` (`stun:`, `stuns:`, `turn:`, or `turns:` URIs) and optional `username` and `credential` (a Secret reference, never a raw secret). Set in user configuration or an Operator policy only.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "One ICE server entry in `live_view.webrtc.ice_servers` (ADRs 0031, 0043\nand 0130).",
+                          "properties": {
+                            "credential": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN credential, as a Secret reference (`env:`, `keychain:`,\n`op://`, `caller:`), never a raw secret value (ADR 0015).",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "urls": {
+                              "arrived_in": "0.1",
+                              "description": "One or more STUN or TURN URIs (`stun:`, `stuns:`, `turn:`, or\n`turns:`).",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN username.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "urls"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -67210,6 +67254,50 @@
                       "auto",
                       "screencast"
                     ]
+                  },
+                  "webrtc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ice_servers": {
+                        "description": "STUN and TURN servers for a Daemon's Live view WebRTC peers: empty by default, so WebRTC uses host candidates only and makes no external network connection unless configured (ADR 0043). Each entry lists `urls` (`stun:`, `stuns:`, `turn:`, or `turns:` URIs) and optional `username` and `credential` (a Secret reference, never a raw secret). Set in user configuration or an Operator policy only.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "One ICE server entry in `live_view.webrtc.ice_servers` (ADRs 0031, 0043\nand 0130).",
+                          "properties": {
+                            "credential": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN credential, as a Secret reference (`env:`, `keychain:`,\n`op://`, `caller:`), never a raw secret value (ADR 0015).",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "urls": {
+                              "arrived_in": "0.1",
+                              "description": "One or more STUN or TURN URIs (`stun:`, `stuns:`, `turn:`, or\n`turns:`).",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN username.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "urls"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -76591,6 +76679,50 @@
                       "auto",
                       "screencast"
                     ]
+                  },
+                  "webrtc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ice_servers": {
+                        "description": "STUN and TURN servers for a Daemon's Live view WebRTC peers: empty by default, so WebRTC uses host candidates only and makes no external network connection unless configured (ADR 0043). Each entry lists `urls` (`stun:`, `stuns:`, `turn:`, or `turns:` URIs) and optional `username` and `credential` (a Secret reference, never a raw secret). Set in user configuration or an Operator policy only.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "One ICE server entry in `live_view.webrtc.ice_servers` (ADRs 0031, 0043\nand 0130).",
+                          "properties": {
+                            "credential": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN credential, as a Secret reference (`env:`, `keychain:`,\n`op://`, `caller:`), never a raw secret value (ADR 0015).",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "urls": {
+                              "arrived_in": "0.1",
+                              "description": "One or more STUN or TURN URIs (`stun:`, `stuns:`, `turn:`, or\n`turns:`).",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "Optional TURN username.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "urls"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"

@@ -148,6 +148,9 @@ pub struct Waits {
     /// Live-view capture start/stop timeout: `timeout.launch / 3`
     /// (default 10 s).
     pub live_view_start_within: Duration,
+    /// Live-view WebRTC ICE+DTLS connection timeout before falling back to
+    /// JPEG: `timeout.hello` (default 5 s).
+    pub live_view_webrtc_connect_timeout: Duration,
     /// Audit log periodic pruning cadence: `min(audit.retention, 24 h)`,
     /// independent of `browser_cache.max_unused_age` (default 24 h).
     pub audit_prune_every: Duration,
@@ -280,6 +283,9 @@ impl Waits {
             http_shutdown_grace: http_shutdown_grace(inputs.timeout_close),
             connection_linger: connection_linger(inputs.timeout_close),
             live_view_start_within: live_view_start_within(inputs.timeout_launch),
+            live_view_webrtc_connect_timeout: live_view_webrtc_connect_timeout(
+                inputs.timeout_hello,
+            ),
             audit_prune_every: audit_prune_every(inputs.audit_retention),
             task_stop_told_after: task_stop_told_after(inputs.timeout_close),
             cpu_pool_keep_alive: cpu_pool_keep_alive(inputs.timeout_close),
@@ -430,6 +436,13 @@ pub fn connection_linger(timeout_close: Duration) -> Duration {
 #[must_use]
 pub fn live_view_start_within(timeout_launch: Duration) -> Duration {
     divide(timeout_launch, 3)
+}
+
+/// Live-view WebRTC ICE+DTLS connection timeout derived from `timeout.hello`
+/// (default 5 s).
+#[must_use]
+pub fn live_view_webrtc_connect_timeout(timeout_hello: Duration) -> Duration {
+    at_least_one_ms(timeout_hello)
 }
 
 /// Default `browser_cache.max_unused_age` read from the catalog (30 days).

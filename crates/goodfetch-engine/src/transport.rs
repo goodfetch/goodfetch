@@ -911,6 +911,74 @@ impl PeerListener {
     }
 }
 
+/// A UDP socket bound through `transport` (ADR 0060), used by Live view
+/// WebRTC peers so no other crate opens sockets directly.
+pub struct UdpSocket(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    tokio::net::UdpSocket,
+);
+
+/// Binds a UDP socket at `address`; port 0 takes a free port, which
+/// [`UdpSocket::local_address`] answers.
+///
+/// # Errors
+///
+/// When the OS refuses the address.
+///
+/// # Cancel safety
+///
+/// Dropping the future before it resolves leaves no socket.
+pub async fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    let socket = tokio::net::UdpSocket::bind(address).await?;
+    Ok(UdpSocket(socket))
+}
+
+impl UdpSocket {
+    /// The address it is bound to, its port the one the OS chose for port 0.
+    ///
+    /// # Errors
+    ///
+    /// When the OS cannot say.
+    pub fn local_address(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    /// Sends `datagram` to `target`.
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to send the datagram.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves may or may not have handed the
+    /// datagram to the OS.
+    pub async fn send_to(&self, datagram: &[u8], target: SocketAddr) -> io::Result<usize> {
+        self.0.send_to(datagram, target).await
+    }
+
+    /// Receives one datagram into `buffer`, returning its byte length and
+    /// source address.
+    ///
+    /// # Errors
+    ///
+    /// When reading from the socket fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses no datagram.
+    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.0.recv_from(buffer).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]

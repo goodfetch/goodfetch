@@ -830,6 +830,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         group_router: None,
         origin: None,
         origin_matches_daemon: true,
+        local_ip: None,
     }
 }
 
@@ -1095,6 +1096,7 @@ fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
         group_router: None,
         origin: None,
         origin_matches_daemon: true,
+        local_ip: None,
     }
 }
 
@@ -1262,6 +1264,7 @@ fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: Viewer
         group_router: None,
         origin: None,
         origin_matches_daemon: true,
+        local_ip: None,
     }
 }
 
@@ -1836,6 +1839,7 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
             group_router: None,
             origin: origin.map(ToOwned::to_owned),
             origin_matches_daemon: false,
+            local_ip: None,
         };
 
         // Wrong origin -> live_view_grant_invalid(origin), grant stays Issued.
@@ -2556,4 +2560,263 @@ mod live_view_viewer_message {
         super::super::fuzz_viewer_message,
         "fuzz/live_view_viewer_message"
     );
+}
+
+struct FakeWebRtcPeer {
+    events: mpsc::UnboundedReceiver<Result<super::WebRtcEvent, super::WebRtcFailure>>,
+    events_tx: mpsc::UnboundedSender<Result<super::WebRtcEvent, super::WebRtcFailure>>,
+    signals_received: Arc<Mutex<Vec<goodfetch_protocol::live_view::LiveViewSignal>>>,
+    frames_sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail_on_signal: Option<super::WebRtcFailure>,
+    fail_on_frame: Option<super::WebRtcFailure>,
+}
+
+impl super::WebRtcPeer for FakeWebRtcPeer {
+    fn accept_signal(
+        &mut self,
+        signal: goodfetch_protocol::live_view::LiveViewSignal,
+    ) -> Watching<'_, Result<(), super::WebRtcFailure>> {
+        self.signals_received.lock().unwrap().push(signal.clone());
+        if let Some(failure) = self.fail_on_signal.take() {
+            return Box::pin(async move { Err(failure) });
+        }
+        if matches!(
+            signal,
+            goodfetch_protocol::live_view::LiveViewSignal::Offer { .. }
+        ) {
+            let _ = self.events_tx.send(Ok(super::WebRtcEvent::Signal(
+                goodfetch_protocol::live_view::LiveViewSignal::Answer {
+                    sdp: "v=0\r\nfake-answer".to_owned(),
+                },
+            )));
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn poll_event(&mut self) -> Watching<'_, Result<super::WebRtcEvent, super::WebRtcFailure>> {
+        Box::pin(async move {
+            match self.events.recv().await {
+                Some(event) => event,
+                None => std::future::pending().await,
+            }
+        })
+    }
+
+    fn send_frame<'a>(
+        &'a mut self,
+        jpeg: &'a [u8],
+    ) -> Watching<'a, Result<(), super::WebRtcFailure>> {
+        self.frames_sent.lock().unwrap().push(jpeg.to_vec());
+        let failure = self.fail_on_frame.take();
+        Box::pin(async move {
+            match failure {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+struct FakeWebRtcFactory {
+    events_tx:
+        Mutex<Option<mpsc::UnboundedSender<Result<super::WebRtcEvent, super::WebRtcFailure>>>>,
+    events_rx:
+        Mutex<Option<mpsc::UnboundedReceiver<Result<super::WebRtcEvent, super::WebRtcFailure>>>>,
+    signals_received: Arc<Mutex<Vec<goodfetch_protocol::live_view::LiveViewSignal>>>,
+    frames_sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail_on_open: Mutex<Option<super::WebRtcFailure>>,
+    fail_on_signal: Mutex<Option<super::WebRtcFailure>>,
+    fail_on_frame: Mutex<Option<super::WebRtcFailure>>,
+}
+
+impl FakeWebRtcFactory {
+    fn new() -> (
+        Arc<Self>,
+        mpsc::UnboundedSender<Result<super::WebRtcEvent, super::WebRtcFailure>>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let factory = Arc::new(Self {
+            events_tx: Mutex::new(Some(tx.clone())),
+            events_rx: Mutex::new(Some(rx)),
+            signals_received: Arc::new(Mutex::new(Vec::new())),
+            frames_sent: Arc::new(Mutex::new(Vec::new())),
+            fail_on_open: Mutex::new(None),
+            fail_on_signal: Mutex::new(None),
+            fail_on_frame: Mutex::new(None),
+        });
+        (factory, tx)
+    }
+}
+
+impl super::WebRtcPeerFactory for FakeWebRtcFactory {
+    fn open(
+        &self,
+        _config: super::WebRtcSessionConfig,
+    ) -> Watching<'_, Result<Box<dyn super::WebRtcPeer>, super::WebRtcFailure>> {
+        let open_err = self.fail_on_open.lock().unwrap().take();
+        let signal_err = self.fail_on_signal.lock().unwrap().take();
+        let frame_err = self.fail_on_frame.lock().unwrap().take();
+        let tx = self.events_tx.lock().unwrap().take();
+        let rx = self.events_rx.lock().unwrap().take();
+        let signals_received = Arc::clone(&self.signals_received);
+        let frames_sent = Arc::clone(&self.frames_sent);
+        Box::pin(async move {
+            if let Some(err) = open_err {
+                return Err(err);
+            }
+            Ok(Box::new(FakeWebRtcPeer {
+                events: rx.expect("fake peer opened once"),
+                events_tx: tx.expect("fake peer opened once"),
+                signals_received,
+                frames_sent,
+                fail_on_signal: signal_err,
+                fail_on_frame: frame_err,
+            }) as Box<dyn super::WebRtcPeer>)
+        })
+    }
+}
+
+/// Covers: story:12-39
+#[test]
+fn webrtc_signal_exchanges_answer_and_routes_frames_to_peer() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (factory, events_tx) = FakeWebRtcFactory::new();
+        let watched = Watched::new(&[Start::Answers]);
+        let live_view = watched.live_view.clone().with_webrtc(Some(
+            Arc::clone(&factory) as Arc<dyn super::WebRtcPeerFactory>
+        ));
+        let (sock, mut viewer) = socket();
+        let mut ch = channel(&watched, Admission::of(None));
+        ch.live_view = live_view;
+        let serving = super::serve(ch, sock, std::future::pending());
+        let jpeg_bytes = b"\xff\xd8fake-jpeg\xff\xd9";
+        let jpeg_b64 = data_encoding::BASE64.encode(jpeg_bytes);
+
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(viewer.hear().await["kind"], "opened");
+            assert_eq!(viewer.hear().await["kind"], "tabs");
+
+            viewer.say(&json!({
+                "kind": "signal",
+                "signal": { "step": "offer", "sdp": "v=0\r\nfake-offer" }
+            }));
+            let answer = viewer.hear().await;
+            assert_eq!(answer["kind"], "signal");
+            assert_eq!(answer["signal"]["step"], "answer");
+
+            events_tx.send(Ok(super::WebRtcEvent::Connected)).unwrap();
+            watched.capture(0, &jpeg_b64);
+            watched.settle().await;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // No JPEG `frame` or `error` messages were sent on the WebSocket.
+            assert!(
+                viewer.receives.try_recv().is_err(),
+                "expected WebRTC video frames not to send WebSocket JPEG frames"
+            );
+            assert_eq!(
+                *factory.frames_sent.lock().unwrap(),
+                vec![jpeg_bytes.to_vec()]
+            );
+            drop(viewer);
+        };
+        let (served, ()) = tokio::join!(serving, drive);
+        assert_eq!(served, Ok(()));
+    });
+}
+
+/// Covers: story:12-39
+#[rstest]
+#[case::ice_failed(crate::live_view::WebRtcFailure::IceFailed(Diagnosis::new("ice refused")))]
+#[case::ice_disconnected(crate::live_view::WebRtcFailure::IceDisconnected)]
+#[case::dtls_failed(crate::live_view::WebRtcFailure::DtlsFailed(Diagnosis::new("dtls alert")))]
+#[case::sdp_rejected(crate::live_view::WebRtcFailure::SdpRejected(Diagnosis::new("bad sdp")))]
+#[case::packet_failed(crate::live_view::WebRtcFailure::PacketFailed(Diagnosis::new("bad rtp")))]
+#[case::socket_failed(crate::live_view::WebRtcFailure::SocketFailed(Diagnosis::new("udp bind")))]
+#[case::encoder_failed(crate::live_view::WebRtcFailure::EncoderFailed(Diagnosis::new("vpx err")))]
+#[case::peer_closed(crate::live_view::WebRtcFailure::PeerClosed)]
+#[case::unrecognized(crate::live_view::WebRtcFailure::Unrecognized(Diagnosis::new("unknown")))]
+fn every_webrtc_failure_falls_back_to_jpeg_without_error_message(
+    #[case] failure: crate::live_view::WebRtcFailure,
+) {
+    goodfetch_test_support::runtime().block_on(async {
+        let (factory, events_tx) = FakeWebRtcFactory::new();
+        let watched = Watched::new(&[Start::Answers]);
+        let live_view = watched.live_view.clone().with_webrtc(Some(
+            Arc::clone(&factory) as Arc<dyn super::WebRtcPeerFactory>
+        ));
+        let (sock, mut viewer) = socket();
+        let mut ch = channel(&watched, Admission::of(None));
+        ch.live_view = live_view;
+        let serving = super::serve(ch, sock, std::future::pending());
+        let jpeg_b64 = data_encoding::BASE64.encode(b"\xff\xd8fallback-jpeg\xff\xd9");
+
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(viewer.hear().await["kind"], "opened");
+            assert_eq!(viewer.hear().await["kind"], "tabs");
+
+            viewer.say(&json!({
+                "kind": "signal",
+                "signal": { "step": "offer", "sdp": "v=0\r\nfake-offer" }
+            }));
+            assert_eq!(viewer.hear().await["kind"], "signal");
+
+            // Publish a frame before the failure and then fail the WebRTC peer.
+            watched.capture(0, &jpeg_b64);
+            watched.settle().await;
+            events_tx.send(Err(failure)).unwrap();
+
+            // Viewer receives JPEG frame over the channel and zero `error` messages.
+            let next = viewer.hear().await;
+            assert_eq!(
+                next["kind"], "frame",
+                "expected JPEG fallback frame, got {next}"
+            );
+            assert_eq!(next["data"], jpeg_b64);
+            drop(viewer);
+        };
+        let (served, ()) = tokio::join!(serving, drive);
+        assert_eq!(served, Ok(()));
+    });
+}
+
+/// Covers: story:12-39
+#[test]
+fn signal_without_webrtc_factory_falls_back_silently_to_jpeg() {
+    goodfetch_test_support::runtime().block_on(async {
+        let watched = Watched::new(&[Start::Answers]);
+        let (sock, mut viewer) = socket();
+        let serving = super::serve(
+            channel(&watched, Admission::of(None)),
+            sock,
+            std::future::pending(),
+        );
+        let jpeg_b64 = data_encoding::BASE64.encode(b"\xff\xd8linked-jpeg\xff\xd9");
+
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(viewer.hear().await["kind"], "opened");
+            assert_eq!(viewer.hear().await["kind"], "tabs");
+
+            viewer.say(&json!({
+                "kind": "signal",
+                "signal": { "step": "offer", "sdp": "v=0\r\nfake-offer" }
+            }));
+            watched.capture(0, &jpeg_b64);
+            watched.settle().await;
+
+            let next = viewer.hear().await;
+            assert_eq!(
+                next["kind"], "frame",
+                "linked engine must fall back cleanly to JPEG: {next}"
+            );
+            assert_eq!(next["data"], jpeg_b64);
+            drop(viewer);
+        };
+        let (served, ()) = tokio::join!(serving, drive);
+        assert_eq!(served, Ok(()));
+    });
 }

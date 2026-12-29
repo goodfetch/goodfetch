@@ -15370,6 +15370,17 @@
       ]
     },
     {
+      "id": "setting:live_view.webrtc.ice_servers",
+      "kind": "setting",
+      "area": 12,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:locator.test_id_attribute",
       "kind": "setting",
       "area": 5,
@@ -25075,6 +25086,17 @@
     },
     {
       "id": "story:12-38",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-39",
       "kind": "story",
       "area": 12,
       "milestone": "M3 Browser automation",

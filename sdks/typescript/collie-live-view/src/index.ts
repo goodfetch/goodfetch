@@ -38,6 +38,7 @@ export {
   type LiveViewPress,
   type LiveViewReleaseReason,
   type LiveViewScreen,
+  type LiveViewSignal,
   type LiveViewTab,
   type LiveViewTier,
   type LiveViewViewerMessage,

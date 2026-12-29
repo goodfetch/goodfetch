@@ -13,7 +13,7 @@ readme = "README.md"
 # The executable's own dependencies (ADR 0094): `cargo install
 # goodfetch-collie --locked --features executable` builds Collie's
 # executable; a program embedding the crate never compiles them.
-executable = ["dep:clap", "dep:goodfetch-conformance", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
+executable = ["dep:clap", "dep:goodfetch-conformance", "dep:goodfetch-live-view", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
 # The program's OpenTelemetry context, read from its current `tracing` span
 # through `tracing-opentelemetry`, in each request it sends (ADR 0132);
 # without it, a request carries none. The engine, which the SDK links,
@@ -43,6 +43,9 @@ goodfetch-engine.workspace = true
 # Offline `document.convert` validation, conversion, and projection (spec #5152;
 # already linked transitively via `goodfetch-page`, adding zero executable size).
 goodfetch-extractor.workspace = true
+# Live view WebRTC VP8 video streaming for the executable (omitted from linked
+# SDK engines, ADRs 0031, 0087 and 0130).
+goodfetch-live-view = { workspace = true, optional = true }
 goodfetch-mcp = { workspace = true, optional = true }
 goodfetch-notification.workspace = true
 goodfetch-page.workspace = true
@@ -190,6 +193,8 @@ prost.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros"] }
 # A WebSocket Client of `daemon run` (tests/it/websocket.rs).
 tungstenite.workspace = true
+# Independent remote WebRTC viewer peer for Live view VP8 executable ITs (issue #999).
+str0m = { workspace = true, features = ["rust-crypto"] }
 zip = { workspace = true, features = ["deflate-flate2"] }
 # The Secret tests plant a value through each provider's real interface
 # (tests/it/secrets.rs): an age file for the encrypted local file, and the

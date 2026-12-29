@@ -40,8 +40,20 @@ RESYNC = "events.resync"
 _logger = logging.getLogger(CLIENT_LOGGER)
 
 
+class _Entry:
+    """One active Subscription key (`None` global, or a Run ID) and its readers."""
+
+    def __init__(self, current: _Open) -> None:
+        self.current = current
+        self.readers: dict[Reader, None] = {}
+
+
 class SharedSubscription:
-    """One Connection's Subscription, shared by the listeners that read it."""
+    """One Connection's shared Subscriptions, keyed by optional `Run ID` (ADR 0055).
+
+    `None` keeps a local global Subscription with no peer-to-peer fan-out; a
+    `str` Run ID opens one shared `events.subscribe { run_id }` per active Run.
+    """
 
     def __init__(self, connection: Streams, listener_queue: int) -> None:
         """Sends nothing until a reader joins.
@@ -51,43 +63,52 @@ class SharedSubscription:
         self._connection = connection
         self.listener_queue = listener_queue
         """How many events each listener's own queue holds, the one it has included."""
-        self._readers: dict[Reader, None] = {}
-        self._current: _Open | None = None
+        self._entries: dict[str | None, _Entry] = {}
 
-    async def join(self, reader: Reader) -> None:
-        """Adds `reader`, sending the Subscription with credits when none is in flight.
+    async def join(self, reader: Reader, *, run_id: str | None = None) -> None:
+        """Adds `reader` under `run_id`, opening the Subscription if none is live.
 
-        It returns once they are written, or once the Subscription ended,
-        which `reader` then heard.
+        It returns once its first credits are written, or once the Subscription
+        ended, which `reader` then heard.
         """
-        self._readers[reader] = None
-        current = self._current
-        if current is None:
-            current = _Open(self, self._connection)
-            self._current = current
+        entry = self._entries.get(run_id)
+        if entry is None:
+            current = _Open(self, self._connection, run_id=run_id)
+            entry = _Entry(current)
+            self._entries[run_id] = entry
+            entry.readers[reader] = None
             spawner()(current.run)
+        else:
+            entry.readers[reader] = None
+            current = entry.current
         await current.ready.wait()
 
-    async def leave(self, reader: Reader) -> None:
-        """Removes `reader`; once none is left, cancels the Subscription.
+    async def leave(self, reader: Reader, *, run_id: str | None = None) -> None:
+        """Removes `reader` under `run_id`; cancels the Subscription when empty.
 
         It returns once the cancel is written. Removing it again changes
         nothing.
         """
-        if reader not in self._readers:
+        entry = self._entries.get(run_id)
+        if entry is None or reader not in entry.readers:
             return
-        del self._readers[reader]
-        if self._readers:
+        del entry.readers[reader]
+        if entry.readers:
             return
-        current, self._current = self._current, None
-        if current is None:
-            return
+        del self._entries[run_id]
+        current = entry.current
         current.stop()
         with anyio.CancelScope(shield=True):
             await current.done.wait()
 
     def received(self, current: _Open, params: object) -> None:
         """Gives each event of a batch's credit back, then hands it to its readers."""
+        entry = self._entries.get(current.run_id)
+        readers = (
+            list(entry.readers)
+            if entry is not None and entry.current is current
+            else []
+        )
         for event, data in batch_of(params):
             if event == RESYNC:
                 _logger.warning(
@@ -96,7 +117,7 @@ class SharedSubscription:
                     " listener may have missed pages its `pages()` lists"
                 )
             current.settle()
-            for reader in list(self._readers):
+            for reader in readers:
                 if reader.takes(event, data):
                     reader.take(data)
 
@@ -105,11 +126,12 @@ class SharedSubscription:
 
         The next to join sends another.
         """
-        if self._current is not current:
+        entry = self._entries.get(current.run_id)
+        if entry is None or entry.current is not current:
             return
-        self._current = None
-        readers = list(self._readers)
-        self._readers = {}
+        del self._entries[current.run_id]
+        readers = list(entry.readers)
+        entry.readers.clear()
         for reader in readers:
             reader.ended(error)
 
@@ -117,9 +139,16 @@ class SharedSubscription:
 class _Open:
     """The Subscription in flight: its call, its credits and its cancel."""
 
-    def __init__(self, shared: SharedSubscription, connection: Streams) -> None:
+    def __init__(
+        self,
+        shared: SharedSubscription,
+        connection: Streams,
+        *,
+        run_id: str | None = None,
+    ) -> None:
         self._shared = shared
         self._connection = connection
+        self.run_id = run_id
         self._id: int | None = None
         self._stopping = False
         self._regranting = Regranting()
@@ -148,6 +177,9 @@ class _Open:
     async def run(self) -> None:
         """Sends `events.subscribe` and grants its credits until it ends."""
         error: GoodfetchError | None = None
+        params: dict[str, object] = (
+            {} if self.run_id is None else {"run_id": self.run_id}
+        )
         try:
             async with anyio.create_task_group() as group:
                 group.start_soon(self._grant_all)
@@ -156,7 +188,7 @@ class _Open:
                 with self._call, untraced():
                     try:
                         await self._connection.stream(
-                            "events.subscribe", {}, self._notified, sent=self._sent
+                            "events.subscribe", params, self._notified, sent=self._sent
                         )
                     except GoodfetchError as failure:
                         error = failure

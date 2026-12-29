@@ -201,6 +201,7 @@ impl Calls {
             let Pending {
                 mut waiting,
                 engine_keeps,
+                first_dispatched_timeout_ms,
                 again,
             } = call;
             let ticket = waiting.permit.ticket;
@@ -224,6 +225,7 @@ impl Calls {
                     waiting,
                     on_sent: None,
                     credits: None,
+                    first_dispatched_timeout_ms,
                     streams_itself: false,
                     resend: true,
                 },
@@ -319,6 +321,7 @@ pub(super) async fn relink(
                 writes,
                 said,
             }) => {
+                relinking.note_instance(said.engine_instance.clone());
                 calls.relinked(writes, said);
                 relinking.reached();
                 return Ok(input);

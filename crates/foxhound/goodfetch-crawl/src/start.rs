@@ -939,6 +939,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_report_part(Arc::new(crate::completeness::StoppedParts))
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
         .with_run_of_call(Arc::new(tiers))
+        .with_run_of_call(Arc::new(goodfetch_dataset::ExportRunOfCall))
         .with_attempt_staging(Arc::new(crawls))
         .with_sampled_folder(
             goodfetch_engine::StorageHolds::from_shared_type(

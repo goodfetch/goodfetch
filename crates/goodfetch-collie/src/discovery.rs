@@ -460,13 +460,13 @@ pub(crate) fn resolve_connect_timeout_with_project(
     base.with_project(project.and_then(ProjectFile::connect_timeout))
 }
 
-/// Resolves and strictly validates `timeout.connect` for MCP startup from
-/// `goodfetch.toml` upward from `cwd`, falling back to the 30-second protocol
-/// default when no `goodfetch.toml` sets it (ADRs 0080 and 0083).
+/// Resolves and strictly validates `timeout.connect` from `goodfetch.toml`
+/// upward from `cwd`, falling back to the 30-second protocol default when no
+/// `goodfetch.toml` sets it (ADRs 0080 and 0083).
 /// `timeout.connect` has `Authority::ProjectFileAlone`, so machine settings
 /// never override it.
 #[cfg(feature = "executable")]
-pub(crate) fn resolve_mcp_connect_timeout(
+pub(crate) fn resolve_project_connect_timeout(
     cwd: io::Result<PathBuf>,
 ) -> Result<ConnectTimeout, Error> {
     let project = read_project_from_dir(cwd)?;

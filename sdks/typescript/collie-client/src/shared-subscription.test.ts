@@ -6,14 +6,15 @@
 // stalled listener delays no other and, past its queue's bound, ends with
 // `listener_events_lost` once it got the events it held.
 import { describe, expect, onTestFinished, test } from "vitest";
+import { playedEngine } from "../tests/helpers/played-engine.ts";
 import type { Stream } from "./client-connection.ts";
 import type { Listener } from "./handle.ts";
-import { ListenerEventsLostError } from "./generated/errors.ts";
+import { ClosedError, ListenerEventsLostError, RunMovedError } from "./generated/errors.ts";
 import { MAX_LISTENER_QUEUE, subscribePublished } from "./listeners.ts";
 import type { Logger } from "./logger.ts";
-import type { ChannelOpenOptions } from "./rpc.ts";
+import { Channel, type ChannelOpenOptions, type ChannelOwner } from "./rpc.ts";
 import { SharedSubscription } from "./shared-subscription.ts";
-import type { StreamedEvent } from "./stream.ts";
+import { subscribeEvents, type StreamedEvent } from "./stream.ts";
 
 /** A call faked here: what it was sent with, its grants, and how it answers. */
 interface Faked {
@@ -424,5 +425,387 @@ describe("a listener of published events", () => {
       retryable: false,
       details: { event: "session.page", lost: 2 },
     });
+  });
+
+  test("keys SharedSubscription by optional runId, keeping global local and isolating per-Run subscriptions", async () => {
+    const subscriptions: Array<{
+      readonly runId: string | undefined;
+      readonly options: ChannelOpenOptions;
+      readonly granted: number[];
+      readonly cancelled: () => boolean;
+    }> = [];
+    const shared = new SharedSubscription(
+      (options, runId) => {
+        const granted: number[] = [];
+        const { promise, reject } = Promise.withResolvers<unknown>();
+        options.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+        subscriptions.push({
+          runId,
+          options,
+          granted,
+          cancelled: () => options.signal?.aborted === true,
+        });
+        return { result: promise, grant: (credits) => granted.push(credits) };
+      },
+      undefined,
+      MAX_LISTENER_QUEUE,
+    );
+
+    const globalEvents: StreamedEvent[] = [];
+    const run1A: StreamedEvent[] = [];
+    const run1B: StreamedEvent[] = [];
+    const run2Events: StreamedEvent[] = [];
+
+    const leaveGlobal = shared.join({
+      takes: () => true,
+      take: (event) => globalEvents.push(event),
+      ended: () => undefined,
+    });
+    const leaveRun1A = shared.join(
+      {
+        takes: () => true,
+        take: (event) => run1A.push(event),
+        ended: () => undefined,
+      },
+      "run-1",
+    );
+    const leaveRun1B = shared.join(
+      {
+        takes: () => true,
+        take: (event) => run1B.push(event),
+        ended: () => undefined,
+      },
+      "run-1",
+    );
+    const leaveRun2 = shared.join(
+      {
+        takes: () => true,
+        take: (event) => run2Events.push(event),
+        ended: () => undefined,
+      },
+      "run-2",
+    );
+
+    expect(subscriptions.map((entry) => entry.runId)).toEqual([undefined, "run-1", "run-2"]);
+
+    subscriptions[0]?.options.notified?.("$/events", {
+      id: 0,
+      events: [{ position: 1, event: "global.ev", data: {} }],
+    });
+    subscriptions[1]?.options.notified?.("$/events", {
+      id: 1,
+      events: [{ position: 2, event: "session.page", data: { run_id: "run-1" } }],
+    });
+    subscriptions[2]?.options.notified?.("$/events", {
+      id: 2,
+      events: [{ position: 3, event: "session.page", data: { run_id: "run-2" } }],
+    });
+
+    expect(globalEvents).toHaveLength(1);
+    expect(run1A).toHaveLength(1);
+    expect(run1B).toHaveLength(1);
+    expect(run2Events).toHaveLength(1);
+
+    // Leaving first reader of run-1 keeps run-1 subscription open; leaving second cancels only run-1.
+    leaveRun1A();
+    expect(subscriptions[1]?.cancelled()).toBe(false);
+    leaveRun1B();
+    expect(subscriptions[1]?.cancelled()).toBe(true);
+    expect(subscriptions[0]?.cancelled()).toBe(false);
+    expect(subscriptions[2]?.cancelled()).toBe(false);
+
+    leaveGlobal();
+    leaveRun2();
+    expect(subscriptions[0]?.cancelled()).toBe(true);
+    expect(subscriptions[2]?.cancelled()).toBe(true);
+    await settled();
+  });
+});
+
+function testOwner(onEnded?: () => void): ChannelOwner {
+  return {
+    operationNames: {},
+    ended: () => {
+      onEnded?.();
+      return Promise.resolve(new ClosedError("the transport ended"));
+    },
+    failure: (error) => {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "data" in error &&
+        typeof error.data === "object" &&
+        error.data !== null &&
+        "code" in error.data &&
+        error.data.code === "run_moved"
+      ) {
+        const rawDetails = "details" in error.data ? error.data.details : undefined;
+        const details =
+          typeof rawDetails === "object" && rawDetails !== null && !Array.isArray(rawDetails)
+            ? Object.fromEntries(Object.entries(rawDetails))
+            : undefined;
+        return new RunMovedError("run moved", { details });
+      }
+      return new ClosedError("the engine failed the call");
+    },
+  };
+}
+
+describe("subscribeEvents Run-scoped StreamRedirect and mid-stream primary re-issue", () => {
+  test("follows single-hop StreamRedirect carrying after, delivers events.resync, and closes temp channel on cancel", async () => {
+    const primary = playedEngine();
+    const target = playedEngine();
+    const primaryChannel = new Channel(primary.transport, testOwner());
+    let targetClosed = false;
+    onTestFinished(async () => {
+      primary.end();
+      target.end();
+      await primaryChannel.ended;
+    });
+
+    const received: StreamedEvent[] = [];
+    const controller = new AbortController();
+    const sub = subscribeEvents(primaryChannel, {
+      runId: "run-42",
+      signal: controller.signal,
+      engineInstance: () => "eng-primary",
+      redirect: async (url) => {
+        expect(url).toBe("ws://127.0.0.1:19001");
+        let transportEnded = false;
+        const targetChannel = new Channel(
+          target.transport,
+          testOwner(() => {
+            transportEnded = true;
+          }),
+        );
+        return {
+          channel: targetChannel,
+          engineInstance: "eng-target",
+          transportEnded: () => transportEnded,
+          close: async () => {
+            targetClosed = true;
+            await targetChannel.close();
+          },
+        };
+      },
+      received: (events) => received.push(...events),
+    });
+    sub.grant(16);
+
+    const firstReq = await primary.next();
+    expect(firstReq).toMatchObject({
+      method: "events.subscribe",
+      params: { run_id: "run-42" },
+    });
+    const firstCredit = await primary.next();
+    expect(firstCredit).toMatchObject({
+      method: "$/credit",
+      params: { id: firstReq["id"], credits: 16 },
+    });
+
+    // Primary emits one event then redirects to eng-target.
+    primary.send({
+      method: "$/events",
+      params: {
+        id: firstReq["id"],
+        events: [{ position: 5, event: "session.page", data: { page_id: "p0" } }],
+      },
+    });
+    primary.send({
+      id: firstReq["id"],
+      result: { redirect: { owner: "member-b", url: "ws://127.0.0.1:19001" } },
+    });
+
+    // Target receives run_id + after carrying eng-primary position 5, plus 15 remaining credits.
+    const redirReq = await target.next();
+    expect(redirReq).toMatchObject({
+      method: "events.subscribe",
+      params: {
+        run_id: "run-42",
+        after: { engine_instance: "eng-primary", position: 5 },
+      },
+    });
+    const redirCredit = await target.next();
+    expect(redirCredit).toMatchObject({
+      method: "$/credit",
+      params: { id: redirReq["id"], credits: 15 },
+    });
+
+    // Target emits events.resync (distinct EngineInstance) + live event.
+    target.send({
+      method: "$/events",
+      params: {
+        id: redirReq["id"],
+        events: [
+          { position: 1, event: "events.resync", data: {} },
+          { position: 2, event: "session.page", data: { page_id: "p1" } },
+        ],
+      },
+    });
+    await settled();
+    expect(received.map((ev) => ev.event)).toEqual([
+      "session.page",
+      "events.resync",
+      "session.page",
+    ]);
+
+    // Cancelling closes the temporary redirected channel cleanly.
+    controller.abort(new Error("done"));
+    await sub.ended;
+    expect(targetClosed).toBe(true);
+  });
+
+  test("fails closed on global StreamRedirect and on a second consecutive StreamRedirect", async () => {
+    // 1) Global subscription (no runId) must reject StreamRedirect without dialing.
+    const globalEngine = playedEngine();
+    const globalChannel = new Channel(globalEngine.transport, testOwner());
+    onTestFinished(async () => {
+      globalEngine.end();
+      await globalChannel.ended;
+    });
+    let dialedGlobal = 0;
+    const globalSub = subscribeEvents(globalChannel, {
+      redirect: async () => {
+        dialedGlobal += 1;
+        throw new Error("must not dial for global subscription");
+      },
+      received: () => undefined,
+    });
+    const globalReq = await globalEngine.next();
+    globalEngine.send({
+      id: globalReq["id"],
+      result: { redirect: { owner: "member-b", url: "ws://127.0.0.1:19002" } },
+    });
+    const globalOutcome = await globalSub.ended;
+    expect(globalOutcome).toBeInstanceOf(RunMovedError);
+    expect(dialedGlobal).toBe(0);
+
+    // 2) Second consecutive StreamRedirect on the redirected channel fails closed and closes temp channel.
+    const primary = playedEngine();
+    const target = playedEngine();
+    const primaryChannel = new Channel(primary.transport, testOwner());
+    let tempClosed = false;
+    let dials = 0;
+    onTestFinished(async () => {
+      primary.end();
+      target.end();
+      await primaryChannel.ended;
+    });
+    const sub = subscribeEvents(primaryChannel, {
+      runId: "run-loop",
+      engineInstance: () => "eng-a",
+      redirect: async () => {
+        dials += 1;
+        const targetChannel = new Channel(target.transport, testOwner());
+        return {
+          channel: targetChannel,
+          engineInstance: "eng-b",
+          close: async () => {
+            tempClosed = true;
+            await targetChannel.close();
+          },
+        };
+      },
+      received: () => undefined,
+    });
+    const req1 = await primary.next();
+    primary.send({
+      id: req1["id"],
+      result: { redirect: { owner: "member-b", url: "ws://127.0.0.1:19002" } },
+    });
+    const req2 = await target.next();
+    target.send({
+      id: req2["id"],
+      result: { redirect: { owner: "member-c", url: "ws://127.0.0.1:19003" } },
+    });
+    const outcome = await sub.ended;
+    expect(outcome).toBeInstanceOf(RunMovedError);
+    expect(dials).toBe(1);
+    expect(tempClosed).toBe(true);
+  });
+
+  test("re-issues events.subscribe { run_id, after } on primary when a redirected subscription drops mid-stream", async () => {
+    const primary = playedEngine();
+    const target = playedEngine();
+    const primaryChannel = new Channel(primary.transport, testOwner());
+    let tempClosed = false;
+    onTestFinished(async () => {
+      primary.end();
+      target.end();
+      await primaryChannel.ended;
+    });
+
+    const received: StreamedEvent[] = [];
+    const sub = subscribeEvents(primaryChannel, {
+      runId: "run-reissue",
+      engineInstance: () => "eng-primary",
+      redirect: async () => {
+        let transportEnded = false;
+        const targetChannel = new Channel(
+          target.transport,
+          testOwner(() => {
+            transportEnded = true;
+          }),
+        );
+        return {
+          channel: targetChannel,
+          engineInstance: "eng-target",
+          transportEnded: () => transportEnded,
+          close: async () => {
+            tempClosed = true;
+            await targetChannel.close();
+          },
+        };
+      },
+      received: (events) => received.push(...events),
+    });
+    sub.grant(16);
+
+    const req1 = await primary.next();
+    await primary.next(); // $/credit 16
+    primary.send({
+      id: req1["id"],
+      result: { redirect: { owner: "member-b", url: "ws://127.0.0.1:19004" } },
+    });
+
+    const targetReq = await target.next();
+    await target.next(); // $/credit 16
+    target.send({
+      method: "$/events",
+      params: {
+        id: targetReq["id"],
+        events: [{ position: 9, event: "session.page", data: { page_id: "p9" } }],
+      },
+    });
+    await settled();
+
+    // Drop the redirected transport mid-stream -> must re-issue on primary with run_id + after eng-target:9.
+    target.end();
+
+    const reissued = await primary.next();
+    expect(reissued).toMatchObject({
+      method: "events.subscribe",
+      params: {
+        run_id: "run-reissue",
+        after: { engine_instance: "eng-target", position: 9 },
+      },
+    });
+    const reissuedCredit = await primary.next();
+    expect(reissuedCredit).toMatchObject({
+      method: "$/credit",
+      params: { id: reissued["id"], credits: 15 },
+    });
+    expect(tempClosed).toBe(true);
+
+    primary.send({
+      method: "$/events",
+      params: {
+        id: reissued["id"],
+        events: [{ position: 10, event: "session.page", data: { page_id: "p10" } }],
+      },
+    });
+    primary.send({ id: reissued["id"], result: {} });
+    await sub.ended;
+    expect(received.map((ev) => ev.position)).toEqual([9, 10]);
   });
 });

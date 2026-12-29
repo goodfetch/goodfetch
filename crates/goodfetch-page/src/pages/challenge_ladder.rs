@@ -826,7 +826,9 @@ impl Pages {
                     }
                 };
                 let arrived_doc = match events {
-                    Some(events) => arrival::arrived(page_id, arrived, events).await,
+                    Some(events) => {
+                        arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+                    }
                     None => match arrived {
                         Arrived::Document(doc) => doc.map(|doc| *doc),
                         Arrived::Download { .. } => None,

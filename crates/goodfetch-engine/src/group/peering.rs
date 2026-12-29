@@ -783,6 +783,14 @@ impl crate::engine_context::GroupRouter for GroupRouterImpl {
         Box::pin(async move { peering.route_unary_call(call, run_id, placement).await })
     }
 
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: goodfetch_protocol::run::RunId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.verify_streaming_run_ownership(&run_id).await })
+    }
+
     fn route_events(
         &self,
         run_id: goodfetch_protocol::run::RunId,
@@ -1236,6 +1244,7 @@ impl Peering {
     pub(super) fn on_member_removed(&self, member: &str) {
         self.close_links_for_member(member);
         self.directory.remove(member);
+        self.route_cache.invalidate_member(member);
         self.leadership.lock().on_member_removed(member);
         self.notify_control_state();
         if self.services.group_membership_hooks().is_empty() {

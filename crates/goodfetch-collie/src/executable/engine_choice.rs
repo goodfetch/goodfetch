@@ -40,21 +40,35 @@
 //! Daemon client, [`Machine`]'s, which the `daemon` commands open their
 //! Connections through too, listening for no interrupt, so `SIGINT` keeps
 //! its default.
+mod input;
+mod redirect;
+
+use goodfetch_collie_client::ConnectTimeout;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, Connection, Network};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::catalog::{Operation, Product};
 use goodfetch_protocol::connection::{CANCEL, CancelParams, HELLO, HelloParams};
-use goodfetch_protocol::events::CREDIT;
+use goodfetch_protocol::events::{
+    CREDIT, EVENTS, EVENTS_SUBSCRIBE, EventBatch, LastRead, StreamRedirect, SubscriptionEnded,
+};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
 use serde_json::{Map, Value};
-use tokio::sync::mpsc;
 
-use super::daemon::{Machine, NotOpened, Wanted};
+use self::input::ready_values;
+pub use self::input::{Input, ReadValues, Values};
+
+use self::redirect::{
+    DaemonRedirectConfig, REDIRECT_CALL_ID, open_redirected_link, run_moved_advertise_url,
+    stream_redirect_error,
+};
+use super::daemon::{DaemonTarget, Machine, NotOpened, Wanted};
 use super::exit_codes;
 pub(super) use super::link::Link;
 pub use super::link::{Failed, Interrupt, connection_lost, unreachable};
-use super::link::{Interrupts, Opening, Turn, hello, notification, request, unanswered};
+use super::link::{
+    Interrupts, Opening, Turn, connection_lost_at, hello, notification, request, unanswered,
+};
 use crate::runtime::{self, Threads};
 
 /// The id of the command's call.
@@ -177,114 +191,6 @@ pub struct Next {
     pub followed: bool,
 }
 
-/// The stream of values a call takes from the Client (ADR 0024): the
-/// credits the engine grants the call with `$/credit` are spent on
-/// notifications `method`, each listing in `field` the values ready, never
-/// more than the credits left, `end` set with the last. The command keeps
-/// listening for an interrupt and for the engine while it waits for one.
-pub struct Input<'a> {
-    /// The notification that carries the values, such as `$/seeds`.
-    pub method: &'a str,
-    /// The field of it that lists them.
-    pub field: &'a str,
-    /// Where they come from.
-    pub values: Values<'a>,
-}
-
-/// Where the values of a call that takes a stream come from.
-pub enum Values<'a> {
-    /// Values the command holds already, sent in order.
-    Held(&'a mut dyn Iterator<Item = Value>),
-    /// Values read as they come, such as stdin's lines.
-    Read(&'a mut ReadValues),
-}
-
-/// Values a reader that blocks, such as one of stdin, sends as it reads
-/// them, on a tracked blocking thread the call starts (STYLE.md), into a
-/// bounded channel: they end once the reader returns.
-pub struct ReadValues {
-    reader: Option<Reader>,
-    receiver: Option<mpsc::Receiver<Value>>,
-}
-
-/// A reader of values: it sends each into the channel it is given, and
-/// returns at their end, or once the channel's receiver is gone.
-type Reader = Box<dyn FnOnce(mpsc::Sender<Value>) + Send>;
-
-/// How many values read ahead a [`ReadValues`] holds before its reader
-/// waits: a `$/seeds` batch's worth (`run.add_seeds`' credits).
-const READ_AHEAD: usize = 256;
-
-impl ReadValues {
-    /// The values `reader` sends, read once the call starts.
-    pub fn new(reader: impl FnOnce(mpsc::Sender<Value>) + Send + 'static) -> Self {
-        Self {
-            reader: Some(Box::new(reader)),
-            receiver: None,
-        }
-    }
-
-    /// The next value, once it comes; none at their end, or before the
-    /// reader started.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no value.
-    pub(super) async fn next(&mut self) -> Option<Value> {
-        self.receiver.as_mut()?.recv().await
-    }
-
-    /// Starts the reader on a blocking thread of `owner`, once.
-    pub(super) fn start(&mut self, owner: &TaskOwner) {
-        let Some(reader) = self.reader.take() else {
-            return;
-        };
-        let (sender, receiver) = mpsc::channel(READ_AHEAD);
-        self.receiver = Some(receiver);
-        let reading = owner.child();
-        owner.spawn(async move { reading.blocking(move || reader(sender)).await });
-    }
-
-    /// Reads at least one and at most `most` values from the background reader,
-    /// returning whether the reader ended.
-    async fn ready(&mut self, most: usize) -> (Vec<Value>, bool) {
-        let Some(receiver) = self.receiver.as_mut() else {
-            return (Vec::new(), true);
-        };
-        let Some(first) = receiver.recv().await else {
-            return (Vec::new(), true);
-        };
-        let mut taken = vec![first];
-        while taken.len() < most {
-            match receiver.try_recv() {
-                Ok(value) => taken.push(value),
-                Err(mpsc::error::TryRecvError::Empty) => return (taken, false),
-                Err(mpsc::error::TryRecvError::Disconnected) => return (taken, true),
-            }
-        }
-        (taken, false)
-    }
-}
-
-impl Values<'_> {
-    /// The values ready, at least one and at most `most`, waiting for the
-    /// first; and whether they are the last.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no value.
-    async fn ready(&mut self, most: usize) -> (Vec<Value>, bool) {
-        match self {
-            Self::Held(values) => {
-                let taken: Vec<Value> = (&mut **values).take(most).collect();
-                let end = taken.len() < most;
-                (taken, end)
-            }
-            Self::Read(read) => read.ready(most).await,
-        }
-    }
-}
-
 /// The one call a command makes, or, for a call that answers page by page,
 /// the calls of its pages, on one Connection.
 pub struct CommandCall<'a> {
@@ -390,7 +296,9 @@ pub fn call(
         needs,
         reach,
         reads,
-        async move |link: &mut Link| run_call(link, call).await,
+        async move |link: &mut Link, redirect: Option<DaemonRedirectConfig>| {
+            run_call(link, call, redirect).await
+        },
     )
 }
 
@@ -416,7 +324,9 @@ pub(super) fn converse<T>(
         needs,
         reach,
         true,
-        async move |link: &mut Link| Answer::from(conversation(link).await),
+        async move |link: &mut Link, _redirect: Option<DaemonRedirectConfig>| {
+            Answer::from(conversation(link).await)
+        },
     )
     .into_result()
 }
@@ -428,19 +338,30 @@ pub(super) fn converse<T>(
 /// # Panics
 ///
 /// If Tokio cannot build its runtime.
-fn on<T>(
+fn on<T, F>(
     engine: &Engine,
     dependencies: Dependencies,
     needs: Product,
     reach: &EngineChoice<'_>,
     reads: bool,
-    conversation: impl AsyncFnOnce(&mut Link) -> Answer<T>,
-) -> Answer<T> {
+    conversation: F,
+) -> Answer<T>
+where
+    F: AsyncFnOnce(&mut Link, Option<DaemonRedirectConfig>) -> Answer<T>,
+{
     // Settings it cannot read leave their defaults here: the engine, or
     // the Daemon, refuses the call with their Error code.
     let threads = Threads::of(reach.machine.settings().ok());
-    let attached =
-        |conversation| on_attached(engine, dependencies, needs, threads, reads, conversation);
+    let attached = |conversation: F| {
+        on_attached(
+            engine,
+            dependencies,
+            needs,
+            threads,
+            reads,
+            async move |link| conversation(link, None).await,
+        )
+    };
     let start = match (reach.choice, reach.lifetime) {
         (Choice::Attached, _) => return attached(conversation),
         (Choice::Daemon, _) | (Choice::Auto, Lifetime::Lasting) => true,
@@ -480,8 +401,30 @@ fn on<T>(
             return attached(conversation);
         }
     };
+    let ca_file = match &found.target {
+        DaemonTarget::Tls {
+            ca_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        _ => crate::discovery::ca_file_of(reach.machine.environment),
+    };
+    let connect_timeout =
+        match crate::discovery::resolve_project_connect_timeout(std::env::current_dir()) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                (reach.warn)(&format!(
+                    "ignoring invalid project `timeout.connect` for Daemon redirects: {error}"
+                ));
+                ConnectTimeout::default()
+            }
+        };
+    let redirect = Some(DaemonRedirectConfig {
+        ca_file,
+        connect_timeout,
+        hello: hello(reach.machine.identity, needs, Some(&found.token)),
+    });
     let answer = runtime.block_on(async {
-        let answer = conversation(&mut link).await;
+        let answer = conversation(&mut link, redirect).await;
         link.close().await;
         answer
     });
@@ -587,6 +530,22 @@ async fn exchange<T>(
     }
 }
 
+struct CallStart<'a> {
+    id: i64,
+    method: &'a str,
+    params: Value,
+    cancellable: bool,
+    credited: bool,
+    is_stream_redirect: bool,
+}
+
+fn link_dropped(peer_label: Option<&str>, method: &str) -> Answer {
+    match peer_label {
+        Some(url) => Answer::Error(connection_lost_at(&url, method)),
+        None => closed(method),
+    }
+}
+
 /// Makes the call on the opened Connection and reads its answer; for a
 /// command that makes more than one call, makes each next call the
 /// pager asks for, and answers the last one's answer. At its first
@@ -597,36 +556,16 @@ async fn exchange<T>(
 /// id is null, the engine's answer to a message it could not read, such
 /// as one past its size limit, ends the command with that error: no
 /// answer to the call in flight follows it.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one loop reads every message of the command's calls; splitting it would pass its state between functions"
-)]
-async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
-    let mut id = CALL_ID;
-    let mut method = call.method;
-    link.set_method(call.method);
-    let mut cancellable = call.cancellable;
+async fn run_call(
+    link: &mut Link,
+    mut call: CommandCall<'_>,
+    redirect: Option<DaemonRedirectConfig>,
+) -> Answer {
     let params = std::mem::take(&mut call.params);
-    if !link.send(&request(id, method, params)).await {
-        return closed(method);
-    }
-    // Once the follower printed nothing more, what the call sends is
-    // no longer given it.
-    let mut abandoned = false;
     // A call that takes a stream grants the credits itself, and a
     // command that makes more than one call credits only those its
     // pager says are followed.
-    let mut credited = call.follower.is_some() && call.input.is_none() && call.pager.is_none();
-    if credited && !link.credit(id, CREDITS).await {
-        return closed(method);
-    }
-    let mut cancelled = None;
-    // The stopping call, once the first interrupt made one.
-    let mut stopping: Option<(i64, Interrupt)> = None;
-    // The credits the stream's call granted that its values have not
-    // spent yet, and whether its last values were sent.
-    let mut owed: usize = 0;
-    let mut input_ended = false;
+    let credited = call.follower.is_some() && call.input.is_none() && call.pager.is_none();
     let readers = TaskOwner::root(BlockingPolicy::Threads);
     if let Some(Input {
         values: Values::Read(read),
@@ -635,6 +574,60 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
     {
         read.start(&readers);
     }
+    let start = CallStart {
+        id: CALL_ID,
+        method: call.method,
+        params,
+        cancellable: call.cancellable,
+        credited,
+        is_stream_redirect: false,
+    };
+    run_call_on_link(link, &mut call, start, redirect.as_ref(), None).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single protocol loop drives primary and single-hop redirected CLI calls with shared interrupt, input, paging, and credit state"
+)]
+async fn run_call_on_link(
+    link: &mut Link,
+    call: &mut CommandCall<'_>,
+    start: CallStart<'_>,
+    redirect: Option<&DaemonRedirectConfig>,
+    peer_label: Option<&str>,
+) -> Answer {
+    let mut id = start.id;
+    let mut method = start.method;
+    link.set_method(method);
+    let mut cancellable = start.cancellable;
+    let mut credited = start.credited;
+    let run_id_for_error = start
+        .params
+        .get("run_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut saved_params = redirect.map(|_| start.params.clone());
+    if !link.send(&request(id, method, start.params)).await {
+        return link_dropped(peer_label, method);
+    }
+    if credited && !link.credit(id, CREDITS).await {
+        return link_dropped(peer_label, method);
+    }
+    // Once the follower printed nothing more, what the call sends is
+    // no longer given it.
+    let mut abandoned = false;
+    let mut cancelled = None;
+    // The stopping call, once the first interrupt made one.
+    let mut stopping: Option<(i64, Interrupt)> = None;
+    // The credits the stream's call granted that its values have not
+    // spent yet, and whether its last values were sent.
+    let mut owed: usize = 0;
+    let mut input_ended = false;
+    let mut input_sent = false;
+    let mut items_received = false;
+    let mut last_read: Option<LastRead> = None;
+
     loop {
         let wants_values = owed > 0 && !input_ended && cancelled.is_none() && stopping.is_none();
         match link
@@ -673,16 +666,17 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
                 let Some(input) = call.input.as_ref() else {
                     continue;
                 };
+                input_sent = true;
                 let mut batch = Map::new();
                 batch.insert("id".to_owned(), Value::from(id));
                 batch.insert(input.field.to_owned(), Value::Array(values));
                 batch.insert("end".to_owned(), Value::Bool(end));
                 if !link.send(&notification(input.method, &batch)).await {
-                    return closed(method);
+                    return link_dropped(peer_label, method);
                 }
             }
             Turn::Message(message) => match message {
-                None => return closed(method),
+                None => return link_dropped(peer_label, method),
                 // The engine could not read a message the command
                 // sent, so the call it belongs to is never answered.
                 Some(Message::Error(failure)) if failure.id.is_none() => {
@@ -717,6 +711,57 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
                     if let Some(interrupt) = cancelled {
                         return Answer::Interrupted(interrupt);
                     }
+                    if (start.is_stream_redirect || method == EVENTS_SUBSCRIBE.name)
+                        && response.result.get("redirect").is_some()
+                        && let Ok(SubscriptionEnded {
+                            redirect: Some(StreamRedirect { url, owner }),
+                        }) = serde_json::from_value::<SubscriptionEnded>(response.result.clone())
+                    {
+                        let run_id = saved_params
+                            .as_ref()
+                            .and_then(|p| p.get("run_id").and_then(Value::as_str))
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| run_id_for_error.clone());
+                        let message = if peer_label.is_some() {
+                            format!(
+                                "The event Subscription redirected a second time to Group member `{owner}`."
+                            )
+                        } else {
+                            format!("The event Subscription redirected to Group member `{owner}`.")
+                        };
+                        let fallback_error =
+                            stream_redirect_error(run_id.as_deref(), &owner, &url, message);
+                        let Some(cfg) = redirect else {
+                            return Answer::Error(fallback_error);
+                        };
+                        if run_id.is_none() {
+                            return Answer::Error(fallback_error);
+                        }
+                        let mut next_params = saved_params.take().unwrap_or(Value::Null);
+                        if let Some(after) = last_read.take()
+                            && let Some(map) = next_params.as_object_mut()
+                            && let Ok(val) = serde_json::to_value(after)
+                        {
+                            map.insert("after".to_owned(), val);
+                        }
+                        return follow_redirected_call(
+                            link,
+                            cfg,
+                            call,
+                            &url,
+                            &fallback_error,
+                            CallStart {
+                                id: REDIRECT_CALL_ID,
+                                method,
+                                params: next_params,
+                                cancellable,
+                                credited,
+                                is_stream_redirect: true,
+                            },
+                        )
+                        .await;
+                    }
                     let next = call
                         .pager
                         .as_mut()
@@ -728,16 +773,47 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
                     method = next.method;
                     link.set_method(next.method);
                     cancellable = next.cancellable;
+                    items_received = false;
+                    last_read = None;
+                    saved_params = redirect.map(|_| next.params.clone());
                     if !link.send(&request(id, method, next.params)).await {
-                        return closed(method);
+                        return link_dropped(peer_label, method);
                     }
                     credited = next.followed && call.follower.is_some();
                     if credited && !link.credit(id, CREDITS).await {
-                        return closed(method);
+                        return link_dropped(peer_label, method);
                     }
                 }
                 Some(Message::Error(failure)) if failure.id == Some(RequestId::Number(id)) => {
-                    return cancelled.map_or(Answer::Error(failure.error), Answer::Interrupted);
+                    if let Some(interrupt) = cancelled {
+                        return Answer::Interrupted(interrupt);
+                    }
+                    if !items_received
+                        && !input_sent
+                        && (method != EVENTS_SUBSCRIBE.name || run_id_for_error.is_some())
+                        && let Some(cfg) = redirect
+                        && let Some(advertise_url) = run_moved_advertise_url(&failure.error)
+                        && let Some(retry_params) = saved_params.take()
+                    {
+                        let url = advertise_url.to_owned();
+                        return follow_redirected_call(
+                            link,
+                            cfg,
+                            call,
+                            &url,
+                            &failure.error,
+                            CallStart {
+                                id: REDIRECT_CALL_ID,
+                                method,
+                                params: retry_params,
+                                cancellable,
+                                credited,
+                                is_stream_redirect: false,
+                            },
+                        )
+                        .await;
+                    }
+                    return Answer::Error(failure.error);
                 }
                 Some(Message::Notification(sent)) => {
                     let params = sent.params.unwrap_or(Value::Null);
@@ -752,12 +828,25 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
                     if abandoned {
                         continue;
                     }
+                    if redirect.is_some()
+                        && method == EVENTS_SUBSCRIBE.name
+                        && sent.method == EVENTS
+                        && let Ok(batch) = serde_json::from_value::<EventBatch>(params.clone())
+                        && let (Some(last), Some(instance)) =
+                            (batch.events.last(), link.engine_instance())
+                    {
+                        last_read = Some(LastRead {
+                            engine_instance: instance.clone(),
+                            position: last.position,
+                        });
+                    }
                     let Some(follower) = call.follower.as_mut() else {
                         continue;
                     };
+                    items_received = true;
                     if let Some(used) = follower(&sent.method, &params) {
                         if credited && used > 0 && !link.credit(id, used).await {
-                            return closed(method);
+                            return link_dropped(peer_label, method);
                         }
                     } else {
                         // It prints nothing more: the call stops, and
@@ -770,7 +859,7 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
                             },
                         );
                         if !cancellable || !link.send(&cancel).await {
-                            return closed(method);
+                            return link_dropped(peer_label, method);
                         }
                     }
                 }
@@ -780,13 +869,41 @@ async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
     }
 }
 
-/// The values of `input` ready to send, at most `most`, and whether they
-/// are the last; never for a call that takes none.
-async fn ready_values(input: Option<&mut Input<'_>>, most: usize) -> (Vec<Value>, bool) {
-    match input {
-        Some(input) => input.values.ready(most).await,
-        None => std::future::pending().await,
-    }
+async fn follow_redirected_call(
+    primary: &mut Link,
+    cfg: &DaemonRedirectConfig,
+    call: &mut CommandCall<'_>,
+    advertise_url: &str,
+    original_error: &ErrorObject,
+    start: CallStart<'_>,
+) -> Answer {
+    let mut redirected = match open_redirected_link(
+        cfg,
+        primary.take_interrupts(),
+        advertise_url,
+        original_error,
+        &start.params,
+    )
+    .await
+    {
+        Ok(link) => link,
+        Err(failed) => {
+            let (answer, interrupts) = *failed;
+            primary.restore_interrupts(interrupts);
+            return answer;
+        }
+    };
+    let answer = Box::pin(run_call_on_link(
+        &mut redirected,
+        call,
+        start,
+        None,
+        Some(advertise_url),
+    ))
+    .await;
+    redirected.close().await;
+    primary.restore_interrupts(redirected.take_interrupts());
+    answer
 }
 
 /// The answer of a call whose Connection ended before `method` was

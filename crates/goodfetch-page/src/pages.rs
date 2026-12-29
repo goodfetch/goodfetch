@@ -2418,7 +2418,9 @@ impl Pages {
             arrived,
             read_encoding,
         } = navigated?;
-        let Some(arrived) = arrival::arrived(page_id, arrived, events).await else {
+        let Some(arrived) =
+            arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+        else {
             return Ok(Navigated { response: None });
         };
         record_arrived_observation(&page, &arrived);

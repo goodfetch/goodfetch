@@ -250,9 +250,9 @@ fn refusal_classification_and_surface_fix_enrichment_match_adr_0098() {
 
 #[cfg(feature = "executable")]
 #[test]
-fn resolve_mcp_connect_timeout_defaults_and_reads_project() {
+fn resolve_project_connect_timeout_defaults_and_reads_project() {
     let dir = tempfile::tempdir().unwrap();
-    let default_timeout = resolve_mcp_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
+    let default_timeout = resolve_project_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(default_timeout.remaining(), Some(Duration::from_secs(30)));
 
     std::fs::write(
@@ -260,7 +260,7 @@ fn resolve_mcp_connect_timeout_defaults_and_reads_project() {
         "version = \"0.1\"\n\n[settings.timeout]\nconnect = 450\n",
     )
     .unwrap();
-    let project_timeout = resolve_mcp_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
+    let project_timeout = resolve_project_connect_timeout(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(
         project_timeout,
         ConnectTimeout::project(Duration::from_millis(450))

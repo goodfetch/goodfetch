@@ -21,6 +21,7 @@ export type {
   EventsSubscription,
   EventsSubscriptionOptions,
   LastRead,
+  RedirectedEventsChannel,
   StreamedEvent,
 } from "./stream.ts";
 export { errorOfReply } from "./errors.ts";

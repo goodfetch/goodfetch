@@ -10,10 +10,12 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 
-use goodfetch_engine::transport::{self, Connection, ConnectionReader, ConnectionWriter};
+use goodfetch_engine::transport::{self, Connection};
 use goodfetch_engine::{CallError, Identity};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{CONNECTION_LOST, HELLO, HelloParams, Surface};
+use goodfetch_protocol::connection::{
+    CONNECTION_LOST, EngineInstance, HELLO, HelloParams, Surface,
+};
 use goodfetch_protocol::daemon::{
     DAEMON_UNREACHABLE, DaemonEndpoint, DaemonToken, DaemonUnreachableDetails,
 };
@@ -23,7 +25,9 @@ use goodfetch_protocol::jsonrpc::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, Lines,
+};
 
 use super::exit_codes;
 use super::wire_record::{RECEIVED, SENT, record_wire};
@@ -203,10 +207,13 @@ pub(super) enum Turn<T> {
 /// The Client's end of the Connection: the one Daemon client, which a
 /// generated command and the `daemon` commands both open.
 pub(crate) struct Link {
-    lines: Lines<BufReader<ConnectionReader>>,
-    writer: ConnectionWriter,
+    lines: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
     /// The operation of the call in flight, or last made.
     method: String,
+    /// The engine instance returned in `hello`, used to build `after: LastRead`
+    /// when following an `events.subscribe` `StreamRedirect` (ADR 0055).
+    engine_instance: Option<EngineInstance>,
     /// The signals that interrupt the command, listened for from the
     /// Connection's opening to its end; none for a Link that leaves them
     /// to their default, as a `daemon` command's does.
@@ -218,10 +225,21 @@ impl Link {
     /// on the command's runtime.
     pub(super) fn of(connection: Connection, interrupts: Interrupts) -> Self {
         let (reader, writer) = connection.split();
+        Self::from_halves(Box::new(reader), Box::new(writer), interrupts)
+    }
+
+    /// Builds a [`Link`] over arbitrary split async streams (such as a
+    /// single-hop redirected WebSocket) reusing `interrupts` (ADR 0055).
+    pub(super) fn from_halves(
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
+        interrupts: Interrupts,
+    ) -> Self {
         Self {
             lines: BufReader::new(reader).lines(),
             writer,
             method: HELLO.to_owned(),
+            engine_instance: None,
             interrupts,
         }
     }
@@ -255,6 +273,24 @@ impl Link {
     /// Records `method` as the operation of the call now in flight.
     pub(super) fn set_method(&mut self, method: &str) {
         method.clone_into(&mut self.method);
+    }
+
+    /// The engine instance reported by `hello`, if available.
+    pub(super) fn engine_instance(&self) -> Option<&EngineInstance> {
+        self.engine_instance.as_ref()
+    }
+
+    /// Moves this Link's signal listener out (leaving [`Interrupts::none`])
+    /// so a single-hop redirected [`Link`] shares the exact same
+    /// `SIGINT`/`SIGTERM` handles without double-registering OS signal
+    /// listeners.
+    pub(super) fn take_interrupts(&mut self) -> Interrupts {
+        std::mem::replace(&mut self.interrupts, Interrupts::none())
+    }
+
+    /// Restores a signal listener previously moved via [`Self::take_interrupts`].
+    pub(super) fn restore_interrupts(&mut self, interrupts: Interrupts) {
+        self.interrupts = interrupts;
     }
 
     /// Closes the Connection.
@@ -352,21 +388,38 @@ impl Link {
         Failed::Unanswered(unanswered(&self.method))
     }
 
-    /// Says `hello` and reads its answer.
+    /// Says `hello` (request ID `0`) and reads its answer.
     pub(super) async fn hello(&mut self, hello: &HelloParams) -> Result<(), Opening> {
+        self.hello_with_id(HELLO_ID, hello).await
+    }
+
+    /// Says `hello` with explicit request ID `id` and reads its answer.
+    pub(super) async fn hello_with_id(
+        &mut self,
+        id: i64,
+        hello: &HelloParams,
+    ) -> Result<(), Opening> {
         let hello = serde_json::to_value(hello).expect("invariant: hello encodes");
-        if !self.send(&request(HELLO_ID, HELLO, hello)).await {
+        if !self.send(&request(id, HELLO, hello)).await {
             return Err(Opening::Gone);
         }
+        let expected = RequestId::Number(id);
         loop {
             tokio::select! {
                 interrupt = self.interrupts.next() => return Err(Opening::Interrupted(interrupt)),
                 message = next(&mut self.lines) => match message {
                     None => return Err(Opening::Gone),
-                    Some(Message::Response(response)) if response.id == RequestId::Number(HELLO_ID) => return Ok(()),
+                    Some(Message::Response(response)) if response.id == expected => {
+                        self.engine_instance = response
+                            .result
+                            .get("engine_instance")
+                            .and_then(Value::as_str)
+                            .map(EngineInstance::new);
+                        return Ok(());
+                    }
                     // An error whose id is null answers a message the
                     // engine could not read, which can only be `hello`.
-                    Some(Message::Error(failure)) if failure.id.is_none() || failure.id == Some(RequestId::Number(HELLO_ID)) => {
+                    Some(Message::Error(failure)) if failure.id.is_none() || failure.id.as_ref() == Some(&expected) => {
                         let handover = failure.error.data.details.get("handover").and_then(Value::as_bool);
                         return Err(if handover == Some(true) {
                             Opening::HandOver(failure.error)
@@ -403,7 +456,7 @@ impl Link {
 ///
 /// Dropping the future loses no message: `Lines::next_line` keeps a line
 /// it read part of.
-async fn next(lines: &mut Lines<BufReader<ConnectionReader>>) -> Option<Message> {
+async fn next(lines: &mut Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>) -> Option<Message> {
     loop {
         let line = lines.next_line().await.ok()??;
         if let Ok(message) = serde_json::from_str(&line) {
@@ -472,7 +525,7 @@ impl Interrupts {
     ///
     /// Dropping the future loses no signal.
     #[cfg(unix)]
-    async fn next(&mut self) -> Interrupt {
+    pub(super) async fn next(&mut self) -> Interrupt {
         tokio::select! {
             () = received(self.interrupt.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Interrupted,
             () = received(self.terminate.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Terminated,
@@ -485,7 +538,7 @@ impl Interrupts {
     ///
     /// Dropping the future loses no signal.
     #[cfg(windows)]
-    async fn next(&mut self) -> Interrupt {
+    pub(super) async fn next(&mut self) -> Interrupt {
         tokio::select! {
             () = received(self.ctrl_c.as_mut().map(tokio::signal::windows::CtrlC::recv)) => Interrupt::Interrupted,
             () = received(self.ctrl_break.as_mut().map(tokio::signal::windows::CtrlBreak::recv)) => Interrupt::Interrupted,

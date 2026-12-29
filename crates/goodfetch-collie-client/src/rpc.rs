@@ -29,10 +29,10 @@ mod admission;
 mod again;
 #[cfg(test)]
 mod tests;
+mod wire_types;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ use goodfetch_rpc_client::deadline::{
 };
 use goodfetch_rpc_client::in_flight::InFlightCap;
 pub(crate) use goodfetch_rpc_client::wire::WIRE_TIMEOUT;
-use goodfetch_rpc_client::wire::{cancel_notification, encode_line};
+use goodfetch_rpc_client::wire::cancel_notification;
 use goodfetch_rpc_client::write_queue::{self, Frame, WriteQueue, run_writer};
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -72,104 +72,12 @@ use crate::transport::{Exit, Link};
 pub use self::admission::DispatchEvidence;
 use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
 use self::again::{Again, Ended};
+use self::wire_types::encode_notification;
+pub(crate) use self::wire_types::{CallFailure, CallId, Heard, Outgoing, OutgoingParams};
 
 /// How long a Connection whose engine ended it waits to hear how, before
 /// its calls fail without that evidence, as the other SDKs wait.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-
-/// Params handed to [`Outgoing`]: owned on non-daemon connections (zero extra
-/// allocation), or shared via [`Arc`] on daemon connections so a `run_moved`
-/// redirect can resend them without deep-cloning [`Value`] on the happy path.
-pub(crate) enum OutgoingParams {
-    Owned(Value),
-    Shared(Arc<Value>),
-}
-
-impl Deref for OutgoingParams {
-    type Target = Value;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(value) => value,
-            Self::Shared(value) => value,
-        }
-    }
-}
-
-/// Encodes `notification` as one newline-terminated wire line, logging a
-/// warning and returning `None` if serialization fails.
-fn encode_notification(notification: &Notification) -> Option<Vec<u8>> {
-    if let Ok(line) = encode_line(notification) {
-        Some(line)
-    } else {
-        tracing::warn!(target: logging::CLIENT, method = %notification.method, "a notification that is no JSON was not sent");
-        None
-    }
-}
-
-/// What a call's caller hands the Connection's tasks.
-pub(crate) struct Outgoing {
-    /// The operation.
-    pub(crate) method: Arc<str>,
-    /// Its params.
-    pub(crate) params: OutgoingParams,
-    /// How long the call may wait, or `None` to wait for its reply as long
-    /// as the Connection lasts.
-    pub(crate) timeout: Option<Deadline>,
-    /// Where the reply goes.
-    pub(crate) reply: oneshot::Sender<Result<Value, Error>>,
-    /// Where a streaming call hears its id and its notifications, as many
-    /// at once as the credits it grants allow; none for a call that streams
-    /// nothing.
-    pub(crate) notified: Option<mpsc::Sender<Heard>>,
-    /// Fired once right after the call's wire line is enqueued; `None` for
-    /// calls that do not need a post-send hook. Kept separate from `notified`
-    /// so non-streaming calls never take on streaming relink or error semantics.
-    pub(crate) on_sent: Option<oneshot::Sender<()>>,
-    /// Authoritative dispatch evidence updated synchronously under the RPC
-    /// admission mutex when `Admission::dispatch` transitions this call from
-    /// queued to sent (`None` for ordinary calls).
-    pub(crate) dispatched: Option<DispatchEvidence>,
-    /// Whether its items come on the call itself, as a page's listener's,
-    /// not on the event stream: a new link resumes it only as `relink` says.
-    pub(crate) streams_itself: bool,
-    /// Whether reconnect may resend this call when `relink::resend` allows it
-    /// (ADR 0081). `false` suppresses automatic transport replay for selected
-    /// starts and selected stops.
-    pub(crate) resend: bool,
-}
-
-impl Outgoing {
-    fn refuse(self, error: Error) -> CallId {
-        let _gone = self.reply.send(Err(error.in_call(&self.method)));
-        CallId::default()
-    }
-}
-
-/// What a streaming call hears before its reply.
-#[derive(Debug)]
-pub(crate) enum Heard {
-    /// It was sent with this id.
-    Sent(i64),
-    /// The engine sent the notification `method` naming its id.
-    Notified {
-        /// The notification.
-        method: String,
-        /// Its params.
-        params: Value,
-    },
-}
-
-/// A call can be cancelled as soon as it is admitted. A refused call
-/// has no id, and only explicit cancellation stops a call.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CallId(Option<Ticket>);
-
-impl CallId {
-    pub(crate) fn get(&self) -> Option<i64> {
-        self.0.map(|ticket| ticket.id)
-    }
-}
 
 /// What the Connection's correlating task acts on.
 enum Command {
@@ -326,6 +234,11 @@ impl Sender {
         self.hand(Command::Close);
     }
 
+    /// Whether the Connection's admission state has already been closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     /// Hands `command` to the Connection's tasks, unless they ended or the
     /// calling process is not the opener, where they never run.
     fn hand(&self, command: Command) {
@@ -408,7 +321,7 @@ struct Ending {
 struct Waiting {
     permit: Permit,
     method: Arc<str>,
-    reply: oneshot::Sender<Result<Value, Error>>,
+    reply: oneshot::Sender<Result<Value, CallFailure>>,
     /// Its resolved local deadline, if any.
     deadline: Option<ActiveDeadline>,
     /// Armed timer handle in `Calls.deadlines`, if currently armed.
@@ -421,14 +334,14 @@ impl Waiting {
         self.timer_key
     }
 
-    fn resolve(self, outcome: Result<Value, Error>) {
+    fn resolve(self, outcome: Result<Value, CallFailure>) {
         drop(self.permit);
         let _gone = self.reply.send(outcome);
     }
 
     fn fail(self, error: Error) {
         let error = error.in_call(&self.method);
-        self.resolve(Err(error));
+        self.resolve(Err(CallFailure::plain(error)));
     }
 }
 
@@ -438,6 +351,8 @@ struct Pending {
     /// The deadline its engine keeps, re-armed if the link drops and the call
     /// is held for a new link.
     engine_keeps: Option<ActiveDeadline>,
+    /// Reduced explicit wire `timeout` (ms) written on first dispatch, if any.
+    first_dispatched_timeout_ms: Option<u64>,
     again: Option<Again>,
 }
 
@@ -447,6 +362,8 @@ struct Held {
     on_sent: Option<oneshot::Sender<()>>,
     /// The credits it is granted once sent, if any.
     credits: Option<u32>,
+    /// Reduced explicit wire `timeout` (ms) preserved across relink hold.
+    first_dispatched_timeout_ms: Option<u64>,
     streams_itself: bool,
     resend: bool,
 }
@@ -560,8 +477,10 @@ impl Calls {
             return;
         };
         let id_heard = again.is_some();
+        let mut first_dispatched_timeout_ms = held.first_dispatched_timeout_ms;
         if !id_heard && let Some(dispatched_at) = dispatched_at {
-            apply_queued_wire_timeout(&mut line, held.waiting.deadline.as_ref(), dispatched_at);
+            first_dispatched_timeout_ms =
+                apply_queued_wire_timeout(&mut line, held.waiting.deadline.as_ref(), dispatched_at);
         }
         if !id_heard && self.relinking.is_some() {
             again = Again::of(
@@ -620,6 +539,7 @@ impl Calls {
             Pending {
                 waiting,
                 engine_keeps,
+                first_dispatched_timeout_ms,
                 again,
             },
         );
@@ -796,7 +716,19 @@ impl Calls {
             return;
         };
         if let Some(call) = self.pending.remove(&id) {
+            let client_expires_at = call
+                .waiting
+                .deadline
+                .as_ref()
+                .filter(|deadline| deadline.kept_by == KeptBy::Client)
+                .map(|deadline| deadline.expires_at);
+            let first_dispatched_timeout_ms = call.first_dispatched_timeout_ms;
             self.deadlines.stop(call.waiting.timer_key());
+            let outcome = outcome.map_err(|error| CallFailure {
+                error,
+                first_dispatched_timeout_ms,
+                client_expires_at,
+            });
             call.waiting.resolve(outcome);
         } else {
             tracing::debug!(target: logging::CLIENT, id, "a reply to a call no longer waiting for it");

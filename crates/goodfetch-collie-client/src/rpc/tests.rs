@@ -20,7 +20,9 @@ use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
 use super::admission::{Admission, Commands, Inbox};
-use super::{Calls, Command, Deadline, DispatchEvidence, Outgoing, OutgoingParams, start};
+use super::{
+    CallFailure, Calls, Command, Deadline, DispatchEvidence, Outgoing, OutgoingParams, start,
+};
 use crate::handler::Streams;
 use crate::transport::Link;
 
@@ -109,7 +111,7 @@ fn frame_replace_line_keeps_unwritten_byte_count_exact() {
 
 fn engine_info_outgoing(
     index: u64,
-    reply: oneshot::Sender<Result<Value, crate::Error>>,
+    reply: oneshot::Sender<Result<Value, CallFailure>>,
 ) -> Outgoing {
     Outgoing {
         method: ENGINE_INFO.name.into(),
@@ -189,7 +191,7 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
         let answer1 = json!({"jsonrpc": "2.0", "id": id1, "result": {}}).to_string();
         calls.answer(&answer1, &streams);
 
-        let err2 = replied2.await.unwrap().unwrap_err();
+        let err2 = replied2.await.unwrap().unwrap_err().error;
         let details: DeadlineExceededDetails = err2.details().unwrap();
         assert_eq!(
             (
@@ -297,7 +299,7 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
         .unwrap();
         calls.relinked(writes2, said);
 
-        let err1 = replied_expired.await.unwrap().unwrap_err();
+        let err1 = replied_expired.await.unwrap().unwrap_err().error;
         let details: DeadlineExceededDetails = err1.details().unwrap();
         assert_eq!(
             (
@@ -552,7 +554,8 @@ fn inbox_wait_expiry_fails_unsent_before_dispatch() {
             let err = replied
                 .await
                 .unwrap()
-                .expect_err("inbox-expired call must fail");
+                .expect_err("inbox-expired call must fail")
+                .error;
             let details: DeadlineExceededDetails = err.details().unwrap();
             assert_eq!(
                 (
@@ -673,7 +676,8 @@ fn inbox_wait_counts_toward_in_flight_client_timeout() {
         let err_inflight = replied_inflight
             .await
             .unwrap()
-            .expect_err("in-flight client timeout must fire at 500ms total");
+            .expect_err("in-flight client timeout must fire at 500ms total")
+            .error;
         assert_eq!(err_inflight.code(), ErrorCode::DEADLINE_EXCEEDED);
     });
 }
@@ -718,12 +722,133 @@ fn non_tokio_thread_timed_submit_expires_in_inbox_while_relinking() {
         let err_bg = replied_bg
             .await
             .unwrap()
-            .expect_err("non-Tokio timed call expired in inbox while holding");
+            .expect_err("non-Tokio timed call expired in inbox while holding")
+            .error;
         let bg_details: DeadlineExceededDetails = err_bg.details().unwrap();
         assert_eq!(
             (err_bg.code(), bg_details.waited_for),
             (ErrorCode::DEADLINE_EXCEEDED, WaitedFor::HELLO)
         );
         assert!(bg_details.elapsed >= 250, "elapsed={}", bg_details.elapsed);
+    });
+}
+
+#[test]
+fn run_moved_failure_propagates_first_dispatched_timeout_and_client_expiry() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (writes, mut lines) = write_queue::write_queue();
+        let admission = Admission::new_with_last_id(
+            CallBounds::from_settings_map(&serde_json::Map::new()).unwrap(),
+            &writes,
+            0,
+        );
+        let (commands, mut inbox) =
+            admission.mailbox(Arc::new(OnceLock::new()), tokio::runtime::Handle::current());
+        let mut calls = Calls::new(writes, admission);
+        let streams = Streams::new(None, BTreeMap::new());
+        assert!(calls.command(Some(Command::Greeted {
+            cap: NonZeroU64::new(1),
+            timeouts: Vec::new(),
+        })));
+
+        // Occupy the single in-flight slot so call 2 queues and reduces its explicit timeout.
+        let (r1, _rx1) = oneshot::channel();
+        let id1 = commands
+            .submit(engine_info_outgoing(1, r1), None, false)
+            .get()
+            .unwrap();
+        assert!(calls.command(inbox.recv().await));
+        let _ = lines.next().await.expect("call 1 sent");
+
+        let (r2, rx2) = oneshot::channel();
+        let id2 = commands
+            .submit(
+                Outgoing {
+                    method: PAGE_GOTO.name.into(),
+                    params: OutgoingParams::Owned(json!({"page": "p1", "timeout": 1_000})),
+                    timeout: Some(Deadline::ExplicitEngine {
+                        setting: "timeout.navigation",
+                        after: Duration::from_millis(1_000),
+                    }),
+                    reply: r2,
+                    notified: None,
+                    on_sent: None,
+                    dispatched: None,
+                    streams_itself: false,
+                    resend: true,
+                },
+                None,
+                true,
+            )
+            .get()
+            .unwrap();
+        assert!(calls.command(inbox.recv().await));
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        calls.answer(
+            &json!({"jsonrpc": "2.0", "id": id1, "result": {}}).to_string(),
+            &streams,
+        );
+        let sent2 = lines.next().await.expect("call 2 dispatched");
+        let parsed2: Value = serde_json::from_slice(sent2.line()).unwrap();
+        assert_eq!(parsed2["params"]["timeout"], 600);
+
+        calls.answer(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {
+                    "code": -32000,
+                    "message": "moved",
+                    "data": { "code": "run_moved", "retryable": true, "details": { "run_id": "r1", "advertise_url": "ws://127.0.0.1:9999" } }
+                }
+            })
+            .to_string(),
+            &streams,
+        );
+        let fail2 = rx2.await.unwrap().expect_err("run_moved failure");
+        assert_eq!(fail2.error.code(), ErrorCode::RUN_MOVED);
+        assert_eq!(fail2.first_dispatched_timeout_ms, Some(600));
+        assert!(fail2.client_expires_at.is_none());
+
+        // Client-kept deadline propagates `client_expires_at`.
+        let (r3, rx3) = oneshot::channel();
+        let id3 = commands
+            .submit(
+                Outgoing {
+                    method: ENGINE_INFO.name.into(),
+                    params: OutgoingParams::Owned(json!({})),
+                    timeout: Some(Deadline::Client(Duration::from_millis(300))),
+                    reply: r3,
+                    notified: None,
+                    on_sent: None,
+                    dispatched: None,
+                    streams_itself: false,
+                    resend: true,
+                },
+                None,
+                false,
+            )
+            .get()
+            .unwrap();
+        assert!(calls.command(inbox.recv().await));
+        let _ = lines.next().await.expect("call 3 sent");
+        calls.answer(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id3,
+                "error": {
+                    "code": -32000,
+                    "message": "moved",
+                    "data": { "code": "run_moved", "retryable": true, "details": { "run_id": "r1", "advertise_url": "ws://127.0.0.1:9999" } }
+                }
+            })
+            .to_string(),
+            &streams,
+        );
+        let fail3 = rx3.await.unwrap().expect_err("run_moved client failure");
+        assert_eq!(fail3.error.code(), ErrorCode::RUN_MOVED);
+        assert_eq!(fail3.first_dispatched_timeout_ms, None);
+        assert!(fail3.client_expires_at.is_some());
     });
 }

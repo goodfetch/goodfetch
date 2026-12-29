@@ -1093,6 +1093,48 @@ pub(crate) fn run_long_key_parity<B: RowStoreParityBackend>(backend: &B, prefix:
         );
     }
 
+    // Intra-Run duplicate-key overwrite in `Replace` staging across >512-char
+    // common-prefix siblings: updating `k540_a` in a second batch replaces its
+    // staged row without colliding with sibling `k540_b`.
+    {
+        let r_rep_dup = run_file(&[]);
+        commit_at(
+            &r_rep_dup,
+            "products",
+            1,
+            &[json!({ "sku": k540_a, "owner": "C-540-a-v1" })],
+            T1,
+        );
+        let mut drv_dup = Driver::new(
+            SINK,
+            backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+            copy("run-long-rep-dup", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(drv_dup.deliver(&r_rep_dup).unwrap(), Status::Complete);
+        commit_at(
+            &r_rep_dup,
+            "products",
+            2,
+            &[
+                json!({ "sku": k540_a, "owner": "C-540-a-v2" }),
+                json!({ "sku": k540_b, "owner": "C-540-b" }),
+            ],
+            T2,
+        );
+        assert_eq!(drv_dup.deliver(&r_rep_dup).unwrap(), Status::Complete);
+        assert_eq!(drv_dup.finish(), Status::Complete);
+        drop(drv_dup);
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k540_a.clone(), "C-540-a-v2".into()),
+                (k540_b.clone(), "C-540-b".into()),
+            ]
+        );
+    }
+
     // 4. History: same-batch chaining, cross-batch closing, takeover reopening,
     //    and post-takeover chaining across long shared-prefix keys.
     let hist_target = format!("{prefix}_long_hist");

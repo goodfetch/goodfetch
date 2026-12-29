@@ -4,7 +4,7 @@
 //! `history` write modes, schema evolution, transactional epoch fencing
 //! (`GuaranteeClass::Fenced`) including epoch-1->epoch-2 takeover, `Fault::AnswerLost`
 //! retry, `SinkType::Supabase` routing, Unicode byte-for-byte round-trip,
-//! non-vacuous Secret canary checks, `map_failure()` translation, and disabled
+//! non-vacuous Secret canary checks, `map_postgres_error` translation, and disabled
 //! Live checks.
 #![expect(
     clippy::disallowed_methods,
@@ -2440,7 +2440,7 @@ async fn verify_mongo_auth_and_canaries(
 /// standalone takeover crash cleanup (`cleanup_pending_before_epoch`),
 /// pre-existing non-Goodfetch documents, multi-dataset `$max` watermarks
 /// (including dotted dataset names), Unicode byte-for-byte round-trip,
-/// `map_failure()` (`Auth` + `Unrecognized`), and zero Secret canary leakage
+/// `map_sink_process_failure` (`Auth` + `Unrecognized`), and zero Secret canary leakage
 /// across every stored document and error diagnostic (ADRs 0026, 0033, 0067,
 /// 0127; issue 1176).
 ///

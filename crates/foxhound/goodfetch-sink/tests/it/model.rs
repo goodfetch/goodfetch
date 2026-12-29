@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use goodfetch_sink::{
-    Batch, DeliveryId, Driver, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
-    ProbeOutcome, RunCopy, SqliteSink, Status, Written, require,
+    Batch, DeliveryId, Driver, Failure, GuaranteeClass, Primitives, Probe, ProbeOutcome, RunCopy,
+    SqliteSink, Status, Written, require,
 };
 use goodfetch_test_support::{
     CrashKind, CrashVfs, Fault, ObservationLog, Operation, Record, TestEnv, ValueDigest,

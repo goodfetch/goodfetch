@@ -72,7 +72,7 @@ impl Default for WebhookConfig {
     }
 }
 
-/// Errors returned by [`WebhookSink`] before translation.
+/// Errors returned by [`WebhookSink`] construction and payload serialization.
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
     /// The webhook destination URL is unusable (missing host or unsupported scheme).
@@ -84,20 +84,9 @@ pub enum WebhookError {
     /// A configured webhook header name or value is not valid HTTP header syntax.
     #[error("webhook header `{0}` is not valid HTTP header syntax")]
     HeaderSyntax(String),
-    /// A delivery failure already classified for the driver.
-    #[error("{0}")]
-    Delivery(Failure),
-    /// A single Record's signed payload exceeded `webhook.max_batch_bytes`.
-    #[error(
-        "a single Record's signed webhook payload exceeded `webhook.max_batch_bytes` ({0} bytes)"
-    )]
-    RecordTooLarge(usize),
     /// Failed to serialize the delivery payload.
     #[error("failed to serialize webhook payload: {0}")]
     Serialize(String),
-    /// No active Tokio runtime available when called synchronously.
-    #[error("webhook Sink requires an active Tokio runtime")]
-    NoRuntime,
 }
 
 #[derive(Serialize)]
@@ -405,7 +394,7 @@ impl Primitives for WebhookSink {
         crate::contract::block_on_current(
             Failure::new(
                 FailureKind::Unrecognized,
-                WebhookError::NoRuntime.to_string(),
+                "webhook Sink requires an active Tokio runtime",
             ),
             self.send_batch(batch, timeout),
         )

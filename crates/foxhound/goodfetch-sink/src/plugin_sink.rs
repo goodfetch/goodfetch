@@ -393,14 +393,14 @@ impl PluginSink {
         };
         let run_accounts = self.accounts.as_ref().map(SinkAccounts::as_run_accounts);
         let accounts = run_accounts.as_ref().map(|a| a as &dyn Accounts);
-        accounted::run_optional(
+        Box::pin(accounted::run_optional(
             call,
             accounts,
             &self.clock,
             self.call_raw(method, params, delivery_id, timeout),
             |err| err.call_error().map(CallError::code),
             |_, refused| PluginSinkError::Call(refused),
-        )
+        ))
         .await
     }
 

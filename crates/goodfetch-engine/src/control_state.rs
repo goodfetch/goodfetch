@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goodfetch_protocol::group::{ControlStateMode, ControlStateSnapshot, StoredReplicatedStore};
+use goodfetch_protocol::group::{
+    ControlStateMode, ControlStateSnapshot, LeadEpoch, RetainedControlStateSnapshot,
+    StoredReplicatedStore,
+};
 
 /// Registered store name for Operator policy (read-mostly, cached).
 pub const STORE_OPERATOR_POLICY: &str = "operator_policy";
@@ -185,6 +188,9 @@ pub enum ApplyOutcome {
 /// One locally held versioned copy of a read-mostly store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicatedEntry {
+    /// Lead epoch that authored or reconciled this entry (`0` for legacy /
+    /// epoch-agnostic callers).
+    pub(crate) lead_epoch: LeadEpoch,
     /// Strictly positive version (`>= 1`).
     pub version: u64,
     /// Serialized store text, or `None` when removed.
@@ -227,6 +233,66 @@ impl ReplicatedState {
         }
     }
 
+    /// Loads durable epoch-tagged snapshots read from `group-store.sqlite` on
+    /// startup, ordered strictly by `(lead_epoch, version)`.
+    pub(crate) fn hydrate_with_epoch(&mut self, stored: Vec<(LeadEpoch, StoredReplicatedStore)>) {
+        for (lead_epoch, item) in stored {
+            let _ = self.apply_at_epoch(
+                lead_epoch,
+                ControlStateSnapshot {
+                    store: item.store,
+                    version: item.version,
+                    content: item.content,
+                },
+            );
+        }
+    }
+
+    /// Computes the next strictly higher snapshot for `store` at `lead_epoch`
+    /// without mutating in-memory state yet, so callers can persist to SQLite
+    /// before calling [`Self::commit_snapshot_at_epoch`].
+    ///
+    /// # Errors
+    ///
+    /// [`ControlStateError::Unregistered`] or [`ControlStateError::NotCached`].
+    pub(crate) fn next_snapshot_at_epoch(
+        &self,
+        store: &str,
+        _lead_epoch: LeadEpoch,
+        content: Option<String>,
+    ) -> Result<Option<ControlStateSnapshot>, ControlStateError> {
+        self.require_cached(store)?;
+        match self.entries.get(store) {
+            None if content.is_none() => return Ok(None),
+            Some(existing) if existing.content == content => return Ok(None),
+            _ => {}
+        }
+        let next = self
+            .entries
+            .get(store)
+            .map_or(1, |entry| entry.version.saturating_add(1));
+        Ok(Some(ControlStateSnapshot {
+            store: store.to_owned(),
+            version: next,
+            content,
+        }))
+    }
+
+    /// Commits a durably persisted snapshot at `lead_epoch` into memory using
+    /// strict `(lead_epoch, version)` ordering.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlStateError::Unregistered`], [`ControlStateError::NotCached`],
+    /// or [`ControlStateError::ZeroVersion`].
+    pub(crate) fn commit_snapshot_at_epoch(
+        &mut self,
+        lead_epoch: LeadEpoch,
+        snapshot: ControlStateSnapshot,
+    ) -> Result<ApplyOutcome, ControlStateError> {
+        self.apply_at_epoch(lead_epoch, snapshot)
+    }
+
     /// Publishes a new Lead Daemon state for `store`: returns `Ok(Some(snapshot))`
     /// with the next strictly higher version if `content` differs from the
     /// current entry (or `Ok(None)` when unchanged, including an absent file
@@ -240,28 +306,75 @@ impl ReplicatedState {
         store: &str,
         content: Option<String>,
     ) -> Result<Option<ControlStateSnapshot>, ControlStateError> {
-        self.require_cached(store)?;
-        match self.entries.get(store) {
-            None if content.is_none() => return Ok(None),
-            Some(existing) if existing.content == content => return Ok(None),
-            _ => {}
-        }
-        let next = self
+        let Some(snapshot) = self.next_snapshot_at_epoch(store, LeadEpoch::new(0), content)? else {
+            return Ok(None);
+        };
+        let lead_epoch = self
             .entries
             .get(store)
-            .map_or(1, |entry| entry.version.saturating_add(1));
+            .map_or(LeadEpoch::new(0), |entry| entry.lead_epoch);
         self.entries.insert(
             store.to_owned(),
             ReplicatedEntry {
-                version: next,
-                content: content.clone(),
+                lead_epoch,
+                version: snapshot.version,
+                content: snapshot.content.clone(),
             },
         );
-        Ok(Some(ControlStateSnapshot {
-            store: store.to_owned(),
-            version: next,
-            content,
-        }))
+        Ok(Some(snapshot))
+    }
+
+    /// Checks whether `snapshot` at `lead_epoch` would be applied under strict
+    /// `(lead_epoch, version)` ordering without mutating memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlStateError::Unregistered`], [`ControlStateError::NotCached`],
+    /// or [`ControlStateError::ZeroVersion`].
+    pub(crate) fn check_apply_at_epoch(
+        &self,
+        lead_epoch: LeadEpoch,
+        snapshot: &ControlStateSnapshot,
+    ) -> Result<ApplyOutcome, ControlStateError> {
+        self.require_cached(&snapshot.store)?;
+        if snapshot.version == 0 {
+            return Err(ControlStateError::ZeroVersion(snapshot.store.clone()));
+        }
+        if let Some(existing) = self.entries.get(&snapshot.store)
+            && (lead_epoch.get(), snapshot.version) <= (existing.lead_epoch.get(), existing.version)
+        {
+            return Ok(ApplyOutcome::Stale {
+                current: existing.version,
+            });
+        }
+        Ok(ApplyOutcome::Applied)
+    }
+
+    /// Applies `snapshot` at `lead_epoch` if and only if
+    /// `(lead_epoch, snapshot.version)` is strictly greater than the
+    /// `(lead_epoch, version)` already held for `snapshot.store`.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlStateError::Unregistered`], [`ControlStateError::NotCached`],
+    /// or [`ControlStateError::ZeroVersion`].
+    pub(crate) fn apply_at_epoch(
+        &mut self,
+        lead_epoch: LeadEpoch,
+        snapshot: ControlStateSnapshot,
+    ) -> Result<ApplyOutcome, ControlStateError> {
+        let outcome = self.check_apply_at_epoch(lead_epoch, &snapshot)?;
+        if outcome == ApplyOutcome::Applied {
+            self.entries.insert(
+                snapshot.store,
+                ReplicatedEntry {
+                    lead_epoch,
+                    version: snapshot.version,
+                    content: snapshot.content,
+                },
+            );
+        }
+        Ok(outcome)
     }
 
     /// Applies `snapshot` received from the Lead Daemon if and only if
@@ -276,25 +389,7 @@ impl ReplicatedState {
         &mut self,
         snapshot: ControlStateSnapshot,
     ) -> Result<ApplyOutcome, ControlStateError> {
-        self.require_cached(&snapshot.store)?;
-        if snapshot.version == 0 {
-            return Err(ControlStateError::ZeroVersion(snapshot.store));
-        }
-        if let Some(existing) = self.entries.get(&snapshot.store)
-            && snapshot.version <= existing.version
-        {
-            return Ok(ApplyOutcome::Stale {
-                current: existing.version,
-            });
-        }
-        self.entries.insert(
-            snapshot.store,
-            ReplicatedEntry {
-                version: snapshot.version,
-                content: snapshot.content,
-            },
-        );
-        Ok(ApplyOutcome::Applied)
+        self.apply_at_epoch(LeadEpoch::new(0), snapshot)
     }
 
     /// The current entry for `store`, if any version has been published or
@@ -319,6 +414,31 @@ impl ReplicatedState {
             .collect()
     }
 
+    /// Map of every locally held store name whose entry belongs to `lead_epoch`
+    /// or newer to its version. Entries from strictly older epochs are omitted
+    /// (treated as version 0) so a higher-epoch Lead Daemon overwrites stale
+    /// unconfirmed versions from earlier epochs on returning peers (ADR 0055).
+    #[must_use]
+    pub(crate) fn versions_for_epoch(&self, lead_epoch: LeadEpoch) -> BTreeMap<String, u64> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.lead_epoch >= lead_epoch)
+            .map(|(store, entry)| (store.clone(), entry.version))
+            .collect()
+    }
+
+    /// Promotes every locally held reconciled snapshot from an earlier epoch to
+    /// `lead_epoch` (preserving its version), so `(lead_epoch, version)`
+    /// supersedes any unconfirmed higher version from an earlier epoch on
+    /// returning peers (ADR 0055).
+    pub(crate) fn promote_to_epoch(&mut self, lead_epoch: LeadEpoch) {
+        for entry in self.entries.values_mut() {
+            if entry.lead_epoch < lead_epoch {
+                entry.lead_epoch = lead_epoch;
+            }
+        }
+    }
+
     /// Every local snapshot strictly newer than the version recorded in
     /// `peer_versions` (treating absent stores as version 0).
     #[must_use]
@@ -335,6 +455,24 @@ impl ReplicatedState {
                     version: entry.version,
                     content: entry.content.clone(),
                 })
+            })
+            .collect()
+    }
+
+    /// Every locally held snapshot together with the lead epoch that authored
+    /// or reconciled it, for post-promotion re-reporting
+    /// (`group.member.re_report`, ADR 0055).
+    #[must_use]
+    pub(crate) fn snapshots_with_epoch(&self) -> Vec<RetainedControlStateSnapshot> {
+        self.entries
+            .iter()
+            .map(|(store, entry)| RetainedControlStateSnapshot {
+                lead_epoch: entry.lead_epoch,
+                snapshot: ControlStateSnapshot {
+                    store: store.clone(),
+                    version: entry.version,
+                    content: entry.content.clone(),
+                },
             })
             .collect()
     }
@@ -480,6 +618,7 @@ mod tests {
         assert_eq!(
             worker.get(STORE_OPERATOR_POLICY),
             Some(&ReplicatedEntry {
+                lead_epoch: LeadEpoch::new(0),
                 version: 3,
                 content: Some("v3".to_owned()),
             })

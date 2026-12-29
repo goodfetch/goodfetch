@@ -739,6 +739,7 @@ impl Fetching {
                 &watch,
                 &self.in_flight,
                 &self.paused,
+                &self.asking,
             ),
             fetch_admission: admission.clone(),
             reserved_send,

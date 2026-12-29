@@ -1,10 +1,11 @@
 //! Thin RPC adapter wiring `page.lend` and `cdp_endpoint.close` into
-//! [`crate::lending::LendCoordinator`] (ADRs 0017, 0067, 0089, 0099, 0146;
-//! #749, #5212).
+//! [`crate::lending::LendCoordinator`] (ADRs 0003, 0017, 0067, 0089, 0099,
+//! 0146; #254, #749, #5212).
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::page::lend::{
-    CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointOpened, PAGE_LEND, PageLendParams,
+    AttachCutReason, CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointOpened, PAGE_LEND,
+    PageLendParams,
 };
 
 use super::{Pages, check_chromium_family, in_call};
@@ -31,7 +32,7 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
                         .lends
                         .close_lend(
                             &params.cdp_endpoint_id,
-                            "closed",
+                            AttachCutReason::Closed,
                             Some(context.child_cancellation()),
                         )
                         .await
@@ -41,7 +42,7 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
 }
 
 impl Pages {
-    /// Opens a scoped WebSocket CDP endpoint for `params.page_id` (ADR 0089).
+    /// Opens a scoped WebSocket CDP endpoint for `params.page_id` (ADRs 0003, 0089).
     async fn lend_page(
         &self,
         params: PageLendParams,

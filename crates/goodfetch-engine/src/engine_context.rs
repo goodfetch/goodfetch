@@ -55,6 +55,7 @@ use crate::events::Events;
 use crate::governor::Governor;
 use crate::home::Home;
 use crate::known_certificates::KnownCertificates;
+use crate::lease::AttachLeaseHost;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::metrics::Metrics;
@@ -655,6 +656,43 @@ pub(crate) trait PeerLinkControl: Send + Sync {
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.
     fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError>;
 
+    /// Requires that this Lead Daemon may change group membership right now.
+    fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError>;
+
+    /// Requires that this Lead Daemon may perform a protected control-state
+    /// action right now (confirmed and reconciled).
+    fn require_protected_action_allowed(&self) -> Result<LeadEpoch, CallError>;
+
+    /// Publishes a protected control-state change and waits until a strict
+    /// majority has durably persisted it (ADR 0055).
+    fn publish_protected_control_store(
+        &self,
+        store_name: String,
+        content: Option<String>,
+        deadline: tokio::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<goodfetch_protocol::group::ControlStateSnapshot>,
+                        CallError,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    /// Checks whether this Daemon is currently in a group as its Lead Daemon.
+    fn is_lead_member(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>>;
+
+    /// Retains an encrypted Saved identity write-back on a non-lead Group
+    /// member until a covering Group backup is announced.
+    fn retain_saved_identity_writeback(
+        &self,
+        name: String,
+        sealed_record_base64: String,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, CallError>> + Send>>;
+
     /// Current Lead Daemon confirmation status (`group.lead`), optionally
     /// confirming by hand when `confirm` is `true`.
     fn lead_status(&self, confirm: bool) -> Result<GroupLeadStatus, CallError>;
@@ -667,6 +705,27 @@ pub(crate) trait PeerLinkControl: Send + Sync {
         &self,
         grace: Duration,
     ) -> Pin<Box<dyn Future<Output = GroupRemovalSummary> + Send>>;
+
+    /// Takes a consistent Group backup and announces it to Group members.
+    fn take_group_backup(
+        &self,
+        destination: Option<String>,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<goodfetch_protocol::group::GroupBackupTaken, CallError>>
+                + Send,
+        >,
+    >;
+
+    /// Stops role-specific background tasks during peer link shutdown.
+    fn stop_role_tasks(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Serializes Lead Daemon demotion against in-flight promotion-recovery
+    /// writes, marking in-memory leadership demoted while running `work`.
+    fn run_demotion(
+        &self,
+        work: Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 /// One peer-forwarded event whose pre-encoded JSON `data` payload is kept as a
@@ -859,6 +918,8 @@ pub(crate) struct Host {
     /// Whether a `SIGTERM` drain on this engine classifies as a Kubernetes
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) sigterm_is_removal: bool,
+    /// Snapshot of the engine's injected environment map (ADR 0059).
+    pub(crate) environment: BTreeMap<OsString, OsString>,
     /// Contribution-registered peer-link extension handlers (ADR 0087).
     pub(crate) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     /// Contribution-registered Daemon group membership hooks (ADR 0087).
@@ -899,6 +960,7 @@ pub(crate) struct Host {
 pub(crate) struct Stores {
     owner: Arc<TaskOwner>,
     known_certificates: KnownCertificates,
+    attach_leases: AttachLeaseHost,
     ledger: Ledger,
     run_index: RunIndex,
     saved_identities: SavedIdentityStore,
@@ -949,6 +1011,7 @@ impl Stores {
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections))
                 .with_settings(settings.clone()),
+            attach_leases: AttachLeaseHost::owned(owner.state_owner()),
             saved_identities: SavedIdentityStore::of(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
@@ -1031,6 +1094,7 @@ struct Held {
     metrics: Metrics,
     governor: Governor,
     sigterm_is_removal: bool,
+    environment: BTreeMap<OsString, OsString>,
     erasure: Mutex<Option<Arc<dyn ErasureBroadcaster>>>,
     has_group_router: AtomicBool,
     in_group: Arc<AtomicBool>,
@@ -1102,6 +1166,7 @@ impl EngineContext {
             metrics,
             governor,
             sigterm_is_removal,
+            environment,
             peer_extensions,
             group_membership_hooks,
             local_run_coordinators,
@@ -1140,6 +1205,7 @@ impl EngineContext {
                 metrics,
                 governor,
                 sigterm_is_removal,
+                environment,
                 erasure: Mutex::owned(None, engine_owner.clone()),
                 has_group_router: AtomicBool::new(false),
                 in_group: Arc::new(AtomicBool::new(false)),
@@ -1323,6 +1389,11 @@ impl EngineContext {
     /// The user's known-certificates store (ADR 0042).
     pub fn known_certificates(&self) -> &KnownCertificates {
         &self.stores.known_certificates
+    }
+
+    /// Browser-host-side bridge for lease-bound raw CDP attaches (ADR 0003).
+    pub fn attach_leases(&self) -> &AttachLeaseHost {
+        &self.stores.attach_leases
     }
 
     /// The user's Usage ledger (ADR 0041).
@@ -1667,6 +1738,11 @@ impl EngineContext {
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) fn sigterm_is_removal(&self) -> bool {
         self.held.sigterm_is_removal
+    }
+
+    /// The engine's injected environment map (ADR 0059).
+    pub(crate) fn environment(&self) -> &BTreeMap<OsString, OsString> {
+        &self.held.environment
     }
 
     /// Fast lock-free check for whether this engine is currently routing calls

@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::errors::{Closed, closed};
 
+use super::calls::TransportGeneration;
 use super::remote_sessions::{LocalHandles, RemoteHandles, RemoteState};
 use super::{BrowserHostLink, MAX_HANDLED_EPHEMERAL_IDS, MAX_REMOTE_EPHEMERAL_IDS};
 
@@ -126,7 +127,7 @@ impl RemoteState {
         self.remote_cdp_sessions
             .retain(|(lid, _), _| !link_ids.contains(lid));
         self.remote_lends
-            .retain(|(lid, _), _| !link_ids.contains(lid));
+            .retain(|(lid, _, _), _| !link_ids.contains(lid));
     }
 
     pub(super) fn record_handled_route(&mut self, rid: String) {
@@ -231,7 +232,7 @@ impl RemoteState {
             RouteKey::Route(rid) => self.routes.get(rid).map(|(l, _)| Arc::clone(l)),
             RouteKey::Dialog(did) => self.dialogs.get(did).map(|(l, _)| Arc::clone(l)),
             RouteKey::CdpSession(cid) => self.cdp_sessions.get(cid).map(|(l, _)| Arc::clone(l)),
-            RouteKey::Lend(eid) => self.lends.get(&eid.0).map(|(l, _)| Arc::clone(l)),
+            RouteKey::Lend(eid) => self.lends.get(&eid.0).map(|(l, _, _)| Arc::clone(l)),
         }
     }
 
@@ -345,21 +346,28 @@ impl RemoteState {
         local
     }
 
-    pub(super) fn intern_lend(&mut self, link: &Arc<BrowserHostLink>, remote_eid: &str) -> String {
-        let key = (link.link_id, remote_eid.to_owned());
+    pub(super) fn intern_lend(
+        &mut self,
+        link: &Arc<BrowserHostLink>,
+        generation: TransportGeneration,
+        remote_eid: &str,
+    ) -> String {
+        let key = (link.link_id, remote_eid.to_owned(), generation);
         if let Some(local) = self.remote_lends.get(&key) {
             return local.clone();
         }
         let local = self.alloc_lend_id();
         self.remote_lends.insert(key, local.clone());
-        self.lends
-            .insert(local.clone(), (Arc::clone(link), remote_eid.to_owned()));
+        self.lends.insert(
+            local.clone(),
+            (Arc::clone(link), generation, remote_eid.to_owned()),
+        );
         local
     }
 
     /// Each string handle's wire field, active calls and retained reverse
     /// translations for late events, traces and failures.
-    fn handle_maps(&self) -> [(&'static str, &LocalHandles, &RemoteHandles); 4] {
+    fn handle_maps(&self) -> [(&'static str, &LocalHandles, &RemoteHandles); 3] {
         [
             ("route_id", &self.routes, &self.remote_routes),
             ("dialog_id", &self.dialogs, &self.remote_dialogs),
@@ -368,7 +376,6 @@ impl RemoteState {
                 &self.cdp_sessions,
                 &self.remote_cdp_sessions,
             ),
-            (CDP_ENDPOINT_FIELD, &self.lends, &self.remote_lends),
         ]
     }
 
@@ -416,6 +423,11 @@ impl RemoteState {
                     .map(|(link, remote)| (link.link_id, remote.clone()))
             });
         }
+        Self::translate_outbound_field(obj, CDP_ENDPOINT_FIELD, link_id, |id| {
+            self.lends
+                .get(id)
+                .map(|(link, _, remote)| (link.link_id, remote.clone()))
+        });
     }
 
     /// Translates and interns page/session IDs inside an event payload.
@@ -492,6 +504,19 @@ impl RemoteState {
                 changed = true;
             }
         }
+        if let Some(remote) = obj.get(CDP_ENDPOINT_FIELD).and_then(Value::as_str)
+            && let Some((_, local)) = self
+                .remote_lends
+                .range(
+                    (link_id, remote.to_owned(), TransportGeneration(0))
+                        ..=(link_id, remote.to_owned(), TransportGeneration(u64::MAX)),
+                )
+                .next_back()
+            && local != remote
+        {
+            obj.insert(CDP_ENDPOINT_FIELD.to_owned(), Value::String(local.clone()));
+            changed = true;
+        }
         changed
     }
 
@@ -524,6 +549,15 @@ impl RemoteState {
                 if !remote.is_empty() && remote != local {
                     replacements.insert(remote.as_str(), local.as_str());
                 }
+            }
+        }
+        for ((_, remote, _), local) in self
+            .remote_lends
+            .range((link_id, String::new(), TransportGeneration(0))..)
+            .take_while(|((lid, _, _), _)| *lid == link_id)
+        {
+            if !remote.is_empty() && remote != local {
+                replacements.insert(remote.as_str(), local.as_str());
             }
         }
         replacements

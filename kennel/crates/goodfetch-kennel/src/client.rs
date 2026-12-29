@@ -320,7 +320,7 @@ pub enum Report {
         rows: Vec<RunIndexRow>,
     },
     /// A Run's progress, as `run.progress` answered.
-    Progress(RunProgress),
+    Progress(Box<RunProgress>),
     /// The rows of [`Wanted::listing`], as `run.list` answered.
     Listed {
         /// The listing's generation, which the answer is of.

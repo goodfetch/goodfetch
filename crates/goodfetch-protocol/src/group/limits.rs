@@ -335,6 +335,12 @@ pub struct PeerLedgerParams {
     /// Calling Group member's name.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub member: String,
+    /// Member-assigned monotonic sequence for `TakeSlice` / `GiveBack` so
+    /// Group backup watermarks stay in the member's own sequence space
+    /// (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub member_sequence: Option<u64>,
     /// Ledger operation to execute on the Lead Daemon.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub action: PeerLedgerAction,

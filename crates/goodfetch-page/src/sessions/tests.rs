@@ -717,10 +717,12 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         assert!(first.owner.observed_at(&first.clock).is_some());
 
         let before = fake.received().len();
-        sessions.release_pool_page(
-            &opened.page_id,
-            crate::page_value::ReleaseOptions::default(),
-        );
+        sessions
+            .release_pool_page(
+                &opened.page_id,
+                crate::page_value::ReleaseOptions::default(),
+            )
+            .await;
         let earlier = sessions.page(&opened.page_id).await.err();
         let challenge_active_after_release = first.owner.is_challenge_active();
         drop(challenge_guard);

@@ -21,6 +21,54 @@ use serde_json::{Value, json};
 use super::join_request;
 use crate::product::{Channel, Identity};
 
+impl super::Peering {
+    /// Test helper constructing a non-promoted [`super::Peering`] with an empty
+    /// expected re-reporting set.
+    pub(super) fn new(
+        identity: Identity,
+        store: crate::user_store::UserStore,
+        kept: &crate::group::identity::KeptIdentity,
+        lead_epoch: goodfetch_protocol::group::LeadEpoch,
+        members: Vec<String>,
+        clock: crate::clock::Clock,
+        services: impl Into<super::PeerServices>,
+    ) -> Result<Self, crate::group::PeerTlsError> {
+        Self::new_with_recovery(
+            identity, store, kept, lead_epoch, members, false, None, clock, services,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Peering construction binds identity, store, epoch, member roster, durable recovery state, and services"
+    )]
+    pub(super) fn new_with_recovery(
+        identity: Identity,
+        store: crate::user_store::UserStore,
+        kept: &crate::group::identity::KeptIdentity,
+        lead_epoch: goodfetch_protocol::group::LeadEpoch,
+        members: Vec<String>,
+        promoted_fresh: bool,
+        recovery: Option<crate::group::store::PromotionRecovery>,
+        clock: crate::clock::Clock,
+        services: impl Into<super::PeerServices>,
+    ) -> Result<Self, crate::group::PeerTlsError> {
+        let startup = if promoted_fresh {
+            super::LeadStartup::PromotedFresh {
+                recovery,
+                defer_initial_notify: false,
+            }
+        } else if let Some(rec) = recovery {
+            super::LeadStartup::ResumingPromoted(rec)
+        } else {
+            super::LeadStartup::Normal
+        };
+        Self::new_with_startup(
+            identity, store, kept, lead_epoch, members, startup, clock, services,
+        )
+    }
+}
+
 fn identity(product: Product) -> Identity {
     Identity {
         product,

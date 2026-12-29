@@ -192,6 +192,9 @@ impl Sessions {
             .persist_saved_identity_record(&open, &name, &carried, now, max_unused_age, context)
             .await?;
         drop_unapproved_saved_identity_cache(&open, &name).await;
+        goodfetch_engine::group::retain_saved_identity_writeback(context.engine(), name.clone())
+            .await;
+
         crate::saved_identity::audit(
             context,
             Some(open.run.identity.id().clone()),

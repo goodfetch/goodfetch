@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateSnapshot, LeadEpoch, PEER_PROTOCOL_VERSION,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateSnapshot, GROUP_LEAD_UNREACHABLE,
+    LEAD_EPOCH_STALE, LEAD_UNREACHABLE, LeadEpoch, PEER_PROTOCOL_VERSION,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
     PeerControlStateSyncResult,
 };
@@ -36,8 +37,9 @@ use tokio_util::sync::CancellationToken;
 use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::control_state::{ApplyOutcome, STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
-use crate::group::errors::{internal, store_failed};
+use crate::group::errors::{internal, protection_cancelled, protection_refusal, store_failed};
 use crate::group::identity::KeptIdentity;
+use crate::group::protection::ProtectionRefusal;
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
 
@@ -275,10 +277,25 @@ impl Peering {
             while let Ok(waiter) = refresh_rx.try_recv() {
                 pending_waiters.push(waiter);
             }
-            let result = self.refresh_control_stores_once().await;
+            let recovery_notified = self.control_protection_notify.notified();
+            tokio::pin!(recovery_notified);
+            recovery_notified.as_mut().enable();
+            let recovery_check = self.require_protected_action_allowed().map(|_| ());
+            let wait_for_recovery = recovery_check.is_err();
+            let result = match recovery_check {
+                Ok(()) => self.refresh_control_stores_once().await,
+                Err(error) => Err(error),
+            };
             for waiter in pending_waiters.drain(..) {
                 let _ = waiter.send(result.clone());
             }
+            let wait_recovery = async {
+                if wait_for_recovery {
+                    recovery_notified.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let recv_change = recv_broadcast(&mut changes);
             let recv_ledger = recv_broadcast(&mut ledger_changes);
             tokio::select! {
@@ -289,6 +306,7 @@ impl Peering {
                         None => return,
                     }
                 }
+                () = wait_recovery => {}
                 () = recv_change => {}
                 () = recv_ledger => {}
             }
@@ -332,8 +350,13 @@ impl Peering {
             Ok(answered) => {
                 if answered.lead_epoch > outcome.lead_epoch {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
+                    return;
                 }
                 state.retries.remove(&outcome.member);
+                let changed = self
+                    .control_protection
+                    .lock()
+                    .record_peer_versions(&outcome.member, &answered.versions);
                 let member_acked = state.acked.entry(outcome.member).or_default();
                 for (store_name, version) in answered.versions {
                     let slot = member_acked.entry(store_name).or_insert(0);
@@ -341,6 +364,22 @@ impl Peering {
                         *slot = version;
                     }
                 }
+                if changed {
+                    self.control_protection_notify.notify_waiters();
+                }
+            }
+            Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
+                let higher = error
+                    .details()
+                    .and_then(|details| details.get("highest_lead_epoch"))
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|&epoch| epoch > outcome.lead_epoch.get())
+                    .map_or_else(
+                        || LeadEpoch::new(outcome.lead_epoch.get().saturating_add(1)),
+                        LeadEpoch::new,
+                    );
+                let _ = self.admit_epoch(higher).await;
+                let _ = self.record_peer_exchange(&outcome.member, higher);
             }
             Err(error) => {
                 let consecutive_failures = state
@@ -379,7 +418,11 @@ impl Peering {
                 return;
             }
             let lead_epoch = self.highest_epoch().await;
-            let versions = self.control_state.lock().await.versions();
+            let versions = self
+                .control_state
+                .lock()
+                .await
+                .versions_for_epoch(lead_epoch);
             let params = PeerControlStateSyncParams {
                 protocol_version: PEER_PROTOCOL_VERSION,
                 product: self.identity.product,
@@ -392,11 +435,21 @@ impl Peering {
                 .await
             {
                 Ok(answered) => {
-                    if answered.lead_epoch > lead_epoch {
-                        let _ = self.admit_epoch(answered.lead_epoch).await;
-                    }
+                    let apply_epoch = match self.admit_epoch(answered.lead_epoch).await {
+                        Ok(epoch) => epoch,
+                        Err(error) => {
+                            tracing::warn!(%error, "ignoring stale control-state sync reply");
+                            tokio::select! {
+                                () = owner.token().cancelled() => return,
+                                () = self.clock.sleep(self.waits().peer_control_retry) => continue,
+                            }
+                        }
+                    };
                     self.report_lead_reachable(true, None).await;
-                    if let Err(error) = self.apply_snapshots(answered.snapshots).await {
+                    if let Err(error) = self
+                        .apply_snapshots_at_epoch(apply_epoch, answered.snapshots)
+                        .await
+                    {
                         tracing::warn!(%error, "failed to apply synced control-state snapshots");
                         tokio::select! {
                             () = owner.token().cancelled() => return,
@@ -405,9 +458,27 @@ impl Peering {
                     }
                     return;
                 }
+                Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
+                    if let Some(higher) = error
+                        .details()
+                        .and_then(|details| details.get("highest_lead_epoch"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&epoch| epoch > lead_epoch.get())
+                    {
+                        let _ = self.admit_epoch(LeadEpoch::new(higher)).await;
+                    }
+                    tokio::select! {
+                        () = owner.token().cancelled() => return,
+                        () = self.clock.sleep(self.waits().peer_control_retry) => {}
+                    }
+                }
                 Err(error) => {
-                    self.report_lead_reachable(false, Some(error.to_string()))
-                        .await;
+                    let is_unreachable = error.code() == GROUP_LEAD_UNREACHABLE.name
+                        || error.code() == LEAD_UNREACHABLE.name;
+                    if is_unreachable {
+                        self.report_lead_reachable(false, Some(error.to_string()))
+                            .await;
+                    }
                     tracing::debug!(
                         %error,
                         "failed to sync control-state stores from Lead Daemon; retrying"
@@ -424,12 +495,138 @@ impl Peering {
     /// Loads persisted read-mostly control-state snapshots from the group
     /// store into memory before the peer listener accepts links.
     pub(super) async fn hydrate_control_state(&self) {
-        match store::load_replicated_stores(&self.store).await {
+        match store::load_replicated_stores_with_epoch(&self.store).await {
             Ok(stored) => {
-                self.control_state.lock().await.hydrate(stored);
+                let versions = {
+                    let mut state = self.control_state.lock().await;
+                    state.hydrate_with_epoch(stored);
+                    state.versions()
+                };
+                let mut protection = self.control_protection.lock();
+                for (store_name, version) in versions {
+                    protection.record_local_durable(&store_name, version);
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "could not load persisted replicated control-state stores");
+            }
+        }
+    }
+
+    /// Publishes a protected control-state change for `store_name` on a
+    /// confirmed, reconciled Lead Daemon and confirms it only once a strict
+    /// majority of current Group members (self included) has durably persisted
+    /// at least the published version (ADR 0055,
+    /// `## Confirmation across promotion`).
+    pub(in crate::group) async fn publish_protected_control_store(
+        &self,
+        store_name: &str,
+        content: Option<String>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ControlStateSnapshot>, CallError> {
+        let _ = self.require_protected_action_allowed()?;
+        let snapshot = {
+            let mut state = self.control_state.lock().await;
+            let lead_epoch = self.require_protected_action_allowed()?;
+            match state
+                .next_snapshot_at_epoch(store_name, lead_epoch, content)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })? {
+                Some(published) => {
+                    store::save_replicated_store_at_epoch(
+                        &self.store,
+                        lead_epoch,
+                        published.clone(),
+                    )
+                    .await
+                    .map_err(|error| store_failed(&error))?;
+                    let _ = state
+                        .commit_snapshot_at_epoch(lead_epoch, published.clone())
+                        .map_err(|error| {
+                            CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                        })?;
+                    self.control_protection
+                        .lock()
+                        .record_local_durable(&published.store, published.version);
+                    self.control_wake.notify_one();
+                    self.control_protection_notify.notify_waiters();
+                    published
+                }
+                None => match state.get(store_name) {
+                    Some(existing) => {
+                        let existing_snap = ControlStateSnapshot {
+                            store: store_name.to_owned(),
+                            version: existing.version,
+                            content: existing.content.clone(),
+                        };
+                        self.control_protection
+                            .lock()
+                            .record_local_durable(store_name, existing.version);
+                        self.control_wake.notify_one();
+                        existing_snap
+                    }
+                    None => return Ok(None),
+                },
+            }
+        };
+        self.wait_for_control_protection(&snapshot.store, snapshot.version, deadline, cancel)
+            .await?;
+        Ok(Some(snapshot))
+    }
+
+    async fn wait_for_control_protection(
+        &self,
+        store_name: &str,
+        version: u64,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<(), CallError> {
+        loop {
+            let notified = self.control_protection_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let _ = self.require_protected_action_allowed()?;
+            match self
+                .control_protection
+                .lock()
+                .check_confirmed(store_name, version)
+            {
+                Ok(()) => return Ok(()),
+                Err(ProtectionRefusal::InsufficientReplication { .. }) => {}
+                Err(other) => return Err(protection_refusal(other)),
+            }
+
+            if cancel.is_cancelled() {
+                return Err(protection_cancelled());
+            }
+            if self.clock.now() >= deadline {
+                return self
+                    .control_protection
+                    .lock()
+                    .check_confirmed(store_name, version)
+                    .map_err(protection_refusal);
+            }
+
+            let wake_at = match *self.k8s_lease_deadline.lock() {
+                Some(lease_end) if lease_end < deadline => lease_end,
+                _ => deadline,
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return Err(protection_cancelled()),
+                () = self.clock.sleep_until(wake_at) => {
+                    let _ = self.require_protected_action_allowed()?;
+                    if self.clock.now() >= deadline {
+                        return self
+                            .control_protection
+                            .lock()
+                            .check_confirmed(store_name, version)
+                            .map_err(protection_refusal);
+                    }
+                }
+                () = notified => {}
             }
         }
     }
@@ -477,7 +674,7 @@ impl Peering {
         done_tx: &mpsc::Sender<PushOutcome>,
         state: &mut PushState,
     ) -> Option<Instant> {
-        let Ok(lead_epoch) = self.require_confirmed_lead() else {
+        let Ok(lead_epoch) = self.require_protected_action_allowed() else {
             return Some(self.clock.now() + self.waits().peer_control_retry);
         };
         let Ok(Some((kept, _))) = store::identity(&self.store).await else {
@@ -601,35 +798,76 @@ impl Peering {
         });
     }
 
-    /// Applies `snapshots` monotonically while holding the control-state lock
-    /// across SQLite persistence and cached settings file writes so concurrent
-    /// pushes never apply or write out of order.
-    pub(super) async fn apply_snapshots(
+    /// Applies `snapshots` monotonically at `lead_epoch` while holding the
+    /// control-state lock across SQLite persistence and cached settings file
+    /// writes, returning `versions_for_epoch(lead_epoch)`.
+    pub(super) async fn apply_snapshots_at_epoch(
         &self,
+        lead_epoch: LeadEpoch,
         snapshots: Vec<ControlStateSnapshot>,
     ) -> Result<BTreeMap<String, u64>, CallError> {
         let mut state = self.control_state.lock().await;
-        for snapshot in snapshots {
+        let tagged = snapshots
+            .into_iter()
+            .map(|snapshot| (lead_epoch, snapshot))
+            .collect();
+        self.apply_epoch_snapshots_locked(&mut state, tagged, true)
+            .await?;
+        Ok(state.versions_for_epoch(lead_epoch))
+    }
+
+    /// Applies epoch-tagged `snapshots` with `self.control_state` already
+    /// locked under strict `(snapshot_epoch, version)` order, persisting each
+    /// accepted snapshot to SQLite before mutating in-memory state.
+    pub(super) async fn apply_epoch_snapshots_locked(
+        &self,
+        state: &mut crate::control_state::ReplicatedState,
+        snapshots: Vec<(LeadEpoch, ControlStateSnapshot)>,
+        record_local_durable: bool,
+    ) -> Result<(), CallError> {
+        for (snap_epoch, snapshot) in &snapshots {
+            let _ = state
+                .check_apply_at_epoch(*snap_epoch, snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?;
+        }
+        for (snap_epoch, snapshot) in snapshots {
             let store_name = snapshot.store.clone();
             let content = snapshot.content.clone();
-            let outcome = state.apply(snapshot.clone()).map_err(|error| {
-                CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
-            })?;
-            if outcome == ApplyOutcome::Applied {
-                store::save_replicated_store(&self.store, snapshot)
+            if state
+                .check_apply_at_epoch(snap_epoch, &snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?
+                != ApplyOutcome::Applied
+            {
+                continue;
+            }
+            let version = snapshot.version;
+            store::save_replicated_store_at_epoch(&self.store, snap_epoch, snapshot.clone())
+                .await
+                .map_err(|error| store_failed(&error))?;
+            let _ = state
+                .commit_snapshot_at_epoch(snap_epoch, snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?;
+            if record_local_durable {
+                self.control_protection
+                    .lock()
+                    .record_local_durable(&store_name, version);
+            }
+            if let Some(settings) = self.services.settings()
+                && let Some(layer) = settings_layer_for(&store_name)
+            {
+                settings
+                    .write_cached_file(layer, content)
                     .await
-                    .map_err(|error| store_failed(&error))?;
-                if let Some(settings) = self.services.settings()
-                    && let Some(layer) = settings_layer_for(&store_name)
-                {
-                    settings
-                        .write_cached_file(layer, content)
-                        .await
-                        .map_err(|error| internal(&error))?;
-                }
+                    .map_err(|error| internal(&error))?;
             }
         }
-        Ok(state.versions())
+        Ok(())
     }
 
     /// The answer to `group.control_state.push` from `presented`.
@@ -654,18 +892,14 @@ impl Peering {
         params: PeerControlStatePushParams,
     ) -> Result<PeerControlStatePushResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let Some((kept, _)) = store::identity(&self.store)
-            .await
-            .map_err(|error| store_failed(&error))?
-        else {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidRequest,
-                "this Daemon is no longer in a group",
-            ));
-        };
+        let kept = self
+            .identity_for_control_state_push(presented, lead_epoch)
+            .await?;
         // Only the Lead Daemon may push control-state snapshots.
         let _ = presented_name(presented, &kept.lead_name)?;
-        let versions = self.apply_snapshots(params.snapshots).await?;
+        let versions = self
+            .apply_snapshots_at_epoch(lead_epoch, params.snapshots)
+            .await?;
         Ok(PeerControlStatePushResult {
             protocol_version: settled,
             lead_epoch,
@@ -694,7 +928,7 @@ impl Peering {
         params: PeerControlStateSyncParams,
     ) -> Result<PeerControlStateSyncResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = self.require_confirmed_lead()?;
+        let _ = self.require_protected_action_allowed()?;
         self.refresh_control_state().await?;
         let snapshots = self
             .control_state

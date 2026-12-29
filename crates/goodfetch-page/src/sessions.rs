@@ -2660,13 +2660,24 @@ impl Sessions {
     /// Releases a crawl handler's browser page `page_id` back to its Session
     /// as a Spare page when `options` and the page's health allow it,
     /// otherwise closes it off the caller's path (ADR 0143; #2182).
-    pub(crate) fn release_pool_page(&self, page_id: &PageId, options: ReleaseOptions) {
+    pub(crate) async fn release_pool_page(&self, page_id: &PageId, options: ReleaseOptions) {
         let Some(page) = self.index.page(page_id) else {
             return;
         };
         let Some(open) = self.index.session(&page.session) else {
             return;
         };
+        if (open.lend.was_lent.get().is_some()
+            || open.lend.lend_teardown.active()
+            || open.lend.close_lend.lock().is_some())
+            && let Err(error) = drain_active_lend(&open).await
+        {
+            tracing::warn!(
+                %error,
+                page_id = %page_id.0,
+                "timed out draining active lend on handler page release"
+            );
+        }
         let healthy = options.reuse
             && options.healthy
             && open.lend.was_lent.get().is_none()

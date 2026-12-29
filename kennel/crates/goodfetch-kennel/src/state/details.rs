@@ -39,6 +39,9 @@
 //! settings view.
 //!
 //! Every string shown passes through the Text function.
+//!
+//! Size: one concern, the details window's pure state machine (`Details`)
+//! coordinating view inputs, wanted Daemon reads, and throttled repaints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -154,7 +157,7 @@ pub enum Input {
         row: Option<RunIndexRow>,
     },
     /// A Run's progress, as `run.progress` answered.
-    Progress(RunProgress),
+    Progress(Box<RunProgress>),
     /// A Run's report, or the Error code its read failed with.
     Report {
         /// The Run.
@@ -510,7 +513,7 @@ impl Details {
                 if self.chosen.as_ref() == Some(&progress.run_id) {
                     self.usage_generation.bump();
                 }
-                self.progress.insert(progress.run_id.clone(), progress);
+                self.progress.insert(progress.run_id.clone(), *progress);
             }
             Input::Report { run_id, report } => {
                 if self.chosen.as_ref() == Some(&run_id) {

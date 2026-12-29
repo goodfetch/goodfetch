@@ -531,6 +531,9 @@ impl Peering {
             return None;
         };
         if kept.is_lead() {
+            if self.require_confirmed_lead().is_err() {
+                return None;
+            }
             return Some(
                 self.assigned_rows_on_lead(&self.name)
                     .await

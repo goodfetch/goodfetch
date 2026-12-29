@@ -17,12 +17,13 @@
 //! delivery began), and a refused commit's `reason` (`lease_lost`, or
 //! `run_epoch` when a later writer holds the run file).
 
+mod attach;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_dataset::Datasets;
-use goodfetch_engine::CallError;
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::{Deadline, Enclosing};
@@ -30,10 +31,7 @@ use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{RunState, RunStateError};
 use goodfetch_protocol::connection::EnclosingCall;
-use goodfetch_protocol::effect::EffectAttempt;
-use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequest, TIMEOUT_HANDLER,
-};
+use goodfetch_protocol::foxhound::crawl::{CRAWL_REQUEST_HANDLE, CrawlRequest, TIMEOUT_HANDLER};
 use goodfetch_protocol::foxhound::provenance::RobotsTxtMark;
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::run::CrawlRequestRef;
@@ -942,59 +940,6 @@ impl WorkItemLease {
             reason,
             "a work item's lease changed"
         );
-    }
-}
-
-impl LeaseCheck for WorkItemLease {
-    fn check(&self) -> Result<(), LeaseEnded> {
-        let held = *self.0.state.borrow();
-        if held.released {
-            return Err(LeaseEnded::Released);
-        }
-        if held.lease.holds_at(self.0.leases.clock.now()) {
-            return Ok(());
-        }
-        let first = self
-            .0
-            .state
-            .send_if_modified(|held| !std::mem::replace(&mut held.expired, true));
-        if first {
-            self.discard_with_reason("lease_lost");
-            self.trace("expire", &held.lease, None);
-        }
-        Err(LeaseEnded::Lost)
-    }
-
-    /// `attempt_ended`: the handler's page sent nothing more once its
-    /// attempt's lease ended (ADRs 0003 and 0087).
-    fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
-        let epoch = self.0.state.borrow().lease.epoch();
-        let reason = match ended {
-            LeaseEnded::Lost => "lease_lost",
-            LeaseEnded::Released => self
-                .0
-                .leases
-                .staging
-                .ended_reason(&self.0.request.id, epoch),
-        };
-        CallError::new(
-            &ATTEMPT_ENDED,
-            format!(
-                "the page's attempt ended with its lease ({ended}), so it sent nothing more (`{method}` withheld)"
-            ),
-            &serde_json::json!({
-                "crawl_request_id": &self.0.request.id,
-                "reason": reason,
-            }),
-        )
-    }
-
-    /// Its attempt: its work item, the crawl request, under its epoch.
-    fn effect_attempt(&self) -> Option<EffectAttempt> {
-        Some(EffectAttempt {
-            crawl_request_id: self.0.request.id.clone(),
-            lease_epoch: self.0.state.borrow().lease.epoch(),
-        })
     }
 }
 

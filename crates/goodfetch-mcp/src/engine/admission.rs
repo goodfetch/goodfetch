@@ -10,10 +10,11 @@ use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline};
 use goodfetch_rpc_client::wire::{BorrowedRequest, encode_line};
 use goodfetch_rpc_client::write_queue::{Frame, Unwritten};
 use serde_json::{Map, Value, json};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
@@ -115,11 +116,20 @@ impl PendingCall {
     }
 }
 
+/// Commit-time FIFO ordering key assigned under the admission mutex alongside
+/// `inbox.push_back` (matching `goodfetch-collie-client`'s `Ticket` order,
+/// ADR 0038).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct QueueTicket {
+    pub(super) order: u64,
+    pub(super) id: i64,
+}
+
 /// One admitted call handed from [`Admission`] to the engine actor.
 pub(super) struct SubmittedCall {
-    pub(super) id: i64,
+    pub(super) ticket: QueueTicket,
     pub(super) meta: CallMeta,
-    pub(super) deadline: Option<Deadline>,
+    pub(super) deadline: Option<SubmittedDeadline>,
     pub(super) call: PendingCall,
 }
 
@@ -142,6 +152,7 @@ pub(super) enum ActorEvent {
 
 struct AdmissionState {
     next_id: i64,
+    last_order: u64,
     pending_calls: usize,
     closed: bool,
     /// Externally bounded by `CallBounds.max_pending_calls()` (at most
@@ -162,6 +173,7 @@ pub(super) struct Admission {
     queued: Unwritten,
     writer: Unwritten,
     wake: mpsc::Sender<()>,
+    runtime: Handle,
     shared_across_callers: AtomicUsize,
     state: Mutex<AdmissionState>,
 }
@@ -185,15 +197,18 @@ impl Admission {
         writer: Unwritten,
         wake: mpsc::Sender<()>,
         first_id: i64,
+        runtime: Handle,
     ) -> Arc<Self> {
         Arc::new(Self {
             bounds,
             queued,
             writer,
             wake,
+            runtime,
             shared_across_callers: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState {
                 next_id: first_id,
+                last_order: 0,
                 pending_calls: 0,
                 closed: false,
                 inbox: VecDeque::new(),
@@ -232,7 +247,7 @@ impl Admission {
 
     /// Reserves a pending-call slot and unique request ID under lock, then
     /// releases the lock before off-lock JSON-RPC encoding.
-    fn reserve_slot(self: &Arc<Self>) -> Result<(i64, Permit), ErrorObject> {
+    pub(super) fn reserve_slot(self: &Arc<Self>) -> Result<(i64, Permit), ErrorObject> {
         let mut state = self.state.lock();
         if state.closed {
             drop(state);
@@ -259,7 +274,7 @@ impl Admission {
         clippy::too_many_arguments,
         reason = "internal commit step pairs off-lock encoded frame with reserved Permit and call metadata"
     )]
-    fn commit_submission(
+    pub(super) fn commit_submission(
         &self,
         id: i64,
         permit: Permit,
@@ -270,6 +285,7 @@ impl Admission {
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
     ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), ErrorObject> {
+        let submitted_deadline = deadline.map(|d| SubmittedDeadline::stamp(d, &self.runtime));
         let mut state = self.state.lock();
         if state.closed {
             drop(state);
@@ -284,12 +300,17 @@ impl Admission {
         }
         let frame = self.queued.charge(encoded);
         let (reply_tx, reply_rx) = oneshot::channel();
+        state.last_order += 1;
+        let ticket = QueueTicket {
+            order: state.last_order,
+            id,
+        };
         state
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
-                id,
+                ticket,
                 meta,
-                deadline,
+                deadline: submitted_deadline,
                 call: PendingCall {
                     frame,
                     run_id,
@@ -350,7 +371,7 @@ impl Admission {
         if let Some(pos) = state
             .inbox
             .iter()
-            .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
+            .position(|event| matches!(event, ActorEvent::Submit(call) if call.ticket.id == id))
         {
             let removed = state.inbox.remove(pos);
             // Dropping a Permit reacquires this mutex.
@@ -620,10 +641,22 @@ mod tests {
             max_queued_write_bytes: Some(32),
         })
         .unwrap();
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
         let queued = Unwritten::new();
         let writer = Unwritten::new();
         let (wake_tx, _wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(bounds, queued.clone(), writer.clone(), wake_tx, 3);
+        let admission = Admission::new(
+            bounds,
+            queued.clone(),
+            writer.clone(),
+            wake_tx,
+            3,
+            rt.handle().clone(),
+        );
 
         // 1) Reserve slot under cap 1: mutex is released immediately so concurrent
         // callers / cancel / drain are never blocked during off-lock encoding.

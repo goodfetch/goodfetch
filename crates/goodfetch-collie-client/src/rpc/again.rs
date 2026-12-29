@@ -168,8 +168,10 @@ impl Calls {
             };
             if waiting.deadline.is_none()
                 && let Some(kept) = engine_keeps
+                && let Some((key, rearmed)) = self.deadlines.rearm_for_hold(ticket, kept, held_at)
             {
-                waiting.deadline = self.deadlines.rearm_for_hold(ticket, kept, held_at);
+                waiting.deadline = Some(rearmed);
+                waiting.timer_key = Some(key);
             }
             retries.push(retry);
             self.queued.insert(

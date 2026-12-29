@@ -133,7 +133,8 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
             &writes,
             0,
         );
-        let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
+        let (commands, mut inbox) =
+            admission.mailbox(Arc::new(OnceLock::new()), tokio::runtime::Handle::current());
         let mut calls = Calls::new(writes, admission);
         let streams = Streams::new(None, BTreeMap::new());
 
@@ -226,7 +227,8 @@ fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding
             &writes1,
             0,
         );
-        let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
+        let (commands, mut inbox) =
+            admission.mailbox(Arc::new(OnceLock::new()), tokio::runtime::Handle::current());
         let mut calls = Calls::new(writes1, admission);
 
         // Enter Holding state (as after a dropped link).
@@ -366,7 +368,8 @@ fn admission_dispatch_and_cancel_form_strict_total_order_for_dispatch_evidence()
             &writes,
             0,
         );
-        let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
+        let (commands, mut inbox) =
+            admission.mailbox(Arc::new(OnceLock::new()), tokio::runtime::Handle::current());
 
         // Case 1: cancel withdraws before Admission::dispatch -> evidence stays false,
         // Admission::dispatch finds no queued entry, zero frames written.
@@ -428,5 +431,303 @@ fn admission_dispatch_and_cancel_form_strict_total_order_for_dispatch_evidence()
         let parsed: Value = serde_json::from_slice(sent.line()).unwrap();
         assert_eq!(parsed["id"], ticket2.id);
         assert_eq!(parsed["params"]["case"], "sent");
+    });
+}
+
+#[test]
+fn inbox_wait_counts_toward_immediate_dispatch_expiry_wire_subtraction_and_client_timeout() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (writes, mut lines) = write_queue::write_queue();
+        let admission = Admission::new_with_last_id(
+            CallBounds::from_settings_map(&serde_json::Map::new()).unwrap(),
+            &writes,
+            0,
+        );
+        let (commands, mut inbox) =
+            admission.mailbox(Arc::new(OnceLock::new()), tokio::runtime::Handle::current());
+        let mut calls = Calls::new(writes, admission);
+
+        let nav_default = goodfetch_protocol::settings::SettingLimit {
+            key: "timeout.navigation".to_owned(),
+            value: json!(300),
+            layer: SettingsLayer::Default,
+            origin: None,
+        };
+        assert!(calls.command(Some(Command::Greeted {
+            cap: NonZeroU64::new(4),
+            timeouts: vec![nav_default],
+        })));
+
+        // 1) Explicit, hello.timeouts default, and KeptBy::Client calls whose deadlines elapse
+        // while waiting in the actor inbox fail unsent even when a slot is free, without
+        // crossing Admission::dispatch or writing a wire frame.
+        let ev_explicit = DispatchEvidence::new();
+        let (reply_explicit, replied_explicit) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: PAGE_GOTO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "inbox_explicit", "timeout": 200})),
+                timeout: Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_millis(200),
+                }),
+                reply: reply_explicit,
+                notified: None,
+                on_sent: None,
+                dispatched: Some(ev_explicit.clone()),
+                streams_itself: false,
+                resend: false,
+            },
+            None,
+            true,
+        );
+
+        let ev_default = DispatchEvidence::new();
+        let (reply_default, replied_default) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: PAGE_GOTO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "inbox_default"})),
+                timeout: Some(Deadline::ResolvedSetting("timeout.navigation")),
+                reply: reply_default,
+                notified: None,
+                on_sent: None,
+                dispatched: Some(ev_default.clone()),
+                streams_itself: false,
+                resend: false,
+            },
+            None,
+            true,
+        );
+
+        let ev_client = DispatchEvidence::new();
+        let (reply_client, replied_client) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: ENGINE_INFO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "inbox_client"})),
+                timeout: Some(Deadline::Client(Duration::from_millis(150))),
+                reply: reply_client,
+                notified: None,
+                on_sent: None,
+                dispatched: Some(ev_client.clone()),
+                streams_itself: false,
+                resend: false,
+            },
+            None,
+            false,
+        );
+
+        tokio::time::advance(Duration::from_millis(350)).await;
+        for _ in 0..3 {
+            assert!(calls.command(inbox.recv().await));
+        }
+
+        for (label, replied, evidence, expected_key, expected_val) in [
+            (
+                "explicit",
+                replied_explicit,
+                &ev_explicit,
+                "timeout.navigation",
+                json!(200),
+            ),
+            (
+                "default",
+                replied_default,
+                &ev_default,
+                "timeout.navigation",
+                json!(300),
+            ),
+            ("client", replied_client, &ev_client, "timeout", json!(150)),
+        ] {
+            assert!(
+                !evidence.is_dispatched(),
+                "{label}: inbox-expired call must never cross Admission::dispatch"
+            );
+            let err = replied
+                .await
+                .unwrap()
+                .expect_err("inbox-expired call must fail");
+            let details: DeadlineExceededDetails = err.details().unwrap();
+            assert_eq!(
+                (
+                    err.code(),
+                    details.waited_for,
+                    details.limit.key.as_str(),
+                    details.limit.value,
+                ),
+                (
+                    ErrorCode::DEADLINE_EXCEEDED,
+                    WaitedFor::CALLS_IN_FLIGHT,
+                    expected_key,
+                    expected_val,
+                ),
+                "{label}"
+            );
+            assert!(
+                details.elapsed >= 350,
+                "{label}: elapsed={}",
+                details.elapsed
+            );
+        }
+
+        // 2) Immediate dispatch after inbox wait >= 1 ms subtracts wait (floored at 1 ms),
+        // while < 1 ms wait leaves wire timeout untouched.
+        let (reply_sub, _replied_sub) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: PAGE_GOTO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "sub", "timeout": 500})),
+                timeout: Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_millis(500),
+                }),
+                reply: reply_sub,
+                notified: None,
+                on_sent: None,
+                dispatched: None,
+                streams_itself: false,
+                resend: true,
+            },
+            None,
+            true,
+        );
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(calls.command(inbox.recv().await));
+        let sent_sub = lines.next().await.expect("subtracted call written");
+        let parsed_sub: Value = serde_json::from_slice(sent_sub.line()).unwrap();
+        assert_eq!(parsed_sub["params"]["case"], "sub");
+        assert_eq!(parsed_sub["params"]["timeout"], 300);
+
+        let (reply_floor, _replied_floor) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: PAGE_GOTO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "floor", "timeout": 500})),
+                timeout: Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_millis(500),
+                }),
+                reply: reply_floor,
+                notified: None,
+                on_sent: None,
+                dispatched: None,
+                streams_itself: false,
+                resend: true,
+            },
+            None,
+            true,
+        );
+        tokio::time::advance(Duration::from_micros(499_600)).await;
+        assert!(calls.command(inbox.recv().await));
+        let sent_floor = lines.next().await.expect("floored call written");
+        let parsed_floor: Value = serde_json::from_slice(sent_floor.line()).unwrap();
+        assert_eq!(parsed_floor["params"]["case"], "floor");
+        assert_eq!(parsed_floor["params"]["timeout"], 1);
+
+        let (reply_fast, _replied_fast) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: PAGE_GOTO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "sub_ms", "timeout": 2})),
+                timeout: Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_micros(1_500),
+                }),
+                reply: reply_fast,
+                notified: None,
+                on_sent: None,
+                dispatched: None,
+                streams_itself: false,
+                resend: true,
+            },
+            None,
+            true,
+        );
+        tokio::time::advance(Duration::from_micros(600)).await;
+        assert!(calls.command(inbox.recv().await));
+        let sent_fast = lines.next().await.expect("sub-ms call written");
+        let parsed_fast: Value = serde_json::from_slice(sent_fast.line()).unwrap();
+        assert_eq!(parsed_fast["params"]["case"], "sub_ms");
+        assert_eq!(parsed_fast["params"]["timeout"], 2);
+
+        // 3) Immediate-dispatch KeptBy::Client timer counts inbox wait toward its in-flight expiry.
+        let (reply_inflight, replied_inflight) = oneshot::channel();
+        commands.submit(
+            Outgoing {
+                method: ENGINE_INFO.name.into(),
+                params: OutgoingParams::Owned(json!({"case": "client_inflight"})),
+                timeout: Some(Deadline::Client(Duration::from_millis(500))),
+                reply: reply_inflight,
+                notified: None,
+                on_sent: None,
+                dispatched: None,
+                streams_itself: false,
+                resend: true,
+            },
+            None,
+            false,
+        );
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(calls.command(inbox.recv().await));
+        let sent_inflight = lines.next().await.expect("client-timed call written");
+        let parsed_inflight: Value = serde_json::from_slice(sent_inflight.line()).unwrap();
+        assert_eq!(parsed_inflight["params"]["case"], "client_inflight");
+
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let expired_ticket = calls
+            .deadlines
+            .next_expired()
+            .await
+            .expect("KeptBy::Client timer expires 300ms after 200ms inbox wait");
+        calls.expire(expired_ticket);
+        let err_inflight = replied_inflight
+            .await
+            .unwrap()
+            .expect_err("in-flight client timeout must fire at 500ms total");
+        assert_eq!(err_inflight.code(), ErrorCode::DEADLINE_EXCEEDED);
+
+        // 4) Submitting a timed call from a non-Tokio OS thread stamps cleanly via the
+        // Connection's runtime handle without panicking (ADR 0081).
+        let commands = Arc::new(commands);
+        let commands_bg = Arc::clone(&commands);
+        let (reply_bg, replied_bg) = oneshot::channel();
+        std::thread::spawn(move || {
+            commands_bg.submit(
+                Outgoing {
+                    method: PAGE_GOTO.name.into(),
+                    params: OutgoingParams::Owned(json!({"case": "non_tokio", "timeout": 200})),
+                    timeout: Some(Deadline::ExplicitEngine {
+                        setting: "timeout.navigation",
+                        after: Duration::from_millis(200),
+                    }),
+                    reply: reply_bg,
+                    notified: None,
+                    on_sent: None,
+                    dispatched: None,
+                    streams_itself: false,
+                    resend: true,
+                },
+                None,
+                true,
+            );
+        })
+        .join()
+        .expect("non-Tokio thread submit must not panic");
+
+        // 5) Inbox expiry while relinking (`Holding`) fails unsent with `waited_for: hello`.
+        calls.hold();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert!(calls.command(inbox.recv().await));
+        let err_bg = replied_bg
+            .await
+            .unwrap()
+            .expect_err("non-Tokio timed call expired in inbox while holding");
+        let bg_details: DeadlineExceededDetails = err_bg.details().unwrap();
+        assert_eq!(
+            (err_bg.code(), bg_details.waited_for),
+            (ErrorCode::DEADLINE_EXCEEDED, WaitedFor::HELLO)
+        );
+        assert!(bg_details.elapsed >= 250, "elapsed={}", bg_details.elapsed);
     });
 }

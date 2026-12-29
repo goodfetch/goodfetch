@@ -317,7 +317,14 @@ impl EngineLink {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         // Request ID 1 is reserved for `hello` and 2 for `events.subscribe`;
         // admitted tool calls start at 3.
-        let admission = Admission::new(validated, queued_unwritten, writer_unwritten, wake_tx, 3);
+        let admission = Admission::new(
+            validated,
+            queued_unwritten,
+            writer_unwritten,
+            wake_tx,
+            3,
+            tokio::runtime::Handle::current(),
+        );
         let tasks = TaskTracker::new();
         let (hello_tx, hello_rx) = oneshot::channel();
 
@@ -360,7 +367,14 @@ impl EngineLink {
         let (writes, writer_rx) = write_queue();
         let writer_unwritten = writes.unwritten();
         let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(bounds, queued_unwritten, writer_unwritten, wake_tx, 3);
+        let admission = Admission::new(
+            bounds,
+            queued_unwritten,
+            writer_unwritten,
+            wake_tx,
+            3,
+            tokio::runtime::Handle::current(),
+        );
         if shared_across_callers {
             admission.mark_shared_across_callers();
         }

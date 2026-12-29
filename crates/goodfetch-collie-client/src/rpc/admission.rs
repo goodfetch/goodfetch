@@ -7,10 +7,12 @@ use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
 
 use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::SubmittedDeadline;
 use goodfetch_rpc_client::wire::{
     BorrowedRequest, cancel_notification, credit_notification, encode_line,
 };
 use goodfetch_rpc_client::write_queue::{Frame, Unwritten, WriteQueue};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::again::Retry;
@@ -154,6 +156,7 @@ pub(super) struct Commands {
     admission: Admission,
     ended: Arc<OnceLock<Ended>>,
     ready: mpsc::Sender<()>,
+    runtime: Handle,
 }
 
 pub(super) struct Inbox {
@@ -178,7 +181,11 @@ impl Admission {
         })))
     }
 
-    pub(super) fn mailbox(&self, ended: Arc<OnceLock<Ended>>) -> (Commands, Inbox) {
+    pub(super) fn mailbox(
+        &self,
+        ended: Arc<OnceLock<Ended>>,
+        runtime: Handle,
+    ) -> (Commands, Inbox) {
         // The channel signals work only. A stalled correlator needs one
         // wakeup, however many callers submit and withdraw their calls.
         let (ready, wake) = mpsc::channel(1);
@@ -187,6 +194,7 @@ impl Admission {
                 admission: self.clone(),
                 ended,
                 ready,
+                runtime,
             },
             Inbox {
                 admission: self.clone(),
@@ -317,6 +325,9 @@ impl Commands {
         let credit = credits.and_then(|credits| {
             encode_notification(&credit_notification(permit.ticket.id, credits))
         });
+        let submitted_deadline = call
+            .timeout
+            .map(|deadline| SubmittedDeadline::stamp(deadline, &self.runtime));
         let mut state = self.admission.0.lock();
         let waiting = state.queued.bytes().saturating_add(state.writer.bytes());
         if state.closed {
@@ -357,6 +368,7 @@ impl Commands {
                         method: call.method,
                         reply: call.reply,
                         deadline: None,
+                        timer_key: None,
                         notified: call.notified,
                     },
                     on_sent: call.on_sent,
@@ -364,7 +376,7 @@ impl Commands {
                     streams_itself: call.streams_itself,
                     resend: call.resend,
                 },
-                call.timeout,
+                submitted_deadline,
             ),
         );
         drop(state);

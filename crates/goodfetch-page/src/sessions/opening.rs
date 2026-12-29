@@ -29,9 +29,10 @@ use self::settings::{
     source_of, validate_strict_replay_override,
 };
 use self::setup::{
-    RelayOwner, SessionInterceptionParams, egress, fingerprint_of, http_credentials_of,
-    human_input_of, mark_egress, mark_opened_session, no_proxy_under, open_proxy, open_relay,
-    open_seat, open_signing, placement, requested_proxy_provider, session_interception,
+    OpeningGuard, RelayOwner, SessionInterceptionParams, egress, fingerprint_of,
+    http_credentials_of, human_input_of, mark_egress, mark_opened_session, no_proxy_under,
+    open_cancelled_error, open_proxy, open_relay, open_seat, open_signing, placement,
+    requested_proxy_provider, session_interception,
 };
 use self::source::{
     audit_opened_source, checked_new_source, opening_source_and_gpc, warn_gpc, warn_import,
@@ -388,19 +389,24 @@ impl Sessions {
             gpc,
             runtime_already_allowed,
         } = seat;
+        let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(open), false);
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
             self.rollback_opened_session(session, open, false).await;
+            guard.disarm();
             return Err(error);
         }
+        guard.set_close_seat(true);
         if let Err(error) = self.claim_reached_borrowed_browser(open) {
             life.open_failed(error.clone())?;
             self.rollback_opened_session(session, open, true).await;
+            guard.disarm();
             return Err(error);
         }
         if let Err(error) = open.ensure_external_driver().await {
             life.open_failed(error.clone())?;
             self.rollback_opened_session(session, open, true).await;
+            guard.disarm();
             return Err(error);
         }
         if open.persistence.recorded_source_base.borrowed.is_some() {
@@ -409,7 +415,10 @@ impl Sessions {
         match life.apply(SessionEvent::SourceReady, None)? {
             SessionEffect::Opened => {}
             // A `close()` while it opened abandoned the open (S3).
-            _ => return Err(cancelled(CancelledBy::Program, ClosedValue::Session)),
+            _ => {
+                guard.disarm();
+                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
+            }
         }
         if let Err(error) = self
             .record(
@@ -426,8 +435,15 @@ impl Sessions {
             .await
         {
             self.rollback_open_life(session, open, life, true).await;
+            guard.disarm();
             return Err(error);
         }
+        if let Some(error) = open_cancelled_error(self, run, open) {
+            self.rollback_open_life(session, open, life, true).await;
+            guard.disarm();
+            return Err(error);
+        }
+        guard.disarm();
         mark_opened_session(run, open, session).await;
         if let Some(saved) = resolved.opened.saved_identity() {
             crate::identity_binding::record_reuse(
@@ -750,16 +766,19 @@ impl Sessions {
             }
         };
         self.watch_session(session.clone(), &held);
+        let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(&held), false);
         let claimed_key = held.borrowed.borrowed_browser_key.lock().is_some();
         if claimed_key || (is_default_opener && borrowed.is_some()) {
             let _guard = held.borrowed.borrowed_claim_lock.lock().await;
             let mut close_seat = claimed_key;
+            guard.set_close_seat(close_seat);
             let mut activation_err = None;
             if !claimed_key {
                 if let Err(error) = held.seat.open().await {
                     activation_err = Some(error);
                 } else {
                     close_seat = true;
+                    guard.set_close_seat(true);
                     if let Err(error) = self.claim_reached_borrowed_browser(&held) {
                         activation_err = Some(error);
                     }
@@ -774,6 +793,7 @@ impl Sessions {
                 let _ = held.reopen_failed.set(error.clone());
                 self.rollback_open_life(&session, &held, &held.life, close_seat)
                     .await;
+                guard.disarm();
                 return Err(error);
             }
             let _ = held.borrowed.borrowed_browser_verified.set(());
@@ -795,8 +815,16 @@ impl Sessions {
         {
             self.rollback_open_life(&session, &held, &held.life, true)
                 .await;
+            guard.disarm();
             return Err(error);
         }
+        if let Some(error) = open_cancelled_error(self, run, &held) {
+            self.rollback_open_life(&session, &held, &held.life, true)
+                .await;
+            guard.disarm();
+            return Err(error);
+        }
+        guard.disarm();
         if let Some(fingerprint) = &held.fingerprint {
             fingerprint.chosen(run, &session).await;
         }
@@ -950,13 +978,16 @@ impl Sessions {
             }
         };
         self.watch_session(session.clone(), &open);
+        let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(&open), false);
         if let Err(error) = open.seat.open().await {
             let _ = open.life.open_failed(error.clone());
             self.index.session_ended(&session, &open, None, false);
             open.owner.stop().await;
+            guard.disarm();
             return Err(error);
         }
         open.life.apply(SessionEvent::SourceReady, None)?;
+        guard.disarm();
         mark_egress(&open, &session).await;
         Ok(session)
     }

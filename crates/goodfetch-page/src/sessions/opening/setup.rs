@@ -16,6 +16,7 @@ use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{CALLER, CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
+use goodfetch_protocol::connection::{CancelledBy, ClosedValue};
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::{BROWSER_HEADLESS, SessionId};
@@ -36,14 +37,16 @@ use crate::cdp::launch::{LaunchMode, Window};
 use crate::consent::gpc::GpcPlan;
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::SessionEmulation;
+use crate::errors::cancelled;
 use crate::fingerprint_method::FingerprintPlan;
 use crate::human_input;
 use crate::interception::{HeldBrowser, Lookups, SessionInterception};
 use crate::pool::{BrowserPlacement, LocalFailure, Placement, Pool, Seat, SeatPlacement};
 use crate::proxy::{Opening, SessionProxy};
+use crate::sessions::lifecycle::{SessionEffect, SessionEvent};
 use crate::sessions::{
-    BorrowedTarget, EGRESS_RELAY, INTERCEPTION_ONLY, Session, proxy_run, relay_run, session_id,
-    unavailable, unavailable_state,
+    BorrowedTarget, EGRESS_RELAY, INTERCEPTION_ONLY, Session, Sessions, proxy_run, relay_run,
+    session_id, unavailable, unavailable_state,
 };
 use crate::trace;
 
@@ -671,4 +674,92 @@ pub(super) async fn open_relay(
         .await
         .map(|relay| Some(Arc::new(relay)))
         .map_err(|error| unavailable(run, &error, context))
+}
+
+/// Rolls back a newly indexed [`Session`] synchronously if the opening future
+/// is dropped before commit (e.g. caller cancellation during `seat.open()`,
+/// `ensure_external_driver()`, or `record()`), preventing leaked index entries
+/// or borrowed-browser claims (#743, #5212).
+pub(super) struct OpeningGuard<'a> {
+    sessions: &'a Sessions,
+    session: SessionId,
+    open: Arc<Session>,
+    close_seat: bool,
+    armed: bool,
+}
+
+impl<'a> OpeningGuard<'a> {
+    pub(super) fn new(
+        sessions: &'a Sessions,
+        session: SessionId,
+        open: Arc<Session>,
+        close_seat: bool,
+    ) -> Self {
+        Self {
+            sessions,
+            session,
+            open,
+            close_seat,
+            armed: true,
+        }
+    }
+
+    pub(super) fn set_close_seat(&mut self, close_seat: bool) {
+        self.close_seat = close_seat;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.sessions.index.session_ended(
+            &self.session,
+            &self.open,
+            self.open.take_borrowed_browser_key(),
+            false,
+        );
+        let closing = matches!(
+            self.open.life.apply(SessionEvent::Close, None),
+            Ok(SessionEffect::AbandonOpen
+                | SessionEffect::CloseChildren
+                | SessionEffect::EndAttachAndClose)
+        );
+        self.open.interception.close();
+        let open = Arc::clone(&self.open);
+        let close_seat = self.close_seat;
+        self.open.run.identity.spawn(async move {
+            if close_seat {
+                open.seat.close().await;
+            }
+            open.seat.release_provider_permit().await;
+            open.owner.stop().await;
+            if closing {
+                let _ = open.life.apply(SessionEvent::ChildrenClosed, None);
+            }
+        });
+    }
+}
+
+/// Returns `call_cancelled` if `run` stopped or `open` closed while an async
+/// opening step (`seat.open()`, `ensure_external_driver()`, or `record()`) was
+/// in flight (#1763, #5212).
+pub(super) fn open_cancelled_error(
+    sessions: &Sessions,
+    run: &BrowserRun,
+    open: &Session,
+) -> Option<CallError> {
+    if sessions.index.has_run(run.identity.id()) && open.life.serves() {
+        return None;
+    }
+    if !sessions.index.has_run(run.identity.id()) || run.identity.owner().is_cancelled() {
+        Some(cancelled(CancelledBy::Program, ClosedValue::Run))
+    } else {
+        Some(cancelled(CancelledBy::Program, ClosedValue::Session))
+    }
 }

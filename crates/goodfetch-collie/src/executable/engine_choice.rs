@@ -790,6 +790,7 @@ async fn run_call_on_link(
                     }
                     if !items_received
                         && !input_sent
+                        && (method != EVENTS_SUBSCRIBE.name || run_id_for_error.is_some())
                         && let Some(cfg) = redirect
                         && let Some(advertise_url) = run_moved_advertise_url(&failure.error)
                         && let Some(retry_params) = saved_params.take()
@@ -886,7 +887,8 @@ async fn follow_redirected_call(
     .await
     {
         Ok(link) => link,
-        Err((answer, interrupts)) => {
+        Err(failed) => {
+            let (answer, interrupts) = *failed;
             primary.restore_interrupts(interrupts);
             return answer;
         }

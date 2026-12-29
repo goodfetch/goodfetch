@@ -18,7 +18,6 @@ use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{RunOrigin, SettingLimit, SettingsLayer};
 use serde_json::{Map, Value};
-use tokio::time::Instant;
 
 use super::super::link::{Interrupts, Link, Opening, connection_lost_at, unreachable};
 use super::Answer;
@@ -150,10 +149,9 @@ pub(super) async fn open_redirected_link(
     advertise_url: &str,
     original_error: &ErrorObject,
     call_params: &Value,
-) -> Result<Link, (Answer, Interrupts)> {
+) -> Result<Link, Box<(Answer, Interrupts)>> {
     let (budget, limit) = handshake_budget(cfg.connect_timeout, call_params);
-    let started = Instant::now();
-    let deadline = budget.map(|dur| started + dur);
+    let deadline = budget.map(|dur| (dur, tokio::time::sleep(dur).deadline()));
 
     let dial = async {
         open_advertise_websocket(advertise_url, cfg.ca_file.clone())
@@ -167,43 +165,43 @@ pub(super) async fn open_redirected_link(
             })
     };
 
-    let (read, writer) = if let Some(at) = deadline {
+    let (read, writer) = if let Some((dur, at)) = deadline {
         tokio::select! {
             biased;
             interrupt = interrupts.next() => {
-                return Err((Answer::Interrupted(interrupt), interrupts));
+                return Err(Box::new((Answer::Interrupted(interrupt), interrupts)));
             }
             outcome = tokio::time::timeout_at(at, dial) => match outcome {
                 Ok(Ok(pair)) => pair,
-                Ok(Err(error)) => return Err((Answer::Error(error), interrupts)),
-                Err(_) => return Err((Answer::Error(limit.exceeded(started.elapsed())), interrupts)),
+                Ok(Err(error)) => return Err(Box::new((Answer::Error(error), interrupts))),
+                Err(_) => return Err(Box::new((Answer::Error(limit.exceeded(dur)), interrupts))),
             },
         }
     } else {
         tokio::select! {
             biased;
             interrupt = interrupts.next() => {
-                return Err((Answer::Interrupted(interrupt), interrupts));
+                return Err(Box::new((Answer::Interrupted(interrupt), interrupts)));
             }
             outcome = dial => match outcome {
                 Ok(pair) => pair,
-                Err(error) => return Err((Answer::Error(error), interrupts)),
+                Err(error) => return Err(Box::new((Answer::Error(error), interrupts))),
             },
         }
     };
 
     let mut link = Link::from_halves(Box::new(read), Box::new(writer), interrupts);
-    let greeted = if let Some(at) = deadline {
-        match tokio::time::timeout_at(at, link.hello_with_id(REDIRECT_HELLO_ID, &cfg.hello)).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                link.close().await;
-                return Err((
-                    Answer::Error(limit.exceeded(started.elapsed())),
-                    link.take_interrupts(),
-                ));
-            }
-        }
+    let greeted = if let Some((dur, at)) = deadline {
+        let Ok(outcome) =
+            tokio::time::timeout_at(at, link.hello_with_id(REDIRECT_HELLO_ID, &cfg.hello)).await
+        else {
+            link.close().await;
+            return Err(Box::new((
+                Answer::Error(limit.exceeded(dur)),
+                link.take_interrupts(),
+            )));
+        };
+        outcome
     } else {
         link.hello_with_id(REDIRECT_HELLO_ID, &cfg.hello).await
     };
@@ -212,18 +210,21 @@ pub(super) async fn open_redirected_link(
         Ok(()) => Ok(link),
         Err(Opening::Interrupted(interrupt)) => {
             link.close().await;
-            Err((Answer::Interrupted(interrupt), link.take_interrupts()))
+            Err(Box::new((
+                Answer::Interrupted(interrupt),
+                link.take_interrupts(),
+            )))
         }
         Err(Opening::Refused(error) | Opening::HandOver(error)) => {
             link.close().await;
-            Err((Answer::Error(error), link.take_interrupts()))
+            Err(Box::new((Answer::Error(error), link.take_interrupts())))
         }
         Err(Opening::Gone | Opening::Unreachable) => {
             link.close().await;
-            Err((
+            Err(Box::new((
                 Answer::Error(connection_lost_at(&advertise_url, HELLO)),
                 link.take_interrupts(),
-            ))
+            )))
         }
     }
 }

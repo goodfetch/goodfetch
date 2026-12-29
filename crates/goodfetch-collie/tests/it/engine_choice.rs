@@ -961,11 +961,6 @@ fn cli_unary_and_pre_first_item_streaming_follow_run_moved_and_attached_stays_lo
         assert_ne!(output.exit, Some(0), "{output}");
         let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
         assert_eq!(parsed["error"]["code"], "run_moved");
-        assert!(
-            parsed["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("member-c")),
-            "{parsed}"
-        );
+        assert_eq!(parsed["error"]["owner"], "member-c", "{parsed}");
     }
 }

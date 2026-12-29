@@ -3008,6 +3008,13 @@ impl<'de> serde::Deserialize<'de> for StrOrIgnore<'de> {
     }
 }
 
+/// Two optional borrowed/owned top-level string fields extracted by
+/// [`extract_two_string_fields`].
+struct TwoStringFields<'de> {
+    primary: Option<Cow<'de, str>>,
+    secondary: Option<Cow<'de, str>>,
+}
+
 /// Zero-copy top-level scan of raw JSON object `text` for two named string
 /// fields without allocating a `serde_json::Value` tree or counting
 /// `MessageDecodes` (E1).
@@ -3015,7 +3022,7 @@ fn extract_two_string_fields<'de>(
     text: &'de str,
     primary_key: &'static str,
     secondary_key: &'static str,
-) -> Option<(Option<Cow<'de, str>>, Option<Cow<'de, str>>)> {
+) -> Option<TwoStringFields<'de>> {
     use serde::Deserializer as _;
     use serde::de::{IgnoredAny, MapAccess, Visitor};
 
@@ -3024,7 +3031,7 @@ fn extract_two_string_fields<'de>(
         secondary_key: &'static str,
     }
     impl<'de> Visitor<'de> for TwoFieldVisitor {
-        type Value = (Option<Cow<'de, str>>, Option<Cow<'de, str>>);
+        type Value = TwoStringFields<'de>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
@@ -3042,7 +3049,7 @@ fn extract_two_string_fields<'de>(
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }
-            Ok((primary, secondary))
+            Ok(TwoStringFields { primary, secondary })
         }
     }
 
@@ -3063,7 +3070,10 @@ fn extract_streaming_run_id_fast(
     runs_of_calls: &[Arc<dyn RunOfCall>],
 ) -> Option<RunId> {
     let text = params?;
-    let (raw_run, raw_export) = extract_two_string_fields(text, "run_id", "export_id")?;
+    let TwoStringFields {
+        primary: raw_run,
+        secondary: raw_export,
+    } = extract_two_string_fields(text, "run_id", "export_id")?;
     if let Some(raw) = raw_run
         && let Ok(run_id) = RunId::parse(&raw)
     {
@@ -3083,7 +3093,10 @@ fn extract_run_id_or_session_fast(
     runs_of_calls: &[Arc<dyn RunOfCall>],
 ) -> Option<RunId> {
     let text = params?;
-    let (raw_run, raw_session) = extract_two_string_fields(text, "run_id", "session_id")?;
+    let TwoStringFields {
+        primary: raw_run,
+        secondary: raw_session,
+    } = extract_two_string_fields(text, "run_id", "session_id")?;
     if let Some(raw) = raw_run
         && let Ok(run_id) = RunId::parse(&raw)
     {
@@ -4749,9 +4762,10 @@ mod tests {
     }
 
     /// On a Group member, Run-scoped streaming operations carrying top-level
-    /// `run_id` (`run.records`, `export.stream`, `page.body`, `checkpoint.stream`,
-    /// `trace.stream`, `key_value_store.keys`, `download.save_as` with `run_id`)
-    /// answer `run_moved { run_id, owner, advertise_url }` before starting
+    /// `run_id` or `export_id` (`run.records`, `export.stream`, `export.save_as`,
+    /// `static_export.save_as`, `page.body`, `checkpoint.stream`,
+    /// `trace.stream`, `key_value_store.keys`) answer
+    /// `run_moved { run_id, owner, advertise_url }` before starting
     /// local execution, while locally coordinated Runs and `session_id`/`page_id`
     /// streaming operations without `run_id` execute locally (ADR 0055).
     #[test]

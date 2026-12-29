@@ -385,6 +385,15 @@ enum ReissueOutcome {
     ),
 }
 
+enum RedirectOutcome {
+    Stopped,
+    Ended(Error),
+    Followed(
+        mpsc::Receiver<Heard>,
+        oneshot::Receiver<Result<Value, CallFailure>>,
+    ),
+}
+
 /// Mutable state owned by a [`Subscription`]'s reader task across redirects
 /// and mid-stream re-issues.
 struct ReadState {
@@ -431,7 +440,7 @@ impl ReadState {
         &mut self,
         core: &Core,
         subscription: &Subscription,
-        run_id: &Option<RunId>,
+        run_id: Option<&RunId>,
     ) -> ReissueOutcome {
         if !self.on_redirected_link
             || run_id.is_none()
@@ -447,12 +456,59 @@ impl ReadState {
         self.active_instance
             .clone_from(&lock(&core.engine_instance));
         let (new_call, new_heard, new_replied) =
-            open_subscribe_call(&core.sender, run_id.clone(), self.last_read.clone());
+            open_subscribe_call(&core.sender, run_id.cloned(), self.last_read.clone());
         if !subscription.switch_link(core.sender.clone(), new_call.clone(), false) {
             core.sender.cancel_call(&new_call);
             return ReissueOutcome::SubscriptionGone;
         }
         ReissueOutcome::Reissued(new_heard, new_replied)
+    }
+
+    async fn follow_stream_redirect(
+        &mut self,
+        core: &Core,
+        subscription: &Subscription,
+        run_id: Option<&RunId>,
+        redirect: StreamRedirect,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> RedirectOutcome {
+        let StreamRedirect { url, owner } = redirect;
+        let redirect_err = Error::answered(stream_redirect_error_object(
+            run_id.map(RunId::as_str),
+            &owner,
+            &url,
+            format!("the event Subscription redirected to Group member `{owner}`"),
+        ));
+        if self.on_redirected_link || run_id.is_none() {
+            return RedirectOutcome::Ended(redirect_err);
+        }
+        let opened = tokio::select! {
+            biased;
+            _ = stopped => {
+                return RedirectOutcome::Stopped;
+            }
+            opened = core.redirect.open_channel_with_instance(
+                &url,
+                None,
+                redirect_err,
+            ) => opened,
+        };
+        match opened {
+            Ok((guard, target_instance)) => {
+                let (new_call, new_heard, new_replied) =
+                    open_subscribe_call(guard.sender(), run_id.cloned(), self.last_read.clone());
+                if !subscription.switch_link(guard.sender().clone(), new_call, true) {
+                    drop(guard);
+                    return RedirectOutcome::Stopped;
+                }
+                self.temp_guard = Some(guard);
+                self.on_redirected_link = true;
+                self.received_on_redirect = false;
+                self.active_instance = Some(target_instance);
+                RedirectOutcome::Followed(new_heard, new_replied)
+            }
+            Err(error) => RedirectOutcome::Ended(error),
+        }
     }
 }
 
@@ -500,60 +556,31 @@ async fn read(
                 match reply {
                     Ok(Ok(value)) => {
                         if let Ok(SubscriptionEnded {
-                            redirect: Some(StreamRedirect { url, owner }),
+                            redirect: Some(redirect),
                         }) = serde_json::from_value::<SubscriptionEnded>(value)
                         {
-                            let redirect_err = Error::answered(stream_redirect_error_object(
-                                run_id.as_ref().map(RunId::as_str),
-                                &owner,
-                                &url,
-                                format!(
-                                    "the event Subscription redirected to Group member `{owner}`"
-                                ),
-                            ));
-                            if state.on_redirected_link || run_id.is_none() {
-                                drop(state.temp_guard);
-                                subscription.ended(&core, Some(redirect_err));
-                                return;
-                            }
-                            let opened = tokio::select! {
-                                biased;
-                                _ = &mut stopped => {
-                                    drop(state.temp_guard);
-                                    return;
-                                }
-                                opened = core.redirect.open_channel_with_instance(
-                                    &url,
-                                    None,
-                                    redirect_err,
-                                ) => opened,
-                            };
-                            match opened {
-                                Ok((guard, target_instance)) => {
-                                    let (new_call, new_heard, new_replied) = open_subscribe_call(
-                                        guard.sender(),
-                                        run_id.clone(),
-                                        state.last_read.clone(),
-                                    );
-                                    if !subscription.switch_link(
-                                        guard.sender().clone(),
-                                        new_call,
-                                        true,
-                                    ) {
-                                        drop(guard);
-                                        return;
-                                    }
-                                    state.temp_guard = Some(guard);
+                            match state
+                                .follow_stream_redirect(
+                                    &core,
+                                    &subscription,
+                                    run_id.as_ref(),
+                                    redirect,
+                                    &mut stopped,
+                                )
+                                .await
+                            {
+                                RedirectOutcome::Followed(new_heard, new_replied) => {
                                     heard = new_heard;
                                     replied = new_replied;
-                                    state.on_redirected_link = true;
-                                    state.received_on_redirect = false;
-                                    state.active_instance = Some(target_instance);
                                     continue;
                                 }
-                                Err(error) => {
+                                RedirectOutcome::Ended(error) => {
                                     drop(state.temp_guard);
                                     subscription.ended(&core, Some(error));
+                                    return;
+                                }
+                                RedirectOutcome::Stopped => {
+                                    drop(state.temp_guard);
                                     return;
                                 }
                             }
@@ -567,7 +594,8 @@ async fn read(
                         if !error.is_answer()
                             && matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
                         {
-                            match state.try_reissue_on_primary(&core, &subscription, &run_id) {
+                            match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref())
+                            {
                                 ReissueOutcome::Reissued(new_heard, new_replied) => {
                                     heard = new_heard;
                                     replied = new_replied;
@@ -582,7 +610,7 @@ async fn read(
                         return;
                     }
                     Err(_) => {
-                        match state.try_reissue_on_primary(&core, &subscription, &run_id) {
+                        match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref()) {
                             ReissueOutcome::Reissued(new_heard, new_replied) => {
                                 heard = new_heard;
                                 replied = new_replied;

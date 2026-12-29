@@ -603,7 +603,7 @@ async function startWsPeer(
         socket.write(encodeWsTextFrame(JSON.stringify({ jsonrpc: "2.0", ...reply })));
       }
     };
-    let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let pending: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       pending = decodeWsFrames(
         Buffer.concat([pending, chunk]),

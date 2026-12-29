@@ -667,6 +667,11 @@ class ClientConnection:
         with anyio.CancelScope(deadline=handshake_deadline) as handshake:
             self._active_redirect_scopes.add(handshake)
             try:
+                if self._closing.started:
+                    raise CallCancelledError(
+                        "the call's Connection was closed",
+                        details={"by": "program", "closed": "connection"},
+                    )
                 stream = await open_remote_transport(
                     address.ws_url, cafile=self._cafile, address=address
                 )

@@ -2151,7 +2151,7 @@ impl<'owner> Session<'owner> {
         if matches!(group_routing, GroupRouting::Local) {
             return self.call(id, handler, params).await;
         }
-        let run_id = extract_run_id_fast(params);
+        let run_id = extract_run_id_or_session_fast(params, &self.dispatch.runs_of_calls);
         if run_id
             .as_ref()
             .is_some_and(|run_id| self.connection.engine.is_coordinated_locally(run_id))
@@ -2972,6 +2972,54 @@ fn extract_run_id_fast(params: Option<&str>) -> Option<RunId> {
     RunId::parse(&raw).ok()
 }
 
+/// Zero-copy top-level scan of raw JSON `params` for `"run_id"`, falling back
+/// to `"session_id"` resolved through `runs_of_calls`, without allocating a
+/// `serde_json::Value` tree or counting `MessageDecodes` (E1).
+fn extract_run_id_or_session_fast(
+    params: Option<&str>,
+    runs_of_calls: &[Arc<dyn RunOfCall>],
+) -> Option<RunId> {
+    use serde::Deserializer as _;
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+    struct RunOrSessionVisitor;
+    impl<'de> Visitor<'de> for RunOrSessionVisitor {
+        type Value = (Option<String>, Option<String>);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut run_id = None;
+            let mut session_id = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == "run_id" {
+                    run_id = map.next_value::<Option<String>>().ok().flatten();
+                } else if key == "session_id" {
+                    session_id = map.next_value::<Option<String>>().ok().flatten();
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok((run_id, session_id))
+        }
+    }
+
+    let text = params?;
+    let mut de = serde_json::Deserializer::from_str(text);
+    let (raw_run, raw_session) = de.deserialize_map(RunOrSessionVisitor).ok()?;
+    if let Some(raw) = raw_run
+        && let Ok(run_id) = RunId::parse(&raw)
+    {
+        return Some(run_id);
+    }
+    let session = raw_session?;
+    runs_of_calls
+        .iter()
+        .find_map(|runs| runs.session_run(&session))
+}
+
 /// Zero-copy top-level scan of raw JSON `params` for `"run_id"` and `"runs"`
 /// entries (used by `dataset.query` and `record.search`) without allocating a
 /// `serde_json::Value` tree or counting `MessageDecodes` (E1).
@@ -3210,11 +3258,21 @@ async fn route_or_run_locally(
     {
         forwarded.params_raw = Some(inject_trace_meta(forwarded.params_raw.as_deref(), fallback));
     }
-    let outcome = router
+    let routed = router
         .route_unary(forwarded, run_id, placement)
         .instrument(client_span)
-        .instrument(server_span)
-        .await;
+        .instrument(server_span);
+    let outcome = if operation.cancellable {
+        tokio::select! {
+            biased;
+            outcome = routed => outcome,
+            () = token.cancelled() => Err(closing
+                .and_then(Closing::error)
+                .unwrap_or_else(cancelled_by_client)),
+        }
+    } else {
+        routed.await
+    };
     match outcome {
         Ok(RoutedCall::Forwarded(bytes)) => {
             record(operation.name, None);

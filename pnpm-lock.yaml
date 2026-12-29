@@ -954,6 +954,12 @@ importers:
       '@goodfetch/collie':
         specifier: workspace:*
         version: link:../sdks/typescript/collie
+      '@goodfetch/collie-live-view':
+        specifier: workspace:*
+        version: link:../sdks/typescript/collie-live-view
+      '@goodfetch/collie-live-view-react':
+        specifier: workspace:*
+        version: link:../sdks/typescript/collie-live-view-react
       '@goodfetch/foxhound':
         specifier: workspace:*
         version: link:../sdks/typescript/foxhound

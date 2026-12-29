@@ -452,8 +452,9 @@ fn differing_stale_policy_write_returns_policy_conflict_and_preserves_winning_pr
         "{stale_conflict}"
     );
 
-    // Fresh engine start: winning file, single protected Audit event, and
-    // unaffected `config.user_write` rules.
+    // Fresh engine start: winning file, winning protected policy Audit event
+    // plus its `session_source_domains_widened` Audit event, and unaffected
+    // `config.user_write` rules.
     let (re_read, exported, user_written) = attached_on(
         &engine_with(Product::Collie, None),
         &env,
@@ -479,8 +480,13 @@ fn differing_stale_policy_write_returns_policy_conflict_and_preserves_winning_pr
         "Audit export must redact policy cookie_header: {exported}"
     );
     let entries = exported["result"]["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{exported}");
+    assert_eq!(entries.len(), 2, "{exported}");
+    assert_eq!(entries[0]["kind"], json!("operator_policy_written"));
     assert_eq!(entries[0]["details"]["diff"], winner["result"]["diff"]);
+    assert_eq!(entries[1]["kind"], json!("session_source_domains_widened"));
+    assert_eq!(entries[1]["details"]["layer"], json!("operator_policy"));
+    assert_eq!(entries[1]["details"]["source"], json!("cookie_header"));
+    assert_eq!(entries[1]["details"]["added"], json!(["example.com"]));
     let file_text = std::fs::read_to_string(file(&env, OPERATOR_POLICY_FILE)).unwrap();
     assert!(file_text.contains("run = 600000"), "{file_text}");
     assert!(!file_text.contains("run = 300000"), "{file_text}");

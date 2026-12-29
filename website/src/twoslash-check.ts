@@ -142,7 +142,9 @@ function isTypeScriptSourceFile(name: string): boolean {
   if (TEST_FILE_PATTERN.test(name)) {
     return false;
   }
-  return name.endsWith(".ts") || name.endsWith(".mts") || name.endsWith(".cts");
+  return (
+    name.endsWith(".ts") || name.endsWith(".tsx") || name.endsWith(".mts") || name.endsWith(".cts")
+  );
 }
 
 function isTypeDeclarationFile(name: string): boolean {
@@ -204,6 +206,22 @@ function resolveProductPackageDirs(repoRoot: string, product: ProductRendering):
     join(repoRoot, "sdks/typescript/collie-client"),
     join(repoRoot, "sdks/typescript", product),
   ];
+  const sdkDir = join(repoRoot, "sdks/typescript");
+  if (existsSync(sdkDir)) {
+    const prefix = `${product}-`;
+    const entries = readdirSync(sdkDir, { withFileTypes: true }).toSorted((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      if (entry.name === "collie-client" || !entry.name.startsWith(prefix)) {
+        continue;
+      }
+      const candidate = join(sdkDir, entry.name);
+      if (isDirectoryFollowingSymlinks(candidate) && existsSync(join(candidate, "package.json"))) {
+        dirs.push(candidate);
+      }
+    }
+  }
   for (const group of ["adapters", "integrations"] as const) {
     const groupDir = join(repoRoot, group, product);
     if (!existsSync(groupDir)) {
@@ -435,7 +453,8 @@ function resolveExportTarget(target: unknown): string | undefined {
 /**
  * Builds the TypeScript `paths` map for one Product's docs rendering from
  * every workspace `package.json` `exports` table belonging to that Product
- * (`collie-client`, the Product SDK, its adapters, and its integrations; CH-25).
+ * (`collie-client`, the Product SDK and its sibling `<product>-*` SDK
+ * packages, its adapters, and its integrations; CH-25).
  */
 export function productPaths(
   repoRoot: string,

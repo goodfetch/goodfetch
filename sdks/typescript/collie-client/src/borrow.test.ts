@@ -859,4 +859,314 @@ describe("run.borrow() unit relay", () => {
     });
     expect(await partialFf).toBeInstanceOf(BorrowRequiresCDPError);
   });
+
+  test("ignores signal.abort() fired synchronously after $/borrow_ready before await resumes", async () => {
+    const { engine, connection } = await openPlayedConnection();
+    const run = await startPlayedRun(engine, connection);
+
+    const abortController = new AbortController();
+    const cdp = new FakeCdpSession((method) => {
+      if (method === "Browser.getVersion") {
+        // Fired synchronously in the same transport chunk right after
+        // `$/borrow_ready` settled `readyDeferred`, BEFORE `await borrowing`
+        // resumes on the microtask queue.
+        abortController.abort(new Error("late abort after borrow_ready"));
+      }
+      return { product: "Chrome/159.0.0.0" };
+    });
+    const borrowing = run.borrow(
+      {
+        browserType: () => ({ name: () => "chromium" }),
+        newBrowserCDPSession: async () => cdp,
+      },
+      { signal: abortController.signal },
+    );
+
+    const req = await engine.next();
+    expect(req["method"]).toBe("run.borrow");
+    const borrowId = req["id"];
+    expect((await engine.next())["method"]).toBe("$/credit");
+
+    // Deliver $/borrow_ready and a $/borrow_command in ONE transport chunk so
+    // the command dispatches synchronously after resolveReady before the
+    // microtask resuming `await readyPromise` executes.
+    const readyLine = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "$/borrow_ready",
+      params: {
+        id: borrowId,
+        session_id: "sess-race",
+        browser_context_id: "CTX-RACE",
+      },
+    });
+    const cmdLine = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({ id: 7, method: "Browser.getVersion", params: {} }),
+      },
+    });
+    engine.sendLine(`${readyLine}\n${cmdLine}`);
+
+    const session = await borrowing;
+    expect(abortController.signal.aborted).toBe(true);
+
+    // Confirm the returned Session is live (not DOA) and ZERO `$/cancel` was
+    // emitted for borrowId in the ready+abort microtask gap.
+    const cookiesCall = session.cookies();
+    let cookiesSessionId: unknown;
+    let sawCancelBeforeClose = false;
+    for (;;) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/cancel") {
+        sawCancelBeforeClose = true;
+      }
+      if (msg["method"] === "session.cookies") {
+        cookiesSessionId = paramsOf(msg)["session_id"];
+        engine.send({ id: msg["id"], result: { cookies: [] } });
+        break;
+      }
+    }
+    expect(sawCancelBeforeClose).toBe(false);
+    expect(cookiesSessionId).toBe("sess-race");
+    expect(await cookiesCall).toEqual([]);
+
+    // Closing the returned Session cleans up cleanly.
+    const closing = session.close();
+    for (;;) {
+      const msg = await engine.next();
+      if (msg["method"] === "session.close") {
+        engine.send({ id: msg["id"], result: {} });
+        break;
+      }
+    }
+    let sawCancel = false;
+    while (!sawCancel) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/cancel" && paramsOf(msg)["id"] === borrowId) {
+        sawCancel = true;
+      }
+    }
+    engine.send({ id: borrowId, result: { reason: "cancelled" } });
+    await closing;
+    expect(cdp.detached).toBe(true);
+  });
+
+  test("keeps authoritative first Target.attachToTarget sessionId when a second attach occurs", async () => {
+    const { engine, connection } = await openPlayedConnection();
+    const run = await startPlayedRun(engine, connection);
+
+    const lookupSession = new FakeCdpSession(() => ({
+      targetInfo: { targetId: "T-MAIN", browserContextId: "CTX-1" },
+    }));
+    let attachCount = 0;
+    const browserSession = new FakeCdpSession((method) => {
+      if (method === "Target.attachToTarget") {
+        attachCount += 1;
+        return { sessionId: attachCount === 1 ? "SID-MAIN" : "SID-SECOND" };
+      }
+      return {};
+    });
+    const pwPage = {
+      context: () => ({
+        newCDPSession: async () => lookupSession,
+        browser: () => ({
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => browserSession,
+        }),
+      }),
+    };
+
+    const borrowing = run.borrow(pwPage);
+    const req = await engine.next();
+    const borrowId = req["id"];
+    expect((await engine.next())["method"]).toBe("$/credit");
+    engine.send({ method: "$/credit", params: { id: borrowId, credits: 64 } });
+
+    // Early unrelated Target.attachedToTarget before engine's attach.
+    browserSession.emit("Target.attachedToTarget", {
+      sessionId: "SID-EARLY",
+      targetInfo: { targetId: "T-MAIN" },
+    });
+    expect((await engine.next())["method"]).toBe("$/borrow_frame");
+
+    // Engine's first (authoritative) Target.attachToTarget -> SID-MAIN.
+    engine.send({
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({
+          id: 1,
+          method: "Target.attachToTarget",
+          params: { targetId: "T-MAIN", flatten: true },
+        }),
+      },
+    });
+    const reply1 = await engine.next();
+    expect(reply1["method"]).toBe("$/borrow_frame");
+    expect(parseJsonRecord(String(paramsOf(reply1)["frame"]))).toEqual({
+      id: 1,
+      result: { sessionId: "SID-MAIN" },
+    });
+    expect((await engine.next())["method"]).toBe("$/credit");
+
+    // Second Target.attachToTarget on T-MAIN -> SID-SECOND (must NOT overwrite).
+    engine.send({
+      method: "$/borrow_command",
+      params: {
+        id: borrowId,
+        frame: JSON.stringify({
+          id: 2,
+          method: "Target.attachToTarget",
+          params: { targetId: "T-MAIN", flatten: true },
+        }),
+      },
+    });
+    const reply2 = await engine.next();
+    expect(reply2["method"]).toBe("$/borrow_frame");
+    expect(parseJsonRecord(String(paramsOf(reply2)["frame"]))).toEqual({
+      id: 2,
+      result: { sessionId: "SID-SECOND" },
+    });
+    expect((await engine.next())["method"]).toBe("$/credit");
+
+    engine.send({
+      method: "$/borrow_ready",
+      params: {
+        id: borrowId,
+        session_id: "sess-1",
+        page_id: "page-main",
+        browser_context_id: "CTX-1",
+      },
+    });
+    const page = await borrowing;
+
+    for (const [idx, sid] of ["SID-EARLY", "SID-SECOND"].entries()) {
+      const marker = `T-MARKER-${idx}`;
+      browserSession.emit("Target.detachedFromTarget", {
+        sessionId: sid,
+        targetId: "T-MAIN",
+      });
+      browserSession.emit("Target.targetInfoChanged", {
+        targetInfo: { targetId: marker },
+      });
+      let sawUnexpectedEnd = false;
+      for (;;) {
+        const fwd = await engine.next();
+        if (fwd["method"] === "$/borrow_frame") {
+          if (paramsOf(fwd)["end"] === true) {
+            sawUnexpectedEnd = true;
+            break;
+          }
+          const frame = parseJsonRecord(String(paramsOf(fwd)["frame"]));
+          const info = isRecord(frame["params"]) ? frame["params"]["targetInfo"] : undefined;
+          if (
+            frame["method"] === "Target.targetInfoChanged" &&
+            isRecord(info) &&
+            info["targetId"] === marker
+          ) {
+            break;
+          }
+        }
+      }
+      expect(sawUnexpectedEnd).toBe(false);
+    }
+
+    // Detaching authoritative SID-MAIN MUST send end:true.
+    browserSession.emit("Target.detachedFromTarget", {
+      sessionId: "SID-MAIN",
+      targetId: "T-MAIN",
+    });
+    let sawEnd = false;
+    while (!sawEnd) {
+      const msg = await engine.next();
+      if (msg["method"] === "$/borrow_frame" && paramsOf(msg)["end"] === true) {
+        sawEnd = true;
+      }
+    }
+    engine.send({ id: borrowId, result: { reason: "browser_closed" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await failure(page.content())).toBeInstanceOf(ClosedError);
+  });
+
+  test("fails fast with ClosedError when crawler closes page while run.borrow is queued", async () => {
+    const engine = playedEngine();
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+    });
+    const hello = await engine.next();
+    expect(hello["method"]).toBe("hello");
+    engine.send({
+      id: hello["id"],
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.0.0",
+        engine_instance: "0123456789abcdef",
+        max_calls_in_flight: 1,
+      },
+    });
+    const connection = await opening;
+    onTestFinished(async () => {
+      engine.end();
+      await connection.close().catch(() => undefined);
+    });
+    const run = await startPlayedRun(engine, connection);
+
+    // Occupy the single in-flight slot.
+    const blockerCall = connection.call("config.explain", {});
+    const blockerMsg = await engine.next();
+    expect(blockerMsg["method"]).toBe("config.explain");
+
+    const pageListeners = new Map<string, Set<() => void>>();
+    const lookupSession = new FakeCdpSession(() => ({
+      targetInfo: { targetId: "T-QCLOSE", browserContextId: "CTX-1" },
+    }));
+    const browserSession = new FakeCdpSession(() => ({}));
+    const pwPage = {
+      context: () => ({
+        newCDPSession: async () => lookupSession,
+        browser: () => ({
+          browserType: () => ({ name: () => "chromium" }),
+          newBrowserCDPSession: async () => browserSession,
+        }),
+      }),
+      on: (event: string, listener: () => void) => {
+        let bucket = pageListeners.get(event);
+        if (bucket === undefined) {
+          bucket = new Set();
+          pageListeners.set(event, bucket);
+        }
+        bucket.add(listener);
+      },
+      off: (event: string, listener: () => void) => {
+        pageListeners.get(event)?.delete(listener);
+      },
+    };
+
+    const queuedBorrow = failure(run.borrow(pwPage));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Emit crawler page close while blocker is STILL unanswered: must reject
+    // promptly with ClosedError and detach CDP without waiting on blocker.
+    for (const listener of Array.from(pageListeners.get("close") ?? [])) {
+      listener();
+    }
+    expect(await queuedBorrow).toBeInstanceOf(ClosedError);
+    expect(browserSession.detached).toBe(true);
+
+    // Release blocker and run a probe call: no late `run.borrow` may dispatch.
+    engine.send({ id: blockerMsg["id"], result: { keys: [] } });
+    await blockerCall;
+
+    const probeCall = connection.call("config.explain", {});
+    const nextMsg = await engine.next();
+    expect(nextMsg["method"]).toBe("config.explain");
+    engine.send({ id: nextMsg["id"], result: { keys: [] } });
+    await probeCall;
+  });
 });

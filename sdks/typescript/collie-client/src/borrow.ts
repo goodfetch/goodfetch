@@ -521,6 +521,19 @@ async function openCdpForTarget(parsed: ParsedTarget): Promise<OpenedCdp> {
   }
 }
 
+function closedBeforeAttachError(): ClosedError {
+  return new ClosedError(
+    runtimeMessage("the borrowed page or browser closed before the borrow attached", {
+      operation: "run.borrow",
+      fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
+    }),
+    {
+      operation: "run.borrow",
+      fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
+    },
+  );
+}
+
 /**
  * Starts `run.borrow` on `connection` for `runId` and `target`, relaying CDP
  * frames until `$/borrow_ready` arrives and keeping the relay running until
@@ -603,6 +616,9 @@ export async function startBorrow(
   const syntheticNestedIds = new Set<number>();
   let nextNestedId = 1_000_000_000;
   let borrowedPageSessionId: string | undefined;
+  let borrowedPageSessionConfirmed = false;
+  let dispatched = false;
+  const setupAbort = new AbortController();
 
   const notifyEnded = (): void => {
     for (const listener of Array.from(endListeners)) {
@@ -610,6 +626,49 @@ export async function startBorrow(
     }
     endListeners.clear();
   };
+
+  const cleanup = async (): Promise<void> => {
+    if (relayEnded) return;
+    relayEnded = true;
+    for (const undo of cleanupCallbacks.splice(0)) {
+      undo();
+    }
+    await detachQuietly(opened.session);
+    notifyEnded();
+  };
+
+  let cleaningUp: Promise<void> | undefined;
+  const finishCleanup = (): Promise<void> => {
+    cleaningUp ??= cleanup();
+    return cleaningUp;
+  };
+
+  const readyDeferred = Promise.withResolvers<{
+    readonly sessionId: SessionId;
+    readonly pageId: PageId | undefined;
+    readonly browserContextId: string;
+  }>();
+  let readySettled = false;
+  let detachSetupAbort: (() => void) | undefined;
+  const resolveReady = (value: {
+    readonly sessionId: SessionId;
+    readonly pageId: PageId | undefined;
+    readonly browserContextId: string;
+  }): void => {
+    if (!readySettled) {
+      readySettled = true;
+      detachSetupAbort?.();
+      readyDeferred.resolve(value);
+    }
+  };
+  const rejectReady = (error: unknown): void => {
+    if (!readySettled) {
+      readySettled = true;
+      detachSetupAbort?.();
+      readyDeferred.reject(error);
+    }
+  };
+  const readyPromise = readyDeferred.promise;
 
   const drainPending = (): void => {
     const stream = streamRef;
@@ -637,6 +696,12 @@ export async function startBorrow(
   const enqueueEnd = (): void => {
     if (relayEnded || endFrameQueued) return;
     endFrameQueued = true;
+    if (!dispatched && streamRef !== undefined) {
+      const closed = closedBeforeAttachError();
+      setupAbort.abort(closed);
+      rejectReady(closed);
+      return;
+    }
     pendingFrames.push({ kind: "end" });
     drainPending();
   };
@@ -711,8 +776,9 @@ export async function startBorrow(
         typeof params["targetId"] === "string"
       ) {
         attachedTargets.set(result["sessionId"], params["targetId"]);
-        if (params["targetId"] === opened.targetInfo?.targetId) {
+        if (!borrowedPageSessionConfirmed && params["targetId"] === opened.targetInfo?.targetId) {
           borrowedPageSessionId = result["sessionId"];
+          borrowedPageSessionConfirmed = true;
         }
       }
       if (cdpId !== undefined) {
@@ -762,6 +828,7 @@ export async function startBorrow(
           result = {};
         } else if (method === "Target.attachToTarget") {
           borrowedPageSessionId = PAGE_ONLY_SESSION_ID;
+          borrowedPageSessionConfirmed = true;
           result = { sessionId: PAGE_ONLY_SESSION_ID };
         } else {
           result = await opened.session.send(method, params);
@@ -890,6 +957,7 @@ export async function startBorrow(
           if (typeof sid === "string" && isRecord(info) && typeof info["targetId"] === "string") {
             attachedTargets.set(sid, info["targetId"]);
             if (
+              !borrowedPageSessionConfirmed &&
               borrowedPageSessionId === undefined &&
               info["targetId"] === opened.targetInfo?.targetId
             ) {
@@ -951,32 +1019,11 @@ export async function startBorrow(
     });
   }
 
-  const readyDeferred = Promise.withResolvers<{
-    readonly sessionId: SessionId;
-    readonly pageId: PageId | undefined;
-    readonly browserContextId: string;
-  }>();
-  let readySettled = false;
-  const resolveReady = (value: {
-    readonly sessionId: SessionId;
-    readonly pageId: PageId | undefined;
-    readonly browserContextId: string;
-  }): void => {
-    if (!readySettled) {
-      readySettled = true;
-      readyDeferred.resolve(value);
-    }
-  };
-  const rejectReady = (error: unknown): void => {
-    if (!readySettled) {
-      readySettled = true;
-      readyDeferred.reject(error);
-    }
-  };
-  const readyPromise = readyDeferred.promise;
+  if (endFrameQueued) {
+    await finishCleanup();
+    throw closedBeforeAttachError();
+  }
 
-  let dispatched = false;
-  const setupAbort = new AbortController();
   const stream = connection.stream("run.borrow", wireParams, {
     signal: setupAbort.signal,
     onDispatch: () => {
@@ -1017,38 +1064,11 @@ export async function startBorrow(
   streamId = stream.id;
   stream.grant(INITIAL_COMMAND_CREDITS);
 
-  const cleanup = async (): Promise<void> => {
-    if (relayEnded) return;
-    relayEnded = true;
-    for (const undo of cleanupCallbacks.splice(0)) {
-      undo();
-    }
-    await detachQuietly(opened.session);
-    notifyEnded();
-  };
-
-  let cleaningUp: Promise<void> | undefined;
-  const finishCleanup = (): Promise<void> => {
-    cleaningUp ??= cleanup();
-    return cleaningUp;
-  };
-
   const streamSettled = stream.result.then(
     async () => {
       await finishCleanup();
       if (!readySettled) {
-        rejectReady(
-          new ClosedError(
-            runtimeMessage("the borrowed page or browser closed before the borrow attached", {
-              operation: "run.borrow",
-              fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
-            }),
-            {
-              operation: "run.borrow",
-              fix: "Borrow an open page or browser and keep it open until `run.borrow()` resolves.",
-            },
-          ),
-        );
+        rejectReady(closedBeforeAttachError());
       }
       return undefined;
     },
@@ -1062,11 +1082,12 @@ export async function startBorrow(
   void streamSettled.catch(() => undefined);
 
   const onSetupAbort = (): void => {
+    if (readySettled) return;
     if (!dispatched) {
       // Queued behind `max_calls_in_flight` or `hello`: aborting the stream
       // removes it from the channel queue unsent so it can never dispatch late.
       setupAbort.abort(signal?.reason);
-    } else if (!cancelSent && streamId !== undefined) {
+    } else if (!cancelSent && !relayEnded && streamId !== undefined) {
       // Already sent to the engine: send `$/cancel` without detaching the
       // channel waiter so `streamSettled` waits for the engine's `BorrowEnded`
       // reply (which drops `RelayedBrowserClaim`).
@@ -1075,7 +1096,15 @@ export async function startBorrow(
     }
     rejectReady(signal?.reason);
   };
-  signal?.addEventListener("abort", onSetupAbort, { once: true });
+  if (signal !== undefined && !readySettled) {
+    signal.addEventListener("abort", onSetupAbort, { once: true });
+    detachSetupAbort = () => {
+      signal.removeEventListener("abort", onSetupAbort);
+    };
+    if (signal.aborted) {
+      onSetupAbort();
+    }
+  }
 
   let ready: {
     readonly sessionId: SessionId;
@@ -1085,7 +1114,7 @@ export async function startBorrow(
   try {
     ready = await readyPromise;
   } catch (error) {
-    signal?.removeEventListener("abort", onSetupAbort);
+    detachSetupAbort?.();
     if (!dispatched) {
       setupAbort.abort(error);
     } else if (!cancelSent && !relayEnded && streamId !== undefined) {
@@ -1096,7 +1125,7 @@ export async function startBorrow(
     await finishCleanup();
     throw error;
   }
-  signal?.removeEventListener("abort", onSetupAbort);
+  detachSetupAbort?.();
 
   let ending: Promise<void> | undefined;
   return {

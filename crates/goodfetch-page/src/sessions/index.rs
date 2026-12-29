@@ -12,6 +12,10 @@
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
 
+mod held_pages;
+
+pub(super) use held_pages::HeldPages;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -585,8 +589,12 @@ impl Index {
     ) {
         let (removed_session, removed_holders) = {
             let mut entries = self.entries();
-            if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
-                runs.closed.insert(open.position);
+            if let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
+                if record_closed {
+                    runs.closed.insert(open.position);
+                }
+                runs.borrowed_contexts
+                    .retain(|_, pos| *pos != open.position);
             }
             if let Some((key, token)) = borrowed_claim {
                 entries.release_borrowed_browser(open.run.identity.id(), &key, token);
@@ -595,6 +603,35 @@ impl Index {
         };
         if removed_session.is_some() {
             self.watched.session_closed(session);
+        }
+        // Dropped strictly outside the lock.
+        drop(removed_holders);
+        drop(removed_session);
+    }
+
+    /// Removes an abandoned `Opening` relayed Session from `entries` and
+    /// `runs.borrowed_contexts` inside `Drop` using `lock_on_drop` so
+    /// unwinding past an interrupted lock never aborts (ADR 0148).
+    pub(super) fn session_ended_on_drop(
+        &self,
+        session: &SessionId,
+        open: &Session,
+        browser_context_id: &str,
+    ) {
+        let Some((removed_session, removed_holders)) =
+            self.entries.lock_on_drop().map(|mut entries| {
+                if let Some(runs) = entries.runs.get_mut(open.run.identity.id())
+                    && runs.borrowed_contexts.get(browser_context_id) == Some(&open.position)
+                {
+                    runs.borrowed_contexts.remove(browser_context_id);
+                }
+                entries.remove_session_entries(session, open)
+            })
+        else {
+            return;
+        };
+        if removed_session.is_some() {
+            self.watched.session_closed_on_drop(session);
         }
         // Dropped strictly outside the lock.
         drop(removed_holders);
@@ -858,121 +895,5 @@ impl Index {
         }
         drop(holder);
         removed
-    }
-}
-
-/// The pages a Session holds, by ID, until it ends.
-pub(super) struct HeldPages {
-    held: crate::sync::Mutex<Held>,
-    /// Whether this Session holds a login for ADR 0006's built-in detector
-    /// (ticket #2447), shared by every page of the Session.
-    login: Arc<crate::recovery::LoginState>,
-}
-
-#[derive(Default)]
-struct Held {
-    pages: BTreeMap<PageId, OpenPage>,
-    /// Set once the Session ended: it takes in no page after.
-    ended: bool,
-}
-
-impl HeldPages {
-    /// An empty table of a Session's pages whose lock notifies `owner` on
-    /// panic (ADR 0148).
-    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self {
-            held: crate::sync::Mutex::owned(Held::default(), owner),
-            login: Arc::default(),
-        }
-    }
-
-    /// Marks that the Session holds a login, for ADR 0006's built-in
-    /// detector.
-    pub(super) fn mark_login_held(&self) {
-        self.login.mark_held();
-    }
-
-    /// Whether the Session currently holds a login (#4784).
-    pub(super) fn holds_login(&self) -> bool {
-        self.login.holds_login()
-    }
-
-    /// The Session's shared login state for one page's built-in detector,
-    /// marked held first when `held`.
-    pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {
-        if held {
-            self.login.mark_held();
-        }
-        Arc::clone(&self.login)
-    }
-
-    /// The pages, for one operation.
-    fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
-        self.held.lock()
-    }
-
-    /// Whether the Session has not ended yet.
-    pub(super) fn open(&self) -> bool {
-        !self.held().ended
-    }
-
-    /// Holds the page `page`, `opened`, unless the Session ended: whether
-    /// it did.
-    #[must_use]
-    pub(super) fn hold(&self, page: PageId, opened: OpenPage) -> bool {
-        let mut held = self.held();
-        if held.ended {
-            drop(held);
-            // Dropped outside the lock, as a page that goes is.
-            drop(opened);
-            return false;
-        }
-        held.pages.insert(page, opened);
-        true
-    }
-
-    /// The page `page`.
-    pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.get(page).cloned()
-    }
-
-    /// Every page, by ID.
-    pub(super) fn all(&self) -> Vec<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-            .collect()
-    }
-
-    /// Every page's ID.
-    pub(super) fn ids(&self) -> Vec<PageId> {
-        self.held().pages.keys().cloned().collect()
-    }
-
-    /// The first page `found` finds, by ID.
-    pub(super) fn find(&self, found: impl Fn(&OpenPage) -> bool) -> Option<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .find(|(_, page)| found(page))
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-    }
-
-    /// The page `page` goes.
-    pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.remove(page)
-    }
-
-    /// The Session ends: it takes in no page after, and every page it held
-    /// goes, returned to the caller so Page-parts teardown and handle drops
-    /// (`Permit`, `InBrowser`) run strictly outside every lock.
-    pub(super) fn end(&self) -> Vec<(PageId, OpenPage)> {
-        let pages = {
-            let mut held = self.held();
-            held.ended = true;
-            std::mem::take(&mut held.pages)
-        };
-        pages.into_iter().collect()
     }
 }

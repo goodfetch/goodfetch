@@ -555,6 +555,8 @@ class _Waiter:
     """When False, suppresses automatic transport resend on reconnect (ADR 0081)."""
     on_dispatch: Callable[[], None] | None = None
     """Invoked once the request has been written to the wire."""
+    before_write: Callable[[int], bool] | None = None
+    """Synchronous commit gate run under `_write_lock` right before sending."""
 
     @property
     def answered(self) -> bool:
@@ -673,6 +675,7 @@ class Channel:
         resume: Resumable | None = None,
         resend: bool = True,
         on_dispatch: Callable[[], None] | None = None,
+        before_write: Callable[[int], bool] | None = None,
     ) -> object:
         """Sends `method` as `call` does; `notified` hears each notification naming it.
 
@@ -711,6 +714,7 @@ class Channel:
             deadline=held_deadline,
             resend=resend,
             on_dispatch=on_dispatch,
+            before_write=before_write,
         )
         self._waiting[message_id] = waiter
         if notified is not None:
@@ -747,6 +751,7 @@ class Channel:
                 self._unwritten_bytes += len(request)
                 reserved = True
                 async with self._write_lock:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
                     with anyio.CancelScope(shield=True):
                         reserved = False
                         if (
@@ -780,6 +785,21 @@ class Channel:
                                         )
                                     )
                                 )
+                        elif (
+                            waiter.before_write is not None
+                            and not waiter.before_write(message_id)
+                        ):
+                            self._unwritten_bytes -= len(request)
+                            self._in_flight.discard(message_id)
+                            self._waiting.pop(message_id, None)
+                            waiter.settle(
+                                _Raised(
+                                    CallCancelledError(
+                                        "the call was cancelled before it was sent",
+                                        details={"by": "client"},
+                                    )
+                                )
+                            )
                         else:
                             await self._send_request_locked(message_id, waiter, request)
                         await self._drain_locked()
@@ -1460,6 +1480,23 @@ class Channel:
             waiter = self._waiting.get(message_id)
             if queued.deadline is not None and _is_expired(queued.deadline):
                 self._expire_queued(message_id, waiter, queued.deadline)
+                continue
+            if (
+                waiter is not None
+                and waiter.before_write is not None
+                and not waiter.before_write(message_id)
+            ):
+                self._unqueue(message_id)
+                self._waiting.pop(message_id, None)
+                if waiter.outcome is None:
+                    waiter.settle(
+                        _Raised(
+                            CallCancelledError(
+                                "the call was cancelled before it was sent",
+                                details={"by": "client"},
+                            )
+                        )
+                    )
                 continue
             del self._queued[message_id]
             request = queued.request

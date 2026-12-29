@@ -171,6 +171,12 @@ const POOLED_SOURCE_ORIGIN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const CANCELLED_RELAYED_OPEN: Operation = Operation {
+    name: "test.cancelled_relayed_open",
+    description: "Verifies dropping open_relayed_session mid-open cleans up Opening state and lets a concurrent joiner retry cleanly.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -890,6 +896,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CANCELLED_BORROWED_OPEN,
                     cancelled_borrowed_open,
+                ))
+                .with_handler(Handler::new(
+                    &CANCELLED_RELAYED_OPEN,
+                    cancelled_relayed_open,
                 ))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
@@ -3135,6 +3145,166 @@ fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
     );
     assert_eq!(reply["result"]["run2_ok"], json!(true), "{reply}");
     assert_eq!(reply["result"]["run2_err"], json!(null), "{reply}");
+}
+
+async fn cancelled_relayed_open(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    // Browser 1: stalled relay that never answers `Browser.getVersion`, holding
+    // `open_relayed_session` inside `open.seat.open().await` in `Opening` state.
+    let owner_1 = browser_run.identity.owner().child();
+    let on_1 = browser_run.identity.starting_on(&owner_1);
+    let (conn_1, out_1, in_1) =
+        crate::cdp::borrowed::connect_relayed((&browser_run, &on_1), "client_browser").await?;
+    let browser_1 = Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+        Arc::clone(&browser_run),
+        crate::cdp::driver::BorrowedSource::Relayed {
+            owner: owner_1,
+            connection: conn_1,
+            label: "client_browser".to_owned(),
+        },
+    ));
+
+    // Browser 2: responsive relay backed by CertifiedFakeCdp for the concurrent joiner.
+    let owner_2 = browser_run.identity.owner().child();
+    let on_2 = browser_run.identity.starting_on(&owner_2);
+    let (conn_2, mut out_2, mut in_2) =
+        crate::cdp::borrowed::connect_relayed((&browser_run, &on_2), "client_browser").await?;
+    let pump_stop = owner_2.child_token();
+    on_2.spawn(async move {
+        let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
+        loop {
+            let frame = tokio::select! {
+                () = pump_stop.cancelled() => break,
+                frame = out_2.next_frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let exchange = fake.handle_raw(&frame);
+            for msg in exchange.messages {
+                if in_2.write_frame(&msg.to_string()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let browser_2 = Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+        Arc::clone(&browser_run),
+        crate::cdp::driver::BorrowedSource::Relayed {
+            owner: owner_2,
+            connection: conn_2,
+            label: "client_browser".to_owned(),
+        },
+    ));
+
+    let ctx_id = "CTX-RELAYED-CANCEL".to_owned();
+    let joiner_result = {
+        let mut open_1 = Box::pin(sessions.open_relayed_session(
+            &run_id,
+            Arc::clone(&browser_1),
+            ctx_id.clone(),
+            true,
+            &context,
+        ));
+        // Poll opener until it registers the `Opening` Session in `index`.
+        loop {
+            let polled =
+                std::future::poll_fn(|waker| Poll::Ready(open_1.as_mut().poll(waker))).await;
+            assert!(
+                polled.is_pending(),
+                "stalled open_relayed_session must stay pending in open.seat.open()"
+            );
+            if sessions
+                .index
+                .borrowed_context_session(&run_id, &ctx_id)
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (opening_id, opening_session) = sessions
+            .index
+            .borrowed_context_session(&run_id, &ctx_id)
+            .expect("Opening Session registered");
+        assert_eq!(opening_session.life.state(), super::SessionState::Opening);
+
+        // Poll concurrent joiner across a few yields so it passes `live`/`reach`
+        // and parks inside `open.life.call().await` on `opening_session`.
+        let mut joiner = Box::pin(sessions.open_relayed_session(
+            &run_id,
+            Arc::clone(&browser_2),
+            ctx_id.clone(),
+            true,
+            &context,
+        ));
+        for _ in 0..8 {
+            let polled =
+                std::future::poll_fn(|waker| Poll::Ready(joiner.as_mut().poll(waker))).await;
+            assert!(
+                polled.is_pending(),
+                "concurrent joiner must wait on Opening Session before attaching"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Drop (cancel) `open_1` while `open.seat.open()` is pending.
+        drop(open_1);
+
+        // Abandoned `Opening` Session and its `borrowed_contexts` mapping must be gone immediately.
+        assert!(
+            sessions.index.session(&opening_id).is_none(),
+            "OpeningRelayedSession drop must remove abandoned Opening Session"
+        );
+        assert!(
+            sessions
+                .index
+                .borrowed_context_session(&run_id, &ctx_id)
+                .is_none(),
+            "OpeningRelayedSession drop must clear stale borrowed_contexts pointer"
+        );
+
+        // Concurrent joiner wakes, sees abandoned Session removed, retries, and opens cleanly.
+        let joined_id = joiner.await?;
+        assert_ne!(joined_id, opening_id);
+        let joined_session = sessions
+            .index
+            .session(&joined_id)
+            .expect("retried joiner Session is registered");
+        assert_eq!(joined_session.life.state(), super::SessionState::Open);
+        joined_id
+    };
+
+    drop((out_1, in_1));
+    browser_1.stop().await;
+    browser_2.stop().await;
+    let_go(&run).await;
+    Ok(json!({ "session_id": joiner_result.0 }))
+}
+
+/// Dropping/cancelling `open_relayed_session` while `open.seat.open().await`
+/// is pending must leave zero `SessionState::Opening` entry or stale
+/// `borrowed_contexts` mapping and allow a concurrent joiner waiting in
+/// `open.life.call().await` to retry and open a clean Session (#1329 R2 nit 2).
+///
+/// Covers: `story:5-70`
+#[test]
+fn cancelled_open_relayed_session_cleans_up_opening_state_and_unblocks_joiner() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.cancelled_relayed_open",
+        json!({ "run": "cancelled-relayed-open-1" }),
+    );
+    assert!(
+        reply["result"]["session_id"].is_string(),
+        "concurrent joiner must recover after abandoned Opening relayed session: {reply}"
+    );
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

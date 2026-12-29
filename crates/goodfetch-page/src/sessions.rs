@@ -3119,131 +3119,233 @@ impl Sessions {
         is_default_context: bool,
         context: &CallContext,
     ) -> Result<SessionId, CallError> {
+        /// RAII cleanup guard for a relayed Session registered in
+        /// `SessionState::Opening` (ADR 0148): dropping `open_relayed_session`
+        /// while `open.seat.open().await` or `mark_egress` is pending fails the
+        /// `Opening` state, removes the Session and its `borrowed_contexts`
+        /// mapping via `lock_on_drop`, closes interception, and stops
+        /// `open.owner`.
+        struct OpeningRelayedSession {
+            index: Index,
+            session: SessionId,
+            open: Arc<Session>,
+            browser_context_id: String,
+            armed: bool,
+        }
+
+        impl OpeningRelayedSession {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+
+        impl Drop for OpeningRelayedSession {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let _ = self
+                    .open
+                    .life
+                    .open_failed(cancelled(CancelledBy::Program, ClosedValue::Session));
+                self.index.session_ended_on_drop(
+                    &self.session,
+                    &self.open,
+                    &self.browser_context_id,
+                );
+                self.open.interception.close();
+                let open = Arc::clone(&self.open);
+                self.open.run.identity.spawn(async move {
+                    open.owner.stop().await;
+                });
+            }
+        }
+
         let run = live(run_id, context).await?;
         if run.identity.is_strict_http() {
             return Err(strict_http_browser_required(RUN_BORROW.name));
         }
         self.reach(&run, context).await?;
 
-        if let Some((session_id, open)) = self
-            .index
-            .borrowed_context_session(run.identity.id(), &browser_context_id)
-            && !open.seat.is_borrowed_stopped()
-        {
-            open.seat.add_relayed_browser(browser);
-            return Ok(session_id);
-        }
-
-        let settings = own_settings(&Map::new(), &run, context)?;
-        no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
-        let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
-        let owner = run.identity.owner().child();
-        let context_id = browser_context_id.clone();
-        let relayed_browser = Arc::clone(&browser);
-        let (session, open) = match self.index.open_relayed_session(
-            &run.identity,
-            browser_context_id,
-            |position, session, runs| {
-                let seat = Seat::relayed(
-                    &runs.pool,
-                    relayed_browser,
-                    Some((context_id, is_default_context)),
-                    SessionEgress::default(),
-                    TaskStarter::clone(&owner),
-                );
-                let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-                let interception = Arc::new(session_interception(SessionInterceptionParams {
-                    session,
-                    run: &run,
-                    borrowed: None,
-                    relayed: false,
-                    signing: None,
-                    send_gpc_header: false,
-                    identified: false,
-                    own_settings: settings.clone(),
-                    source_domains: None,
-                    saved_identity_name: None,
-                    approvals: Some((&self.approvals, context)),
-                    proxy: None,
-                    fingerprint: None,
-                    emulation: &SessionEmulation::borrowed(),
-                }));
-                let state_owner = owner.state_owner();
-                Arc::new(Session {
-                    owner,
-                    pages: HeldPages::owned(state_owner.clone()),
-                    spares: spare_store::SessionSpares::owned(state_owner.clone()),
-                    hop_pages: hop::SessionHopPages::owned(state_owner),
-                    evicting_spares: runs.evicting_spares.clone(),
-                    run: Arc::clone(&run),
-                    position,
-                    seat,
-                    settings,
-                    page_check,
-                    own_source: None,
-                    life,
-                    proxy: None,
-                    egress_marked: OnceCell::new(),
-                    relay: None,
-                    http_credentials: None,
-                    reopen_failed: std::sync::OnceLock::new(),
-                    held_frames: Some(HeldFrames::default()),
-                    injections: Injections::default(),
-                    fingerprint: None,
-                    human_input: None,
-                    hiding: Arc::default(),
-                    trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
-                    interception,
-                    page_listeners: session_pages::PageListeners::default(),
-                    run_index: context.engine().run_index().clone(),
-                    is_profile_directory: false,
-                    borrowed_source: Some("client_browser"),
-                    borrowed_browser_key: crate::sync::Mutex::new(None),
-                    borrowed_browser_verified: std::sync::OnceLock::new(),
-                    borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                    browser_family: BrowserFamily::Chromium,
-                    access_mode: crate::access_mode::AccessMode::Standard,
-                    identity_seed: IdentitySeed(0),
-                    effective_user_agent: None,
-                    effective_locale: None,
-                    effective_timezone: None,
-                    machine_binding: None,
-                    was_lent: std::sync::OnceLock::new(),
-                    saved_was_lent: false,
-                    identity_narrowing: None,
-                    pool_id: None,
-                    close_lend: crate::sync::Mutex::new(None),
-                    external_driver: tokio::sync::OnceCell::new(),
-                    accepted_consent: Arc::new(Mutex::new(
-                        crate::consent_walls::ConsentAcceptedState::default(),
-                    )),
-                    window: Window::Headful,
-                    reimport_source: None,
-                    recorded_source_base: RecordedSourceBase::default(),
-                    saved_state: Arc::default(),
-                    lend_teardown: LendTeardownGate::new(),
-                    lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                    defer_state_writes: is_sync_off(&run),
-                    unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-                })
-            },
-        )? {
-            RelayedOpen::Existing(id, open) => {
-                open.seat.add_relayed_browser(browser);
-                return Ok(id);
+        let mut retried = false;
+        let (session, open) = loop {
+            if let Some((session_id, open)) = self
+                .index
+                .borrowed_context_session(run.identity.id(), &browser_context_id)
+                && !open.seat.is_borrowed_stopped()
+            {
+                match open.life.call().await {
+                    Ok(()) if !open.seat.is_borrowed_stopped() => {
+                        open.seat.add_relayed_browser(browser);
+                        return Ok(session_id);
+                    }
+                    Ok(()) => {
+                        if !retried {
+                            retried = true;
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        let removed = self
+                            .index
+                            .session(&session_id)
+                            .as_ref()
+                            .is_none_or(|cur| !Arc::ptr_eq(cur, &open));
+                        if removed && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            RelayedOpen::Opened(session, open) => (session, open),
+
+            let settings = own_settings(&Map::new(), &run, context)?;
+            no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
+            let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
+            let owner = run.identity.owner().child();
+            let context_id = browser_context_id.clone();
+            let relayed_browser = Arc::clone(&browser);
+            match self.index.open_relayed_session(
+                &run.identity,
+                browser_context_id.clone(),
+                |position, session, runs| {
+                    let seat = Seat::relayed(
+                        &runs.pool,
+                        relayed_browser,
+                        Some((context_id, is_default_context)),
+                        SessionEgress::default(),
+                        TaskStarter::clone(&owner),
+                    );
+                    let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
+                    let interception = Arc::new(session_interception(SessionInterceptionParams {
+                        session,
+                        run: &run,
+                        borrowed: None,
+                        relayed: false,
+                        signing: None,
+                        send_gpc_header: false,
+                        identified: false,
+                        own_settings: settings.clone(),
+                        source_domains: None,
+                        saved_identity_name: None,
+                        approvals: Some((&self.approvals, context)),
+                        proxy: None,
+                        fingerprint: None,
+                        emulation: &SessionEmulation::borrowed(),
+                    }));
+                    let state_owner = owner.state_owner();
+                    Arc::new(Session {
+                        owner,
+                        pages: HeldPages::owned(state_owner.clone()),
+                        spares: spare_store::SessionSpares::owned(state_owner.clone()),
+                        hop_pages: hop::SessionHopPages::owned(state_owner),
+                        evicting_spares: runs.evicting_spares.clone(),
+                        run: Arc::clone(&run),
+                        position,
+                        seat,
+                        settings,
+                        page_check,
+                        own_source: None,
+                        life,
+                        proxy: None,
+                        egress_marked: OnceCell::new(),
+                        relay: None,
+                        http_credentials: None,
+                        reopen_failed: std::sync::OnceLock::new(),
+                        held_frames: Some(HeldFrames::default()),
+                        injections: Injections::default(),
+                        fingerprint: None,
+                        human_input: None,
+                        hiding: Arc::default(),
+                        trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
+                        interception,
+                        page_listeners: session_pages::PageListeners::default(),
+                        run_index: context.engine().run_index().clone(),
+                        is_profile_directory: false,
+                        borrowed_source: Some("client_browser"),
+                        borrowed_browser_key: crate::sync::Mutex::new(None),
+                        borrowed_browser_verified: std::sync::OnceLock::new(),
+                        borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
+                        browser_family: BrowserFamily::Chromium,
+                        access_mode: crate::access_mode::AccessMode::Standard,
+                        identity_seed: IdentitySeed(0),
+                        effective_user_agent: None,
+                        effective_locale: None,
+                        effective_timezone: None,
+                        machine_binding: None,
+                        was_lent: std::sync::OnceLock::new(),
+                        saved_was_lent: false,
+                        identity_narrowing: None,
+                        pool_id: None,
+                        close_lend: crate::sync::Mutex::new(None),
+                        external_driver: tokio::sync::OnceCell::new(),
+                        accepted_consent: Arc::new(Mutex::new(
+                            crate::consent_walls::ConsentAcceptedState::default(),
+                        )),
+                        window: Window::Headful,
+                        reimport_source: None,
+                        recorded_source_base: RecordedSourceBase::default(),
+                        saved_state: Arc::default(),
+                        lend_teardown: LendTeardownGate::new(),
+                        lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+                        defer_state_writes: is_sync_off(&run),
+                        unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
+                    })
+                },
+            )? {
+                RelayedOpen::Existing(id, open) => match open.life.call().await {
+                    Ok(()) if !open.seat.is_borrowed_stopped() => {
+                        open.seat.add_relayed_browser(browser);
+                        return Ok(id);
+                    }
+                    Ok(()) => {
+                        if !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(session_closed(&id));
+                    }
+                    Err(error) => {
+                        let removed = self
+                            .index
+                            .session(&id)
+                            .as_ref()
+                            .is_none_or(|cur| !Arc::ptr_eq(cur, &open));
+                        if removed && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                },
+                RelayedOpen::Opened(session, open) => break (session, open),
+            }
+        };
+
+        let mut opening_guard = OpeningRelayedSession {
+            index: self.index.clone(),
+            session: session.clone(),
+            open: Arc::clone(&open),
+            browser_context_id,
+            armed: true,
         };
         open.pages.mark_login_held();
         self.watch_session(session.clone(), &open);
         if let Err(error) = open.seat.open().await {
+            opening_guard.disarm();
             let _ = open.life.open_failed(error.clone());
             self.index.session_ended(&session, &open, None, false);
+            open.interception.close();
             open.owner.stop().await;
             return Err(error);
         }
-        open.life.apply(SessionEvent::SourceReady, None)?;
         mark_egress(&open, &session).await;
+        match open.life.apply(SessionEvent::SourceReady, None)? {
+            SessionEffect::Opened => {}
+            _ => return Err(cancelled(CancelledBy::Program, ClosedValue::Session)),
+        }
+        opening_guard.disarm();
         Ok(session)
     }
 

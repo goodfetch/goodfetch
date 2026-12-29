@@ -151,6 +151,17 @@ impl FakeCrawlerBrowser {
             let id = cmd.get("id").cloned().unwrap_or_else(|| json!(0));
             return json!({ "id": id, "result": { "cookies": [] } }).to_string();
         }
+        if method == "Runtime.evaluate" {
+            let id = cmd.get("id").cloned().unwrap_or_else(|| json!(0));
+            let mut reply = json!({
+                "id": id,
+                "result": { "result": { "type": "object", "value": { "value": 42 } } },
+            });
+            if let Some(sid) = cmd.get("sessionId").cloned() {
+                reply["sessionId"] = sid;
+            }
+            return reply.to_string();
+        }
 
         let exchange = state.cdp.handle_raw(raw);
         let reply = exchange
@@ -747,9 +758,63 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
                 formats_a2.get("result").is_some(),
                 "sibling borrowed page must remain usable after first borrow stops: {formats_a2}"
             );
+            let cookies_a = client
+                .call("session.cookies", json!({ "session_id": session_a }))
+                .await;
+            assert!(
+                cookies_a.get("result").is_some(),
+                "shared Session must remain usable after first borrow $/cancel: {cookies_a}"
+            );
+
+            // Borrow a third tab in the same real-Chrome context, then close
+            // tab a2 from the crawler's side (Target.closeTarget + end:true):
+            // tab a3 and shared Session must survive on live Chrome (#1329 R2).
+            let t_a3 = browser
+                .send_setup("Target.createTarget", json!({ "url": BORROW_PAGE_URL }))
+                .await;
+            let target_a3 = t_a3["result"]["targetId"].as_str().unwrap().to_owned();
+            let (borrow_a3, ready_a3) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "target_id": target_a3,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_a3["session_id"], json!(session_a));
+            let page_a3 = ready_a3["page_id"].as_str().unwrap().to_owned();
+
+            let _ = browser
+                .send_setup("Target.closeTarget", json!({ "targetId": target_a2 }))
+                .await;
+            client.send_borrow_end(borrow_a2).await;
+            let ended_a2 = client.wait_reply(borrow_a2).await;
+            assert_eq!(ended_a2["result"]["reason"], json!("browser_closed"));
+
+            let formats_a3 = client
+                .call(
+                    "page.formats",
+                    json!({
+                        "page_id": page_a3,
+                        "formats": { "html": true },
+                    }),
+                )
+                .await;
+            assert!(
+                formats_a3.get("result").is_some(),
+                "sibling borrowed page_a3 must survive real-Chrome crawler close of page_a2: {formats_a3}"
+            );
+            let cookies_a3 = client
+                .call("session.cookies", json!({ "session_id": session_a }))
+                .await;
+            assert!(
+                cookies_a3.get("result").is_some(),
+                "shared Session must survive real-Chrome crawler close of page_a2: {cookies_a3}"
+            );
 
             // Cancel remaining borrows cleanly; closing the Run never sends Browser.close.
-            client.cancel(borrow_a2).await;
+            client.cancel(borrow_a3).await;
             client.cancel(incognito_borrow).await;
 
             let finished = client.call("run.finish", json!({ "run_id": RUN })).await;
@@ -1533,6 +1598,420 @@ fn setup_borrow_error_cleans_up_and_abort_resume_preserves_unique_claim() {
             let _ = client
                 .call("run.finish", json!({ "run_id": SECOND_RUN }))
                 .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R2 blocker 1 (crawler close path): in a multi-page
+/// shared borrowed context with active page calls, closing the first page from
+/// the crawler's side (`Target.detachedFromTarget` + `end: true`) and closing
+/// a second sibling directly via `end: true` (`Lost::BrowserQuit`) must close
+/// only those pages while keeping the remaining sibling page and shared Session
+/// (`page.formats`, `session.cookies`, `session.new_page`) alive; closing the
+/// final relay (`end: true`) must end the Session cleanly with no zombie left.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:page.evaluate`, `operation:session.cookies`, `operation:session.new_page`
+#[test]
+fn crawler_closing_borrowed_page_after_activity_keeps_sibling_alive_until_last_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(3, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
+            let target_3 = browser.target(2).await;
+
+            let (borrow_1, ready_1) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_id = ready_1["session_id"].as_str().unwrap().to_owned();
+            let page_1 = ready_1["page_id"].as_str().unwrap().to_owned();
+
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_2 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_2["session_id"], json!(session_id));
+            let page_2 = ready_2["page_id"].as_str().unwrap().to_owned();
+
+            let (borrow_3, ready_3) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_3 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_3["session_id"], json!(session_id));
+            let page_3 = ready_3["page_id"].as_str().unwrap().to_owned();
+
+            // Perform real activity on every borrowed page before any close.
+            let eval_1 = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_1, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                eval_1.get("result").is_some(),
+                "initial page.evaluate on page_1 failed: {eval_1}"
+            );
+            let eval_2 = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_2, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                eval_2.get("result").is_some(),
+                "initial page.evaluate on page_2 failed: {eval_2}"
+            );
+            let eval_3 = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_3, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                eval_3.get("result").is_some(),
+                "initial page.evaluate on page_3 failed: {eval_3}"
+            );
+
+            // 1. Crawler closes page_1 via Target.detachedFromTarget + end:true.
+            let sid_1 = browser.session_for_target(&target_1).await.unwrap();
+            let detach_1 = json!({
+                "method": "Target.detachedFromTarget",
+                "params": { "sessionId": sid_1, "targetId": target_1 },
+            })
+            .to_string();
+            client.send_borrow_frame(borrow_1, &detach_1).await;
+            client.send_borrow_end(borrow_1).await;
+            let ended_1 = client.wait_reply(borrow_1).await;
+            assert_eq!(ended_1["result"]["reason"], json!("browser_closed"));
+
+            let p1_after = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_1, "function": "() => 42" }),
+                )
+                .await;
+            assert_eq!(
+                p1_after["error"]["data"]["code"],
+                json!("closed"),
+                "closed borrowed page_1 must raise closed: {p1_after}"
+            );
+
+            // Sibling pages and shared Session must survive.
+            let p2_after = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_2, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                p2_after.get("result").is_some(),
+                "sibling page_2 must survive crawler closing page_1: {p2_after}"
+            );
+            let cookies_1 = client
+                .call("session.cookies", json!({ "session_id": session_id }))
+                .await;
+            assert!(
+                cookies_1.get("result").is_some(),
+                "session.cookies must survive crawler closing page_1: {cookies_1}"
+            );
+            let new_page_1 = client
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await;
+            assert!(
+                new_page_1.get("result").is_some(),
+                "session.new_page must survive crawler closing page_1: {new_page_1}"
+            );
+
+            // 2. Crawler closes page_2's relay directly via end:true (no prior
+            //    Target.detachedFromTarget), exercising Lost::BrowserQuit on
+            //    both Sessions::browser_lost and Sessions::watch.
+            client.send_borrow_end(borrow_2).await;
+            let ended_2 = client.wait_reply(borrow_2).await;
+            assert_eq!(ended_2["result"]["reason"], json!("browser_closed"));
+
+            let p2_closed = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_2, "function": "() => 42" }),
+                )
+                .await;
+            assert_eq!(
+                p2_closed["error"]["data"]["code"],
+                json!("closed"),
+                "closed borrowed page_2 must raise closed: {p2_closed}"
+            );
+
+            // Final sibling page_3 and Session must still survive.
+            let p3_after = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_3, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                p3_after.get("result").is_some(),
+                "sibling page_3 must survive borrow_2 ending via BrowserQuit: {p3_after}"
+            );
+            let cookies_2 = client
+                .call("session.cookies", json!({ "session_id": session_id }))
+                .await;
+            assert!(
+                cookies_2.get("result").is_some(),
+                "session.cookies must survive borrow_2 ending: {cookies_2}"
+            );
+
+            // 3. Closing the last remaining relay (borrow_3) via end:true must
+            //    end the Session cleanly (no zombie Session).
+            client.send_borrow_end(borrow_3).await;
+            let ended_3 = client.wait_reply(borrow_3).await;
+            assert_eq!(ended_3["result"]["reason"], json!("browser_closed"));
+
+            let session_after = client
+                .call("session.cookies", json!({ "session_id": session_id }))
+                .await;
+            assert_eq!(
+                session_after["error"]["data"]["code"],
+                json!("closed"),
+                "Session must end cleanly after final relay drops: {session_after}"
+            );
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R2 blocker 1 (`$/cancel` path): cancelling `borrow_1`
+/// after page activity (so `mark_borrowed_page_closed` flushes provenance
+/// asynchronously while the relay stops) must never misclassify intentional
+/// `$/cancel` as `Lost::BrowserQuit` or kill the shared Session or sibling page.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:page.evaluate`, `operation:session.cookies`, `operation:session.new_page`
+#[test]
+fn cancelling_first_borrowed_page_after_activity_keeps_sibling_and_session_alive() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(2, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
+
+            // Repeat across multiple rounds to exercise the cancel/teardown
+            // ordering deterministically after provenance-generating activity.
+            for round in 0..3 {
+                let (borrow_1, ready_1) = client
+                    .start_borrow(
+                        json!({ "run_id": RUN, "target_id": target_1 }),
+                        browser.clone(),
+                    )
+                    .await;
+                let session_id = ready_1["session_id"].as_str().unwrap().to_owned();
+                let page_1 = ready_1["page_id"].as_str().unwrap().to_owned();
+
+                let (borrow_2, ready_2) = client
+                    .start_borrow(
+                        json!({ "run_id": RUN, "target_id": target_2 }),
+                        browser.clone(),
+                    )
+                    .await;
+                assert_eq!(ready_2["session_id"], json!(session_id));
+                let page_2 = ready_2["page_id"].as_str().unwrap().to_owned();
+
+                let eval_1 = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": page_1, "function": "() => 42" }),
+                    )
+                    .await;
+                assert!(eval_1.get("result").is_some(), "round {round}: {eval_1}");
+                let eval_2 = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": page_2, "function": "() => 42" }),
+                    )
+                    .await;
+                assert!(eval_2.get("result").is_some(), "round {round}: {eval_2}");
+
+                client.cancel(borrow_1).await;
+                let ended_1 = client.wait_reply(borrow_1).await;
+                assert!(
+                    ended_1.get("result").is_some()
+                        || ended_1["error"]["data"]["code"] == json!("call_cancelled"),
+                    "round {round}: expected clean borrow_1 cancel: {ended_1}"
+                );
+
+                let p1_closed = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": page_1, "function": "() => 42" }),
+                    )
+                    .await;
+                assert_eq!(
+                    p1_closed["error"]["data"]["code"],
+                    json!("closed"),
+                    "round {round}: cancelled page_1 must report closed: {p1_closed}"
+                );
+
+                let p2_alive = client
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": page_2, "function": "() => 42" }),
+                    )
+                    .await;
+                assert!(
+                    p2_alive.get("result").is_some(),
+                    "round {round}: sibling page_2 must survive $/cancel of borrow_1: {p2_alive}"
+                );
+
+                let cookies = client
+                    .call("session.cookies", json!({ "session_id": session_id }))
+                    .await;
+                assert!(
+                    cookies.get("result").is_some(),
+                    "round {round}: session.cookies must survive $/cancel of borrow_1: {cookies}"
+                );
+
+                let new_page = client
+                    .call("session.new_page", json!({ "session_id": session_id }))
+                    .await;
+                assert!(
+                    new_page.get("result").is_some(),
+                    "round {round}: session.new_page must survive $/cancel of borrow_1: {new_page}"
+                );
+
+                client.cancel(borrow_2).await;
+                let _ = client.wait_reply(borrow_2).await;
+            }
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R2 hardening nit 2: cancelling `run.borrow` mid-setup
+/// (after `resolve_context` / `open_relayed_session` started) must leave no
+/// leaked `Opening` Session or stale browser claim, so a subsequent borrow on
+/// the same context attaches and runs cleanly.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:page.evaluate`
+#[test]
+fn cancelling_run_borrow_during_setup_allows_clean_subsequent_borrow() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(1, 0);
+            let target_1 = browser.target(0).await;
+
+            // Start borrow_1 without registering it in `client.relays`, manually
+            // answering CDP setup commands up to `Target.attachToTarget` so
+            // `setup_borrow` is stalled right after `open_relayed_session`, then
+            // cancel `borrow_1`.
+            let borrow_1 = client
+                .send_request(
+                    "run.borrow",
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                )
+                .await;
+            client.grant_credits(borrow_1, 64).await;
+
+            loop {
+                let mut buf = String::new();
+                let n = client.reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                    && msg["params"]["id"].as_u64() == Some(borrow_1)
+                {
+                    let frame = msg["params"]["frame"].as_str().unwrap();
+                    let cmd: Value = serde_json::from_str(frame).unwrap();
+                    if cmd["method"].as_str() == Some("Target.attachToTarget") {
+                        // Stall here and cancel mid-setup.
+                        break;
+                    }
+                    let reply = browser.handle_command(frame).await;
+                    client.send_borrow_frame(borrow_1, &reply).await;
+                    client.grant_credits(borrow_1, 1).await;
+                }
+            }
+
+            client.cancel(borrow_1).await;
+            let ended_1 = tokio::time::timeout(Duration::from_secs(5), client.wait_reply(borrow_1))
+                .await
+                .expect("cancelled mid-setup borrow must reply promptly");
+            assert!(
+                ended_1.get("result").is_some()
+                    || ended_1["error"]["data"]["code"] == json!("call_cancelled"),
+                "expected clean cancellation of mid-setup borrow: {ended_1}"
+            );
+
+            // A subsequent borrow on the same context must open cleanly and serve page calls.
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let page_2 = ready_2["page_id"].as_str().unwrap().to_owned();
+            let eval = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_2, "function": "() => 42" }),
+                )
+                .await;
+            assert!(
+                eval.get("result").is_some(),
+                "subsequent borrow after mid-setup cancel must work: {eval}"
+            );
+
+            client.cancel(borrow_2).await;
+            let _ = client.wait_reply(borrow_2).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
             client.close().await;
         };
         let deps = Dependencies {

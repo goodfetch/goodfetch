@@ -173,7 +173,6 @@ impl Pages {
 
         let Some(setup_result) = setup_result else {
             let reason = end_reason(&run_ended, context.is_cancelled());
-            relay_ended.cancel();
             borrowed_browser.stop().await;
             return Ok(BorrowEnded {
                 reason: reason.to_owned(),
@@ -189,7 +188,6 @@ impl Pages {
         } = match setup_result {
             Ok(ready) => ready,
             Err(error) => {
-                relay_ended.cancel();
                 borrowed_browser.stop().await;
                 return Err(error);
             }
@@ -231,13 +229,15 @@ impl Pages {
             "browser_closed"
         };
 
-        relay_ended.cancel();
         if reason != "run_ended"
             && let Some(pid) = &page_id
         {
             self.sessions.mark_borrowed_page_closed(pid).await;
         }
         browser_registration.release();
+        if reason == "browser_closed" {
+            self.sessions.quit_if_borrowed_stopped(&session_id).await;
+        }
         borrowed_browser.stop().await;
         browser_claim.release();
         Ok(BorrowEnded {

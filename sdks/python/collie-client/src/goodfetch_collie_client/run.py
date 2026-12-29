@@ -44,6 +44,7 @@ from goodfetch_collie_client.borrow import (
     AsyncBorrowablePage,
     BorrowableBrowser,
     BorrowablePage,
+    BorrowStreams,
     start_borrow,
 )
 from goodfetch_collie_client.caller import result_of
@@ -134,7 +135,7 @@ _Progress = TypeVar("_Progress", bound="RunProgress")
 _logger = logging.getLogger(CLIENT_LOGGER)
 
 
-class RunHost(Streams, Protocol):
+class RunHost(BorrowStreams, Protocol):
     """What a Run reaches its engine through: its Connection."""
 
     async def call(

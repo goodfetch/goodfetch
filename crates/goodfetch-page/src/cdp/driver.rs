@@ -2515,6 +2515,10 @@ pub(crate) struct BorrowedBrowser {
     /// instance (`/devtools/browser/<id>`), so Sessions enforce
     /// `browser_borrowed` on the reached browser (ADR 0056).
     reached_instance_key: std::sync::OnceLock<String>,
+    /// Guards at-most-once registration of a pool loss-follower task for this
+    /// Borrowed browser so sibling relays added via `Seat::add_relayed_browser`
+    /// and later re-seated in `SeatShared::seated_in` never spawn duplicates.
+    followed: std::sync::OnceLock<()>,
 }
 
 impl BorrowedBrowser {
@@ -2560,6 +2564,7 @@ impl BorrowedBrowser {
             connected: OnceCell::new(),
             provider_permit,
             reached_instance_key: std::sync::OnceLock::new(),
+            followed: std::sync::OnceLock::new(),
         }
     }
 
@@ -2684,6 +2689,17 @@ impl BorrowedBrowser {
     /// connection, when its WebSocket path targets `/devtools/browser/<id>`.
     pub(crate) fn reached_browser_key(&self) -> Option<&str> {
         self.reached_instance_key.get().map(String::as_str)
+    }
+
+    /// Marks this Borrowed browser as having a connection-loss follower in the
+    /// pool, returning `true` only on the first call.
+    pub(crate) fn begin_following(&self) -> bool {
+        self.followed.set(()).is_ok()
+    }
+
+    /// Whether this Borrowed browser has completed its initial CDP connection.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.get().is_some()
     }
 
     /// Whether this Borrowed browser's connection has been stopped.

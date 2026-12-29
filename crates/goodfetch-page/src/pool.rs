@@ -433,6 +433,9 @@ impl Pool {
     /// of that owner's tasks is the browser's crash, which
     /// [`Self::watch_panics`] tells.
     fn follow_borrowed(&self, seat: u64, browser: Arc<BorrowedBrowser>) {
+        if !browser.begin_following() {
+            return;
+        }
         let behind = Behind::Borrowed(Arc::clone(&browser));
         self.watch_panics(LostAt::Borrowed { seat }, behind.clone());
         let pool = self.clone();
@@ -1836,24 +1839,30 @@ impl Seat {
             .and_then(|browser| browser.reached_browser_key())
     }
 
+    /// Whether this Seat is backed by a Borrowed browser.
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.shared.borrowed.is_some()
+    }
+
     /// Whether all of this Seat's Borrowed browsers have stopped or lost their
     /// connection.
     pub(crate) fn is_borrowed_stopped(&self) -> bool {
-        let relayed = lock(&self.shared.relayed_browsers);
-        if !relayed.is_empty() {
-            return relayed.iter().all(|browser| browser.is_lost());
-        }
-        self.shared
-            .borrowed
-            .as_ref()
-            .is_some_and(|browser| browser.is_lost())
+        self.shared.borrowed.is_some()
+            && lock(&self.shared.relayed_browsers)
+                .iter()
+                .all(|browser| browser.is_lost())
     }
 
     /// Registers an additional `run.borrow()` relayed browser sharing this
     /// Session's context so ending an earlier borrow does not kill the Session.
     pub(crate) fn add_relayed_browser(&self, browser: Arc<BorrowedBrowser>) {
         self.shared.pool.register_borrowed(Arc::clone(&browser));
-        lock(&self.shared.relayed_browsers).push(browser);
+        lock(&self.shared.relayed_browsers).push(Arc::clone(&browser));
+        if browser.is_connected() {
+            self.shared
+                .pool
+                .follow_borrowed(self.shared.number, browser);
+        }
     }
 
     /// Unregisters a `run.borrow()` relayed browser when that borrow call ends.

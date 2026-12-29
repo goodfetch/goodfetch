@@ -720,6 +720,7 @@ class ClientConnection:
         *,
         sent: Callable[[int], None] | None = None,
         resume: ResumableStream | None = None,
+        before_write: Callable[[int], bool] | None = None,
     ) -> object:
         """Sends `method`, answered once the engine streamed what the Client granted.
 
@@ -759,7 +760,11 @@ class ClientConnection:
         try:
             if not self._channel.relinks:
                 return await self._channel.stream(
-                    method, params, wrapped_notified, sent=on_sent
+                    method,
+                    params,
+                    wrapped_notified,
+                    sent=on_sent,
+                    before_write=before_write,
                 )
             resumed: ResumableStream | None = (
                 ResumedEvents(None, lambda: self._engine_instance)
@@ -768,7 +773,11 @@ class ClientConnection:
             )
             if resumed is None:
                 return await self._channel.stream(
-                    method, params, wrapped_notified, sent=on_sent
+                    method,
+                    params,
+                    wrapped_notified,
+                    sent=on_sent,
+                    before_write=before_write,
                 )
 
             def resumed_notified(note_method: str, note_params: object) -> None:
@@ -777,7 +786,12 @@ class ClientConnection:
                     wrapped_notified(note_method, note_params)
 
             return await self._channel.stream(
-                method, params, resumed_notified, sent=on_sent, resume=resumed
+                method,
+                params,
+                resumed_notified,
+                sent=on_sent,
+                resume=resumed,
+                before_write=before_write,
             )
         except GoodfetchError as error:
             initial_credits = (

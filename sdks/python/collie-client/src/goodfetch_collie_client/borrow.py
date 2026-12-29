@@ -40,6 +40,7 @@ import anyio
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.generated.errors import (
     BorrowRequiresCDPError,
+    CallCancelledError,
     ClosedError,
     SettingInvalidError,
 )
@@ -48,7 +49,9 @@ from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.listeners import Streams, spawner
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
+
+    from goodfetch_collie_client._relink import ResumableStream
 
 __all__ = [
     "ActiveBorrow",
@@ -61,6 +64,7 @@ __all__ = [
     "AsyncBorrowablePuppeteerBrowser",
     "AsyncBorrowablePuppeteerPage",
     "AsyncBorrowablePuppeteerTarget",
+    "BorrowStreams",
     "BorrowableBrowser",
     "BorrowableCDPSession",
     "BorrowableContext",
@@ -713,8 +717,25 @@ class ActiveBorrow:
         self._on_ended_fn(listener)
 
 
+class BorrowStreams(Streams, Protocol):
+    """Connection surface required by `start_borrow`, adding `before_write`."""
+
+    async def stream(
+        self,
+        method: str,
+        params: Mapping[str, object],
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+        resume: ResumableStream | None = None,
+        before_write: Callable[[int], bool] | None = None,
+    ) -> object:
+        """Sends `method`, checking `before_write` atomically before writing."""
+        ...
+
+
 async def start_borrow(
-    connection: Streams,
+    connection: BorrowStreams,
     run_id: str,
     target: AsyncBorrowablePage | AsyncBorrowableBrowser,
 ) -> ActiveBorrow:
@@ -790,6 +811,7 @@ async def start_borrow(
     setup_error: list[BaseException] = []
     relay_ended = False
     end_queued = False
+    committed = False
     end_listeners: list[Callable[[], None]] = []
     unsubscribes: list[Callable[[], None]] = []
     attached_targets: dict[str, str] = {}
@@ -797,8 +819,24 @@ async def start_borrow(
     synthetic_nested_ids: set[int] = set()
     next_nested_id = 1_000_000_000
     borrowed_page_session_id: str | None = None
+    borrowed_page_session_confirmed = False
     driver_started = anyio.Event()
     stream_scope_box: list[anyio.CancelScope | None] = [None]
+
+    def _before_write(call_id: int) -> bool:
+        nonlocal committed
+        if committed:
+            return True
+        scope = stream_scope_box[0]
+        if (
+            cancel_requested.is_set()
+            or end_queued
+            or (scope is not None and scope.cancel_called)
+        ):
+            return False
+        committed = True
+        call_id_box[0] = call_id
+        return True
 
     def _enqueue_frame(frame: str) -> None:
         if relay_ended or end_queued:
@@ -811,6 +849,11 @@ async def start_borrow(
         if relay_ended or end_queued:
             return
         end_queued = True
+        if not committed:
+            scope = stream_scope_box[0]
+            if scope is not None:
+                scope.cancel()
+            return
         with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
             frame_send.send_nowait(("end", ""))
 
@@ -841,7 +884,7 @@ async def start_borrow(
         params: dict[str, Any] | None,
         session_id: str | None,
     ) -> None:
-        nonlocal borrowed_page_session_id
+        nonlocal borrowed_page_session_confirmed, borrowed_page_session_id
         if session_id is not None:
             rewritten = (
                 {**params, "flatten": False}
@@ -897,10 +940,12 @@ async def start_borrow(
                 tid = cast("str", params["targetId"])
                 attached_targets[sid] = tid
                 if (
-                    opened.target_info is not None
+                    not borrowed_page_session_confirmed
+                    and opened.target_info is not None
                     and tid == opened.target_info.target_id
                 ):
                     borrowed_page_session_id = sid
+                    borrowed_page_session_confirmed = True
             if cdp_id is not None:
                 _enqueue_frame(
                     json.dumps(
@@ -919,7 +964,7 @@ async def start_borrow(
         params: dict[str, Any] | None,
         session_id: str | None,
     ) -> None:
-        nonlocal borrowed_page_session_id
+        nonlocal borrowed_page_session_confirmed, borrowed_page_session_id
         fallback_ctx = (
             opened.target_info.browser_context_id
             if opened.target_info is not None
@@ -960,6 +1005,7 @@ async def start_borrow(
                     result = {}
                 elif method == "Target.attachToTarget":
                     borrowed_page_session_id = _PAGE_ONLY_SESSION_ID
+                    borrowed_page_session_confirmed = True
                     result = {"sessionId": _PAGE_ONLY_SESSION_ID}
                 else:
                     result = await opened.session.send(method, params)
@@ -1091,7 +1137,8 @@ async def start_borrow(
                             if isinstance(sid, str) and isinstance(tid, str):
                                 attached_targets[sid] = tid
                                 if (
-                                    borrowed_page_session_id is None
+                                    not borrowed_page_session_confirmed
+                                    and borrowed_page_session_id is None
                                     and opened.target_info is not None
                                     and tid == opened.target_info.target_id
                                 ):
@@ -1252,6 +1299,8 @@ async def start_borrow(
 
     async def _frame_pump() -> None:
         await sent_event.wait()
+        if cancel_requested.is_set() or relay_ended:
+            return
         call_id = call_id_box[0]
         if call_id is None:
             return
@@ -1281,15 +1330,15 @@ async def start_borrow(
 
     async def _cancel_pump() -> None:
         await cancel_requested.wait()
-        if not sent_event.is_set():
-            # Request is still queued behind `max_calls_in_flight` (or not yet
-            # written): cancel the `connection.stream()` scope directly so
-            # `_rpc.Channel.stream` unqueues it unsent instead of waiting
-            # forever on `sent_event`.
+        if not committed:
+            # Request has not crossed the wire-commit gate yet: cancel the
+            # `connection.stream()` scope directly so `_rpc.Channel.stream`
+            # unqueues it unsent instead of waiting forever on `sent_event`.
             scope = stream_scope_box[0]
             if scope is not None:
                 scope.cancel()
             return
+        await sent_event.wait()
         call_id = call_id_box[0]
         if call_id is not None and not relay_ended:
             with contextlib.suppress(Exception):
@@ -1307,15 +1356,24 @@ async def start_borrow(
                 try:
                     with anyio.CancelScope() as stream_scope:
                         stream_scope_box[0] = stream_scope
-                        if cancel_requested.is_set() and not sent_event.is_set():
+                        if (cancel_requested.is_set() or end_queued) and not committed:
                             stream_scope.cancel()
                         await connection.stream(
-                            "run.borrow", wire_params, _on_notified, sent=_on_sent
+                            "run.borrow",
+                            wire_params,
+                            _on_notified,
+                            sent=_on_sent,
+                            before_write=_before_write,
                         )
                 except BaseException as error:
                     if not ready_event.is_set():
-                        setup_error.append(error)
-                        ready_event.set()
+                        if not (
+                            end_queued
+                            and not cancel_requested.is_set()
+                            and isinstance(error, CallCancelledError)
+                        ):
+                            setup_error.append(error)
+                            ready_event.set()
                     else:
                         _logger.debug("run.borrow stream ended with error: %s", error)
                 finally:
@@ -1370,7 +1428,7 @@ async def start_borrow(
         cancel_requested.set()
         with anyio.CancelScope(shield=True):
             await driver_started.wait()
-            if not sent_event.is_set():
+            if not committed:
                 scope = stream_scope_box[0]
                 if scope is not None:
                     scope.cancel()

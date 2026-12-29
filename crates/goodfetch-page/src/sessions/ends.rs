@@ -32,7 +32,7 @@ use super::{OpenPage, PageLife, Session, Sessions};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{Lost, PageDriver};
 use crate::errors::{run_stopped, session_panicked};
-use crate::pool::BrowserLoss;
+use crate::pool::{BrowserLoss, LostAt};
 
 impl Sessions {
     /// Acts on what the end of the page whose state `life` is did
@@ -231,12 +231,34 @@ impl Sessions {
             if !open.seat.was_at(&loss.at).await {
                 continue;
             }
+            if matches!(loss.at, LostAt::Borrowed { .. })
+                && matches!(loss.lost, Lost::BrowserQuit)
+                && !open.seat.is_borrowed_stopped()
+            {
+                continue;
+            }
             if self
                 .session_lost(&open, loss.at.browser(), &loss.lost)
                 .await
             {
                 self.session_quit(open, &session).await;
             }
+        }
+    }
+
+    /// Ends a relayed borrowed Session when its last active relay closed via
+    /// `browser_closed` and no sibling relay remains, closing the race where
+    /// `BorrowedBrowser::stop` cancels `follow_borrowed` before `browser_lost`
+    /// delivers `Lost::BrowserQuit`.
+    pub(crate) async fn quit_if_borrowed_stopped(&self, session: &SessionId) {
+        let Some(open) = self.index.session(session) else {
+            return;
+        };
+        if !open.seat.is_borrowed_stopped() {
+            return;
+        }
+        if self.session_lost(&open, 0, &Lost::BrowserQuit).await {
+            self.session_quit(open, session).await;
         }
     }
 
@@ -332,7 +354,16 @@ impl Sessions {
                     }
                     return;
                 }
-                Lost::BrowserQuit => Ending::BrowserQuit,
+                Lost::BrowserQuit => {
+                    if open.seat.is_borrowed() && !open.seat.is_borrowed_stopped() {
+                        match life.destroyed() {
+                            Ok(effect) => sessions.page_ended(&run, &life, effect).await,
+                            Err(error) => tracing::error!(%error, "a page's end was refused"),
+                        }
+                        return;
+                    }
+                    Ending::BrowserQuit
+                }
                 Lost::BrowserCrashed(exit) => Ending::BrowserCrash(exit.clone()),
                 Lost::EngineClosed => return closed_by_the_engine(),
                 Lost::FellBehind => {

@@ -175,7 +175,7 @@ impl Pages {
             events: Some(events),
             context: Some(context),
         };
-        let navigated = Box::pin(self.settle_document(ctx, doc)).await?;
+        let navigated = self.settle_document(ctx, doc).await?;
         dispatch_nav_hook(
             run_hooks,
             page_id,
@@ -282,179 +282,196 @@ impl Pages {
             events: context.map(CallContext::events),
             context,
         };
-        let _ = Box::pin(self.settle_document(ctx, doc)).await?;
+        let _ = self.settle_document(ctx, doc).await?;
         Ok(true)
     }
 
     /// Single post-navigation settlement pipeline shared by explicit
     /// navigations, unjudged navigations, `wait_for_*`, and `judge_after_pause`.
-    async fn settle_document(
+    fn settle_document<'a>(
+        &'a self,
+        ctx: SettlementContext<'a>,
+        mut doc: SettlementDocument<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Navigated, CallError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let judging = match doc.unsent_requested {
+                Some(requested) => arrival::judging_unsent(
+                    ctx.page,
+                    ctx.page_id,
+                    requested,
+                    doc.unsent_waiting,
+                    self.blocks.as_ref(),
+                ),
+                None => {
+                    arrival::judging(ctx.page, ctx.page_id, doc.destination, self.blocks.as_ref())
+                }
+            };
+            let consent_detection = match ctx.mode {
+                SettlementMode::Full => ConsentDetection::Enabled,
+                SettlementMode::PostPauseNoLadders => ConsentDetection::Off,
+            };
+            let (mut block, mut consent_observed, mut read) = self
+                .detect_navigation_with(
+                    ctx.page,
+                    &judging,
+                    &mut doc.response,
+                    doc.loader.as_deref(),
+                    doc.read_encoding,
+                    consent_detection,
+                    &doc.consent_deadline,
+                )
+                .await?;
+            if block.is_none() {
+                block = self
+                    .reclassify_replaced_navigation(
+                        ctx.page,
+                        &mut doc.response,
+                        &mut doc.received,
+                        &mut read,
+                        &mut consent_observed,
+                    )
+                    .await;
+            }
+            let touched = ctx.page.owner.filter_lists_blocked() > doc.blocked_before;
+
+            if let Some(block) = block {
+                return self.settle_blocked_document(ctx, doc, block, touched).await;
+            }
+
+            let judged = recovery::judge_with_read(&judging, &doc.response, read).await;
+            self.settle_unblocked_document(ctx, doc, judged, consent_observed, touched)
+                .await
+        })
+    }
+
+    /// Resolves a document whose initial detection or replacement
+    /// reclassification produced a [`Block`].
+    async fn settle_blocked_document(
         &self,
         ctx: SettlementContext<'_>,
         doc: SettlementDocument<'_>,
+        block: Block,
+        touched: bool,
     ) -> Result<Navigated, CallError> {
-        let SettlementContext {
-            page_id,
-            page,
-            mode,
-            events,
-            context,
-        } = ctx;
-        let SettlementDocument {
-            destination,
-            operation,
-            wait_until,
-            timeout,
-            mut response,
-            mut received,
-            loader,
-            read_encoding,
-            blocked_before,
-            applied_scriptlets,
-            consent_deadline,
-            unsent_requested,
-            unsent_waiting,
-        } = doc;
-        let check_lease_before_commit = unsent_requested.is_some();
-        let judging = match unsent_requested {
-            Some(requested) => arrival::judging_unsent(
-                page,
-                page_id,
-                requested,
-                unsent_waiting,
-                self.blocks.as_ref(),
-            ),
-            None => arrival::judging(page, page_id, destination, self.blocks.as_ref()),
-        };
-        let consent_detection = match mode {
-            SettlementMode::Full => ConsentDetection::Enabled,
-            SettlementMode::PostPauseNoLadders => ConsentDetection::Off,
-        };
-        let (mut block, mut consent_observed, mut read) = self
-            .detect_navigation_with(
-                page,
-                &judging,
-                &mut response,
-                loader.as_deref(),
-                read_encoding,
-                consent_detection,
-                &consent_deadline,
-            )
-            .await?;
-        if block.is_none() {
-            block = self
-                .reclassify_replaced_navigation(
-                    page,
-                    &mut response,
-                    &mut received,
-                    &mut read,
-                    &mut consent_observed,
-                )
-                .await;
+        let check_lease_before_commit = doc.unsent_requested.is_some();
+        stop_wall_refetch_on_block(
+            ctx.page,
+            ctx.page_id,
+            &doc.response.url,
+            block.cause.as_str(),
+        )
+        .await;
+        if ctx.mode == SettlementMode::PostPauseNoLadders || !block.checks_the_browser() {
+            ctx.page.owner.discard_cached_navigation();
+            ctx.page.owner.advance_lists_blocked_watermark();
+            return Err(blocked::blocked(block, &doc.response, doc.received));
         }
-        let touched = page.owner.filter_lists_blocked() > blocked_before;
+        let initial = challenge_ladder::ChallengeInitial {
+            response: doc.response,
+            block,
+            touched,
+        };
+        let form = ctx.context.map_or(Form::Catalog, CallContext::form);
+        let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
+            ctx.page_id,
+            ctx.page,
+            doc.destination,
+            doc.wait_until,
+            initial,
+            ctx.events,
+            form,
+        ))
+        .await
+        .inspect_err(|_| ctx.page.owner.advance_lists_blocked_watermark())?;
+        self.complete_settled(
+            ctx.page_id,
+            ctx.page,
+            ctx.mode,
+            SettledDocument {
+                operation: doc.operation,
+                navigated,
+                consent_observed,
+                consent_deadline: ConsentDeadline::start_action(ctx.page),
+                wait_until: doc.wait_until,
+                blocked_before: doc.blocked_before,
+                applied_scriptlets: doc.applied_scriptlets,
+                check_lease_before_commit,
+            },
+            ctx.context,
+        )
+        .await
+    }
 
-        if let Some(block) = block {
-            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-            if mode == SettlementMode::PostPauseNoLadders || !block.checks_the_browser() {
-                page.owner.discard_cached_navigation();
-                page.owner.advance_lists_blocked_watermark();
-                return Err(blocked::blocked(block, &response, received));
-            }
-            let initial = challenge_ladder::ChallengeInitial {
-                response,
-                block,
-                touched,
-            };
-            let form = context.map_or(Form::Catalog, CallContext::form);
-            let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
-                page_id,
-                page,
-                destination,
-                wait_until,
-                initial,
-                events,
-                form,
-            ))
-            .await
-            .inspect_err(|_| page.owner.advance_lists_blocked_watermark())?;
-            return self
-                .complete_settled(
-                    page_id,
-                    page,
-                    mode,
-                    SettledDocument {
-                        operation,
-                        navigated,
-                        consent_observed,
-                        consent_deadline: ConsentDeadline::start_action(page),
-                        wait_until,
-                        blocked_before,
-                        applied_scriptlets,
-                        check_lease_before_commit,
-                    },
-                    context,
-                )
-                .await;
-        }
-
-        let judged = recovery::judge_with_read(&judging, &response, read).await;
-        let (navigated, consent_observed, consent_deadline) = match mode {
+    /// Resolves a document without a [`Block`] through Filter-list blocking-off
+    /// retry and lost-login recovery (in [`SettlementMode::Full`]) before
+    /// finalization.
+    async fn settle_unblocked_document(
+        &self,
+        ctx: SettlementContext<'_>,
+        doc: SettlementDocument<'_>,
+        judged: Result<(), CallError>,
+        consent_observed: ConsentObserved,
+        touched: bool,
+    ) -> Result<Navigated, CallError> {
+        let check_lease_before_commit = doc.unsent_requested.is_some();
+        let (navigated, consent_observed, consent_deadline) = match ctx.mode {
             SettlementMode::PostPauseNoLadders => {
                 if let Err(error) = judged {
-                    page.owner.discard_cached_navigation();
-                    page.owner.advance_lists_blocked_watermark();
+                    ctx.page.owner.discard_cached_navigation();
+                    ctx.page.owner.advance_lists_blocked_watermark();
                     return Err(error);
                 }
                 (
                     Navigated {
-                        response: Some(response),
+                        response: Some(doc.response),
                     },
                     ConsentObserved::None,
-                    consent_deadline,
+                    doc.consent_deadline,
                 )
             }
             SettlementMode::Full => {
                 let first = blocking_off::FirstLoad {
-                    destination,
-                    wait_until,
-                    timeout,
-                    response,
+                    destination: doc.destination,
+                    wait_until: doc.wait_until,
+                    timeout: doc.timeout,
+                    response: doc.response,
                     judged,
                     block: None,
                     touched,
                     consent_observed,
                 };
                 match Box::pin(self.unless_blocking_broke_it(
-                    page_id,
-                    page,
+                    ctx.page_id,
+                    ctx.page,
                     first,
-                    &consent_deadline,
-                    events,
+                    &doc.consent_deadline,
+                    ctx.events,
                 ))
                 .await
                 {
                     Ok((navigated, consent_observed)) => {
-                        (navigated, consent_observed, consent_deadline)
+                        (navigated, consent_observed, doc.consent_deadline)
                     }
                     Err(error) => {
-                        page.owner.discard_cached_navigation();
+                        ctx.page.owner.discard_cached_navigation();
                         let recovered = Box::pin(self.recover_logged_out(
-                            page_id,
-                            page,
-                            destination,
-                            wait_until,
-                            page.driver.navigation_deadline(timeout)?,
+                            ctx.page_id,
+                            ctx.page,
+                            doc.destination,
+                            doc.wait_until,
+                            ctx.page.driver.navigation_deadline(doc.timeout)?,
                             error,
-                            events,
-                            context,
+                            ctx.events,
+                            ctx.context,
                         ))
                         .await
-                        .inspect_err(|_| page.owner.advance_lists_blocked_watermark())?;
+                        .inspect_err(|_| ctx.page.owner.advance_lists_blocked_watermark())?;
                         (
                             recovered,
                             ConsentObserved::None,
-                            ConsentDeadline::start_action(page),
+                            ConsentDeadline::start_action(ctx.page),
                         )
                     }
                 }
@@ -462,20 +479,20 @@ impl Pages {
         };
 
         self.complete_settled(
-            page_id,
-            page,
-            mode,
+            ctx.page_id,
+            ctx.page,
+            ctx.mode,
             SettledDocument {
-                operation,
+                operation: doc.operation,
                 navigated,
                 consent_observed,
                 consent_deadline,
-                wait_until,
-                blocked_before,
-                applied_scriptlets,
+                wait_until: doc.wait_until,
+                blocked_before: doc.blocked_before,
+                applied_scriptlets: doc.applied_scriptlets,
                 check_lease_before_commit,
             },
-            context,
+            ctx.context,
         )
         .await
     }

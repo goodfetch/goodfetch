@@ -43,8 +43,8 @@ use super::persistence::{RecordedSettings, SessionRow, is_sync_off};
 use super::{
     BORROWED, FRESH, IN_PLACE_PROFILE, OpenSessionInit, OpenedSource, POOL, POOL_BORROWED,
     POOL_IN_PLACE_PROFILE, RecordedSourceBase, ResolvedSource, Session, SessionBuild,
-    SessionIdentityContext, SessionIdentityInit, SessionPersistenceState, Sessions, live,
-    session_id,
+    SessionIdentityContext, SessionIdentityInit, SessionLendState, SessionPersistenceState,
+    Sessions, live, session_id,
 };
 use crate::access_mode::{BrowserFamily, SessionIdentityPlan};
 use crate::browser_run::BrowserRun;
@@ -95,24 +95,24 @@ fn apply_source_emulation_defaults(
     if let Some(saved) = opened.saved_identity() {
         crate::saved_identity::check_access_mode(saved, identity.mode)?;
         if emulation.locale.is_none() {
-            emulation.locale = saved.locale.clone();
+            emulation.locale.clone_from(&saved.locale);
         }
         if emulation.timezone_id.is_none() {
-            emulation.timezone_id = saved.timezone_id.clone();
+            emulation.timezone_id.clone_from(&saved.timezone_id);
         }
     }
     if let Some(imported) = opened.imported() {
         if emulation.locale.is_none() {
-            emulation.locale = imported.locale.clone();
+            emulation.locale.clone_from(&imported.locale);
         }
         if emulation.timezone_id.is_none() {
-            emulation.timezone_id = imported.timezone_id.clone();
+            emulation.timezone_id.clone_from(&imported.timezone_id);
         }
     }
     if let Some(profile) = opened.profile()
         && emulation.locale.is_none()
     {
-        emulation.locale = profile.locale.clone();
+        emulation.locale.clone_from(&profile.locale);
     }
     Ok(())
 }
@@ -340,7 +340,7 @@ impl Sessions {
                 (open, ())
             },
         ) {
-            Ok(opened) => opened,
+            Ok(registered) => registered,
             Err(error) => {
                 if let Some((owner, seat, interception)) = pending.take() {
                     interception.close();
@@ -738,7 +738,7 @@ impl Sessions {
                 (held, ())
             },
         ) {
-            Ok(opened) => opened,
+            Ok(registered) => registered,
             Err(error) => {
                 if let Some((owner, seat, interception)) = pending.take() {
                     interception.close();
@@ -917,7 +917,7 @@ impl Sessions {
                         saved_was_lent: false,
                         narrowing: None,
                     },
-                    was_lent: false,
+                    lend: SessionLendState::new(false),
                     pool_id: None,
                     window: Window::Headful,
                     reimport_source: None,

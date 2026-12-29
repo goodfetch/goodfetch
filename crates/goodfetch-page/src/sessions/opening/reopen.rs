@@ -53,7 +53,7 @@ use crate::sessions::persistence::{
 use crate::sessions::recovery_report::{provenance_entry, upsert_recovery_report};
 use crate::sessions::{
     BORROWED, EvictingSpares, FRESH, IN_PLACE_PROFILE, RecordedSourceBase, SavedState, Session,
-    SessionBuild, SessionIdentityInit, SessionPersistenceState, session_id,
+    SessionBuild, SessionIdentityInit, SessionLendState, SessionPersistenceState, session_id,
 };
 use crate::sync::AsyncMutex as Mutex;
 use crate::trace;
@@ -519,7 +519,7 @@ pub(in crate::sessions) async fn reopened_session(
             saved_was_lent: reopened_source.lent.inherited,
             narrowing: identity_narrowing,
         },
-        was_lent: reopened_source.lent.direct,
+        lend: SessionLendState::new(reopened_source.lent.direct),
         pool_id: None,
         window,
         reimport_source,

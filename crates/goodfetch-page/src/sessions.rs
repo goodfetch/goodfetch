@@ -395,7 +395,7 @@ struct SessionBuild {
     borrowed_source: Option<&'static str>,
     borrowed_browser_key: Option<String>,
     identity: SessionIdentityInit,
-    was_lent: bool,
+    lend: SessionLendState,
     pool_id: Option<SessionId>,
     window: Window,
     reimport_source: Option<(SessionSource, SettingsLayer)>,
@@ -591,7 +591,7 @@ impl Session {
             pool_id: build.pool_id,
             window: build.window,
             reimport_source: build.reimport_source,
-            lend: SessionLendState::new(build.was_lent),
+            lend: build.lend,
             persistence: build.persistence,
         }
     }
@@ -636,7 +636,7 @@ impl Session {
             borrowed_source,
             borrowed_browser_key: init.borrowed_browser_key,
             identity: init.identity,
-            was_lent: false,
+            lend: SessionLendState::new(false),
             pool_id: init.pool_id,
             window: init.window,
             reimport_source: resolved.reimport_source.clone(),

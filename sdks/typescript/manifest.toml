@@ -798,10 +798,6 @@ entries = ["notification.subscribe", "notification.unsubscribe"]
 reason = "Offered on the HTTP listener and the CLI for Integration triggers, not as an SDK method (ADR 0027; issue 1403)."
 
 [[unreached]]
-entries = ["cdp_session.on"]
-reason = "Issue 1304 adds `CDPSession.on` event streaming to the TypeScript SDK."
-
-[[unreached]]
 entries = ["cdp_endpoint.close"]
 reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the TypeScript SDK (ADR 0089)."
 

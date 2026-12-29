@@ -2517,7 +2517,8 @@
       "properties": {
         "result": {
           "arrived_in": "0.1",
-          "description": "The browser's JSON result."
+          "description": "The browser's JSON result.",
+          "json_value": true
         }
       },
       "required": [
@@ -2563,7 +2564,8 @@
         },
         "params": {
           "arrived_in": "0.1",
-          "description": "The event's raw JSON parameters."
+          "description": "The event's raw JSON parameters.",
+          "json_value": true
         }
       },
       "required": [
@@ -2640,7 +2642,9 @@
         },
         "params": {
           "arrived_in": "0.1",
-          "description": "The command's JSON parameters; omitted or `null` sends an empty object."
+          "description": "The command's JSON parameters; omitted or `null` sends an empty object.",
+          "json_value": true,
+          "positional": true
         }
       },
       "required": [
@@ -35488,7 +35492,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": true,
+      "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
       "description": "Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.",

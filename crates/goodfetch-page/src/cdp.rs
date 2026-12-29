@@ -122,7 +122,7 @@ pub(crate) mod trace_capture;
 use goodfetch_cdp::Command as _;
 use goodfetch_engine::CallError;
 
-pub(crate) use goodfetch_cdp::SessionId as TargetSession;
+pub(crate) use goodfetch_cdp::{RawEvent, SessionId as TargetSession, Subscription};
 
 /// The browser's ID of a frame.
 pub(crate) type FrameId = String;

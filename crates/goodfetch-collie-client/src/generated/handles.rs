@@ -2529,12 +2529,9 @@ impl CdpSession {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn close(
         &self,
-    ) -> crate::Call<
-        crate::Answer<::goodfetch_protocol::page::cdp_session::CdpSessionClosed>,
-        ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams,
-    > {
+    ) -> crate::Call<(), ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams> {
         crate::markers::warn("cdp_session.close", true, None);
-        self.host.call(
+        self.host.close(
             "cdp_session.close",
             ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams {
                 cdp_session_id: self.host.id().clone(),
@@ -2569,6 +2566,30 @@ impl CdpSession {
             },
         );
         call.map(|result| result.result)
+    }
+
+    /// Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+    ///
+    /// In Rust, the returned stream (blocking: iterator), already sent, hands each matching event's JSON parameters in order; dropping it cancels the call without blocking and without a warning.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, and `internal` for an event that does not fit its type.
+    pub fn on(&self, event: impl Into<String>) -> crate::EventStream<::serde_json::Value> {
+        crate::markers::warn("cdp_session.on", true, None);
+        crate::markers::warn("cdp_session.event", true, None);
+        self.host
+            .listen::<::goodfetch_protocol::page::cdp_session::CdpSessionEvent, _>(
+                "cdp_session.on",
+                ::goodfetch_protocol::page::cdp_session::CdpSessionOnParams {
+                    cdp_session_id: self.host.id().clone(),
+                    event: event.into(),
+                },
+                "cdp_session.event",
+            )
+            .map(|event| event.params)
     }
 }
 

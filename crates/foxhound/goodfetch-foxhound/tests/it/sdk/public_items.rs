@@ -115,11 +115,25 @@ fn the_sdk_re_exports_the_client_crates_values_and_foxhounds_protocol_items() {
     for path in &paths {
         assert!(!path.ends_with('*'), "{path} is a glob re-export");
     }
-    for value in ["Connection", "Error", "Locator", "Page", "Run", "Session"] {
+    for value in [
+        "CdpSession",
+        "Connection",
+        "Error",
+        "Locator",
+        "Page",
+        "Run",
+        "Session",
+    ] {
         let path = format!("goodfetch_collie_client::{value}");
         assert!(
             paths.contains(&path),
             "{path} is not re-exported: {paths:?}"
+        );
+    }
+    for path in &paths {
+        assert!(
+            !path.starts_with("goodfetch_cdp::"),
+            "goodfetch-foxhound re-exports goodfetch_cdp item `{path}`"
         );
     }
 }

@@ -1495,9 +1495,9 @@ export class CollieOperations {
    *
    * @experimental
    */
-  cdpSessionClose(params: CdpSessionCloseParams, options: CallOptions = {}): Promise<CdpSessionClosed> {
+  cdpSessionClose(params: CdpSessionCloseParams): Promise<CdpSessionClosed> {
     warnExperimental("cdp_session.close");
-    return this.#caller.call("cdp_session.close", params, options);
+    return this.#caller.call("cdp_session.close", params, {});
   }
 
   /**

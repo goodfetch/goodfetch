@@ -178,7 +178,7 @@ mod enum_members;
 mod handle_classes;
 pub(super) use handle_classes::{
     explain_declaration, explain_handle_declaration, listener_declaration, member_declaration,
-    read_declaration,
+    open_listener_declaration, read_declaration,
 };
 mod mcp_tools;
 pub(super) mod model_defaults;
@@ -222,6 +222,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     });
     points_in_time::use_client_type(&mut input)?;
     durations::use_client_type(&mut input);
+    use_json_value_type(&mut input);
     open_values::unknown_members(&mut input, Some(UNKNOWN_MEMBER_BASE))?;
     let open = open_values::python_input(
         &mut input,
@@ -287,6 +288,25 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             )),
         },
     })
+}
+
+/// Types each schema object marked `"json_value": true` as the client
+/// package's `JSONValue` (`pydantic.JsonValue`, ADR 0085).
+fn use_json_value_type(value: &mut Value) {
+    const JSON_VALUE_TYPE: &str = "goodfetch_collie_client.json_values.JSONValue";
+    match value {
+        Value::Object(object) => {
+            if object.get(handles::JSON_VALUE) == Some(&Value::Bool(true)) {
+                object.insert(
+                    "customTypePath".to_owned(),
+                    Value::String(JSON_VALUE_TYPE.to_owned()),
+                );
+            }
+            object.values_mut().for_each(use_json_value_type);
+        }
+        Value::Array(items) => items.iter_mut().for_each(use_json_value_type),
+        _ => {}
+    }
 }
 
 /// States JSON Schema's own default, that an object without

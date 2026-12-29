@@ -29,6 +29,7 @@ from goodfetch_collie_client.generated.open_values import (
     TriggerInvalidReason,
     Verdict,
 )
+from goodfetch_collie_client.json_values import JSONValue
 from goodfetch_collie_client.point_in_time import PointInTime
 from goodfetch_collie_client.unknown_member import UnknownMember
 from pydantic import BaseModel, ConfigDict, Field, RootModel
@@ -1091,8 +1092,9 @@ class CdpSessionAnswer(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
-    result: Any
+    result: JSONValue
     """The browser's JSON result."""
 
 
@@ -1172,6 +1174,7 @@ class CdpSessionSendParams(BaseModel):
 
     model_config = ConfigDict(
         extra="forbid",
+        arbitrary_types_allowed=True,
     )
     cdp_session_id: CdpSessionId
     """The CDP session."""
@@ -1180,7 +1183,7 @@ class CdpSessionSendParams(BaseModel):
     The CDP method, such as `Emulation.setCPUThrottlingRate` or
     `Runtime.evaluate`.
     """
-    params: Any | None = None
+    params: JSONValue | None = None
     """The command's JSON parameters; omitted or `null` sends an empty object."""
 
 
@@ -12332,12 +12335,13 @@ class CdpSessionEvent(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     cdp_session_id: CdpSessionId
     """The CDP session."""
     method: str
     """The CDP event method name."""
-    params: Any
+    params: JSONValue
     """The event's raw JSON parameters."""
 
 

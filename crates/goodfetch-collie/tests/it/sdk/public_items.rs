@@ -125,3 +125,74 @@ fn the_sdk_re_exports_human_pause_and_ending_types() {
     assert_exported::<UrlMatcher>();
     assert_exported::<WaitedFor>();
 }
+
+/// Covers: `story:11-88`
+#[test]
+fn cdp_session_is_exported_without_generated_cdp_types() {
+    use goodfetch_collie::{CdpCommandRefusedDetails, CdpSession, ErrorCode, blocking};
+
+    const fn assert_handle<T: Clone + Send + Sync + 'static>() {}
+    assert_handle::<CdpSession>();
+    assert_handle::<blocking::CdpSession>();
+    assert_handle::<CdpCommandRefusedDetails>();
+    assert_eq!(
+        ErrorCode::CDP_COMMAND_REFUSED.as_str(),
+        "cdp_command_refused"
+    );
+
+    let protocol_path = crate_folder().join("../goodfetch-cdp/protocol.json");
+    let protocol: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(protocol_path).unwrap()).unwrap();
+    let mut cdp_names = std::collections::BTreeSet::new();
+    for domain in protocol["domains"].as_array().unwrap() {
+        let prefix = domain["domain"].as_str().unwrap();
+        for entry in domain["types"].as_array().into_iter().flatten() {
+            cdp_names.insert(format!("{prefix}{}", entry["id"].as_str().unwrap()));
+        }
+        for entry in domain["commands"].as_array().into_iter().flatten() {
+            let name = entry["name"].as_str().unwrap();
+            let mut chars = name.chars();
+            if let Some(first) = chars.next() {
+                cdp_names.insert(format!(
+                    "{prefix}{}{}",
+                    first.to_uppercase(),
+                    chars.as_str()
+                ));
+            }
+        }
+        for entry in domain["events"].as_array().into_iter().flatten() {
+            let name = entry["name"].as_str().unwrap();
+            let mut chars = name.chars();
+            if let Some(first) = chars.next() {
+                cdp_names.insert(format!(
+                    "{prefix}{}{}",
+                    first.to_uppercase(),
+                    chars.as_str()
+                ));
+            }
+        }
+    }
+    assert!(cdp_names.len() > 1000);
+
+    let sources = [
+        crate_folder().join("src/lib.rs"),
+        crate_folder().join("src/blocking.rs"),
+        crate_folder().join("../goodfetch-collie-client/src/lib.rs"),
+        crate_folder().join("../goodfetch-collie-client/src/blocking.rs"),
+    ];
+    for source in sources {
+        for path in re_exports(&source) {
+            assert!(
+                !path.starts_with("goodfetch_cdp::"),
+                "{} re-exports goodfetch_cdp item `{path}`",
+                source.display()
+            );
+            let item = path.rsplit("::").next().unwrap();
+            assert!(
+                !cdp_names.contains(item),
+                "{} re-exports generated CDP type `{item}` (`{path}`)",
+                source.display()
+            );
+        }
+    }
+}

@@ -60,6 +60,7 @@ export {
   type UnsentReason,
 } from "./selection.ts";
 export {
+  CDPSession,
   Locator,
   Page,
   Session,
@@ -132,6 +133,7 @@ export type {
   CallOptions,
   CancelledBy,
   CatalogTarget,
+  CdpCommandRefusedDetails,
   ChallengeSolveParams,
   ChallengeSolveResult,
   CheckpointSaved,

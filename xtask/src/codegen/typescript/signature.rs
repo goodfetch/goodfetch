@@ -142,6 +142,13 @@ pub(super) fn signature(
             });
         }
     }
+    append_optional_positional(
+        &parameters.optional_positional,
+        type_name,
+        overload,
+        &mut declared,
+        &mut entries,
+    );
     let mut options = Vec::new();
     for name in &parameters.named {
         let field = camel(name);
@@ -181,27 +188,69 @@ pub(super) fn signature(
     if cancellable {
         options.push("readonly signal?: AbortSignal | undefined".to_owned());
     }
-    if !options.is_empty() {
-        let options = options.join("; ");
-        // Only the implementation has a default: an overload's options
-        // are optional instead when it requires none of them.
-        declared.push(if required {
-            format!("options: {{ {options} }}")
-        } else if matches!(overload, Overload::Every) {
-            format!("options: {{ {options} }} = {{}}")
-        } else {
-            format!("options?: {{ {options} }}")
-        });
-    }
+    append_options_param(&options, required, overload, &mut declared);
     let object = format!("{{ {} }}", entries.join(", "));
     // An optional parameter left out is left out of the object, never sent
     // as `undefined`.
-    let object = if parameters.optional.is_empty() && secret_params.is_empty() {
+    let object = if parameters.optional.is_empty()
+        && parameters.optional_positional.is_empty()
+        && secret_params.is_empty()
+    {
         object
     } else {
         format!("defined({object})")
     };
     (declared.join(", "), object)
+}
+
+fn append_optional_positional(
+    names: &[String],
+    type_name: &str,
+    overload: Overload<'_>,
+    declared: &mut Vec<String>,
+    entries: &mut Vec<String>,
+) {
+    for name in names {
+        let local = positional_name(name);
+        let field = camel(name);
+        if overload.leaves_out(name) {
+            entries.push(format!("{field}: undefined"));
+            continue;
+        }
+        let field_ty = format!("types.{type_name}[{field:?}]");
+        let spelled = narrowed(&field_ty, name, overload);
+        if overload.chosen_by(name) {
+            declared.push(format!("{local}: {spelled}"));
+        } else {
+            declared.push(format!("{local}?: {spelled} | undefined"));
+        }
+        entries.push(if local == field {
+            local
+        } else {
+            format!("{field}: {local}")
+        });
+    }
+}
+
+fn append_options_param(
+    options: &[String],
+    required: bool,
+    overload: Overload<'_>,
+    declared: &mut Vec<String>,
+) {
+    if options.is_empty() {
+        return;
+    }
+    let options = options.join("; ");
+    // Only the implementation has a default: an overload's options
+    // are optional instead when it requires none of them.
+    declared.push(if required {
+        format!("options: {{ {options} }}")
+    } else if matches!(overload, Overload::Every) {
+        format!("options: {{ {options} }} = {{}}")
+    } else {
+        format!("options?: {{ {options} }}")
+    });
 }
 
 /// The type `overload` declares for the parameter `param`, whose full type

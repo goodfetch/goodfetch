@@ -87,7 +87,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
 pub(super) use self::reads::{Read, Reads};
-use super::layer::{Deprecation, Kind, Layer, Operation, Stability};
+use super::layer::{Deprecation, Event, Kind, Layer, Operation, Stability};
 use super::naming;
 
 /// The namespaces whose handles the generators write so far; each other
@@ -115,6 +115,11 @@ pub(super) const LISTENERS: [&str; 1] = ["page"];
 /// Connection's own Subscription reads; the call only arms it.
 pub(super) const PUBLISHED_LISTENERS: [&str; 1] = ["session"];
 
+/// The namespaces whose `on` listens to an open string-named event (such as
+/// a raw CDP event on `CDPSession`, ADR 0085), carrying one catalog event on
+/// its call whose raw JSON `params` field reaches callers directly.
+pub(super) const OPEN_LISTENERS: [&str; 1] = ["cdp_session"];
+
 /// The parameter that names a handle in its operations' params.
 pub(super) struct HandleId {
     /// The parameter, such as `page_id`.
@@ -132,6 +137,10 @@ pub(super) struct HandleId {
 pub(super) struct Parameters {
     /// The required ones that are no boolean, in the catalog's order.
     pub(super) positional: Vec<String>,
+    /// Optional parameters marked `positional: true` (ADR 0099's `(method, params?)`
+    /// pair on `CDPSession.send`), positional in TypeScript and Python and a
+    /// builder method in Rust.
+    pub(super) optional_positional: Vec<String>,
     /// The required booleans, which are named.
     pub(super) named: Vec<String>,
     /// The optional ones, which are named.
@@ -162,6 +171,20 @@ pub(super) struct Listener<'a> {
     pub(super) event_type: String,
     /// The events it listens to, in the order its parameter's type lists them.
     pub(super) events: Vec<Listened>,
+}
+
+/// A handle's `on` for an open string-named event (such as raw CDP events on
+/// `CDPSession`, ADR 0085): its one required parameter beside the handle's ID
+/// is a free string, and its call carries one catalog event whose `params`
+/// JSON field reaches callers directly.
+pub(super) struct OpenListener<'a> {
+    pub(super) operation: &'a Operation,
+    /// The parameter that names the event listened to, such as `event`.
+    pub(super) param: String,
+    /// The catalog event carried on the call, such as `cdp_session.event`.
+    pub(super) event: &'a Event,
+    /// The payload property unwrapped for callers (`params`).
+    pub(super) unwrap_field: String,
 }
 
 /// An event a [`Listener`] gets.
@@ -238,6 +261,15 @@ const CATALOG_ONLY: &str = "catalog_only";
 /// accepting a `SecretPlaceholder`, naming the optional `catalog_only` field
 /// carrying the placeholder name on the wire (ADR 0092).
 const SECRET_FIELD: &str = "secret_field";
+
+/// The schema keyword that marks an optional parameter as positional in
+/// TypeScript and Python (ADR 0099's `(method, params?)` on `CDPSession.send`),
+/// staying a builder method in Rust.
+const POSITIONAL: &str = "positional";
+
+/// The schema keyword that marks an unconstrained JSON schema as carrying a
+/// `JSONValue` across the wire (ADR 0085).
+pub(super) const JSON_VALUE: &str = "json_value";
 
 /// The schema keyword that names the Duration setting a call's own
 /// `timeout` sets for that call alone (ADR 0080).
@@ -451,6 +483,8 @@ pub(super) struct Handle<'a> {
     pub(super) listener: Option<Listener<'a>>,
     /// Its `on`, when its namespace is one of [`PUBLISHED_LISTENERS`].
     pub(super) published_listener: Option<Listener<'a>>,
+    /// Its `on`, when its namespace is one of [`OPEN_LISTENERS`].
+    pub(super) open_listener: Option<OpenListener<'a>>,
     /// Its reads, when it has any: the handle is then built with the
     /// answer that opened it.
     pub(super) reads: Option<Reads<'a>>,
@@ -508,6 +542,7 @@ impl<'a> Handle<'a> {
             sub_objects: Vec::new(),
             listener: None,
             published_listener: None,
+            open_listener: None,
             reads: None,
             holds: None,
             keeps: Vec::new(),
@@ -624,21 +659,41 @@ fn parameters(owner: &str, schema: &Value, id: &str) -> Result<Parameters> {
                 "{owner}: its required parameter `{name}` is marked `{CATALOG_ONLY}`, which only an optional one can be (ADR 0102)"
             );
         }
+        if schema["properties"][name].get(POSITIONAL) == Some(&Value::Bool(true)) {
+            bail!(
+                "{owner}: its required parameter `{name}` is marked `{POSITIONAL}`, which only an optional one can be (ADR 0099)"
+            );
+        }
         if schema["properties"][name]["type"] == "boolean" {
             parameters.named.push(name.clone());
         } else {
             parameters.positional.push(name.clone());
         }
     }
-    parameters.optional = schema["properties"]
+    for (name, property) in schema["properties"]
         .as_object()
         .into_iter()
         .flat_map(Map::iter)
         .filter(|(name, property)| {
             *name != id && !required.contains(name) && property.get(CATALOG_ONLY).is_none()
         })
-        .map(|(name, _)| name.clone())
-        .collect();
+    {
+        if property.get(POSITIONAL) == Some(&Value::Bool(true)) {
+            if property["type"] == "boolean" {
+                bail!(
+                    "{owner}: its boolean parameter `{name}` is marked `{POSITIONAL}`, which a boolean never is (ADR 0099)"
+                );
+            }
+            parameters.optional_positional.push(name.clone());
+        } else {
+            parameters.optional.push(name.clone());
+        }
+    }
+    if !parameters.optional_positional.is_empty() && !parameters.named.is_empty() {
+        bail!(
+            "{owner}: optional positional parameters cannot combine with required named booleans (ADR 0099)"
+        );
+    }
     Ok(parameters)
 }
 
@@ -819,12 +874,15 @@ fn deprecated_forms(
     let passed = parameters
         .positional
         .iter()
+        .chain(&parameters.optional_positional)
         .chain(&parameters.named)
         .chain(&parameters.optional);
     for param in passed {
         let property = &schema["properties"][param];
         if let Some(deprecation) = deprecation(operation, property)? {
-            if !parameters.optional.contains(param) {
+            if !parameters.optional.contains(param)
+                && !parameters.optional_positional.contains(param)
+            {
                 bail!(
                     "operation `{}`: its required parameter `{param}` is deprecated, which every call passes; make it optional (ADR 0099)",
                     operation.name
@@ -1083,6 +1141,73 @@ fn listener<'a>(
     })
 }
 
+/// `operation`, the `on` of `namespace` in [`OPEN_LISTENERS`], as its open
+/// string-named event listener (ADR 0085): its one required parameter beside
+/// the handle's ID is a free string, and its call carries one catalog event
+/// whose `params` field reaches callers directly as JSON.
+fn open_listener<'a>(
+    layer: &'a Layer,
+    namespace: &str,
+    operation: &'a Operation,
+    schema: &Value,
+) -> Result<OpenListener<'a>> {
+    let id = format!("{namespace}_id");
+    let required = names(schema, "required");
+    let [event_param] = required
+        .iter()
+        .filter(|name| **name != id)
+        .collect::<Vec<_>>()[..]
+    else {
+        bail!(
+            "operation `{}`: an open listener's `on` takes one required parameter beside its handle's ID, the event listened to (ADR 0085)",
+            operation.name
+        );
+    };
+    let param_schema = &schema["properties"][event_param];
+    if param_schema["type"] != "string"
+        || referenced(param_schema).is_some()
+        || param_schema.get("oneOf").is_some()
+        || param_schema.get("enum").is_some()
+    {
+        bail!(
+            "operation `{}`: an open listener's `{event_param}` must be a plain string (ADR 0085)",
+            operation.name
+        );
+    }
+    let [event_name] = operation.events.as_slice() else {
+        bail!(
+            "operation `{}`: an open listener carries exactly one catalog event (ADR 0085)",
+            operation.name
+        );
+    };
+    let Some(event) = layer.events.iter().find(|held| held.name == *event_name) else {
+        bail!(
+            "operation `{}`: its event `{event_name}` is missing from the catalog (ADR 0085)",
+            operation.name
+        );
+    };
+    let unwrap_field = "params".to_owned();
+    let has_params = layer
+        .definitions
+        .get(&event.payload.0)
+        .and_then(|definition| definition["properties"].as_object())
+        .is_some_and(|properties| properties.contains_key(&unwrap_field));
+    if !has_params {
+        bail!(
+            "operation `{}`: its event `{}` payload `{}` lacks `{unwrap_field}` (ADR 0085)",
+            operation.name,
+            event.name,
+            event.payload.0
+        );
+    }
+    Ok(OpenListener {
+        operation,
+        param: event_param.clone(),
+        event,
+        unwrap_field,
+    })
+}
+
 /// The value the event `wire` of `namespace`'s listener opens, whose
 /// `payload` carries it, if the catalog has events of that value's own,
 /// named `<wire>.<name>` (ADR 0081). Each of those, and `payload`, names
@@ -1250,6 +1375,13 @@ fn handle_of_namespace<'a>(
                 found
                     .get_or_insert_with(|| Handle::of(namespace, id))
                     .published_listener = Some(listener);
+                continue;
+            }
+            if OPEN_LISTENERS.contains(&namespace) {
+                let listener = open_listener(layer, namespace, operation, schema)?;
+                found
+                    .get_or_insert_with(|| Handle::of(namespace, id))
+                    .open_listener = Some(listener);
                 continue;
             }
         }

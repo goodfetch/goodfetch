@@ -1383,7 +1383,7 @@ export function idOfCDPSession(handle: CDPSession): types.CdpSessionId {
 }
 
 /** A `cdp_session` a program holds: the members the catalog gives it (ADR 0099). */
-export class CDPSession extends Handle {
+export class CDPSession extends Handle implements AsyncDisposable {
   static {
     idInCDPSession = (handle) => handle.#host.id;
   }
@@ -1401,9 +1401,9 @@ export class CDPSession extends Handle {
    *
    * @experimental
    */
-  async close(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpSessionClosed> {
+  async close(): Promise<void> {
     warnExperimental("cdp_session.close");
-    return this.#host.call("cdp_session.close", { cdpSessionId: this.#host.id }, { signal: options.signal });
+    await this.#host.close("cdp_session.close", { cdpSessionId: this.#host.id });
   }
 
   /**
@@ -1411,8 +1411,23 @@ export class CDPSession extends Handle {
    *
    * @experimental
    */
-  async send(method: types.CdpSessionSendParams["method"], options: { readonly params?: types.CdpSessionSendParams["params"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpSessionAnswer["result"]> {
+  async send(method: types.CdpSessionSendParams["method"], params?: types.CdpSessionSendParams["params"] | undefined, options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpSessionAnswer["result"]> {
     warnExperimental("cdp_session.send");
-    return (await this.#host.call("cdp_session.send", defined({ cdpSessionId: this.#host.id, method, params: options.params }), { signal: options.signal })).result;
+    return (await this.#host.call("cdp_session.send", defined({ cdpSessionId: this.#host.id, method, params }), { signal: options.signal })).result;
+  }
+
+  /**
+   * Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+   *
+   * @experimental
+   */
+  on(event: types.CdpSessionOnParams["event"], listener: Listener<types.CdpSessionEvent["params"]>): Subscription {
+    warnExperimental("cdp_session.on");
+    warnEntry(collieEvents, "cdp_session.event");
+    return this.#host.listen("cdp_session.on", { cdpSessionId: this.#host.id, event: event }, "cdp_session.event", (payload: types.CdpSessionEvent, dropped: number) => listener(payload.params, dropped));
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }

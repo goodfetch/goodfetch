@@ -1,0 +1,265 @@
+{
+  "description": "Rust Collie client (daemon): raw CDP session opens, sends raw commands with and without params, streams a CDP event as JSON via EventStream/EventIter, refuses Target.closeTarget with cdp_command_refused, closes and refuses later calls with closed, and refuses Firefox and WebKit with capability_unavailable (`cdp-session-protocol-and-refusals`, issue 1304).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    { "expect": { "method": "run.start", "params": {} } },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_page",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    { "reply": { "result": { "page_id": "page-1", "session_id": "session-1" } } },
+    {
+      "expect": {
+        "method": "page.new_cdp_session",
+        "params": { "page_id": "page-1" }
+      }
+    },
+    { "reply": { "result": { "cdp_session_id": "page-1.cdp-1" } } },
+    {
+      "expect": {
+        "method": "cdp_session.send",
+        "params": {
+          "cdp_session_id": "page-1.cdp-1",
+          "method": "Emulation.setCPUThrottlingRate",
+          "params": { "rate": 4 }
+        }
+      }
+    },
+    { "reply": { "result": { "result": {} } } },
+    {
+      "expect": {
+        "method": "cdp_session.send",
+        "params": {
+          "cdp_session_id": "page-1.cdp-1",
+          "method": "Page.getLayoutMetrics"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "result": {
+            "cssLayoutViewport": { "clientWidth": 1280, "clientHeight": 720 }
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "cdp_session.on",
+        "params": {
+          "cdp_session_id": "page-1.cdp-1",
+          "event": "Page.frameNavigated"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": { "id": 7, "credits": 16 }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/events",
+          "params": {
+            "id": 7,
+            "events": [
+              {
+                "position": 1,
+                "event": "cdp_session.event",
+                "data": {
+                  "cdp_session_id": "page-1.cdp-1",
+                  "method": "Page.frameNavigated",
+                  "params": {
+                    "frame": { "id": "F1", "url": "https://example.test/one" }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "cdp_session.send",
+        "params": {
+          "cdp_session_id": "page-1.cdp-1",
+          "method": "Target.closeTarget",
+          "params": { "targetId": "TARGET-2" }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "CDP command `Target.closeTarget` refused: a page CDP session cannot manage or attach to targets",
+          "data": {
+            "code": "cdp_command_refused",
+            "group": "refused",
+            "retryable": false,
+            "method": "Target.closeTarget",
+            "reason": "a page CDP session cannot manage or attach to targets"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": { "id": 7 }
+      }
+    },
+    {
+      "expect": {
+        "method": "cdp_session.close",
+        "params": { "cdp_session_id": "page-1.cdp-1" }
+      }
+    },
+    { "reply": { "result": {} } },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    { "reply": { "result": { "session_id": "session-firefox" } } },
+    {
+      "expect": {
+        "method": "session.new_page",
+        "params": { "session_id": "session-firefox" }
+      }
+    },
+    { "reply": { "result": { "page_id": "page-firefox", "session_id": "session-firefox" } } },
+    {
+      "expect": {
+        "method": "page.new_cdp_session",
+        "params": { "page_id": "page-firefox" }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "raw CDP sessions (`page.new_cdp_session()`) are only available on Chromium, not Firefox or WebKit (ADR 0085)",
+          "data": {
+            "code": "capability_unavailable",
+            "group": "unavailable",
+            "retryable": false,
+            "key": "page.new_cdp_session",
+            "layer": "run",
+            "kind": "firefox",
+            "fix": "use a Chromium browser for raw CDP sessions"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    { "reply": { "result": { "session_id": "session-webkit" } } },
+    {
+      "expect": {
+        "method": "session.new_page",
+        "params": { "session_id": "session-webkit" }
+      }
+    },
+    { "reply": { "result": { "page_id": "page-webkit", "session_id": "session-webkit" } } },
+    {
+      "expect": {
+        "method": "page.new_cdp_session",
+        "params": { "page_id": "page-webkit" }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "raw CDP sessions (`page.new_cdp_session()`) are only available on Chromium, not Firefox or WebKit (ADR 0085)",
+          "data": {
+            "code": "capability_unavailable",
+            "group": "unavailable",
+            "retryable": false,
+            "key": "page.new_cdp_session",
+            "layer": "run",
+            "kind": "webkit",
+            "fix": "use a Chromium browser for raw CDP sessions"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

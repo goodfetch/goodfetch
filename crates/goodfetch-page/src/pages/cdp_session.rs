@@ -28,6 +28,8 @@ use goodfetch_protocol::page::cdp_session::{
     CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, PAGE_NEW_CDP_SESSION,
     PageNewCdpSessionParams,
 };
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -169,8 +171,12 @@ pub(super) fn with_cdp_session_handlers(contribution: Contribution, pages: &Page
             Handler::new(
                 &CDP_SESSION_ON,
                 move |params: CdpSessionOnParams, context: CallContext| {
+                    let armed = listening.arm_cdp_session_on(&params);
                     let pages = listening.clone();
-                    async move { pages.cdp_session_on(params, context.stream()).await }
+                    async move {
+                        let armed = armed?;
+                        pages.serve_cdp_session_on(armed, context.stream()).await
+                    }
                 },
             )
             .streaming(),
@@ -257,7 +263,10 @@ impl Pages {
             .get(&params.cdp_session_id)
             .ok_or_else(|| cdp_session_closed(&params.cdp_session_id))?;
 
-        let arguments = params.params.unwrap_or_else(|| json!({}));
+        let arguments = match params.params {
+            None | Some(Value::Null) => json!({}),
+            Some(value) => value,
+        };
         let access = open.page.driver.access_info();
         let shared_host =
             open.shared_host || !context.navigator(&open.page.run.identity).reads_files();
@@ -350,35 +359,51 @@ impl Pages {
         drop(open);
     }
 
-    /// Streams raw CDP events matching `params.event` on `params.cdp_session_id`
-    /// until cancelled or the session, page, or lease ends.
-    async fn cdp_session_on(
+    /// Arms a `cdp_session.on` subscription synchronously as the JSON-RPC call
+    /// arrives so an immediately following `cdp_session.send` or `page.goto`
+    /// cannot race ahead of the CDP event listener (ADR 0085, ticket #1304).
+    fn arm_cdp_session_on(
         &self,
-        params: CdpSessionOnParams,
-        stream: &CallStream,
-    ) -> Result<CdpSessionOnEnded, CallError> {
+        params: &CdpSessionOnParams,
+    ) -> Result<ArmedCdpSessionOn, CallError> {
         let open = self
             .cdp_sessions
             .get(&params.cdp_session_id)
             .ok_or_else(|| cdp_session_closed(&params.cdp_session_id))?;
+        let subscription = open.page.driver.events();
+        let closed = open.closed.subscribe();
+        Ok(ArmedCdpSessionOn {
+            open,
+            event: params.event.clone(),
+            subscription,
+            closed,
+        })
+    }
+
+    /// Streams raw CDP events matching `armed.event` on `armed.open` until
+    /// cancelled or the session, page, or lease ends.
+    async fn serve_cdp_session_on(
+        &self,
+        armed: ArmedCdpSessionOn,
+        stream: &CallStream,
+    ) -> Result<CdpSessionOnEnded, CallError> {
+        let ArmedCdpSessionOn {
+            open,
+            event: target_event,
+            mut subscription,
+            mut closed,
+        } = armed;
         if let Err(withheld) = check_lease(&open.page, CDP_SESSION_ON.name) {
             self.close_open_session(&open.id).await;
             return Err(withheld);
         }
 
-        let mut subscription = open.page.driver.events();
-        let mut closed = open.closed.subscribe();
         let mut position = 0u64;
 
         loop {
             let event = tokio::select! {
                 biased;
-                changed = closed.changed() => {
-                    if changed.is_err() || *closed.borrow() {
-                        break;
-                    }
-                    continue;
-                }
+                _ = closed.wait_for(|&is_closed| is_closed) => break,
                 next = subscription.next() => {
                     let Some(event) = next else {
                         break;
@@ -386,24 +411,20 @@ impl Pages {
                     event
                 }
             };
-            if event.method != params.event {
+            if event.method != target_event {
                 continue;
             }
             if let Err(withheld) = check_lease(&open.page, CDP_SESSION_ON.name) {
                 self.close_open_session(&open.id).await;
                 return Err(withheld);
             }
-            let payload: Value = event.raw_params();
-            let credits = stream.spend(BATCH_LIMIT).await;
+            let credits = tokio::select! {
+                biased;
+                _ = closed.wait_for(|&is_closed| is_closed) => break,
+                credits = stream.spend(BATCH_LIMIT) => credits,
+            };
             position += 1;
-            let data = EventData::encode(
-                &CdpSessionEvent {
-                    cdp_session_id: open.id.clone(),
-                    method: event.method.clone(),
-                    params: payload,
-                },
-                open.page.driver.work(),
-            );
+            let data = encode_cdp_session_event(&open.id, &event, open.page.driver.work());
             stream.refund(credits - 1);
             let batch = vec![Envelope {
                 position: Position(position),
@@ -417,6 +438,50 @@ impl Pages {
         }
 
         Ok(CdpSessionOnEnded {})
+    }
+}
+
+/// A `cdp_session.on` subscription armed synchronously when the RPC call arrived.
+struct ArmedCdpSessionOn {
+    open: Arc<OpenCdpSession>,
+    event: String,
+    subscription: crate::cdp::Subscription,
+    closed: watch::Receiver<bool>,
+}
+
+/// Borrowed wire view of [`CdpSessionEvent`] so forwarded raw CDP events
+/// serialize in one encode without decoding `params` into a [`Value`] tree
+/// (ADR 0140's `E1.encodes` and `E1.deep_copies`).
+#[derive(Serialize)]
+struct BorrowedCdpSessionEvent<'a> {
+    cdp_session_id: &'a CdpSessionId,
+    method: &'a str,
+    params: &'a RawValue,
+}
+
+fn encode_cdp_session_event(
+    cdp_session_id: &CdpSessionId,
+    event: &crate::cdp::RawEvent,
+    work: &goodfetch_counted_work::CountedWork,
+) -> EventData {
+    if let Some(params) = event.raw_params_json() {
+        EventData::encode(
+            &BorrowedCdpSessionEvent {
+                cdp_session_id,
+                method: &event.method,
+                params,
+            },
+            work,
+        )
+    } else {
+        EventData::encode(
+            &CdpSessionEvent {
+                cdp_session_id: cdp_session_id.clone(),
+                method: event.method.clone(),
+                params: event.raw_params(),
+            },
+            work,
+        )
     }
 }
 

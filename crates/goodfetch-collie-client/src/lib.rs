@@ -84,7 +84,9 @@ pub use event_stream::EventStream;
 pub use feed::{Feed, FeedEvent};
 pub use field_values::FieldValues;
 pub use generated::events;
-pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, WebSocketEvent};
+pub use generated::handles::{
+    CdpSession, Locator, Page, Run, Schedule, Session, WebSocket, WebSocketEvent,
+};
 pub use generated::plugins;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::connection::{
@@ -96,6 +98,7 @@ pub use goodfetch_protocol::convert::{
     LayoutBlockKind,
 };
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::page::cdp_session::CdpCommandRefusedDetails;
 pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };

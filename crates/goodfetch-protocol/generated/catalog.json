@@ -4881,7 +4881,7 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": true,
+      "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
       "description": "Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.",

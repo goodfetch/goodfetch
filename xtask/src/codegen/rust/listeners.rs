@@ -72,6 +72,124 @@ pub(super) struct ListenerModel {
     opening: bool,
 }
 
+/// A handle's `on` for an open string-named event (such as raw CDP events on
+/// `CdpSession`, ADR 0085), resolved against the protocol crate.
+pub(super) struct OpenListenerModel {
+    method: String,
+    params: String,
+    id_field: String,
+    event_field: String,
+    event_name: String,
+    payload: String,
+    unwrap_field: String,
+    unwrap_type: String,
+    doc: String,
+    deprecated: Option<String>,
+    warning: Option<String>,
+    event_warning: Option<String>,
+}
+
+impl OpenListenerModel {
+    /// `handle`'s open listener, if it has one.
+    pub(super) fn new(index: &Index, handle: &Handle<'_>) -> Result<Option<Self>> {
+        let Some(open) = &handle.open_listener else {
+            return Ok(None);
+        };
+        let operation = open.operation;
+        let owner = format!("operation `{}`", operation.name);
+        let fields = index.fields(&operation.params.0)?;
+        let payload_fields = index.fields(&open.event.payload.0)?;
+        let unwrap = field(&payload_fields, &open.unwrap_field, &owner)?;
+        let description = format!(
+            "{}\n\nIn Rust, the returned stream (blocking: iterator), already sent, hands each matching event's JSON parameters in order; dropping it cancels the call without blocking and without a warning.",
+            operation.description.trim()
+        );
+        Ok(Some(Self {
+            method: operation.name.clone(),
+            params: index.type_path(&operation.params.0)?,
+            id_field: field(&fields, &handle.id.param, &owner)?.ident.clone(),
+            event_field: field(&fields, &open.param, &owner)?.ident.clone(),
+            event_name: open.event.name.clone(),
+            payload: index.type_path(&open.event.payload.0)?,
+            unwrap_field: unwrap.ident.clone(),
+            unwrap_type: unwrap.ty.clone(),
+            doc: doc(
+                &description,
+                operation.stability,
+                operation.deprecated.as_ref(),
+                Some(PUBLISHED_ERRORS),
+            ),
+            deprecated: operation
+                .deprecated
+                .as_ref()
+                .map(super::deprecated_attribute),
+            warning: warning(
+                &operation.name,
+                operation.stability,
+                operation.deprecated.as_ref(),
+            ),
+            event_warning: warning(
+                &open.event.name,
+                open.event.stability,
+                open.event.deprecated.as_ref(),
+            ),
+        }))
+    }
+
+    pub(super) fn declaration(&self) -> (&str, String) {
+        (&self.method, self.member(Twin::Async).declaration)
+    }
+
+    pub(super) fn member(&self, twin: Twin) -> Method {
+        let (returns, body) = match twin {
+            Twin::Async => {
+                let mut warnings = String::new();
+                if let Some(warn) = &self.warning {
+                    let _ = writeln!(warnings, "{warn}");
+                }
+                if let Some(warn) = &self.event_warning {
+                    let _ = writeln!(warnings, "{warn}");
+                }
+                let prefix = warnings.lines().fold(String::new(), |mut text, line| {
+                    let _ = write!(text, "{line}\n        ");
+                    text
+                });
+                let body = format!(
+                    "{prefix}self.host\n            .listen::<{}, _>(\n                {:?},\n                {} {{\n                    {}: self.host.id().clone(),\n                    {}: event.into(),\n                }},\n                {:?},\n            )\n            .map(|event| event.{})",
+                    self.payload,
+                    self.method,
+                    self.params,
+                    self.id_field,
+                    self.event_field,
+                    self.event_name,
+                    self.unwrap_field,
+                );
+                (format!("crate::EventStream<{}>", self.unwrap_type), body)
+            }
+            Twin::Blocking => (
+                format!("crate::blocking::EventIter<{}>", self.unwrap_type),
+                "crate::blocking::EventIter::new(self.inner.on(event), self.inner.host.runtime())"
+                    .to_owned(),
+            ),
+        };
+        let declaration = format!("pub fn on(&self, event: impl Into<String>) -> {returns}");
+        let mut source = format!("\n{}", indent(&self.doc));
+        if let Some(deprecated) = &self.deprecated {
+            let _ = write!(source, "    {deprecated}");
+            if matches!(twin, Twin::Blocking) {
+                source.push_str(
+                    "    #[expect(deprecated, reason = \"the twin of a deprecated member calls it\")]\n",
+                );
+            }
+        }
+        let _ = write!(source, "    {declaration} {{\n        {body}\n    }}\n");
+        Method {
+            declaration,
+            source,
+        }
+    }
+}
+
 /// The marker of one event.
 struct Marker {
     name: String,

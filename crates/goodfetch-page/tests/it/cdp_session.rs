@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::metrics::Metrics;
@@ -40,7 +41,7 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_client::{Hello, HomeLayout};
 use goodfetch_test_support::{
-    CertifiedFakeCdp, CertifiedFakeCdpWs, ProvingGround, TestEnv, browser_cache,
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, ProvingGround, TestEnv, browser_cache,
 };
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -812,4 +813,237 @@ fn cdp_session_on_streams_events_and_effect_window_marks_mid_session_effect_unce
         let (ended, ()) = tokio::join!(eng2.run_attached(Network::InMemory(network), deps), driver);
         ended.expect("the engine got its Connection");
     });
+}
+
+/// Covers: `story:11-88`
+/// Covers: `operation:page.new_cdp_session`
+/// Covers: `operation:cdp_session.send`
+/// Covers: `operation:cdp_session.on`
+/// Covers: `operation:cdp_session.close`
+/// Covers: `event:cdp_session.event`
+#[test]
+fn cdp_session_uses_c1_seam_arms_on_synchronously_and_close_ends_zero_credit_stream() {
+    let env = TestEnv::new();
+    let hook = Box::new(
+        |cmd: &goodfetch_test_support::RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+            if cmd.method == "Emulation.setCPUThrottlingRate" {
+                CdpPipeAction::Respond {
+                    messages: vec![
+                        json!({
+                            "method": "Custom.throttled",
+                            "params": { "rate": cmd.params["rate"] },
+                            "sessionId": cmd.session_id,
+                        }),
+                        json!({
+                            "id": cmd.id,
+                            "result": { "applied": cmd.params["rate"] },
+                            "sessionId": cmd.session_id,
+                        }),
+                    ],
+                    close_transport: false,
+                }
+            } else {
+                CdpPipeAction::Forward
+            }
+        },
+    );
+    let fake_cdp = CertifiedFakeCdpWs::start_with_hook(CertifiedFakeCdp::new(), hook)
+        .expect("fake CDP starts");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let eng = engine(metrics, Launcher::cdp_endpoint(fake_cdp.url(), None));
+
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": { "browser": { "headless": false } } }),
+                )
+                .await;
+            let session = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let opened = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let cdp = rpc
+                .call("page.new_cdp_session", json!({ "page_id": page_id }))
+                .await;
+            assert!(cdp.get("result").is_some(), "new_cdp_session failed: {cdp}");
+            let cdp_session_id = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
+
+            // Subscribe with credits AND a second subscription with 0 credits, then
+            // immediately send a raw CDP command in the same write (no sync round-trip).
+            let sub_with_credits = rpc.next_id;
+            rpc.next_id += 1;
+            let sub_zero_credits = rpc.next_id;
+            rpc.next_id += 1;
+            let send_id = rpc.next_id;
+            rpc.next_id += 1;
+
+            let cdp_encodes_before = work.read(Row::CdpEncodes);
+            let cdp_sends_before = work.read(Row::CdpSends);
+            let cdp_file_opens_before = work.read(Row::CdpFileOpens);
+            let cdp_log_sends_off_before = work.read(Row::CdpLogSendsOff);
+            let cdp_event_decodes_before = work.read(Row::CdpEventDecodes);
+            let msg_deep_copies_before = work.read(Row::MessageDeepCopies);
+
+            let batch = [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": sub_with_credits,
+                    "method": "cdp_session.on",
+                    "params": { "cdp_session_id": cdp_session_id, "event": "Custom.throttled" },
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": sub_with_credits, "credits": 4 },
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": sub_zero_credits,
+                    "method": "cdp_session.on",
+                    "params": { "cdp_session_id": cdp_session_id, "event": "Custom.throttled" },
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": send_id,
+                    "method": "cdp_session.send",
+                    "params": {
+                        "cdp_session_id": cdp_session_id,
+                        "method": "Emulation.setCPUThrottlingRate",
+                        "params": { "rate": 4 },
+                    },
+                }),
+            ];
+            let mut wire = String::new();
+            for frame in &batch {
+                wire.push_str(&serde_json::to_string(frame).unwrap());
+                wire.push('\n');
+            }
+            rpc.writer.write_all(wire.as_bytes()).await.unwrap();
+            rpc.writer.flush().await.unwrap();
+
+            let mut saw_event = false;
+            let mut saw_send_reply = false;
+            let mut buf = String::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(saw_event && saw_send_reply) {
+                buf.clear();
+                let n = tokio::time::timeout_at(deadline.into(), rpc.reader.read_line(&mut buf))
+                    .await
+                    .expect("timed out waiting for immediate cdp_session.on event and reply")
+                    .unwrap();
+                assert!(n > 0, "connection closed unexpectedly");
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("id").and_then(Value::as_u64) == Some(send_id) {
+                    assert_eq!(msg["result"]["result"], json!({ "applied": 4 }));
+                    saw_send_reply = true;
+                } else if msg.get("method").and_then(Value::as_str) == Some("$/events")
+                    && let Some(events) = msg["params"]["events"].as_array()
+                {
+                    for env_msg in events {
+                        if env_msg["event"] == json!("cdp_session.event")
+                            && env_msg["data"]["method"] == json!("Custom.throttled")
+                        {
+                            assert_eq!(env_msg["data"]["params"], json!({ "rate": 4 }));
+                            saw_event = true;
+                        }
+                    }
+                }
+            }
+
+            // C1 seam: 1 encode, 1 send, 0 file opens, 0 log sends (off), 0 extra sockets,
+            // 0 deep copies, 0 CDP event decodes for forwarded event.
+            assert_eq!(
+                fake_cdp.connections(),
+                1,
+                "must reuse goodfetch-cdp's one connection"
+            );
+            assert_eq!(work.read(Row::CdpEncodes) - cdp_encodes_before, 1);
+            assert_eq!(work.read(Row::CdpSends) - cdp_sends_before, 1);
+            assert_eq!(work.read(Row::CdpFileOpens) - cdp_file_opens_before, 0);
+            assert_eq!(work.read(Row::CdpLogSendsOff) - cdp_log_sends_off_before, 0);
+            assert_eq!(
+                work.read(Row::CdpEventDecodes) - cdp_event_decodes_before,
+                0
+            );
+            assert_eq!(
+                work.read(Row::MessageDeepCopies) - msg_deep_copies_before,
+                0
+            );
+
+            // Closing the CDP session ends both subscriptions cleanly, including
+            // the 0-credit one blocked on `stream.spend`.
+            let close_id = rpc.next_id;
+            rpc.next_id += 1;
+            let close_frame = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": close_id,
+                "method": "cdp_session.close",
+                "params": { "cdp_session_id": cdp_session_id },
+            }))
+            .unwrap();
+            rpc.writer
+                .write_all(format!("{close_frame}\n").as_bytes())
+                .await
+                .unwrap();
+            rpc.writer.flush().await.unwrap();
+
+            let mut ended_close = false;
+            let mut ended_with_credits = false;
+            let mut ended_zero_credits = false;
+            let close_deadline = Instant::now() + Duration::from_secs(5);
+            while !(ended_close && ended_with_credits && ended_zero_credits) {
+                buf.clear();
+                let n =
+                    tokio::time::timeout_at(close_deadline.into(), rpc.reader.read_line(&mut buf))
+                        .await
+                        .expect("timed out waiting for cdp_session.on streams to end on close")
+                        .unwrap();
+                assert!(n > 0, "connection closed unexpectedly");
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                match msg.get("id").and_then(Value::as_u64) {
+                    Some(id) if id == close_id => {
+                        assert!(msg.get("result").is_some(), "close failed: {msg}");
+                        ended_close = true;
+                    }
+                    Some(id) if id == sub_with_credits => {
+                        assert!(
+                            msg.get("result").is_some(),
+                            "sub_with_credits failed: {msg}"
+                        );
+                        ended_with_credits = true;
+                    }
+                    Some(id) if id == sub_zero_credits => {
+                        assert!(
+                            msg.get("result").is_some(),
+                            "sub_zero_credits failed: {msg}"
+                        );
+                        ended_zero_credits = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..mem_deps(env.home())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        ended.expect("the engine got its Connection");
+    });
+    fake_cdp.shutdown();
 }

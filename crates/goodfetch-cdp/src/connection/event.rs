@@ -141,6 +141,14 @@ impl Event {
         serde_json::from_slice(self.params()).unwrap_or(Value::Null)
     }
 
+    /// Its params borrowed as raw JSON text (`null` when absent), without
+    /// decoding into a [`Value`] tree, for forwarding a raw CDP session's
+    /// event in a single encode (ADRs 0085 and 0140, ticket #1304).
+    pub fn raw_params_json(&self) -> Option<&serde_json::value::RawValue> {
+        let text = std::str::from_utf8(self.params()).ok()?;
+        serde_json::from_str::<&serde_json::value::RawValue>(text).ok()
+    }
+
     /// The bytes it holds, which count against its readers' quota.
     pub(super) fn bytes(&self) -> usize {
         self.message.len()

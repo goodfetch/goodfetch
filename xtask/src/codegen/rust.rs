@@ -53,7 +53,7 @@ use anyhow::{Context as _, Result, bail};
 
 use self::holders::{HeldModel, Holder};
 use self::index::{Field, Index};
-use self::listeners::ListenerModel;
+use self::listeners::{ListenerModel, OpenListenerModel};
 use self::reads::ReadsModel;
 pub(super) use self::settings::{FOXHOUND_FOLDER, FOXHOUND_MANIFEST, generate_foxhound};
 use super::EXPERIMENTAL;
@@ -454,6 +454,8 @@ struct HandleModel {
     sub_objects: Vec<SubObjectModel>,
     /// Its `events`, when it has a listener.
     listener: Option<ListenerModel>,
+    /// Its `on`, when it has an open string-named listener (ADR 0085).
+    open_listener: Option<OpenListenerModel>,
     /// Its reads, when it has any.
     reads: Option<ReadsModel>,
     /// The handle it holds, when it holds one (ADR 0078).
@@ -540,6 +542,7 @@ impl HandleModel {
             builders,
             sub_objects,
             listener: ListenerModel::new(index, handle)?,
+            open_listener: OpenListenerModel::new(index, handle)?,
             reads: ReadsModel::new(index, handle)?,
             holds: handle
                 .holds
@@ -653,6 +656,7 @@ fn literal(
     for name in parameters
         .positional
         .iter()
+        .chain(&parameters.optional_positional)
         .chain(&parameters.named)
         .chain(&parameters.optional)
         .chain([&id.param])
@@ -773,7 +777,13 @@ fn wire_timeout(member: &Member<'_>, owner: &str) -> Result<Option<String>> {
     {
         bail!("{owner}: a call's `timeout` is optional, which the builder sends (ADR 0080)");
     }
-    if member.form == Form::Query || !parameters.optional.iter().any(|name| name == TIMEOUT) {
+    if member.form == Form::Query
+        || !parameters
+            .optional
+            .iter()
+            .chain(&parameters.optional_positional)
+            .any(|name| name == TIMEOUT)
+    {
         return Ok(None);
     }
     let Some(setting) = member.timeout_setting.clone() else {
@@ -811,6 +821,10 @@ pub(super) fn declarations(
         }
         if let Some(listener) = &model.listener {
             let (name, signature) = listener.declaration();
+            record(name, &signature);
+        }
+        if let Some(open) = &model.open_listener {
+            let (name, signature) = open.declaration();
             record(name, &signature);
         }
         for member in model
@@ -943,6 +957,7 @@ fn collect_member_setters(
         .parameters
         .named
         .iter()
+        .chain(&member.parameters.optional_positional)
         .chain(&member.parameters.optional)
         .filter(|name| *name != TIMEOUT)
     {
@@ -995,7 +1010,10 @@ fn responds(
 
 fn builder_model(index: &Index, built: &Builder, id: &HandleId) -> Result<BuilderModel> {
     let owner = format!("the value `{}` a handle builds", built.builds);
-    if !(built.parameters.named.is_empty() && built.parameters.optional.is_empty()) {
+    if !(built.parameters.named.is_empty()
+        && built.parameters.optional.is_empty()
+        && built.parameters.optional_positional.is_empty())
+    {
         bail!("{owner}: a value built without a call takes only positional parameters in Rust");
     }
     let empty_secrets = BTreeMap::new();
@@ -1219,6 +1237,9 @@ impl Module {
         }
         if let Some(reads) = &model.reads {
             self.body.push_str(&reads.members(self.twin));
+        }
+        if let Some(open) = &model.open_listener {
+            self.body.push_str(&open.member(self.twin).source);
         }
         if let Twin::Blocking = self.twin
             && let Some(listener) = &model.listener

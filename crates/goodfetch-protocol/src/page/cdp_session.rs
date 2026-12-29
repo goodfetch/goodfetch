@@ -52,7 +52,7 @@ pub struct CdpSessionSendParams {
     pub method: String,
     /// The command's JSON parameters; omitted or `null` sends an empty object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "positional" = true, "json_value" = true))]
     pub params: Option<Value>,
 }
 
@@ -60,7 +60,7 @@ pub struct CdpSessionSendParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CdpSessionAnswer {
     /// The browser's JSON result.
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "json_value" = true))]
     pub result: Value,
 }
 
@@ -104,7 +104,7 @@ pub struct CdpSessionEvent {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub method: String,
     /// The event's raw JSON parameters.
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "json_value" = true))]
     pub params: Value,
 }
 
@@ -195,7 +195,7 @@ pub const CDP_SESSION_CLOSE: Operation = Operation {
     params: schema_of::<CdpSessionCloseParams>,
     result: schema_of::<CdpSessionClosed>,
     events: &[],
-    cancellable: true,
+    cancellable: false,
     input: None,
     bound: None,
     stability: Stability::Experimental,

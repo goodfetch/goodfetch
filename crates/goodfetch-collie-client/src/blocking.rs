@@ -32,7 +32,7 @@ pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
 pub use selection::{BlockingStartRunOutcome, inspect_runs, start_selection, stop_runs};
 pub use start::{HandlerlessStart, Start};
-pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
+pub use twins::{CdpSession, Locator, Page, Run, Schedule, Session, WebSocket, events};
 
 mod effect;
 mod identities;

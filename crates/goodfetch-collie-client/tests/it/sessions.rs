@@ -24,6 +24,8 @@ use goodfetch_test_support::{TestEnv, case_logs};
 use crate::scripted_daemon::{daemon_hello, scripted_daemon};
 use crate::start::failure;
 
+mod cdp_session;
+
 const SHOP_URL: &str = "https://shop.test/";
 
 /// What the script's refused calls failed with, in its order.

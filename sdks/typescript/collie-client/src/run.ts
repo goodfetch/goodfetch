@@ -92,6 +92,12 @@ interface ListenerFailure {
   readonly error: ListenerFailedError;
 }
 
+/** An active listener tracked on its owning value scope so closing that scope halts further delivery. */
+interface ActiveListener {
+  readonly value: ValueScope | undefined;
+  readonly stop: () => void;
+}
+
 /** What a Run and the calls made through it share: its ID, the operations' names its `closed` is headed with, where it stands, and its listeners that failed. */
 interface RunScope {
   readonly id: string;
@@ -99,6 +105,7 @@ interface RunScope {
   readonly operationNames: OperationNames;
   state: "running" | "ended" | "closed";
   readonly failures: ListenerFailure[];
+  readonly listeners: Set<ActiveListener>;
   /** Optional Daemon/remote recording save hook invoked when `run.finish`/`stop`/`abort` ends the Run. */
   saveRecordingOnEnd?: ((signal: AbortSignal | undefined) => Promise<void>) | undefined;
 }
@@ -164,6 +171,19 @@ function isWithin(value: ValueScope | undefined, within: ValueScope | undefined)
     if (held === within) return true;
   }
   return false;
+}
+
+function stopListenersWithin(run: RunScope, value: ValueScope | undefined): void {
+  const toStop: ActiveListener[] = [];
+  for (const active of run.listeners) {
+    if (isWithin(active.value, value)) {
+      toStop.push(active);
+    }
+  }
+  for (const active of toStop) {
+    run.listeners.delete(active);
+    active.stop();
+  }
 }
 
 /** Takes from `run` the failed listeners `which` picks. */
@@ -429,6 +449,7 @@ function hostIn<Id>(
         value.closing = undefined;
         throw error;
       }
+      stopListenersWithin(run, value);
       raiseFailuresWithin(run, value, reach.logger);
     },
     listen<Name extends keyof CollieOperationTypes, Payload>(
@@ -439,10 +460,24 @@ function hostIn<Id>(
       opens?: Opens<Payload>,
     ): Subscription {
       ensureListenable(operation);
-      return subscribe(
+      let active: ActiveListener | undefined;
+      const subscribed = subscribe(
         (options) => reach.stream(operation, paramsOnWire(operation, params), options),
         listeningTo(operation, event, listener, opens),
+        () => {
+          if (active !== undefined) {
+            run.listeners.delete(active);
+          }
+        },
       );
+      active = {
+        value,
+        stop: () => {
+          subscribed.stop();
+        },
+      };
+      run.listeners.add(active);
+      return subscribed;
     },
     listenPublished<Name extends keyof CollieOperationTypes, Payload>(
       operation: Name,
@@ -452,7 +487,8 @@ function hostIn<Id>(
       listener: Listener<Payload>,
     ): Subscription {
       ensureListenable(operation);
-      return subscribePublished(
+      let active: ActiveListener | undefined;
+      const subscribed = subscribePublished(
         (options) => reach.stream(operation, paramsOnWire(operation, params), options),
         reach.published,
         (data) =>
@@ -461,7 +497,20 @@ function hostIn<Id>(
           param in data &&
           Reflect.get(data, param) === id,
         listeningTo(operation, event, listener),
+        () => {
+          if (active !== undefined) {
+            run.listeners.delete(active);
+          }
+        },
       );
+      active = {
+        value,
+        stop: () => {
+          subscribed.stop();
+        },
+      };
+      run.listeners.add(active);
+      return subscribed;
     },
   };
   return host;
@@ -706,6 +755,7 @@ export class Run extends RunMembers implements AsyncDisposable {
       operationNames: host.operationNames,
       state: started.lifecycle === "running" ? "running" : "ended",
       failures: [],
+      listeners: new Set(),
     };
     const handleHost = hostIn(host, scope, undefined, started.runId);
     super(handleHost, started);
@@ -946,6 +996,7 @@ export class Run extends RunMembers implements AsyncDisposable {
         }
       }
     } finally {
+      stopListenersWithin(this.#scope, undefined);
       this.#host.forget(this);
     }
   }

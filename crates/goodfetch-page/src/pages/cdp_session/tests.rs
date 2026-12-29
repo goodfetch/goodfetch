@@ -1,12 +1,14 @@
 //! Unit tests for raw CDP session refusal rules (`page.newCDPSession()`,
 //! ticket #751, ADR 0085).
 
+use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_protocol::page::cdp_session::{CdpSessionEvent, CdpSessionId};
 use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::lending::CommandDecision;
 
-use super::classify_session_command;
+use super::{classify_session_command, encode_cdp_session_event};
 
 fn refused_command(
     method: &str,
@@ -136,5 +138,29 @@ fn raw_cdp_session_classifies_history_commands_for_shared_host_check(#[case] met
         classify_session_command(method, &json!({}), "ctx-1", false, false),
         CommandDecision::Pass,
         "{method} should Pass when not shared_host"
+    );
+}
+
+// Covers: story:11-88
+#[test]
+fn encode_cdp_session_event_preserves_wire_shape_in_one_encode_without_decoding() {
+    let work = CountedWork::default();
+    let id = CdpSessionId("page-1.cdp-1".to_owned());
+    let params = json!({ "frame": { "id": "F1", "url": "https://example.test/" } });
+    let event = crate::cdp::RawEvent::new("Page.frameNavigated", &params);
+
+    let encoded = encode_cdp_session_event(&id, &event, &work);
+
+    assert_eq!(work.read(Row::MessageEncodes), 1);
+    assert_eq!(work.read(Row::MessageDeepCopies), 0);
+    assert_eq!(work.read(Row::CdpEventDecodes), 0);
+    let parsed: CdpSessionEvent = serde_json::from_str(encoded.json()).unwrap();
+    assert_eq!(
+        parsed,
+        CdpSessionEvent {
+            cdp_session_id: id,
+            method: "Page.frameNavigated".to_owned(),
+            params,
+        }
     );
 }

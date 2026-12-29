@@ -164,6 +164,12 @@ function once(run: () => void): () => void {
   };
 }
 
+/** A registered listener handle that can also halt local delivery when its owning scope closes without sending `$/cancel`. */
+export interface Subscribed extends Subscription {
+  /** Halts any further event delivery without cancelling the RPC on the wire. */
+  stop(): void;
+}
+
 /**
  * Sends the call `open` opens and delivers its events to `listening`'s
  * listener; the `Subscription` returned cancels it.
@@ -171,13 +177,18 @@ function once(run: () => void): () => void {
 export function subscribe<Payload>(
   open: (options: ChannelOpenOptions) => Stream,
   listening: Listening<Payload>,
-): Subscription {
+  onEnded?: () => void,
+): Subscribed {
   const cancel = new AbortController();
   const delivery = new Delivery(listening, close);
+  let stopped = false;
+  const finish = once(() => {
+    onEnded?.();
+  });
   const call = open({
     signal: cancel.signal,
     notified: (method, params) => {
-      if (method !== "$/events" || cancel.signal.aborted) {
+      if (method !== "$/events" || cancel.signal.aborted || stopped) {
         return;
       }
       for (const event of batchOf(params)) {
@@ -186,9 +197,13 @@ export function subscribe<Payload>(
     },
   });
   call.result.then(
-    () => undefined,
+    () => {
+      finish();
+      return undefined;
+    },
     (error: unknown) => {
-      if (!cancel.signal.aborted) {
+      finish();
+      if (!cancel.signal.aborted && !stopped) {
         listening.ended(error);
       }
     },
@@ -196,14 +211,22 @@ export function subscribe<Payload>(
   const regrant = regranting(call, cancel.signal);
   call.grant(CREDITS);
 
-  function close(): void {
-    if (!cancel.signal.aborted) {
-      cancel.abort();
+  function stop(): void {
+    if (!stopped) {
+      stopped = true;
+      finish();
       delivery.stop();
     }
   }
 
-  return { close, [Symbol.dispose]: close };
+  function close(): void {
+    if (!cancel.signal.aborted) {
+      cancel.abort();
+    }
+    stop();
+  }
+
+  return { close, stop, [Symbol.dispose]: close };
 }
 
 /**
@@ -221,9 +244,13 @@ export function subscribePublished<Payload>(
   shared: SharedSubscription,
   mine: (data: unknown) => boolean,
   listening: Listening<Payload>,
-): Subscription {
+  onEnded?: () => void,
+): Subscribed {
   const cancel = new AbortController();
   const delivery = new Delivery(listening, close);
+  const finish = once(() => {
+    onEnded?.();
+  });
   const bound = shared.listenerQueue;
   /** The events its queue holds, the one its listener has included. */
   let held = 0;
@@ -296,14 +323,21 @@ export function subscribePublished<Payload>(
     },
   );
 
-  function close(): void {
+  function stop(): void {
     if (!closed) {
       closed = true;
-      cancel.abort();
+      finish();
       // First, so that the events it settles grant nothing on a Subscription it cancels.
       leave();
       delivery.stop();
     }
+  }
+
+  function close(): void {
+    if (!cancel.signal.aborted) {
+      cancel.abort();
+    }
+    stop();
   }
 
   function finishDrain(): void {
@@ -334,5 +368,5 @@ export function subscribePublished<Payload>(
     );
   }
 
-  return { close, [Symbol.dispose]: close };
+  return { close, stop, [Symbol.dispose]: close };
 }

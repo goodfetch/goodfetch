@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "82"
+version = "83"
 
 [[capability]]
 name = "lifecycle"
@@ -404,6 +404,49 @@ covers = [
   "setting:browser.block_resources",
   "setting:browser.service_workers",
   "setting:network.throttle",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Raw CDP sessions (`page.newCDPSession()`, ADRs 0085 and 0099; issue 1304):
+# - `cdp-session-on-a-page`: opens a `CDPSession` (`CdpSession` in Rust) on a
+#   real Chromium Proving ground page over the program's own connection, round-
+#   trips raw CDP commands (with and without JSON `params`) and a real CDP
+#   event (`Page.frameNavigated`) as JSON values, refuses `Target.closeTarget`
+#   with `cdp_command_refused`, ends its events on `close()`, rejects later
+#   calls with `closed`, and exposes zero generated CDP types in public items.
+#   Attached in TypeScript and Python (asyncio, Trio and sync), linked in Rust.
+# - `cdp-session-protocol-and-refusals`: plays the same `page.new_cdp_session`,
+#   `cdp_session.send`, `cdp_session.on` / `cdp_session.event`,
+#   `cdp_command_refused`, `cdp_session.close` (ending events and closing
+#   subsequent calls locally), and Firefox + WebKit `capability_unavailable`
+#   refusals on the Scripted engine in TypeScript and Python (attached and
+#   daemon, three ways in Python) and Rust (daemon, async and blocking).
+[[capability.case]]
+id = "cdp-session-on-a-page"
+covers = [
+  "story:11-88",
+  "operation:page.new_cdp_session",
+  "operation:cdp_session.send",
+  "operation:cdp_session.on",
+  "operation:cdp_session.close",
+  "event:cdp_session.event",
+  "error:cdp_command_refused",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = ["attached", "linked"]
+
+[[capability.case]]
+id = "cdp-session-protocol-and-refusals"
+covers = [
+  "story:11-88",
+  "operation:page.new_cdp_session",
+  "operation:cdp_session.send",
+  "operation:cdp_session.on",
+  "operation:cdp_session.close",
+  "event:cdp_session.event",
+  "error:cdp_command_refused",
+  "error:capability_unavailable",
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

@@ -125,6 +125,14 @@ pub(crate) fn sdk_signatures() -> Result<SdkReference> {
                 python::listener_declaration(&layer, listener)?,
             )?;
         }
+        if let Some(open) = &handle.open_listener {
+            record(
+                &open.operation.name,
+                &class,
+                typescript::open_listener_declaration(open),
+                python::open_listener_declaration(&layer, open)?,
+            )?;
+        }
     }
     let foxhound = projection::project(&emitted.catalog, &emitted.bundle, Product::Foxhound)?;
     let layer = Layer::new(&emitted.bundle, &collie, &foxhound, Product::Foxhound, "")?;
@@ -182,7 +190,13 @@ pub(crate) fn handle_entries(root: &Path) -> Result<BTreeSet<String>> {
             .listener
             .iter()
             .chain(&handle.published_listener)
-            .map(|listener| listener.operation);
+            .map(|listener| listener.operation)
+            .chain(
+                handle
+                    .open_listener
+                    .iter()
+                    .map(|listener| listener.operation),
+            );
         entries.extend(
             members
                 .chain(reads)

@@ -35,7 +35,7 @@ pub(super) use errors::integration_error_groups;
 mod holders;
 mod intersections;
 mod listeners;
-pub(super) use listeners::listener_declaration;
+pub(super) use listeners::{listener_declaration, open_listener_declaration};
 mod markers;
 mod mcp_tools;
 mod operation;
@@ -94,6 +94,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             ("tsType", name.to_owned())
         });
     wire::with_date_types(&mut input);
+    let has_json_value = with_json_value_types(&mut input);
     wire::camel_fields(&mut input)?;
     super::open_values::typescript_input(&mut input);
     super::open_values::unknown_members(&mut input, None)?;
@@ -101,11 +102,20 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     mark_experimental_definitions(&mut input, &layer.experimental_types);
     // The header comes first, then the imports, then the generator's
     // output, which has no banner of its own.
-    let prefix = if replaced.is_empty() {
-        format!("{HEADER}\n")
-    } else {
-        format!("{HEADER}\n{}\n", import_line(&replaced, CLIENT_TYPES))
-    };
+    let mut prefix = format!("{HEADER}\n");
+    if has_json_value {
+        let json_from = match layer.product {
+            Product::Collie => "../json.ts",
+            Product::Foxhound => "@goodfetch/collie-client",
+        };
+        let _ = writeln!(prefix, "import type {{ JSONValue }} from \"{json_from}\";");
+    }
+    if !replaced.is_empty() {
+        prefix.push_str(&import_line(&replaced, CLIENT_TYPES));
+    }
+    if has_json_value || !replaced.is_empty() {
+        prefix.push('\n');
+    }
     let mut files = vec![
         ("index.ts", index(layer, &handles)),
         ("operations.ts", operations(layer)),
@@ -918,6 +928,16 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
     })
 }
 
+fn any_member(handles: &[Handle<'_>], predicate: impl Fn(&handles::Member<'_>) -> bool) -> bool {
+    handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(&predicate)
+    })
+}
+
 /// The handles module's header and imports: the field values' types only
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
@@ -928,33 +948,21 @@ fn handles_imports(
     operation_types: &str,
     events: &str,
 ) -> Result<String> {
-    let typed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.typed_by.is_some())
-    });
-    let field_values = if typed {
+    let field_values = if any_member(handles, |member| member.typed_by.is_some()) {
         format!("import {{ typedBy, type TypedBy }} from \"{FIELD_VALUES_MODULE}\";\n")
     } else {
         String::new()
     };
-    let timed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.timeout_setting.is_some())
-    });
-    let timeout_of = if timed {
+    let timeout_of = if any_member(handles, |member| member.timeout_setting.is_some()) {
         format!(", {TIMEOUT_OF}")
     } else {
         String::new()
     };
-    let listens = handles
-        .iter()
-        .any(|handle| handle.listener.is_some() || handle.published_listener.is_some());
+    let listens = handles.iter().any(|handle| {
+        handle.listener.is_some()
+            || handle.published_listener.is_some()
+            || handle.open_listener.is_some()
+    });
     let markers = markers_import(
         handles.iter().flat_map(|handle| {
             handle
@@ -968,6 +976,12 @@ fn handles_imports(
                         .listener
                         .iter()
                         .chain(&handle.published_listener)
+                        .map(|listener| listener.operation),
+                )
+                .chain(
+                    handle
+                        .open_listener
+                        .iter()
                         .map(|listener| listener.operation),
                 )
         }),
@@ -992,25 +1006,12 @@ fn handles_imports(
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
-    let has_secrets = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.secret_params.is_empty())
-    });
-    let secrets = if has_secrets {
+    let secrets = if any_member(handles, |member| !member.secret_params.is_empty()) {
         format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
     } else {
         String::new()
     };
-    let has_pause_until = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.pause_until_params.is_empty())
-    });
+    let has_pause_until = any_member(handles, |member| !member.pause_until_params.is_empty());
     let locators = if composed_locators && has_pause_until {
         format!(
             "import {{ LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput }} from \"{LOCATOR_MODULE}\";\n"
@@ -1182,6 +1183,39 @@ fn preceding_jsdoc_has_experimental(lines: &[&str], index: usize) -> bool {
         }
     }
     false
+}
+
+/// Types each schema object marked `"json_value": true` as `JSONValue`,
+/// returning whether any definition used it (ADR 0085).
+fn with_json_value_types(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut found = false;
+            if object.get(handles::JSON_VALUE) == Some(&serde_json::Value::Bool(true)) {
+                object.insert(
+                    "tsType".to_owned(),
+                    serde_json::Value::String("JSONValue".to_owned()),
+                );
+                found = true;
+            }
+            for child in object.values_mut() {
+                if with_json_value_types(child) {
+                    found = true;
+                }
+            }
+            found
+        }
+        serde_json::Value::Array(items) => {
+            let mut found = false;
+            for item in items {
+                if with_json_value_types(item) {
+                    found = true;
+                }
+            }
+            found
+        }
+        _ => false,
+    }
 }
 
 /// Appends `TSDoc`'s `@experimental` tag to every definition in `input["$defs"]`

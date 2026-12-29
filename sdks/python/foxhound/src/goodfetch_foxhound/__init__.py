@@ -33,8 +33,10 @@ from typing import TYPE_CHECKING
 
 from goodfetch_collie_client.generated.closed_values import AriaRoleName
 from goodfetch_collie_client.generated.handles import (
+    AsyncCDPSession,
     AsyncLocator,
     AsyncPage,
+    CDPSession,
     Locator,
     Page,
 )
@@ -313,6 +315,7 @@ __all__ = [
     "AsyncBatchView",
     "AsyncBeforeRecordCommitContext",
     "AsyncBeforeRequestContext",
+    "AsyncCDPSession",
     "AsyncCrawl",
     "AsyncCrawlContext",
     "AsyncCrawlRun",
@@ -350,6 +353,7 @@ __all__ = [
     "BatchView",
     "BeforeRecordCommitContext",
     "BeforeRequestContext",
+    "CDPSession",
     "CandidateSourceOccurrence",
     "CodeFreeCrawl",
     "Connecting",

@@ -72,19 +72,29 @@ function settingsFor(provingGround: ProvingGroundDescription): CrawlSettings {
   };
 }
 
+function isReadonlyArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
+function stringField(value: unknown, key: string): string | undefined {
+  if (typeof value !== "object" || value === null || isReadonlyArray(value)) {
+    return undefined;
+  }
+  const field = Reflect.get(value, key);
+  return typeof field === "string" ? field : undefined;
+}
+
 async function captureArtifacts(page: Page): Promise<CapturedArtifacts> {
   const cdp = await page.newCDPSession();
   try {
-    const pngResult = await cdp.send("Page.captureScreenshot", {
-      params: { format: "png" },
-    });
-    const pdfResult = await cdp.send("Page.printToPDF", { params: {} });
-    const pngData = pngResult["data"];
-    const pdfData = pdfResult["data"];
-    if (typeof pngData !== "string" || pngData.length === 0) {
+    const pngResult = await cdp.send("Page.captureScreenshot", { format: "png" });
+    const pdfResult = await cdp.send("Page.printToPDF", {});
+    const pngData = stringField(pngResult, "data");
+    const pdfData = stringField(pdfResult, "data");
+    if (pngData === undefined || pngData.length === 0) {
       throw new Error("Page.captureScreenshot returned no base64 data");
     }
-    if (typeof pdfData !== "string" || pdfData.length === 0) {
+    if (pdfData === undefined || pdfData.length === 0) {
       throw new Error("Page.printToPDF returned no base64 data");
     }
     return {

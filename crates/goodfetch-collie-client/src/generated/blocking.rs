@@ -1812,10 +1812,8 @@ impl CdpSession {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn close(
         &self,
-    ) -> crate::blocking::Call<
-        crate::Answer<::goodfetch_protocol::page::cdp_session::CdpSessionClosed>,
-        ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams,
-    > {
+    ) -> crate::blocking::Call<(), ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams>
+    {
         crate::blocking::Call::new(self.inner.close(), self.inner.host.runtime())
     }
 
@@ -1834,6 +1832,19 @@ impl CdpSession {
         ::goodfetch_protocol::page::cdp_session::CdpSessionSendParams,
     > {
         crate::blocking::Call::new(self.inner.send(method), self.inner.host.runtime())
+    }
+
+    /// Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+    ///
+    /// In Rust, the returned stream (blocking: iterator), already sent, hands each matching event's JSON parameters in order; dropping it cancels the call without blocking and without a warning.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, and `internal` for an event that does not fit its type.
+    pub fn on(&self, event: impl Into<String>) -> crate::blocking::EventIter<::serde_json::Value> {
+        crate::blocking::EventIter::new(self.inner.on(event), self.inner.host.runtime())
     }
 }
 

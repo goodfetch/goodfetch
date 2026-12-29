@@ -71,7 +71,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
 use super::super::handles::{
-    Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, Parameters, Read,
+    Builder, DEPRECATION, Form, Handle, HandleId, JSON_VALUE, Member, Overload, Parameters, Read,
 };
 use super::super::layer::{Layer, Stability};
 use super::super::naming::{pascal, snake};
@@ -85,7 +85,7 @@ use super::{CALLER_MODULE, deprecated_decorator, docstring, header, markers_impo
 mod answered;
 mod holders;
 mod listeners;
-pub(in crate::codegen) use listeners::listener_declaration;
+pub(in crate::codegen) use listeners::{listener_declaration, open_listener_declaration};
 mod setting_values;
 
 use answered::{Returned, answered, returned};
@@ -103,6 +103,7 @@ const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
 const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
+const JSON_VALUES_MODULE: &str = "goodfetch_collie_client.json_values";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -193,6 +194,7 @@ struct Imports {
     run_copies: BTreeSet<&'static str>,
     secrets: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
+    json_values: BTreeSet<&'static str>,
 }
 
 impl Imports {
@@ -301,7 +303,7 @@ fn wrapped(
 /// The keywords that describe a value without restricting it: the JSON
 /// Schema annotations, and the bundle's `arrived_in`, the version that
 /// added it, and `deprecation`, the deprecation it marks (ADR 0099).
-const ANNOTATIONS: [&str; 9] = [
+const ANNOTATIONS: [&str; 11] = [
     "$comment",
     "arrived_in",
     "default",
@@ -309,6 +311,8 @@ const ANNOTATIONS: [&str; 9] = [
     DEPRECATION,
     "description",
     "examples",
+    JSON_VALUE,
+    "positional",
     "title",
     "x-goodfetch-personal",
 ];
@@ -321,6 +325,10 @@ fn annotation(
     imports: &mut Imports,
 ) -> Option<String> {
     let object = schema.as_object()?;
+    if object.get(JSON_VALUE) == Some(&Value::Bool(true)) {
+        imports.json_values.insert("JSONValue");
+        return Some("JSONValue".to_owned());
+    }
     // A schema that only describes its value, such as a JSON argument's,
     // admits any JSON.
     if object
@@ -527,6 +535,15 @@ fn signature(
             entries.push(format!("{name}={passed}"));
         }
     }
+    let (opt_pos_declared, mut optional) = optional_positional_params(
+        layer,
+        owner,
+        schema,
+        &parameters.optional_positional,
+        overload,
+        imports,
+    )?;
+    declared.extend(opt_pos_declared);
     if !(parameters.named.is_empty() && parameters.optional.is_empty()) {
         declared.push("*".to_owned());
     }
@@ -535,7 +552,6 @@ fn signature(
         declared.push(format!("{name}: {spelled}"));
         entries.push(format!("{name}={passed}"));
     }
-    let mut optional = Vec::new();
     for name in &parameters.optional {
         if overload.leaves_out(name) {
             continue;
@@ -561,19 +577,7 @@ fn signature(
                 ));
                 (settings.to_owned(), format!("{SETTINGS_ON_WIRE}({name})"))
             }
-            (None, None, true) => {
-                imports.stdlib.insert("re");
-                imports.locator_bases.insert("pause_until_on_wire");
-                let locator_class = format!("{}Locator", mode.prefix);
-                let url_matcher = imports.model("UrlMatcher");
-                let pause_until = imports.model("PauseUntil");
-                (
-                    format!(
-                        "{locator_class} | {url_matcher} | {pause_until} | str | re.Pattern[str] | None"
-                    ),
-                    format!("pause_until_on_wire({name})"),
-                )
-            }
+            (None, None, true) => spell_pause_until(mode, name, imports),
             (None, None, false) => spell(name, imports)?,
         };
         // A deprecated form's overload is chosen by passing it.
@@ -599,6 +603,58 @@ fn signature(
         secrets,
         optional,
     })
+}
+
+fn optional_positional_params(
+    layer: &Layer,
+    owner: &str,
+    schema: &Value,
+    names: &[String],
+    overload: Overload<'_>,
+    imports: &mut Imports,
+) -> Result<(Vec<String>, Vec<Optional>)> {
+    let mut declared = Vec::new();
+    let mut optional = Vec::new();
+    for name in names {
+        if overload.leaves_out(name) {
+            continue;
+        }
+        let property = &schema["properties"][name];
+        let (spelled, passed) = if property.get(JSON_VALUE) == Some(&Value::Bool(true)) {
+            imports.collections_abc.insert("Mapping");
+            imports.json_values.insert("JSONValue");
+            (
+                "Mapping[str, JSONValue] | JSONValue".to_owned(),
+                format!("dict({name}) if isinstance({name}, Mapping) else {name}"),
+            )
+        } else {
+            spell_parameter(layer, owner, schema, overload, name, imports)?
+        };
+        if overload.chosen_by(name) {
+            declared.push(format!("{name}: {spelled}"));
+        } else {
+            imports.handle.extend(["NotGiven", "not_given"]);
+            declared.push(format!("{name}: {spelled} | NotGiven = not_given"));
+        }
+        optional.push(Optional {
+            name: name.clone(),
+            passed,
+            first: None,
+        });
+    }
+    Ok((declared, optional))
+}
+
+fn spell_pause_until(mode: Mode, name: &str, imports: &mut Imports) -> (String, String) {
+    imports.stdlib.insert("re");
+    imports.locator_bases.insert("pause_until_on_wire");
+    let locator_class = format!("{}Locator", mode.prefix);
+    let url_matcher = imports.model("UrlMatcher");
+    let pause_until = imports.model("PauseUntil");
+    (
+        format!("{locator_class} | {url_matcher} | {pause_until} | str | re.Pattern[str] | None"),
+        format!("pause_until_on_wire({name})"),
+    )
 }
 
 /// The body lines that build `signature`'s params as `local`, and the
@@ -1074,7 +1130,10 @@ fn classes(
         text.push('\n');
         text.push_str(&read(layer, held, imports)?.source);
     }
-    if handle.listener.is_some() || handle.published_listener.is_some() {
+    if handle.listener.is_some()
+        || handle.published_listener.is_some()
+        || handle.open_listener.is_some()
+    {
         text.push('\n');
         text.push_str(&listeners::member(layer, handle, mode, imports)?);
     }
@@ -1289,6 +1348,14 @@ fn push_client_imports(text: &mut String, imports: &Imports) {
     if !imports.locator_bases.is_empty() {
         let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
+    }
+    if !imports.json_values.is_empty() {
+        let names = imports.json_values.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(
+            text,
+            "from {JSON_VALUES_MODULE} import {}",
+            names.join(", ")
+        );
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use goodfetch_protocol::connection::Form;
 
-use super::super::handles::{Handle, Listened, Listener, Opens};
+use super::super::handles::{Handle, Listened, Listener, OpenListener, Opens};
 use super::super::naming::{camel, pascal, snake};
 use super::doc;
 use super::markers::warnings;
@@ -20,6 +20,16 @@ use super::markers::warnings;
 pub(in crate::codegen) fn listener_declaration(class: &str) -> String {
     format!(
         "on<Name extends keyof {class}Events>(event: Name, listener: Listener<{class}Events[Name]>): Subscription"
+    )
+}
+
+pub(in crate::codegen) fn open_listener_declaration(open: &OpenListener<'_>) -> String {
+    let params = &open.operation.params.0;
+    let payload = &open.event.payload.0;
+    format!(
+        "on(event: types.{params}[{:?}], listener: Listener<types.{payload}[{:?}]>): Subscription",
+        camel(&open.param),
+        camel(&open.unwrap_field),
     )
 }
 
@@ -49,6 +59,12 @@ pub(super) fn emit(
                 "\n{}",
                 published_member(class, listener, handle, &events, registry)
             ),
+        );
+    }
+    if let Some(open) = &handle.open_listener {
+        return (
+            String::new(),
+            format!("\n{}", open_listener_member(open, handle, registry)),
         );
     }
     Default::default()
@@ -383,6 +399,34 @@ fn published_member(
         camel(&handle.id.param),
         camel(&listener.param),
         id = handle.id.param,
+    );
+    text
+}
+
+/// A handle's `on` for an open string-named event (such as raw CDP events on
+/// `CDPSession`, ADR 0085): it warns of the markers of the operation and its
+/// event, registers `listener` receiving the event's raw JSON params, and
+/// returns the `Subscription` that removes it.
+fn open_listener_member(open: &OpenListener<'_>, handle: &Handle<'_>, registry: &str) -> String {
+    let operation = open.operation;
+    let payload = &open.event.payload.0;
+    let unwrap_field = camel(&open.unwrap_field);
+    let mut text = doc(
+        "  ",
+        &operation.description,
+        operation.stability,
+        operation.deprecated.as_ref(),
+    );
+    let _ = write!(
+        text,
+        "  {} {{\n{}    warnEntry({registry}, {:?});\n    return this.#host.listen({:?}, {{ {}: this.#host.id, {}: event }}, {:?}, (payload: types.{payload}, dropped: number) => listener(payload.{unwrap_field}, dropped));\n  }}\n",
+        open_listener_declaration(open),
+        warnings(operation),
+        open.event.name,
+        operation.name,
+        camel(&handle.id.param),
+        camel(&open.param),
+        open.event.name,
     );
     text
 }

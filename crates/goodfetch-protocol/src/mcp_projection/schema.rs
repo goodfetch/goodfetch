@@ -23,8 +23,15 @@ use crate::catalog::Operation;
 
 /// Goodfetch-internal `#[schemars(extend(...))]` keywords used by SDK and doc
 /// codegen, never part of MCP JSON Schema.
-const INTERNAL_EXTENSION_KEYS: &[&str] =
-    &["arrived_in", "catalog_only", "typed_by", "setting", "open"];
+const INTERNAL_EXTENSION_KEYS: &[&str] = &[
+    "arrived_in",
+    "catalog_only",
+    "json_value",
+    "open",
+    "positional",
+    "setting",
+    "typed_by",
+];
 
 /// `schemars` Rust numeric-width `format` hints that are not JSON Schema
 /// 2020-12 formats (constraints like `minimum: 0` stay intact).

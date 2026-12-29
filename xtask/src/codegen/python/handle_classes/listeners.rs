@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::connection::Form;
 
 use super::super::super::Method;
-use super::super::super::handles::{Handle, Listened, Listener, Opens};
+use super::super::super::handles::{Handle, Listened, Listener, OpenListener, Opens};
 use super::super::super::layer::Layer;
 use super::super::super::naming::{pascal, snake};
 use super::super::{deprecated_decorator, docstring, warnings};
@@ -305,6 +305,9 @@ pub(super) fn member(
     if let Some(listener) = &handle.published_listener {
         return published_member(layer, handle, listener, mode, imports);
     }
+    if let Some(open) = &handle.open_listener {
+        return open_listener_member(layer, handle, open, mode, imports);
+    }
     Ok(String::new())
 }
 
@@ -389,6 +392,107 @@ pub(in crate::codegen) fn listener_declaration(
 ) -> Result<String> {
     let (method, _) = head(layer, listener, ASYNC, &mut Imports::default())?;
     Ok(method.declaration)
+}
+
+pub(in crate::codegen) fn open_listener_declaration(
+    layer: &Layer,
+    open: &OpenListener<'_>,
+) -> Result<String> {
+    let mut imports = Imports::default();
+    let payload_type = open_payload_annotation(layer, open, &mut imports)?;
+    Ok(format!(
+        "def on(self, {}: str, listener: AsyncListener[{payload_type}]) -> Subscription",
+        open.param
+    ))
+}
+
+fn open_payload_annotation(
+    layer: &Layer,
+    open: &OpenListener<'_>,
+    imports: &mut Imports,
+) -> Result<String> {
+    let property = layer
+        .definitions
+        .get(&open.event.payload.0)
+        .map(|schema| &schema["properties"][&open.unwrap_field])
+        .with_context(|| {
+            format!(
+                "operation `{}`: event `{}` payload `{}` is missing from the bundle",
+                open.operation.name, open.event.name, open.event.payload.0
+            )
+        })?;
+    annotation(property, &layer.definitions, imports).with_context(|| {
+        format!(
+            "operation `{}`: no Python annotation for `{}`'s `{}`",
+            open.operation.name, open.event.payload.0, open.unwrap_field
+        )
+    })
+}
+
+/// A handle's `on` for an open string-named event (such as raw CDP events on
+/// `CDPSession`, ADR 0085): warns of the operation's and event's markers,
+/// registers `listener` receiving the event's raw JSON params, and returns
+/// the `Subscription` that removes it.
+fn open_listener_member(
+    layer: &Layer,
+    handle: &Handle<'_>,
+    open: &OpenListener<'_>,
+    mode: Mode,
+    imports: &mut Imports,
+) -> Result<String> {
+    let operation = open.operation;
+    let payload_type = open_payload_annotation(layer, open, imports)?;
+    let listens = if mode.prefix == ASYNC.prefix {
+        "AsyncListener"
+    } else {
+        "Listener"
+    };
+    imports
+        .handle
+        .extend(["AsyncListener", "Listener", "Subscription"]);
+    imports.markers.insert(WARN_ENTRY);
+    let params_model = imports.model(&operation.params.0);
+    let payload_model = imports.model(&open.event.payload.0);
+    let mut text = String::new();
+    if let Some(deprecated) = &operation.deprecated {
+        imports.deprecated = true;
+        text.push_str(&deprecated_decorator(deprecated));
+    }
+    let _ = writeln!(
+        text,
+        "    def on(self, {}: str, listener: {listens}[{payload_type}]) -> Subscription:",
+        open.param
+    );
+    text.push_str(&docstring(
+        "        ",
+        &operation.description,
+        operation.stability,
+        operation.deprecated.as_ref(),
+    ));
+    text.push_str(&warnings(
+        &operation.name,
+        operation.stability,
+        operation.deprecated.as_ref(),
+        &mut imports.markers,
+    ));
+    let (forward_ret, forward_body) = if mode.prefix == ASYNC.prefix {
+        imports.collections_abc.insert("Awaitable");
+        (
+            "Awaitable[None] | None",
+            format!("return listener(payload.{})", open.unwrap_field),
+        )
+    } else {
+        ("None", format!("listener(payload.{})", open.unwrap_field))
+    };
+    let _ = write!(
+        text,
+        "        warn_entry({event:?}, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n\n        def _forward(payload: {payload_model}) -> {forward_ret}:\n            {forward_body}\n\n        return self._host.listen({op:?}, {params_model}({id}=self._host.id, {param}={param}), {event:?}, {payload_model}, _forward)\n",
+        event = open.event.name,
+        op = operation.name,
+        id = handle.id.param,
+        param = open.param,
+    );
+    Ok(text)
 }
 
 /// The part of a handle's `on` both kinds of listener share: its

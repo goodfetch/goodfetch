@@ -67,6 +67,8 @@ pub(super) struct Operation {
     pub(super) kind: Kind,
     pub(super) params: TypeName,
     pub(super) result: TypeName,
+    #[serde(default)]
+    pub(super) events: Vec<String>,
     pub(super) cancellable: bool,
     pub(super) stability: Stability,
     pub(super) deprecated: Option<Deprecation>,

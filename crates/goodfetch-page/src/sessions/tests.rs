@@ -285,6 +285,18 @@ const POOL_SESSION_PRESERVES_IDENTITY_ACROSS_RESUME: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const PRE_REACH_RETIRED_LIVENESS_AND_BOUNDEDNESS: Operation = Operation {
+    name: "test.pre_reach_retired_liveness_and_boundedness",
+    description: "Verifies pre_reach_retired is live-gated, skips strict_http, stays empty on cookieless unreached retires, cleans up on unreached Run end, and scopes by RunInstance.",
+    ..STOPPED_OPEN
+};
+
+const POOL_SESSION_WRITE_CANCEL_SAFETY: Operation = Operation {
+    name: "test.pool_session_write_cancel_safety",
+    description: "Verifies cancelling write_pool_session_state after queuing INSERT keeps has_persisted_row and pool_has_saved_state true so clear and retire delete the SQLite row.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -307,6 +319,7 @@ async fn started_under(
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Driver,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,
@@ -984,6 +997,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &POOL_SESSION_PRESERVES_IDENTITY_ACROSS_RESUME,
                     pool_session_preserves_identity_across_resume,
+                ))
+                .with_handler(Handler::new(
+                    &PRE_REACH_RETIRED_LIVENESS_AND_BOUNDEDNESS,
+                    pre_reach_retired_liveness_and_boundedness,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_WRITE_CANCEL_SAFETY,
+                    pool_session_write_cancel_safety,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -6930,6 +6951,7 @@ async fn strict_http_reopen_persisted_session(
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Driver,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,
@@ -8915,4 +8937,487 @@ fn pool_session_preserves_installed_browser_identity_and_deleted_saved_identity_
         }),
         "{reply}"
     );
+}
+
+async fn pre_reach_retired_liveness_and_boundedness(
+    _params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RunInstance;
+
+    let sessions = table();
+    let seed_row = |run: &RunParts, pool_id: &str| {
+        let key = pool_id.to_owned();
+        let state = run.state.clone();
+        async move {
+            state
+                .write(move |connection| {
+                    connection
+                        .prepare_cached(
+                            "INSERT OR REPLACE INTO pool_session_state (pool_id, state) VALUES (?1, ?2)",
+                        )?
+                        .execute(rusqlite::params![key, vec![1_u8, 2, 3]])
+                        .map(drop)
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let persisted_ids = |run: &RunParts| {
+        let state = run.state.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            state
+                .read(|connection| {
+                    let mut stmt = connection.prepare_cached(
+                        "SELECT pool_id FROM pool_session_state ORDER BY pool_id",
+                    )?;
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Unknown run_id leaves `pre_reach_retired` empty.
+    let unknown_id = RunId::parse("unknown-pre-reach-run").unwrap();
+    sessions
+        .retire(&unknown_id, &SessionId("session-1".to_owned()), &context)
+        .await?;
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "unknown run_id must not populate pre_reach_retired"
+    );
+
+    // 2. Ended run_id leaves `pre_reach_retired` empty.
+    let ended_id = RunId::parse("ended-pre-reach-run").unwrap();
+    let ended_run = started(&ended_id, &context).await?;
+    let_go(&ended_run).await;
+    let _ = context.runs().ended(ended_id.clone()).await.unwrap();
+    sessions
+        .retire(&ended_id, &SessionId("session-1".to_owned()), &context)
+        .await?;
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "ended run_id must not populate pre_reach_retired"
+    );
+
+    // 3. `strict_http` Run skips SQLite completely and leaves `pre_reach_retired` empty.
+    let strict_id = RunId::parse("strict-http-pre-reach-run").unwrap();
+    let (strict_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Foxhound),
+            settings: serde_json::from_value(json!({ "fetch": { "strict_http": true } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let Started::New(strict_run) = context
+        .runs()
+        .start(Start {
+            run_id: Some(strict_id.clone()),
+            tags: Tags::default(),
+            kind: RunKind::Crawl,
+            needs: Product::Foxhound,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Driver,
+            initialize: None,
+            initialize_sealed: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(strict_settings),
+            detached: false,
+        })
+        .await
+        .map_err(goodfetch_engine::run::start_error)?
+    else {
+        panic!("expected fresh strict_http Run");
+    };
+    seed_row(&strict_run, "strict-s1").await;
+    sessions
+        .retire(&strict_id, &SessionId("strict-s1".to_owned()), &context)
+        .await?;
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "strict_http Run must not populate pre_reach_retired"
+    );
+    assert_eq!(
+        persisted_ids(&strict_run).await,
+        vec!["strict-s1".to_owned()],
+        "strict_http Run must perform 0 SQLite deletes/reads on retire"
+    );
+    let_go(&strict_run).await;
+
+    // 4. 100 cookieless retires on a live unreached Run leave `pre_reach_retired` empty;
+    // retiring a persisted session deletes the SQLite row, records the ID, and
+    // cleans up `pre_reach_retired` automatically when the Run ends unreached.
+    let unreached_id = RunId::parse("unreached-http-only-run").unwrap();
+    let unreached_run = started(&unreached_id, &context).await?;
+    for idx in 0..100 {
+        sessions
+            .retire(
+                &unreached_id,
+                &SessionId(format!("http.session-{idx}")),
+                &context,
+            )
+            .await?;
+    }
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "100 cookieless unreached retires must leave pre_reach_retired empty"
+    );
+
+    seed_row(&unreached_run, "persisted-s1").await;
+    sessions
+        .retire(
+            &unreached_id,
+            &SessionId("persisted-s1".to_owned()),
+            &context,
+        )
+        .await?;
+    assert!(
+        persisted_ids(&unreached_run).await.is_empty(),
+        "pre-reach retire must delete the persisted pool_session_state row"
+    );
+    assert!(
+        sessions
+            .index
+            .entries()
+            .pre_reach_retired
+            .get(&unreached_id)
+            .is_some_and(|(_, retired)| retired.contains(&SessionId("persisted-s1".to_owned()))),
+        "pre-reach retire of a persisted row must record its ID until reach or Run end"
+    );
+    let_go(&unreached_run).await;
+    let _ = context.runs().ended(unreached_id.clone()).await.unwrap();
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "ending an unreached Run must clean up pre_reach_retired automatically"
+    );
+
+    // 5. `reach_run` scopes `pre_reach_retired` by `Option<RunInstance>` so a
+    // stale entry from a prior instance never poisons a newer Run with the same ID.
+    let scoped_id = RunId::parse("scoped-instance-run").unwrap();
+    let scoped_run = started(&scoped_id, &context).await?;
+    seed_row(&scoped_run, "keep-me").await;
+    {
+        let mut entries = sessions.index.entries();
+        entries.pre_reach_retired.insert(
+            scoped_id.clone(),
+            (
+                Some(RunInstance::from_bytes([0xAB; 16])),
+                std::collections::BTreeSet::from([SessionId("keep-me".to_owned())]),
+            ),
+        );
+    }
+    let scoped_browser = browser_run(&scoped_run, &context);
+    sessions.reach(&scoped_browser, &context).await?;
+    assert!(
+        sessions
+            .index
+            .peek_pool_session_state(&scoped_id, &SessionId("keep-me".to_owned()))
+            .is_some(),
+        "stale pre_reach_retired entry with mismatched RunInstance must not discard new Run's pooled_states"
+    );
+    assert!(
+        sessions.index.entries().pre_reach_retired.is_empty(),
+        "reach_run must remove stale pre_reach_retired entry even on instance mismatch"
+    );
+    let_go(&scoped_run).await;
+
+    Ok(json!({ "ok": true }))
+}
+
+/// `pre_reach_retired` is live-gated, skips `strict_http` Runs with zero
+/// SQLite access, stays empty across 100 cookieless unreached retires, cleans
+/// up automatically when an unreached Run ends, and scopes drains by
+/// `RunInstance` (#1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn pre_reach_retired_is_live_gated_bounded_and_cleaned_on_run_end() {
+    let env = TestEnv::new();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(crate::contribution(Vec::new()))
+        .with(Contribution::new("test").with_handler(Handler::new(
+            &PRE_REACH_RETIRED_LIVENESS_AND_BOUNDEDNESS,
+            pre_reach_retired_liveness_and_boundedness,
+        )));
+    let engine = Engine::new(identity, &composition).unwrap();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    let reply = rt.block_on(async {
+        let deps = dependencies(&env, false);
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut call_rpc = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = call_rpc(
+                1,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert!(hello.get("error").is_none(), "{hello}");
+            call_rpc(
+                2,
+                PRE_REACH_RETIRED_LIVENESS_AND_BOUNDEDNESS.name,
+                json!({}),
+            )
+            .await
+        };
+        let (ran, reply) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            client
+        );
+        ran.unwrap();
+        reply
+    });
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+}
+
+async fn pool_session_write_cancel_safety(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let fake = start_fake_storage_cdp("https://app.example");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let read_persisted_ids = || {
+        let state = run.state.clone();
+        async move {
+            state
+                .read(|connection| {
+                    let mut stmt = connection.prepare_cached(
+                        "SELECT pool_id FROM pool_session_state ORDER BY pool_id",
+                    )?;
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let carried_cookie = |value: &str| {
+        crate::cdp::carried::Carried::from_imported(crate::state_import::ImportedState {
+            cookies: vec![crate::state_import::ImportedCookie {
+                name: "tok".to_owned(),
+                value: value.to_owned(),
+                domain: "app.example".to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            }],
+            origins: Vec::new(),
+            virtual_authenticators: None,
+        })
+    };
+
+    let outcome: Result<Value, CallError> = async {
+        sessions.reach(&browser, &context).await?;
+        let pool_id = SessionId("cancel.session-1".to_owned());
+        let (identity, emulation) =
+            super::session_plans(&super::Values::default(), &browser.identity, None, &context)?;
+        let pos = sessions
+            .open_held_with_settings(
+                &browser,
+                &fresh_source(),
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: pool_id.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let sid = super::session_id(&run_id, pos);
+        let open = sessions.index.session(&sid).expect("pooled session open");
+        assert!(
+            !open.pool_has_saved_state.load(crate::sync::Ordering::Relaxed),
+            "fresh anonymous pooled session starts without saved state"
+        );
+
+        // Pre-warm `run.keys` so `write_pool_session_state`'s first pending
+        // point is the `write_deferred(INSERT ...)` await.
+        let _ = browser
+            .keys
+            .seal(&super::POOL_SESSION_STATE, "warmup", b"{}")
+            .await
+            .unwrap();
+
+        // Poll `write_pool_session_state` until `pool_has_saved_state` flips
+        // and `write_deferred` returns `Poll::Pending`, then drop the future.
+        let mut saved = open.saved_state.lock().await;
+        assert!(!saved.has_persisted_row);
+        {
+            let mut fut = std::pin::pin!(super::write_pool_session_state(
+                &open,
+                carried_cookie("queued-before-cancel"),
+                &mut saved,
+            ));
+            let cancelled_pending = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                Poll::Pending if open.pool_has_saved_state.load(crate::sync::Ordering::Relaxed) => {
+                    Poll::Ready(true)
+                }
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(_) => Poll::Ready(false),
+            })
+            .await;
+            assert!(
+                cancelled_pending,
+                "expected write_pool_session_state to suspend at write_deferred after marking persisted"
+            );
+        }
+        assert!(
+            saved.has_persisted_row,
+            "cancelled INSERT must keep has_persisted_row == true"
+        );
+        assert!(
+            open.pool_has_saved_state.load(crate::sync::Ordering::Relaxed),
+            "cancelled INSERT must keep pool_has_saved_state == true"
+        );
+
+        // Flush writer so the queued INSERT is confirmed on disk.
+        run.state.write(|_| Ok(())).await.unwrap();
+        assert_eq!(
+            read_persisted_ids().await,
+            vec!["cancel.session-1".to_owned()],
+            "queued INSERT committed despite caller cancellation"
+        );
+
+        // Clearing to empty must now DELETE the committed row (not short-circuit).
+        super::write_pool_session_state(&open, crate::cdp::carried::Carried::default(), &mut saved)
+            .await
+            .unwrap();
+        assert!(!saved.has_persisted_row);
+        assert!(!open.pool_has_saved_state.load(crate::sync::Ordering::Relaxed));
+        run.state.write(|_| Ok(())).await.unwrap();
+        assert!(
+            read_persisted_ids().await.is_empty(),
+            "subsequent empty write must DELETE the row written by the cancelled INSERT"
+        );
+
+        // Repeat cancel and prove `Sessions::retire` also deletes the row.
+        {
+            let mut fut = std::pin::pin!(super::write_pool_session_state(
+                &open,
+                carried_cookie("queued-before-retire"),
+                &mut saved,
+            ));
+            let cancelled_pending = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                Poll::Pending if open.pool_has_saved_state.load(crate::sync::Ordering::Relaxed) => {
+                    Poll::Ready(true)
+                }
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(_) => Poll::Ready(false),
+            })
+            .await;
+            assert!(cancelled_pending);
+        }
+        drop(saved);
+        run.state.write(|_| Ok(())).await.unwrap();
+        assert_eq!(
+            read_persisted_ids().await,
+            vec!["cancel.session-1".to_owned()]
+        );
+        sessions.retire(&run_id, &pool_id, &context).await?;
+        run.state.write(|_| Ok(())).await.unwrap();
+        assert!(
+            read_persisted_ids().await.is_empty(),
+            "retire after cancelled INSERT must delete the pool_session_state row"
+        );
+        Ok(json!({ "ok": true }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake.shutdown();
+    outcome
+}
+
+/// Dropping `write_pool_session_state` while awaiting `write_deferred(INSERT)`
+/// preserves `has_persisted_row == true` and `pool_has_saved_state == true` so
+/// a subsequent clear or `Sessions::retire` still deletes the committed SQLite
+/// row (#1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn cancelled_pool_session_write_keeps_has_persisted_row_true_so_retire_deletes_row() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_write_cancel_safety",
+        json!({ "run_id": "pool-write-cancel-safety" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
 }

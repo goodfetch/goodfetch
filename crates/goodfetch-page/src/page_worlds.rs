@@ -495,6 +495,17 @@ impl PageWorlds {
             .await
     }
 
+    /// Returns the already-cached main-frame guard bundle handle without
+    /// inserting or creating a world (#1615).
+    pub(crate) fn peek_main_guard_bundle(&self, frame: &str) -> Option<Arc<str>> {
+        self.state
+            .lock()
+            .sessions
+            .get(self.main_session.as_ref())
+            .and_then(|frames| frames.get(frame))
+            .and_then(|entry| entry.guard.bundle.clone())
+    }
+
     /// The guard's isolated world context and installed helper bundle handle
     /// in `frame` on the page's main session, paired with its generation.
     pub(crate) fn main_guard_bundle(

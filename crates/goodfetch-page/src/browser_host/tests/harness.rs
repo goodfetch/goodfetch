@@ -173,6 +173,7 @@ pub(super) async fn start_unit_test_run_with_tags(
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Driver,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,

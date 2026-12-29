@@ -23,19 +23,26 @@ pub(crate) const CHECK: &str = include_str!("check.js");
 /// Locator resolution helpers bundled with the guard's scripts.
 const RESOLVE_JS: &str = include_str!("../locator/resolve.js");
 
+/// Prototype-safe `document.cookie` / `localStorage` baseline snapshot & diff
+/// helpers bundled into `GUARD_BUNDLE` (0 extra `C3.script_sends`; #1615).
+pub(crate) const STATE_JS: &str = r#"const _SK=Symbol.for("goodfetch.guard.state");
+function _ss(){try{const o=location.origin;return JSON.stringify([o,document.cookie,o&&o!=="null"?Object.entries(localStorage).sort((x,y)=>x[0]<y[0]?-1:1):[]]);}catch{return null;}}
+function _sd(b){if(!arguments.length){b=globalThis[_SK];delete globalThis[_SK];}return b!==undefined&&b!==_ss();}"#;
+
 /// The disarm, which says where the gesture landed.
 pub(crate) const DISARM: &str = include_str!("disarm.js");
 
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
-const BUNDLE_PARTS: [&str; 6] = [
+const BUNDLE_PARTS: [&str; 7] = [
     "(() => {",
     RESOLVE_JS,
+    STATE_JS,
     CHECK,
     DISARM,
     SET_VALUE,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},resolve:resolveLocator};})()",
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){return _sd()?{state_changed:true}:undefined;},resolve:resolveLocator};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -429,7 +436,11 @@ pub(crate) enum Seen {
     /// An in-page action (`focus`, `blur`, `scroll_into_view_if_needed`,
     /// `select_text`, or idempotent `check`/`uncheck`) completed inside the
     /// check call.
-    Done,
+    Done {
+        /// Whether `document.cookie` or `localStorage` mutated during the action.
+        #[serde(default)]
+        state_changed: bool,
+    },
     /// `set_input_files` verified its `<input type="file">` control is unique,
     /// kind-compatible and enabled (unless forced), and stashed it in the
     /// guard world for `DOM.setFileInputFiles`.
@@ -439,6 +450,9 @@ pub(crate) enum Seen {
     Selected {
         /// Selected `<option>` values in document order.
         values: Vec<String>,
+        /// Whether `document.cookie` or `localStorage` mutated during `change`.
+        #[serde(default)]
+        state_changed: bool,
     },
     /// The matched element (after following `<label>` when the action follows
     /// it) is of the wrong kind for this action: fails at once with

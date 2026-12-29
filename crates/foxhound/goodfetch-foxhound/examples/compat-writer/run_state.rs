@@ -1055,6 +1055,7 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Finish,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: Some(RunBinding::BrowserHost {

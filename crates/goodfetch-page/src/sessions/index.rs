@@ -18,7 +18,7 @@ use std::sync::Arc;
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::page::{PageId, SessionId};
-use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId};
+use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId, RunInstance};
 use tokio::sync::OnceCell;
 
 use super::{
@@ -49,17 +49,47 @@ pub(super) enum RelayedOpen {
     Opened(SessionId, Arc<Session>),
 }
 
-/// Outcome of [`Index::retire_pool_session`].
-pub(super) enum RetirePoolPlan {
-    /// `run_id` is not reached in this engine's membership table.
-    RunNotReached,
-    /// `run_id` is reached; `pooled` is marked retired, any pre-reopen
-    /// `pooled_states` entry was removed (`had_pending_state`), and `cell` is
-    /// `Some` when an open started or completed for `pooled`.
-    Reached {
-        cell: Option<Arc<OnceCell<u32>>>,
-        had_pending_state: bool,
-    },
+/// Reached-Run retirement data returned on pool retirement.
+pub(super) struct ReachedRetire {
+    pub(super) cell: Option<Arc<OnceCell<u32>>>,
+    pub(super) had_pending_state: bool,
+}
+
+/// Outcome of [`Index::finish_unreached_retire`].
+pub(super) enum UnreachedRetireOutcome {
+    /// Another task reached `run_id` while `retire` was checking SQLite.
+    BecameReached(ReachedRetire),
+    /// Recorded because a SQLite row was deleted or `reach` is in flight.
+    Recorded { first_for_run: bool },
+    /// Neither a SQLite row nor an in-flight `reach` existed.
+    NoOp,
+}
+
+/// RAII guard tracking an in-flight `Sessions::reach` for `run_id` (#1615).
+pub(super) struct ReachGuard {
+    index: Index,
+    run_id: RunId,
+}
+
+impl Drop for ReachGuard {
+    fn drop(&mut self) {
+        if let Some(mut entries) = self.index.entries.lock_on_drop()
+            && let Some(count) = entries.reaching_runs.get_mut(&self.run_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                entries.reaching_runs.remove(&self.run_id);
+            }
+        }
+    }
+}
+
+fn mark_reached_retired(runs: &mut RunSessions, pooled: &SessionId) -> ReachedRetire {
+    runs.pooled_retired.insert(pooled.clone());
+    ReachedRetire {
+        cell: runs.pooled.get(pooled).cloned(),
+        had_pending_state: runs.pooled_states.remove(pooled).is_some(),
+    }
 }
 
 /// Outcome of [`Index::run_ended`].
@@ -94,10 +124,11 @@ pub(super) struct Entries {
     /// (ADRs 0056 and 0085), shared across every `run.upload_file`,
     /// `locator.set_input_files`, and `file_chooser.set_files` call of a Run.
     uploads: BTreeMap<RunId, crate::uploads::RunUploads>,
-    /// Pool Session IDs retired before their Run was reached in this engine,
-    /// drained into `RunSessions::pooled_retired` (and pruned from
-    /// `RunSessions::pooled_states`) if `reach_run` completes later (#1615).
-    pre_reach_retired: BTreeMap<RunId, BTreeSet<SessionId>>,
+    /// Pool Session IDs retired before their live Run was reached, scoped to
+    /// `Option<RunInstance>` and drained on `reach_run` or Run stop (#1615).
+    pub(super) pre_reach_retired: BTreeMap<RunId, (Option<RunInstance>, BTreeSet<SessionId>)>,
+    /// In-flight `Sessions::reach` calls per Run, tracked via [`ReachGuard`].
+    reaching_runs: BTreeMap<RunId, usize>,
 }
 
 impl Entries {
@@ -282,26 +313,75 @@ impl Index {
         Ok(Arc::clone(runs.pooled.entry(pooled.clone()).or_default()))
     }
 
-    /// Marks `pooled` retired in `run_id`, removes any waiting pre-reopen
-    /// `pooled_states` entry, and returns any existing initialization cell so
-    /// [`Sessions::retire`] can serialize with an in-flight `get_or_try_init`
-    /// (#1615).
-    pub(super) fn retire_pool_session(&self, run_id: &RunId, pooled: &SessionId) -> RetirePoolPlan {
+    /// Marks a `Sessions::reach` in flight for `run_id` until the guard drops.
+    pub(super) fn begin_reach(&self, run_id: &RunId) -> ReachGuard {
+        *self
+            .entries()
+            .reaching_runs
+            .entry(run_id.clone())
+            .or_default() += 1;
+        ReachGuard {
+            index: self.clone(),
+            run_id: run_id.clone(),
+        }
+    }
+
+    /// Marks `pooled` retired if `run_id` is already reached (#1615).
+    pub(super) fn retire_if_reached(
+        &self,
+        run_id: &RunId,
+        pooled: &SessionId,
+    ) -> Option<ReachedRetire> {
         let mut entries = self.entries();
-        let Some(runs) = entries.runs.get_mut(run_id) else {
-            entries
-                .pre_reach_retired
-                .entry(run_id.clone())
-                .or_default()
-                .insert(pooled.clone());
-            return RetirePoolPlan::RunNotReached;
+        let runs = entries.runs.get_mut(run_id)?;
+        Some(mark_reached_retired(runs, pooled))
+    }
+
+    /// Completes an unreached `retire` after liveness and SQLite checks (#1615).
+    pub(super) fn finish_unreached_retire(
+        &self,
+        run_id: &RunId,
+        instance: Option<RunInstance>,
+        pooled: &SessionId,
+        deleted_row: bool,
+    ) -> UnreachedRetireOutcome {
+        let mut entries = self.entries();
+        if let Some(runs) = entries.runs.get_mut(run_id) {
+            return UnreachedRetireOutcome::BecameReached(mark_reached_retired(runs, pooled));
+        }
+        if !deleted_row && !entries.reaching_runs.contains_key(run_id) {
+            return UnreachedRetireOutcome::NoOp;
+        }
+        let first_for_run = match entries.pre_reach_retired.get_mut(run_id) {
+            Some((prev_inst, set)) if *prev_inst == instance => {
+                set.insert(pooled.clone());
+                false
+            }
+            _ => {
+                let set = BTreeSet::from([pooled.clone()]);
+                entries
+                    .pre_reach_retired
+                    .insert(run_id.clone(), (instance, set));
+                true
+            }
         };
-        runs.pooled_retired.insert(pooled.clone());
-        let had_pending_state = runs.pooled_states.remove(pooled).is_some();
-        let cell = runs.pooled.get(pooled).cloned();
-        RetirePoolPlan::Reached {
-            cell,
-            had_pending_state,
+        UnreachedRetireOutcome::Recorded { first_for_run }
+    }
+
+    /// Removes `run_id`'s `pre_reach_retired` entry when the Run ends unreached.
+    pub(super) fn remove_pre_reach_retired_if_unreached(
+        &self,
+        run_id: &RunId,
+        instance: Option<&RunInstance>,
+    ) {
+        let mut entries = self.entries();
+        if !entries.runs.contains_key(run_id)
+            && entries
+                .pre_reach_retired
+                .get(run_id)
+                .is_some_and(|(prev_inst, _)| prev_inst.as_ref() == instance)
+        {
+            entries.pre_reach_retired.remove(run_id);
         }
     }
 
@@ -539,6 +619,7 @@ impl Index {
     pub(super) fn reach_run(
         &self,
         run_id: &RunId,
+        instance: Option<&RunInstance>,
         mut runs: RunSessions,
         reopened: Vec<Session>,
     ) -> Option<Vec<(SessionId, Arc<Session>, bool)>> {
@@ -551,7 +632,9 @@ impl Index {
                 drop(runs);
                 return None;
             }
-            if let Some(retired) = entries.pre_reach_retired.remove(run_id) {
+            if let Some((prev_inst, retired)) = entries.pre_reach_retired.remove(run_id)
+                && prev_inst.as_ref() == instance
+            {
                 for id in retired {
                     runs.pooled_states.remove(&id);
                     runs.pooled_retired.insert(id);

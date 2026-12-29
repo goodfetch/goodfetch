@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::run::{RunId, StopReason};
+use goodfetch_protocol::run::{RunId, RunInstance, StopReason};
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
@@ -33,6 +33,7 @@ pub struct RunIdentity(Arc<Identity>, Option<Arc<TaskStarter>>);
 /// What a Run's identity says of it.
 struct Identity {
     id: RunId,
+    run_instance: Option<RunInstance>,
     folder: PathBuf,
     browsers_path: Option<PathBuf>,
     clock: Clock,
@@ -102,6 +103,7 @@ impl RunIdentity {
         let identity = Self(
             Arc::new(Identity {
                 id,
+                run_instance: None,
                 folder,
                 browsers_path: None,
                 clock,
@@ -129,9 +131,25 @@ impl RunIdentity {
         self
     }
 
+    /// Attaches the Run's immutable 128-bit instance ID (`run_instance`) to a
+    /// freshly constructed identity before it is shared.
+    #[must_use]
+    pub(crate) fn with_run_instance(mut self, run_instance: Option<RunInstance>) -> Self {
+        if let Some(identity) = Arc::get_mut(&mut self.0) {
+            identity.run_instance = run_instance;
+        }
+        self
+    }
+
     /// Its Run ID.
     pub fn id(&self) -> &RunId {
         &self.0.id
+    }
+
+    /// Its immutable 128-bit instance ID, when recorded on the Run's state.
+    #[must_use]
+    pub fn run_instance(&self) -> Option<&RunInstance> {
+        self.0.run_instance.as_ref()
     }
 
     /// Its folder, which holds its state and its Run trace.

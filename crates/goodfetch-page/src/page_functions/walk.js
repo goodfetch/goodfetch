@@ -17,7 +17,43 @@
 // `missing`), answered as it is. CDP sends this one function, so its helpers
 // live inside it.
 // eslint-disable-next-line no-unused-vars -- the engine's expression calls it
-async function walk(thunk, argument, given, targets, wrap) {
+async function walk(thunk, argument, given, targets, wrap, trackState) {
+  const snapState = () => {
+    try {
+      const origin = location.origin && location.origin !== "null" ? location.origin : null;
+      const cookie = typeof document.cookie === "string" ? document.cookie : "";
+      const map = { __proto__: null };
+      let count = 0;
+      if (origin !== null) {
+        const len = localStorage.length;
+        for (let i = 0; i < len; i += 1) {
+          const k = localStorage.key(i);
+          if (k !== null) {
+            map[k] = localStorage.getItem(k);
+            count += 1;
+          }
+        }
+      }
+      return { origin, cookie, count, map };
+    } catch {
+      return null;
+    }
+  };
+  const stateChanged = (before) => {
+    const after = snapState();
+    if (before === null || after === null) return before !== after;
+    if (
+      before.origin !== after.origin ||
+      before.cookie !== after.cookie ||
+      before.count !== after.count
+    ) {
+      return true;
+    }
+    for (const k in after.map) {
+      if (before.map[k] !== after.map[k]) return true;
+    }
+    return false;
+  };
   // What a thrown value says: an error of any realm by its name, message
   // and stack, any other value as its text.
   const thrownOf = (error) => {
@@ -38,6 +74,13 @@ async function walk(thunk, argument, given, targets, wrap) {
     }
     target = found.target;
   }
+  const beforeState = trackState ? snapState() : undefined;
+  const finish = (out) => {
+    if (trackState && stateChanged(beforeState)) {
+      out.state_changed = true;
+    }
+    return out;
+  };
   let value;
   try {
     value = thunk();
@@ -47,12 +90,12 @@ async function walk(thunk, argument, given, targets, wrap) {
     if (typeof value === "function") {
       value = await (targets === undefined ? value(argument) : value(target, argument));
     } else if (given) {
-      return { expression: true };
+      return finish({ expression: true });
     } else {
       value = await value;
     }
   } catch (error) {
-    return thrownOf(error);
+    return finish(thrownOf(error));
   }
   const tag = (found) => Object.prototype.toString.call(found).slice(8, -1);
   const constructorOf = (found) => {
@@ -186,10 +229,10 @@ async function walk(thunk, argument, given, targets, wrap) {
   try {
     const copied = copy(value, null);
     if (invalid !== null) {
-      return { invalid };
+      return finish({ invalid });
     }
-    return copied === undefined ? {} : { value: copied };
+    return finish(copied === undefined ? {} : { value: copied });
   } catch (error) {
-    return thrownOf(error);
+    return finish(thrownOf(error));
   }
 }

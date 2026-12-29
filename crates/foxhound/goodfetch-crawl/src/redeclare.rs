@@ -323,6 +323,13 @@ impl Redeclared {
                     return hooks;
                 }
             },
+            None if labels::has_sensitive(&labels) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    "the resumed crawl's sensitive Labels could not be sealed without RunKeys"
+                );
+                return hooks;
+            }
             None => BTreeMap::new(),
         };
         let recorded = hooks.clone();
@@ -532,6 +539,75 @@ mod tests {
             redeclared.claim(&run_id).unwrap().deliver();
             let recorded = redeclared.record(&run_id, &state, None).await;
             assert_eq!(hook_names(&recorded), ["ended"]);
+        });
+    }
+
+    /// `Redeclared::record` fails closed when `keys` is `None` and the staged
+    /// Labels contain a sensitive `cookie_header`, leaving existing `labels`
+    /// rows untouched instead of writing an unsealed redacted row (#1615).
+    #[test]
+    fn record_fails_closed_for_sensitive_labels_without_run_keys() {
+        use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+        use serde_json::json;
+
+        let env = TestEnv::new();
+        goodfetch_test_support::runtime().block_on(async {
+            let (_owner, state) = open_state(&env, "sensitive-no-keys").await;
+            let redeclared = Redeclared::default();
+            let crawls = Crawls::default();
+            let run_id = RunId::parse("sensitive-no-keys").unwrap();
+
+            let initial = BTreeMap::from([("existing".to_owned(), LabelDeclaration::default())]);
+            let initial_write = initial.clone();
+            state
+                .write(move |connection| {
+                    labels::record_with_sealed(connection, &initial_write, &BTreeMap::new())
+                })
+                .await
+                .unwrap();
+
+            let sensitive = BTreeMap::from([(
+                "secret".to_owned(),
+                LabelDeclaration {
+                    payload: None,
+                    settings: json!({
+                        "session": {
+                            "source": {
+                                "kind": "cookie_header",
+                                "header": "sid=must-not-write-unsealed",
+                                "domain": "example.com",
+                            }
+                        }
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                },
+            )]);
+            let resolved =
+                resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+            let payloads = PayloadRules::of(&resolved, &sensitive).unwrap();
+            let pending = redeclared
+                .keep_for_resume(
+                    &run_id,
+                    (Datasets::default(), sensitive, payloads, None),
+                    hook("kept-hook"),
+                    &crawls,
+                )
+                .await
+                .unwrap();
+            pending.commit();
+
+            let recorded = redeclared.record(&run_id, &state, None).await;
+            assert_eq!(hook_names(&recorded), ["kept-hook"]);
+
+            let rows = state.read(labels::read_raw).await.unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "existing labels table must not be overwritten with unsealed sensitive rows: {rows:?}"
+            );
+            assert_eq!(rows[0].0, "existing");
         });
     }
 }

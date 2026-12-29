@@ -3055,3 +3055,648 @@ fn installed_browser_label_preserves_locale_and_machine_binding_across_resume() 
         "mismatched machine must refuse direct-egress installed_browser pool Session with session_bound_to_machine: {outcomes}"
     );
 }
+
+/// Minimal loopback HTTP/1.1 fixture server for R3 real-Chromium persistence
+/// tests: serves deterministic HTML/script/form/302 responses without external
+/// dependencies (#1615).
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback fixture server listens on raw TcpListener/AtomicBool outside the engine (ADR 0060)"
+)]
+struct R3FixtureServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl R3FixtureServer {
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "loopback fixture server listens on raw TcpListener/AtomicBool outside the engine (ADR 0060)"
+    )]
+    fn start() -> Self {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on loopback listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0_u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or_default();
+                        let path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        let cookie_header = req
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("cookie")
+                                    .then(|| v.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+
+                        let response = match path {
+                            "/inline-both" => {
+                                let body = r#"<!doctype html><html><body><script>document.cookie="inline_c=from_script; Path=/";localStorage.setItem("inline_ls","from_script");</script>inline-both</body></html>"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            "/inline-ls-only" => {
+                                let body = r#"<!doctype html><html><body><script>localStorage.setItem("ls_only","from_ls_script");</script>inline-ls-only</body></html>"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            "/gesture-page" => {
+                                let body = concat!(
+                                    "<!doctype html><html><body>",
+                                    r#"<button id="same-doc" type="button" onclick="document.cookie='click_c=same_doc; Path=/';localStorage.setItem('click_ls','same_doc');">Same</button>"#,
+                                    r#"<input id="text-field" type="text" oninput="localStorage.setItem('fill_ls', this.value);" />"#,
+                                    r#"<form method="POST" action="/form-login"><button id="submit-btn" type="submit">Submit</button></form>"#,
+                                    "</body></html>",
+                                );
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            "/form-login" => {
+                                "HTTP/1.1 302 Found\r\nSet-Cookie: form_c=from_form; Path=/; HttpOnly\r\nLocation: /after-form\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                            "/after-form" => {
+                                let body = "<!doctype html><html><body>after-form</body></html>";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            "/redirect-cookie" => {
+                                "HTTP/1.1 302 Found\r\nSet-Cookie: redir_tok=from_302; Path=/; HttpOnly\r\nLocation: /redirect-dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                            "/redirect-dest" => {
+                                let body = "redirect-landed";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            "/check-http-cookie" => {
+                                let body = format!("seen:{cookie_header}");
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Seen-Cookie: {cookie_header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            _ => {
+                                let body = "<!doctype html><html><body>ready</body></html>";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                        };
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.port)
+    }
+}
+
+impl Drop for R3FixtureServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Real-Chromium end-to-end persistence across `kill` + `run.resume` for every
+/// R3 mutation path without needing a follow-up `World::Main` `page.evaluate`:
+/// - Inline `<script>` on page load writing `document.cookie` + `localStorage`
+///   and `localStorage`-only (no HTTP `Set-Cookie`).
+/// - `World::Isolated` `page.evaluate` writing `document.cookie` + `localStorage`.
+/// - Handler gestures: `locator.click` mutating same-document state, text
+///   `locator.fill` triggering `oninput`, and `locator.click` submitting a form
+///   with a 302 `HttpOnly` `Set-Cookie` redirect.
+/// - `page.request` hitting `302 Set-Cookie` -> `200` (no `Set-Cookie` on 200).
+///
+/// Covers: `story:6-255`, `story:5-136`
+#[test]
+fn label_pool_persists_inline_script_isolated_eval_gestures_and_302_request_across_resume() {
+    const LOCAL_HOST: &str = "r3.local.test";
+    let env = TestEnv::new();
+    let server = R3FixtureServer::start();
+
+    let run_settings = json!({
+        "network": { "resolve": { LOCAL_HOST: ["127.0.0.1"] } },
+        "egress": { "private_ranges": [LOCAL_HOST, "127.0.0.1/32"] },
+        "fetch": { "tier": "browser" },
+        "session": { "pool": { "max_size": 1 } },
+        "run_state": { "durability": "full" },
+        "crawl": { "handler": { "concurrency": 1 } },
+    });
+
+    let labels = json!({
+        "inline_both": { "settings": { "session": { "source": null } } },
+        "inline_ls": { "settings": { "session": { "source": null } } },
+        "iso_eval": { "settings": { "session": { "source": null } } },
+        "gestures": { "settings": { "session": { "source": null } } },
+        "req302": { "settings": { "session": { "source": null } } },
+    });
+    let seeds = [
+        // Phase 1 (5 requests mutated before kill):
+        json!({ "url": server.url(LOCAL_HOST, "/inline-both"), "label": "inline_both" }),
+        json!({ "url": server.url(LOCAL_HOST, "/inline-ls-only"), "label": "inline_ls" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=1-iso"), "label": "iso_eval" }),
+        json!({ "url": server.url(LOCAL_HOST, "/gesture-page"), "label": "gestures" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=1-req"), "label": "req302" }),
+        // Phase 2 (5 verification requests after `kill` + `run.resume`):
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=2-both"), "label": "inline_both" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=2-ls"), "label": "inline_ls" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=2-iso"), "label": "iso_eval" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=2-gest"), "label": "gestures" }),
+        json!({ "url": server.url(LOCAL_HOST, "/read?phase=2-req"), "label": "req302" }),
+    ];
+    let run_id = "r3-all-mutation-paths-resume";
+
+    let call_sync = |eng: &mut Attached, id: &str, method: &str, params: &Value| -> Value {
+        eng.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            let reply = eng.next().expect("engine reply");
+            if reply["id"] == id {
+                assert!(reply.get("error").is_none(), "`{method}` failed: {reply}");
+                return reply["result"].clone();
+            }
+        }
+    };
+
+    // Phase 1: complete the 5 mutation requests and kill as soon as request 6 arrives.
+    let mut killed = engine(&env);
+    killed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": labels,
+            "settings": run_settings,
+        },
+    }));
+    let mut seen_before = 0_usize;
+    let mut rpc_seq = 0_u64;
+    while seen_before < 6 {
+        let message = killed.next().expect("engine open before kill");
+        if message["method"] == "crawl_request.handle" {
+            seen_before += 1;
+            if seen_before == 6 {
+                break;
+            }
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"].as_str().unwrap();
+            let page_id = handle["page_id"].clone();
+            match label {
+                // Inline script mutations: handler does ZERO page calls!
+                "inline_both" | "inline_ls" => {}
+                "iso_eval" => {
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "page.evaluate",
+                        &json!({
+                            "page_id": page_id,
+                            "world": "isolated",
+                            "function": "() => { document.cookie = 'iso_c=from_iso; Path=/'; localStorage.setItem('iso_ls', 'from_iso'); return 'ok'; }",
+                        }),
+                    );
+                }
+                "gestures" => {
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.click",
+                        &json!({ "locator": { "page_id": page_id, "selector": "#same-doc" } }),
+                    );
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.fill",
+                        &json!({
+                            "locator": { "page_id": page_id, "selector": "#text-field" },
+                            "value": "typed_val",
+                        }),
+                    );
+                    rpc_seq += 1;
+                    call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "locator.click",
+                        &json!({ "locator": { "page_id": page_id, "selector": "#submit-btn" } }),
+                    );
+                }
+                "req302" => {
+                    rpc_seq += 1;
+                    let resp = call_sync(
+                        &mut killed,
+                        &format!("p1-{rpc_seq}"),
+                        "page.request",
+                        &json!({
+                            "page_id": page_id,
+                            "url": server.url(LOCAL_HOST, "/redirect-cookie"),
+                        }),
+                    );
+                    assert_eq!(
+                        resp["status"],
+                        json!(200),
+                        "redirect-cookie final status: {resp}"
+                    );
+                }
+                other => panic!("unexpected phase 1 label: {other}"),
+            }
+            killed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    }
+    killed.kill();
+
+    // Phase 2: resume and verify every pool Session's cookies and localStorage.
+    let mut resumed = engine(&env);
+    resumed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "run.resume",
+        "params": { "run_id": run_id, "settings": run_settings },
+    }));
+    let mut finish_sent = false;
+    let mut results: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let finished = loop {
+        let message = resumed.next().expect("resumed engine open");
+        if message["id"] == "resume" {
+            assert!(
+                message.get("error").is_none(),
+                "run.resume failed: {message}"
+            );
+            if !finish_sent {
+                finish_sent = true;
+                resumed.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+        } else if message["id"] == "finish" {
+            assert!(
+                message.get("error").is_none(),
+                "run.finish failed: {message}"
+            );
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let page_id = handle["page_id"].clone();
+            rpc_seq += 1;
+            let state = call_sync(
+                &mut resumed,
+                &format!("p2-eval-{rpc_seq}"),
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => ({ cookie: document.cookie, inline_ls: localStorage.getItem('inline_ls'), ls_only: localStorage.getItem('ls_only'), iso_ls: localStorage.getItem('iso_ls'), click_ls: localStorage.getItem('click_ls'), fill_ls: localStorage.getItem('fill_ls') })",
+                }),
+            );
+            let mut record = state["value"].clone();
+            if label == "gestures" || label == "req302" {
+                rpc_seq += 1;
+                let check = call_sync(
+                    &mut resumed,
+                    &format!("p2-req-{rpc_seq}"),
+                    "page.request",
+                    &json!({
+                        "page_id": page_id,
+                        "url": server.url(LOCAL_HOST, "/check-http-cookie"),
+                    }),
+                );
+                let seen_cookie = check["headers"]
+                    .as_object()
+                    .and_then(|hdrs| {
+                        hdrs.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-seen-cookie"))
+                            .and_then(|(_, v)| v.as_str())
+                    })
+                    .unwrap_or_default()
+                    .to_owned();
+                record["http_cookie"] = json!(seen_cookie);
+            }
+            results.insert(label, record);
+            resumed.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        }
+    };
+    assert!(resumed.finished());
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(results.len(), 5, "all 5 pools resumed: {results:?}");
+
+    // 1a: inline `<script>` cookie + localStorage (no HTTP Set-Cookie)
+    let both = &results["inline_both"];
+    assert!(
+        both["cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("inline_c=from_script"),
+        "inline_both lost document.cookie: {both}"
+    );
+    assert_eq!(both["inline_ls"], json!("from_script"), "{both}");
+
+    // 1a: inline `<script>` localStorage-only (no cookie, no Set-Cookie)
+    let ls_only = &results["inline_ls"];
+    assert_eq!(ls_only["ls_only"], json!("from_ls_script"), "{ls_only}");
+
+    // 1b: World::Isolated page.evaluate
+    let iso = &results["iso_eval"];
+    assert!(
+        iso["cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("iso_c=from_iso"),
+        "iso_eval lost document.cookie: {iso}"
+    );
+    assert_eq!(iso["iso_ls"], json!("from_iso"), "{iso}");
+
+    // 1c: Gestures (same-doc click + text fill oninput + form-submit 302 cookie)
+    let gest = &results["gestures"];
+    assert!(
+        gest["cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("click_c=same_doc"),
+        "gestures lost same-doc click cookie: {gest}"
+    );
+    assert_eq!(gest["click_ls"], json!("same_doc"), "{gest}");
+    assert_eq!(gest["fill_ls"], json!("typed_val"), "{gest}");
+    assert!(
+        gest["http_cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("form_c=from_form"),
+        "gestures lost form-submit 302 HttpOnly cookie: {gest}"
+    );
+
+    // 1d: page.request 302 Set-Cookie -> 200 (no Set-Cookie on 200)
+    let req = &results["req302"];
+    assert!(
+        req["http_cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("redir_tok=from_302"),
+        "req302 lost 302 Set-Cookie across resume: {req}"
+    );
+}
+
+/// Atomic 1-transaction initial sealing + fail-closed `run.resume` + clean
+/// missing-KEK failure (ADR 0015; #1615):
+/// - A non-sensitive crawl writes 0 `run_key` rows.
+/// - A sensitive `cookie_header` crawl with a missing KEK fails `crawl.start`
+///   without leaving a persisted `run.sqlite` on disk.
+/// - A sensitive `cookie_header` crawl commits `run_key` and
+///   `labels.sealed_declaration` atomically on start; nulling
+///   `labels.sealed_declaration` makes `run.resume` fail closed instead of
+///   resuming with `[REDACTED]`.
+///
+/// Covers: `story:5-136`, `story:6-255`, `setting:session.source`
+#[test]
+fn atomic_label_sealing_fail_closed_resume_and_missing_kek_start() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+
+    // 1. Non-sensitive crawl creates zero `run_key` rows.
+    {
+        let mut eng = engine(&env);
+        let run_settings = settings(&proving_ground, "http");
+        let finished = crawl_declaring(
+            &mut eng,
+            "non-sensitive-no-run-key",
+            &[seed(&proving_ground, "/corpus/article?n=1", "public")],
+            &json!({ "public": {} }),
+            &run_settings,
+            &mut |_, _| json!({ "result": {} }),
+        );
+        assert!(eng.finished());
+        assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+        let conn = crate::run_file(&env, "non-sensitive-no-run-key");
+        let key_rows: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM run_key")
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            key_rows, 0,
+            "non-sensitive crawl must not create a run_key row"
+        );
+    }
+
+    // 2. Sensitive crawl with missing KEK fails `crawl.start` cleanly without
+    // leaving a persisted `run.sqlite` file on disk.
+    {
+        let mut eng = engine(&env);
+        let mut missing_kek_settings = settings(&proving_ground, "http");
+        missing_kek_settings["run_state"] = json!({
+            "key_reference": "env:GOODFETCH_MISSING_R3_KEK_TEST",
+        });
+        let reply = eng.ask(
+            "start-missing-kek",
+            "crawl.start",
+            &json!({
+                "run_id": "missing-kek-atomic-run",
+                "seeds": [seed(&proving_ground, "/corpus/article?n=1", "header")],
+                "labels": {
+                    "header": {
+                        "settings": {
+                            "session": {
+                                "source": {
+                                    "kind": "cookie_header",
+                                    "header": "who=must-not-persist",
+                                    "domain": HOST,
+                                }
+                            }
+                        }
+                    }
+                },
+                "settings": missing_kek_settings,
+            }),
+        );
+        assert!(
+            reply.get("error").is_some(),
+            "crawl.start with missing KEK must fail: {reply}"
+        );
+        assert!(eng.finished());
+        let run_db = HomeLayout::of(env.home()).run_file("missing-kek-atomic-run");
+        assert!(
+            !run_db.exists(),
+            "failed start with missing KEK must not leave a run.sqlite on disk: {}",
+            run_db.display()
+        );
+    }
+
+    // 3. Sensitive crawl commits `run_key` + `labels.sealed_declaration`
+    // atomically on start; nulling `sealed_declaration` makes `run.resume`
+    // fail closed rather than resuming with `[REDACTED]`.
+    {
+        let run_id = "tampered-unsealed-label-resume";
+        let mut run_settings = settings(&proving_ground, "http");
+        run_settings["run_state"] = json!({ "durability": "full" });
+        run_settings["crawl"] = json!({ "handler": { "concurrency": 1 } });
+
+        let mut killed = engine(&env);
+        killed.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "start-sealed",
+            "method": "crawl.start",
+            "params": {
+                "run_id": run_id,
+                "seeds": [
+                    seed(&proving_ground, "/corpus/article?n=1", "header"),
+                    seed(&proving_ground, "/corpus/article?n=2", "header"),
+                ],
+                "labels": {
+                    "header": {
+                        "settings": {
+                            "session": {
+                                "source": {
+                                    "kind": "cookie_header",
+                                    "header": "who=atomic-sealed-secret",
+                                    "domain": HOST,
+                                }
+                            }
+                        }
+                    }
+                },
+                "settings": run_settings,
+            },
+        }));
+        loop {
+            let msg = killed.next().expect("engine open before kill");
+            if msg["method"] == "crawl_request.handle" {
+                break;
+            }
+        }
+        killed.kill();
+
+        {
+            let conn = crate::run_file(&env, run_id);
+            let key_rows: i64 = conn
+                .prepare_cached("SELECT COUNT(*) FROM run_key")
+                .unwrap()
+                .query_row([], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                key_rows, 1,
+                "sensitive crawl must commit run_key atomically on start"
+            );
+            let (decl, sealed): (String, Option<Vec<u8>>) = conn
+                .prepare_cached(
+                    "SELECT declaration, sealed_declaration FROM labels WHERE name = 'header'",
+                )
+                .unwrap()
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            assert!(
+                decl.contains("[REDACTED]") && !decl.contains("atomic-sealed-secret"),
+                "labels.declaration must redact secret: {decl}"
+            );
+            assert!(
+                sealed.is_some(),
+                "labels.sealed_declaration must be present atomically on start"
+            );
+
+            // Tamper: wipe `sealed_declaration` to simulate an unsealed row.
+            conn.prepare_cached(
+                "UPDATE labels SET sealed_declaration = NULL WHERE name = 'header'",
+            )
+            .unwrap()
+            .execute([])
+            .unwrap();
+        }
+
+        let mut resumed = engine(&env);
+        let reply = resumed.ask(
+            "resume-tampered",
+            "run.resume",
+            &json!({ "run_id": run_id, "settings": run_settings }),
+        );
+        assert!(
+            reply.get("error").is_some(),
+            "run.resume must fail closed when sensitive label has NULL sealed_declaration: {reply}"
+        );
+        assert!(resumed.finished());
+    }
+}

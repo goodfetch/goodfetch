@@ -205,6 +205,9 @@ impl Pages {
             return Err(error);
         }
         staged.commit();
+        if self.sessions.should_persist_pool_session(&page.session) {
+            self.sessions.persist_pool_page_state(&page_id).await;
+        }
         self.sessions
             .persist_page_state(
                 &page,

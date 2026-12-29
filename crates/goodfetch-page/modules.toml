@@ -263,3 +263,7 @@ table = []
 batch = ["fs"]
 fs = []
 stream = ["fs"]
+
+# Which of `recovery`'s own modules may import which.
+[submodules.recovery]
+pool_state = []

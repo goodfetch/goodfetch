@@ -942,6 +942,38 @@ fn new_cookie_param(cookie: NewCookie) -> network::CookieParam {
 }
 
 impl PageDriver {
+    /// Captures the Session's cookies from its browser context in a single
+    /// `Storage.getCookies` command without reading `localStorage` or opening
+    /// a background target (#1615).
+    pub(crate) async fn capture_cookies_only(
+        &self,
+        stored: &BTreeMap<String, Vec<(String, String)>>,
+    ) -> Result<Carried, CallError> {
+        let call = self.browser.opening();
+        let cookies = self
+            .browser
+            .send(
+                None,
+                &storage::GetCookiesParams {
+                    browser_context_id: Some(self.context.clone()),
+                },
+                &call,
+            )
+            .await?
+            .cookies
+            .into_iter()
+            .map(cookie_param)
+            .collect();
+        Ok(Carried::from_captured(
+            cookies,
+            stored
+                .iter()
+                .map(|(origin, items)| (origin.clone(), items.clone()))
+                .collect(),
+            Vec::new(),
+        ))
+    }
+
     /// Captures the Session's cookies from its browser context and refreshes
     /// this page's main-frame origin in `stored`, returning the observed
     /// [`Carried`] state together with the page's current web origin (if any).

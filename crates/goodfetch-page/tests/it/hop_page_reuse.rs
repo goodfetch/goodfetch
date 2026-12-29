@@ -68,6 +68,10 @@ struct HopSpy {
     /// When true, hidden hop responses include a `Set-Cookie` header and
     /// `Storage.getCookies` returns that cookie (#1615).
     send_set_cookie_on_hop: Arc<AtomicBool>,
+    /// When true, the next `Fetch.continueResponse` on a hidden hop page fails
+    /// body loading with `Network.loadingFailed` (`net::ERR_CONNECTION_RESET`)
+    /// so `EnginePendingBody::read` returns `Err` (#1615).
+    fail_body_read_after_continue: Arc<AtomicBool>,
     /// When true, hold `Fetch.continueRequest` on hidden hop pages until
     /// `release_held` is called (used to test concurrent hops in flight).
     hold_hops: Arc<AtomicBool>,
@@ -713,42 +717,59 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
             && let Some(req_id) = params["requestId"].as_str()
             && let Some((frame_id, url, _, true)) = paused.remove(req_id)
         {
-            events.extend([
-                json!({
-                    "method": "Network.responseReceived",
+            if spy
+                .fail_body_read_after_continue
+                .swap(false, Ordering::SeqCst)
+            {
+                events.push(json!({
+                    "method": "Network.loadingFailed",
                     "sessionId": sid,
                     "params": {
                         "requestId": req_id,
-                        "loaderId": url,
                         "timestamp": 0.0,
                         "type": "Document",
-                        "response": {
-                            "url": url,
-                            "status": 200,
-                            "statusText": "OK",
-                            "headers": { "Content-Type": "text/plain" },
-                            "mimeType": "text/plain",
-                            "charset": "utf-8",
-                            "connectionReused": false,
-                            "connectionId": 1,
-                            "encodedDataLength": 12,
-                            "securityState": "insecure",
-                            "fromDiskCache": false,
-                            "fromServiceWorker": false,
+                        "errorText": "net::ERR_CONTENT_DECODING_FAILED",
+                        "canceled": false,
+                    },
+                }));
+            } else {
+                events.extend([
+                    json!({
+                        "method": "Network.responseReceived",
+                        "sessionId": sid,
+                        "params": {
+                            "requestId": req_id,
+                            "loaderId": url,
+                            "timestamp": 0.0,
+                            "type": "Document",
+                            "response": {
+                                "url": url,
+                                "status": 200,
+                                "statusText": "OK",
+                                "headers": { "Content-Type": "text/plain" },
+                                "mimeType": "text/plain",
+                                "charset": "utf-8",
+                                "connectionReused": false,
+                                "connectionId": 1,
+                                "encodedDataLength": 12,
+                                "securityState": "insecure",
+                                "fromDiskCache": false,
+                                "fromServiceWorker": false,
+                            },
+                            "frameId": frame_id,
                         },
-                        "frameId": frame_id,
-                    },
-                }),
-                json!({
-                    "method": "Network.loadingFinished",
-                    "sessionId": sid,
-                    "params": {
-                        "requestId": req_id,
-                        "timestamp": 0.0,
-                        "encodedDataLength": 12.0,
-                    },
-                }),
-            ]);
+                    }),
+                    json!({
+                        "method": "Network.loadingFinished",
+                        "sessionId": sid,
+                        "params": {
+                            "requestId": req_id,
+                            "timestamp": 0.0,
+                            "encodedDataLength": 12.0,
+                        },
+                    }),
+                ]);
+            }
         } else if method == "Fetch.failRequest"
             && let Some(sid) = session_id
             && let Some(req_id) = params["requestId"].as_str()
@@ -2044,6 +2065,66 @@ fn aborted_unread_hop_with_set_cookie_persists_pool_session_cookies() {
                     .count(),
                 1,
                 "unread abort with Set-Cookie must persist cookies via Storage.getCookies"
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+/// When `EnginePendingBody::read` fails with a network error after a response
+/// header carried `Set-Cookie`, the engine still closes the hop page and
+/// persists the Session's updated cookies to `pool_session_state` (#1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn failed_body_read_after_set_cookie_still_persists_pool_session_cookies() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine(
+        home.path(),
+        metrics,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            spy.send_set_cookie_on_hop.store(true, Ordering::SeqCst);
+            spy.fail_body_read_after_continue
+                .store(true, Ordering::SeqCst);
+
+            let call_id = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({
+                        "run_id": RUN,
+                        "url": URL_A,
+                        "pooled": "s-read-err-cookie",
+                        "page_reuse": true,
+                    }),
+                )
+                .await;
+            let reply = client.answer(call_id).await;
+            assert!(
+                reply.get("error").is_some(),
+                "expected body read error after Network.loadingFailed: {reply}"
+            );
+            spy.wait_for_closes(1).await;
+
+            assert_eq!(
+                spy.commands
+                    .lock()
+                    .expect("spy lock")
+                    .iter()
+                    .filter(|m| m.as_str() == "Storage.getCookies")
+                    .count(),
+                1,
+                "failed EnginePendingBody::read after Set-Cookie must still persist cookies via Storage.getCookies"
             );
 
             client.close().await;

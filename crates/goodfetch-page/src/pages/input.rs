@@ -263,6 +263,9 @@ impl Pages {
         }
         sent?;
         if should_persist {
+            if self.sessions.should_persist_pool_session(&page.session) {
+                self.sessions.persist_pool_page_state(page_id).await;
+            }
             self.sessions
                 .persist_page_state(
                     &page,

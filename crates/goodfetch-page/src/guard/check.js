@@ -41,8 +41,9 @@ async function check(
   resolveLocator,
 ) {
   const world = globalThis;
+  const sym = (k) => Symbol.for(`goodfetch.guard.${k}`);
   // The arm's key, in the guard's world's own registry, which no page sees.
-  const ARM = Symbol.for("goodfetch.guard.arm");
+  const ARM = sym("arm");
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
   const WAITS = ["attached", "detached", "visible", "hidden", "count"];
@@ -99,7 +100,7 @@ async function check(
   };
   const query = () => {
     if (handle !== undefined) {
-      const el = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
+      const el = world[sym("targets")]?.get(handle);
       return el?.isConnected ? [el] : [];
     }
     return resolveLocator(document, selector, steps, shown, by, test_id_attribute);
@@ -165,6 +166,9 @@ async function check(
     if (step !== "stable") stable = null;
     return { state: "waiting", step, observed };
   };
+  const uniq = (f) => ({ ...waiting("unique", `${f.length} elements match`), matches: f });
+  const notVis = (el) => waiting("visible", `${describe(el)} is not visible`);
+  const notEn = (el) => waiting("enabled", `${describe(el)} is disabled`);
   const observeStability = (element, box, identity) => {
     const at = boxKey(box);
     const now = performance.now();
@@ -212,7 +216,7 @@ async function check(
     if (action === "detached") {
       return count === 0 ? { state: "ready" } : waiting("detached", `${count} elements match`);
     }
-    if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
+    if (count > 1) return uniq(found);
     const element = found[0];
     if (action === "hidden") {
       return element === undefined || !shown(element)
@@ -220,10 +224,13 @@ async function check(
         : waiting("hidden", `${describe(element)} is visible`);
     }
     if (element === undefined) return waiting("attached", "no element matches");
-    if (action === "visible" && !shown(element))
-      return waiting("visible", `${describe(element)} is not visible`);
+    if (action === "visible" && !shown(element)) return notVis(element);
     return { state: "ready" };
   };
+  const stash = () => {
+    world[_SK] = _ss();
+  };
+  const fin = (b, r = { state: "done" }) => (_sd(b) ? { ...r, state_changed: true } : r);
   const observe = () => {
     let found;
     try {
@@ -240,15 +247,10 @@ async function check(
       return { state: "count", count: found.length };
     }
     if (action === "describe_matches") {
-      return { ...waiting("unique", `${found.length} elements match`), matches: found };
+      return uniq(found);
     }
     if (QUESTIONS.includes(action)) {
-      if (found.length > 1) {
-        return {
-          ...waiting("unique", `${found.length} elements match`),
-          matches: found,
-        };
-      }
+      if (found.length > 1) return uniq(found);
       const visible = found.length === 1 && shown(found[0]);
       return { state: "answer", value: action === "is_visible" ? visible : !visible };
     }
@@ -257,7 +259,7 @@ async function check(
       const last = found.at(-1);
       if (!shown(last)) {
         settle = null;
-        return waiting("visible", `${describe(last)} is not visible`);
+        return notVis(last);
       }
       // Scroll only once the same element has stayed the last match for two
       // frames, so IntersectionObserver sees newly appended items push any
@@ -270,11 +272,7 @@ async function check(
       scrollAlign(last, "start", "nearest");
       return { state: "scrolled" };
     }
-    if (found.length > 1)
-      return {
-        ...waiting("unique", `${found.length} elements match`),
-        matches: found,
-      };
+    if (found.length > 1) return uniq(found);
     const element = found[0];
     const control = retargetLabel(element);
 
@@ -307,12 +305,14 @@ async function check(
 
     // Immediate non-pointer actions.
     if (action === "focus") {
+      const b = _ss();
       element.focus();
-      return { state: "done" };
+      return fin(b);
     }
     if (action === "blur") {
+      const b = _ss();
       element.blur();
-      return { state: "done" };
+      return fin(b);
     }
     if (action === "scroll_into_view_if_needed") {
       const box = firstBox(element);
@@ -334,36 +334,32 @@ async function check(
             height: innerHeight,
           };
         }
+        const b = _ss();
         scrollAlign(element, "center");
+        return fin(b);
       }
       return { state: "done" };
     }
     if (action === "select_text") {
-      if (!force && !shown(control)) {
-        return waiting("visible", `${describe(control)} is not visible`);
-      }
+      if (!force && !shown(control)) return notVis(control);
+      const b = _ss();
       if (control.localName === "input" || control.localName === "textarea") {
         control.focus();
         control.select();
       } else {
         selectContents(control);
       }
-      return { state: "done" };
+      return fin(b);
     }
     if (action === "set_input_files") {
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
-      world[Symbol.for("goodfetch.guard.fileInput")] = control;
+      if (!force && disabled(control)) return notEn(control);
+      world[sym("fileInput")] = control;
+      stash();
       return { state: "file_input_ready" };
     }
     if (action === "select_option") {
-      if (!force && !shown(control)) {
-        return waiting("visible", `${describe(control)} is not visible`);
-      }
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
+      if (!force && !shown(control)) return notVis(control);
+      if (!force && disabled(control)) return notEn(control);
       const opts = [...control.options];
       const matched = [];
       for (const wanted of options ?? []) {
@@ -396,11 +392,10 @@ async function check(
       } else {
         for (const opt of opts) opt.selected = opt === matched[0];
       }
+      const b = _ss();
       emitChange(control);
-      return {
-        state: "selected",
-        values: [...control.selectedOptions].map((opt) => opt.value),
-      };
+      const values = [...control.selectedOptions].map((opt) => opt.value);
+      return fin(b, { state: "selected", values });
     }
 
     // Text / keyboard actions.
@@ -412,12 +407,13 @@ async function check(
     ) {
       const target = action === "fill" || action === "clear" ? control : element;
       if (!force) {
-        if (!shown(target)) return waiting("visible", `${describe(target)} is not visible`);
-        if (disabled(control)) return waiting("enabled", `${describe(control)} is disabled`);
+        if (!shown(target)) return notVis(target);
+        if (disabled(control)) return notEn(control);
         if ((action === "fill" || action === "clear") && !editable(target)) {
           return waiting("editable", `${describe(target)} is not editable`);
         }
       }
+      stash();
       target.focus();
       const frame_url = location.href;
       const password = target.localName === "input" && target.type === "password";
@@ -426,7 +422,7 @@ async function check(
         target.localName === "input" &&
         PICKED.includes(target.type)
       ) {
-        world[Symbol.for("goodfetch.guard.fill")] = target;
+        world[sym("fill")] = target;
         return { state: "focused", set_value: true, frame_url };
       }
       if (action === "fill" || action === "clear") {
@@ -443,12 +439,12 @@ async function check(
     // Pointer actions: `pointer`, `tap`, `hover`, `check`, `uncheck`,
     // `drag_source`, `drag_target`.
     if (!force) {
-      if (!shown(element)) return waiting("visible", `${describe(element)} is not visible`);
+      if (!shown(element)) return notVis(element);
       if (
         (action === "pointer" || action === "tap" || action === "check" || action === "uncheck") &&
         disabled(control)
       ) {
-        return waiting("enabled", `${describe(control)} is disabled`);
+        return notEn(control);
       }
     }
     if (
@@ -480,6 +476,7 @@ async function check(
       }
     }
     if (force) {
+      if (action !== "drag_target" || world[_SK] === undefined) stash();
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };
     }
     const identity = semanticIdentity(element, control);
@@ -541,6 +538,7 @@ async function check(
       }
     }
     if (action === "drag_target") {
+      if (world[_SK] === undefined) stash();
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };
     }
     // Walk every ancestor shadow root to find the outermost closed shadow host
@@ -559,7 +557,7 @@ async function check(
       nextHost = curRoot.host;
       curRoot = curRoot.host.getRootNode();
     }
-    const hook = world[Symbol.for("goodfetch.guard.hook")];
+    const hook = world[sym("hook")];
     const useHook = Boolean(hook?.early && events.every((t) => hook.types.includes(t)));
     const state = {
       intercepted: null,
@@ -638,6 +636,7 @@ async function check(
     // The gesture follows at once; an arm whose call was dropped expires.
     const expiry = setTimeout(() => arm.disarm(), 10000);
     world[ARM] = arm;
+    stash();
     return {
       state: "armed",
       x,

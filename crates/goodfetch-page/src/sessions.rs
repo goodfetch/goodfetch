@@ -445,6 +445,10 @@ struct Session {
     /// `machine_binding`) and `SavedIdentity` pool Sessions survive `run.resume`
     /// without re-reading disk (ADRs 0035, 0056, 0092; #1615).
     pool_identity: Option<PersistedPoolIdentity>,
+    /// Lock-free mirror of whether this pooled Session currently holds saved
+    /// cookie/storage/identity state, read on navigation detection without
+    /// locking `saved_state` (#1615).
+    pool_has_saved_state: crate::sync::AtomicBool,
     /// The current pooled endpoint's revocation and cleanup, awaited before
     /// retirement even if its owner already discarded the handler's Page.
     close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
@@ -534,6 +538,10 @@ impl Session {
             .pool_id
             .as_ref()
             .and_then(|_| PersistedPoolIdentity::from_opened(opened));
+        let has_initial_pool_state = init.pool_id.is_some()
+            && (init.initial_state_durable
+                || carried.is_some_and(|carried| !carried.is_empty())
+                || pool_identity.is_some());
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
             spares: spare_store::SessionSpares::owned(init.owner.state_owner()),
@@ -578,6 +586,7 @@ impl Session {
             identity_narrowing: init.identity.narrowing,
             pool_id: init.pool_id,
             pool_identity,
+            pool_has_saved_state: crate::sync::AtomicBool::new(has_initial_pool_state),
             close_lend: crate::sync::Mutex::new(None),
             external_driver: tokio::sync::OnceCell::new(),
             accepted_consent: Arc::new(Mutex::new(
@@ -1061,6 +1070,9 @@ struct SavedState {
     last_durable: Carried,
     /// Latest snapshot observed from the live browser context.
     latest_observation: Carried,
+    /// Last `document.cookie` string observed inline per origin on pooled
+    /// navigations, used to skip `Storage.getCookies` when unchanged (#1615).
+    last_visible_cookies: BTreeMap<String, String>,
     /// Whether a `pool_session_state` row currently exists in SQLite for this
     /// pooled Session (true when restored or inserted, false when deleted or
     /// never persisted), so retirement deletes persisted rows (including
@@ -1076,6 +1088,7 @@ impl SavedState {
             pending_departed: BTreeSet::new(),
             last_durable: initial.clone(),
             latest_observation: initial,
+            last_visible_cookies: BTreeMap::new(),
             has_persisted_row: true,
         }
     }
@@ -1089,6 +1102,7 @@ impl SavedState {
             pending_departed: BTreeSet::new(),
             last_durable: Carried::default(),
             latest_observation: initial,
+            last_visible_cookies: BTreeMap::new(),
             has_persisted_row: false,
         }
     }
@@ -3402,6 +3416,7 @@ impl Sessions {
                     identity_narrowing: None,
                     pool_id: None,
                     pool_identity: None,
+                    pool_has_saved_state: crate::sync::AtomicBool::new(false),
                     close_lend: crate::sync::Mutex::new(None),
                     external_driver: tokio::sync::OnceCell::new(),
                     accepted_consent: Arc::new(Mutex::new(
@@ -4341,6 +4356,9 @@ async fn write_pool_session_state(
             Ok(()) => {
                 saved.has_persisted_row = false;
                 saved.last_durable = to_persist;
+                saved.last_visible_cookies.clear();
+                open.pool_has_saved_state
+                    .store(false, crate::sync::Ordering::Relaxed);
                 Ok(())
             }
             Err(error) => {
@@ -4369,6 +4387,11 @@ async fn write_pool_session_state(
             tracing::debug!(%error, "could not seal pool Session state");
             SessionPersistenceStage::Encryption
         })?;
+    // Mark conservatively before awaiting so cancelling the future after
+    // `write_deferred` enqueues the INSERT never skips a later DELETE (#1615).
+    saved.has_persisted_row = true;
+    open.pool_has_saved_state
+        .store(true, crate::sync::Ordering::Relaxed);
     let pool_key = pool_id.0.clone();
     let written = open
         .run
@@ -4385,7 +4408,6 @@ async fn write_pool_session_state(
         .await;
     match written {
         Ok(()) => {
-            saved.has_persisted_row = true;
             saved.last_durable = to_persist;
             Ok(())
         }
@@ -4499,6 +4521,127 @@ async fn drop_unapproved_saved_identity_cache(open: &Session, name: &str) {
     {
         tracing::warn!(%error, name = %name, "could not drop unapproved Saved identity cache entries");
     }
+}
+
+/// Inline pool-state observation carried out of navigation detection into
+/// [`Sessions::persist_pool_navigation_state`] (#1615).
+pub(crate) struct PoolNavigationObservation {
+    pub(crate) observed: Option<crate::recovery::ObservedPoolState>,
+    pub(crate) saw_set_cookie: bool,
+    pub(crate) read_ran: bool,
+    pub(crate) program_navigation: bool,
+}
+
+fn storage_items_equal(left: &[(String, String)], right: &[(String, String)]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.is_empty() {
+        return true;
+    }
+    let left_map: BTreeMap<&str, &str> =
+        left.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let right_map: BTreeMap<&str, &str> = right
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    left_map == right_map
+}
+
+/// Completes a crawl pool Session state write after checking consent scope and
+/// dropping unapproved domains (#1615).
+async fn finish_pool_state_write(
+    open: &Session,
+    session: &SessionId,
+    mut to_persist: Carried,
+    saved: &mut SavedState,
+    clear_visible_cookies: bool,
+    kind: &str,
+) {
+    if open.accepted_consent.lock().await.has_unconfirmed_scope() {
+        return;
+    }
+    if clear_visible_cookies {
+        saved.last_visible_cookies.clear();
+    }
+    drop_unapproved_consent_domains(open, &mut to_persist).await;
+    if let Err(stage) = write_session_state(open, to_persist, saved).await {
+        tracing::warn!(
+            run_id = %open.run.identity.id(),
+            session_id = %session.0,
+            ?stage,
+            kind,
+            "could not persist pool Session state"
+        );
+    }
+}
+
+/// Applies an inline `page_check.js` pool-state observation for an origin so
+/// unchanged anonymous pages emit zero extra CDP commands and zero SQLite
+/// writes, `localStorage`-only mutations emit zero extra CDP commands, and
+/// cookie mutations or `Set-Cookie` responses use a single `Storage.getCookies`
+/// (#1615). Returns `true` when `observed` carried an origin and was handled.
+async fn persist_observed_pool_navigation(
+    page: &OpenPage,
+    open: &Session,
+    saved: &mut SavedState,
+    observed: crate::recovery::ObservedPoolState,
+    saw_set_cookie: bool,
+) -> bool {
+    let crate::recovery::ObservedPoolState {
+        origin: Some(origin),
+        cookie,
+        items,
+    } = observed
+    else {
+        return false;
+    };
+    saved.pending_departed.remove(&origin);
+    let prior_items = saved.storage.get(&origin).map_or(&[][..], Vec::as_slice);
+    let storage_changed = !storage_items_equal(prior_items, &items);
+    let cookie_changed = match saved.last_visible_cookies.get(&origin) {
+        Some(prev) => prev != &cookie,
+        None => {
+            !cookie.is_empty()
+                || saved
+                    .latest_observation
+                    .has_js_visible_cookie_for_origin(&origin)
+        }
+    };
+    if !saw_set_cookie && !cookie_changed && !storage_changed && saved.pending_departed.is_empty() {
+        saved.last_visible_cookies.insert(origin, cookie);
+        return true;
+    }
+    if items.is_empty() {
+        saved.storage.remove(&origin);
+    } else {
+        saved.storage.insert(origin.clone(), items);
+    }
+    saved.last_visible_cookies.insert(origin, cookie);
+    let to_persist = if !saw_set_cookie && !cookie_changed && saved.pending_departed.is_empty() {
+        let carried = crate::cdp::carried::Carried::from_captured_storage(
+            saved.latest_observation.clone(),
+            saved
+                .storage
+                .iter()
+                .map(|(o, vals)| (o.clone(), vals.clone()))
+                .collect(),
+        );
+        saved.latest_observation = carried.clone();
+        carried
+    } else {
+        let Ok(carried) = page.driver.capture_cookies_only(&saved.storage).await else {
+            return true;
+        };
+        let Ok(mut drained) = drain_pending_departed(open, saved, carried).await else {
+            return true;
+        };
+        drained.inherit_extra_storage_from(&saved.latest_observation);
+        saved.latest_observation = drained.clone();
+        drained
+    };
+    finish_pool_state_write(open, &page.session, to_persist, saved, false, "navigation").await;
+    true
 }
 
 /// Captures `page`'s cookies and current-origin `localStorage`, then records
@@ -4828,61 +4971,93 @@ impl Sessions {
         pooled: &SessionId,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        match self.index.retire_pool_session(run_id, pooled) {
-            index::RetirePoolPlan::RunNotReached => {
-                // Even before `Sessions::reach` runs on a resumed crawl, clean
-                // up any persisted `pool_session_state` row for `pooled` while
-                // keeping cookieless pool retirement at zero commits (#1615).
-                if let Ok(run) = live(run_id, context).await {
-                    delete_pool_state_row_if_exists(&run, pooled, context).await?;
+        if let Some(reached) = self.index.retire_if_reached(run_id, pooled) {
+            return self
+                .finish_reached_retire(run_id, pooled, reached, context)
+                .await;
+        }
+        let Ok(run) = live(run_id, context).await else {
+            return Ok(());
+        };
+        if run.identity.is_strict_http() {
+            return Ok(());
+        }
+        let deleted = delete_pool_state_row_if_exists(&run, pooled, context).await?;
+        let instance = run.identity.run_instance().cloned();
+        match self
+            .index
+            .finish_unreached_retire(run_id, instance.clone(), pooled, deleted)
+        {
+            index::UnreachedRetireOutcome::BecameReached(reached) => {
+                self.finish_reached_retire(run_id, pooled, reached, context)
+                    .await
+            }
+            index::UnreachedRetireOutcome::Recorded { first_for_run } => {
+                if first_for_run {
+                    let index = self.index.clone();
+                    let id = run.identity.id().clone();
+                    let stopping = run.identity.owner().child_token();
+                    run.identity.spawn(async move {
+                        stopping.cancelled().await;
+                        index.remove_pre_reach_retired_if_unreached(&id, instance.as_ref());
+                    });
                 }
                 Ok(())
             }
-            index::RetirePoolPlan::Reached {
-                cell,
-                had_pending_state,
-            } => {
-                // Serialize with any in-flight `pool_session` `get_or_try_init`
-                // without starting a new open.
-                let position = match cell {
-                    Some(cell) => cell
-                        .get_or_try_init(|| async { Err::<u32, ()>(()) })
-                        .await
-                        .ok()
-                        .copied()
-                        .or_else(|| self.index.pool_session_registered_position(run_id, pooled)),
-                    None => self.index.pool_session_registered_position(run_id, pooled),
-                };
-                if let Some(position) = position {
-                    let session = session_id(run_id, position);
-                    if let Some(open) = self.index.session(&session) {
-                        drain_active_lend(&open).await?;
-                        let effect = match open.life.apply(SessionEvent::Retire, None) {
-                            Ok(effect) => effect,
-                            Err(error) => {
-                                self.index.unretire_pool_session(run_id, pooled);
-                                return Err(error);
-                            }
-                        };
-                        self.end_session(&open, &session, effect, context).await?;
-                        // Also clear persisted state when `effect` was `Nothing`
-                        // (e.g. Session was already `Crashed` when retired).
-                        delete_pool_session_state_if_persisted(&open)
-                            .await
-                            .map_err(|error| unavailable_state(&open.run, &error, context))?;
-                        return Ok(());
+            index::UnreachedRetireOutcome::NoOp => Ok(()),
+        }
+    }
+
+    async fn finish_reached_retire(
+        &self,
+        run_id: &RunId,
+        pooled: &SessionId,
+        reached: index::ReachedRetire,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        let index::ReachedRetire {
+            cell,
+            had_pending_state,
+        } = reached;
+        // Serialize with any in-flight `pool_session` `get_or_try_init`
+        // without starting a new open.
+        let position = match cell {
+            Some(cell) => cell
+                .get_or_try_init(|| async { Err::<u32, ()>(()) })
+                .await
+                .ok()
+                .copied()
+                .or_else(|| self.index.pool_session_registered_position(run_id, pooled)),
+            None => self.index.pool_session_registered_position(run_id, pooled),
+        };
+        if let Some(position) = position {
+            let session = session_id(run_id, position);
+            if let Some(open) = self.index.session(&session) {
+                drain_active_lend(&open).await?;
+                let effect = match open.life.apply(SessionEvent::Retire, None) {
+                    Ok(effect) => effect,
+                    Err(error) => {
+                        self.index.unretire_pool_session(run_id, pooled);
+                        return Err(error);
                     }
-                }
-                // Pre-reopen retire or in-flight open aborted on `pooled_retired`:
-                // remove any persisted SQLite row when `pooled_states` held one.
-                if had_pending_state && let Ok(run) = live(run_id, context).await {
-                    delete_pool_state_row(&run, pooled)
-                        .await
-                        .map_err(|error| unavailable_state(&run, &error, context))?;
-                }
-                Ok(())
+                };
+                self.end_session(&open, &session, effect, context).await?;
+                // Also clear persisted state when `effect` was `Nothing`
+                // (e.g. Session was already `Crashed` when retired).
+                delete_pool_session_state_if_persisted(&open)
+                    .await
+                    .map_err(|error| unavailable_state(&open.run, &error, context))?;
+                return Ok(());
             }
         }
+        // Pre-reopen retire or in-flight open aborted on `pooled_retired`:
+        // remove any persisted SQLite row when `pooled_states` held one.
+        if had_pending_state && let Ok(run) = live(run_id, context).await {
+            delete_pool_state_row(&run, pooled)
+                .await
+                .map_err(|error| unavailable_state(&run, &error, context))?;
+        }
+        Ok(())
     }
 
     /// Ends the Session `open`, whose table answered `effect` to its
@@ -5134,10 +5309,168 @@ impl Sessions {
         })
     }
 
+    /// Whether `session` is a serving pooled Session whose cookies and storage
+    /// are persisted to `pool_session_state` (#1615).
+    pub(crate) fn should_persist_pool_session(&self, session: &SessionId) -> bool {
+        self.index
+            .session(session)
+            .is_some_and(|open| open.life.pooled() && should_persist_session(&open))
+    }
+
+    /// Lock-free query for `page_check.js`: returns `Some(has_saved_state)`
+    /// when `session` is a serving pooled Session that should observe
+    /// `document.cookie` and `localStorage` inline, or `None` otherwise (#1615).
+    pub(crate) fn pool_state_observation(&self, session: &SessionId) -> Option<bool> {
+        let open = self.index.session(session)?;
+        if open.life.pooled() && should_persist_session(&open) {
+            Some(
+                open.pool_has_saved_state
+                    .load(crate::sync::Ordering::Relaxed),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn persistable_pool_page(
+        &self,
+        page_id: &PageId,
+        allow_navigating: bool,
+    ) -> Option<(OpenPage, Arc<Session>)> {
+        let page = self.index.page(page_id)?;
+        let open = self.index.session(&page.session)?;
+        if !open.life.pooled()
+            || !should_persist_session(&open)
+            || !page.life.open()
+            || page.driver.is_lost()
+            || (!allow_navigating && page.life.navigating())
+        {
+            return None;
+        }
+        Some((page, open))
+    }
+
+    /// Persists a crawl pool Session's state after a settled navigation using
+    /// the inline `page_check.js` observation so unchanged anonymous pages do
+    /// zero extra CDP commands and zero SQLite writes, `localStorage`-only
+    /// mutations persist with zero extra CDP commands, and cookie mutations or
+    /// `Set-Cookie` responses use a single `Storage.getCookies` (#1615).
+    pub(crate) fn persist_pool_navigation_state<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        page_url: Option<&'a str>,
+        observation: PoolNavigationObservation,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some((page, open)) = self.persistable_pool_page(page_id, false) else {
+                return;
+            };
+            let PoolNavigationObservation {
+                observed,
+                saw_set_cookie,
+                read_ran,
+                program_navigation,
+            } = observation;
+            let current_origin = observed
+                .as_ref()
+                .and_then(|obs| obs.origin.clone())
+                .or_else(|| {
+                    page_url
+                        .and_then(|url| url::Url::parse(url).ok())
+                        .map(|parsed| parsed.origin().ascii_serialization())
+                        .filter(|origin| origin != "null")
+                });
+            let mut saved = open.saved_state.lock().await;
+            if !open.life.serves() {
+                return;
+            }
+            let previous_origin = {
+                let mut slot = page.last_origin.lock();
+                let prev = slot.clone();
+                if current_origin.is_some() {
+                    (*slot).clone_from(&current_origin);
+                }
+                prev
+            };
+            if let Some(departed) = previous_origin
+                && current_origin.as_deref() != Some(departed.as_str())
+                && (program_navigation
+                    || open
+                        .pool_has_saved_state
+                        .load(crate::sync::Ordering::Relaxed))
+            {
+                saved.pending_departed.insert(departed);
+            }
+            if let Some(observed) = observed
+                && persist_observed_pool_navigation(
+                    &page,
+                    &open,
+                    &mut saved,
+                    observed,
+                    saw_set_cookie,
+                )
+                .await
+            {
+                return;
+            }
+            if !saw_set_cookie
+                && saved.pending_departed.is_empty()
+                && (read_ran || !program_navigation)
+            {
+                return;
+            }
+            let Ok(to_persist) = capture_page_with_departed(&open, &page, &mut saved).await else {
+                return;
+            };
+            finish_pool_state_write(
+                &open,
+                &page.session,
+                to_persist,
+                &mut saved,
+                true,
+                "navigation",
+            )
+            .await;
+        })
+    }
+
+    /// Captures and persists a pooled Session's cookies for `page_id` via
+    /// `Storage.getCookies` alone (1 CDP command, skipping `READ_PAGE_STORAGE`
+    /// and opening no background target), used by `Opener::release` /
+    /// `Opener::close` when a post-navigation `Set-Cookie` arrived (#1615).
+    pub(crate) fn persist_pool_session_cookies_for_page<'a>(
+        &'a self,
+        page_id: &'a PageId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some((page, open)) = self.persistable_pool_page(page_id, true) else {
+                return;
+            };
+            let mut saved = open.saved_state.lock().await;
+            if !open.life.serves() {
+                return;
+            }
+            let Ok(mut to_persist) = page.driver.capture_cookies_only(&saved.storage).await else {
+                return;
+            };
+            to_persist.inherit_extra_storage_from(&saved.latest_observation);
+            saved.latest_observation = to_persist.clone();
+            finish_pool_state_write(
+                &open,
+                &page.session,
+                to_persist,
+                &mut saved,
+                true,
+                "page cookies",
+            )
+            .await;
+        })
+    }
+
     /// Captures and persists a crawl pool Session's cookies and current-origin
     /// `localStorage` from `page_id` to `pool_session_state` (ADRs 0056, 0092;
     /// #1615). Triggered only on cookie/storage mutations (`Set-Cookie`
-    /// responses, main-world `page.evaluate`, `page.local_storage` writes,
+    /// responses, `page.evaluate`, `page.local_storage` writes, gestures,
     /// program `page.goto`, and login-recovery success), issuing zero CDP
     /// commands on clean/anonymous pool page releases (ADR 0140, ADR 0143).
     pub(crate) fn persist_pool_page_state<'a>(
@@ -5145,40 +5478,18 @@ impl Sessions {
         page_id: &'a PageId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let Some(page) = self.index.page(page_id) else {
+            let Some((page, open)) = self.persistable_pool_page(page_id, false) else {
                 return;
             };
-            let Some(open) = self.index.session(&page.session) else {
-                return;
-            };
-            if !open.life.pooled()
-                || !should_persist_session(&open)
-                || !page.life.open()
-                || page.driver.is_lost()
-                || page.life.navigating()
-            {
-                return;
-            }
             let mut saved = open.saved_state.lock().await;
             if !open.life.serves() {
                 return;
             }
-            let Ok(mut to_persist) = capture_page_with_departed(&open, &page, &mut saved).await
-            else {
+            let Ok(to_persist) = capture_page_with_departed(&open, &page, &mut saved).await else {
                 return;
             };
-            if open.accepted_consent.lock().await.has_unconfirmed_scope() {
-                return;
-            }
-            drop_unapproved_consent_domains(&open, &mut to_persist).await;
-            if let Err(stage) = write_session_state(&open, to_persist, &mut saved).await {
-                tracing::warn!(
-                    run_id = %open.run.identity.id(),
-                    session_id = %page.session.0,
-                    ?stage,
-                    "could not persist pool Session page state"
-                );
-            }
+            finish_pool_state_write(&open, &page.session, to_persist, &mut saved, true, "page")
+                .await;
         })
     }
 
@@ -5204,9 +5515,6 @@ impl Sessions {
             let Ok(Some(live)) = open.seat.capture_carried_if_seated().await else {
                 return;
             };
-            if open.accepted_consent.lock().await.has_unconfirmed_scope() {
-                return;
-            }
             for (origin, items) in live.storage_map() {
                 if !items.is_empty() {
                     saved.storage.insert(origin, items);
@@ -5222,15 +5530,15 @@ impl Sessions {
             );
             to_persist.inherit_extra_storage_from(&saved.latest_observation);
             saved.latest_observation = to_persist.clone();
-            drop_unapproved_consent_domains(&open, &mut to_persist).await;
-            if let Err(stage) = write_session_state(&open, to_persist, &mut saved).await {
-                tracing::warn!(
-                    run_id = %open.run.identity.id(),
-                    session_id = %session.0,
-                    ?stage,
-                    "could not persist pool Session cookies after browser_fetch"
-                );
-            }
+            finish_pool_state_write(
+                &open,
+                session,
+                to_persist,
+                &mut saved,
+                true,
+                "browser_fetch cookies",
+            )
+            .await;
         })
     }
 
@@ -6015,6 +6323,7 @@ impl Sessions {
         if self.index.has_run(run.identity.id()) {
             return Ok(());
         }
+        let _reaching = self.index.begin_reach(run.identity.id());
         let recorded = recorded_sessions(run, context).await?;
         let (pool, losses) = self.new_pool(run, context);
         let evicting_spares = EvictingSpares::default();
@@ -6070,7 +6379,12 @@ impl Sessions {
             }
             reopened.push(open);
         }
-        let Some(registered) = self.index.reach_run(run.identity.id(), runs, reopened) else {
+        let Some(registered) = self.index.reach_run(
+            run.identity.id(),
+            run.identity.run_instance(),
+            runs,
+            reopened,
+        ) else {
             return Ok(());
         };
         let mut needs_external_driver = Vec::new();
@@ -7241,12 +7555,13 @@ async fn delete_pool_state_row(run: &BrowserRun, pool_id: &SessionId) -> Result<
 }
 
 /// Deletes `pool_id`'s row from `pool_session_state` only when it currently
-/// exists, keeping cookieless pool retirement at zero commits before `reach`.
+/// exists, returning whether a row was deleted and keeping cookieless pool
+/// retirement at zero commits before `reach`.
 async fn delete_pool_state_row_if_exists(
     run: &Arc<BrowserRun>,
     pool_id: &SessionId,
     context: &CallContext,
-) -> Result<(), CallError> {
+) -> Result<bool, CallError> {
     let pool_key = pool_id.0.clone();
     let exists: bool = run
         .state
@@ -7265,7 +7580,7 @@ async fn delete_pool_state_row_if_exists(
             .await
             .map_err(|error| unavailable_state(run, &error, context))?;
     }
-    Ok(())
+    Ok(exists)
 }
 
 /// Deletes a pooled Session's `pool_session_state` row if one was persisted,
@@ -7285,6 +7600,9 @@ async fn delete_pool_session_state_if_persisted(open: &Session) -> Result<(), Ru
     delete_pool_state_row(&open.run, pool_id).await?;
     saved.has_persisted_row = false;
     saved.last_durable = Carried::default();
+    saved.last_visible_cookies.clear();
+    open.pool_has_saved_state
+        .store(false, crate::sync::Ordering::Relaxed);
     Ok(())
 }
 
@@ -7877,6 +8195,7 @@ async fn reopened_session(
         identity_narrowing,
         pool_id: None,
         pool_identity: None,
+        pool_has_saved_state: crate::sync::AtomicBool::new(false),
         close_lend: crate::sync::Mutex::new(None),
         external_driver: tokio::sync::OnceCell::new(),
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),

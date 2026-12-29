@@ -55,10 +55,9 @@ use goodfetch_engine::run::{
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
-    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RecordedResume, ReopenRedeclared,
-    RunError, RunKeyError, Start, StartError, Started,
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, InitializeSealed, RecordedResume,
+    ReopenRedeclared, RunError, Start, StartError, Started,
 };
-use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
@@ -82,8 +81,8 @@ use goodfetch_protocol::foxhound::settings::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_NOT_FOUND, RunDetails, RunId, RunKind, RunParams, RunReport, RunStarted,
-    RunWarning, StartInput, StartedAs,
+    Lifecycle, RUN_NOT_FOUND, RUN_STATE_UNAVAILABLE, RunDetails, RunId, RunKind, RunParams,
+    RunReport, RunStarted, RunWarning, StartInput, StartedAs,
 };
 use goodfetch_protocol::settings::{RunOrigin, SettingsLayer, TIMEOUT_RUN, WeakenedSetting};
 use goodfetch_protocol::site_preferences::{
@@ -1166,15 +1165,27 @@ fn reopen_check(
     {
         return Ok(Err(error));
     }
+    let declared = if redeclared.labels {
+        BTreeMap::new()
+    } else {
+        match labels::read_for_reopen(connection)? {
+            Ok(declared) => declared,
+            Err(message) => {
+                return Ok(Err(CallError::new(
+                    &RUN_STATE_UNAVAILABLE,
+                    message,
+                    &RunDetails {
+                        run_id: run_id.clone(),
+                        path: None,
+                    },
+                )));
+            }
+        }
+    };
     if let Some(settings) = settings {
         if let Err(error) = delivery::check_websub_listener(settings) {
             return Ok(Err(error));
         }
-        let declared = if redeclared.labels {
-            BTreeMap::new()
-        } else {
-            labels::read(connection)?
-        };
         if let Err(error) = servable::check_reopen_settings(settings, &declared, None) {
             return Ok(Err(error));
         }
@@ -1739,7 +1750,7 @@ struct OpenAndFinishStartArgs {
 async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
     let keys = args.context.runs().keys(args.budget.settings.resolved());
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
-    let init = initialize(InitializeArgs {
+    let init_args = InitializeArgs {
         invariants: args.invariants,
         declared: args.declarations.declared.clone(),
         datasets: args.datasets,
@@ -1751,7 +1762,23 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         membership_writer: args.unpacked.membership_writer,
         kept_answers: Arc::clone(&new_answers),
         batch_start: args.batch_start,
-    });
+    };
+    let (initialize, initialize_sealed) = if labels::has_sensitive(&init_args.declared) {
+        (
+            None,
+            Some(
+                Box::new(move |sealer: &goodfetch_engine::runs::InitialSeal<'_>| {
+                    let ciphertexts = labels::seal_map_initial(sealer, &init_args.declared)?;
+                    Ok(initialize_with_sealed(init_args, ciphertexts))
+                }) as InitializeSealed,
+            ),
+        )
+    } else {
+        (
+            Some(initialize_with_sealed(init_args, BTreeMap::new())),
+            None,
+        )
+    };
     let started = open_crawl_run(OpenCrawlRunArgs {
         context: &args.context,
         run_id: args.run_id,
@@ -1761,7 +1788,8 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         timeout: args.budget.timeout,
         settings: &args.budget.settings,
         avoid_trap_links: &args.avoid_trap_links,
-        init,
+        initialize,
+        initialize_sealed,
         extra_limit_scopes: args.unpacked.extra_limit_scopes,
     })
     .await?;
@@ -1888,7 +1916,8 @@ struct OpenCrawlRunArgs<'a> {
     timeout: Option<Duration>,
     settings: &'a RunSettings,
     avoid_trap_links: &'a labels::TrapLinksAvoidance,
-    init: Initialize,
+    initialize: Option<Initialize>,
+    initialize_sealed: Option<InitializeSealed>,
     extra_limit_scopes: Vec<goodfetch_protocol::run::LimitScope>,
 }
 
@@ -1902,7 +1931,8 @@ async fn open_crawl_run(args: OpenCrawlRunArgs<'_>) -> Result<Started, CallError
         timeout,
         settings,
         avoid_trap_links,
-        init,
+        initialize,
+        initialize_sealed,
         extra_limit_scopes,
     } = args;
     let weakened = weakened_settings(settings.resolved(), avoid_trap_links);
@@ -1916,7 +1946,8 @@ async fn open_crawl_run(args: OpenCrawlRunArgs<'_>) -> Result<Started, CallError
                 needs: Product::Foxhound,
                 inputs,
                 ended_by: DRIVING.ended_by,
-                initialize: Some(init),
+                initialize,
+                initialize_sealed,
                 policy_version: settings.resolved().policy_version().map(str::to_owned),
                 weakened,
                 binding: None,
@@ -2091,7 +2122,6 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 opening: declarations.opening,
                 partition,
                 tiers,
-                declared: declarations.declared,
                 labels: declarations.labels,
                 crawl: declarations.crawl,
                 hooks: declarations.hooks,
@@ -2313,7 +2343,6 @@ struct StartNewArgs<'a> {
     opening: Datasets,
     partition: PartitionTarget,
     tiers: FetchTiers,
-    declared: BTreeMap<String, LabelDeclaration>,
     labels: labels::Declared,
     crawl: Option<CodeFreeCrawl>,
     hooks: Vec<CrawlHookDeclaration>,
@@ -2341,7 +2370,6 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
                 start_resume_attach: _,
             },
         tiers,
-        declared,
         labels,
         crawl,
         hooks,
@@ -2365,7 +2393,6 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         &own_sinks,
     )
     .await?;
-    seal_sensitive_labels(&run, &declared).await?;
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {
@@ -2410,39 +2437,6 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         seeds,
         partitions: Vec::new(),
     })
-}
-
-/// Seals any Label declarations carrying sensitive `session.source` /
-/// `session.pool.sources` fields under `run`'s data key, failing `run` cleanly
-/// if sealing fails (ADRs 0015, 0056; #1615).
-async fn seal_sensitive_labels(
-    run: &CrawlRun,
-    declared: &BTreeMap<String, LabelDeclaration>,
-) -> Result<(), CallError> {
-    let Err(error) = labels::seal_sensitive(run.state(), run.keys(), declared).await else {
-        return Ok(());
-    };
-    let call_error = match error {
-        RunKeyError::Secret(secret) => secret_error(&secret),
-        RunKeyError::State(state_err) => CallError::new(
-            &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
-            format!("Could not seal sensitive Label declarations: {state_err}"),
-            &RunDetails {
-                run_id: run.identity().id().clone(),
-                path: Some(run.identity().folder().display().to_string()),
-            },
-        ),
-        RunKeyError::Key(key_err) => CallError::new(
-            &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
-            format!("Could not seal sensitive Label declarations: {key_err}"),
-            &RunDetails {
-                run_id: run.identity().id().clone(),
-                path: Some(run.identity().folder().display().to_string()),
-            },
-        ),
-    };
-    run.end(delivery::failed(run.identity(), &call_error)).await;
-    Err(call_error)
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task
@@ -2628,7 +2622,10 @@ struct InitializeArgs {
 /// code-free extraction or declaration and Hooks in code, then its
 /// `admitted` seeds, keyed with `keys` when its gates key work items and
 /// under the `seeding` egress policy.
-fn initialize(args: InitializeArgs) -> Initialize {
+fn initialize_with_sealed(
+    args: InitializeArgs,
+    sealed_labels: BTreeMap<String, goodfetch_engine::run_key::Sealed>,
+) -> Initialize {
     let InitializeArgs {
         invariants,
         declared,
@@ -2644,7 +2641,7 @@ fn initialize(args: InitializeArgs) -> Initialize {
     } = args;
     Box::new(move |connection| {
         invariants.record(connection)?;
-        labels::record(connection, &declared)?;
+        labels::record_with_sealed(connection, &declared, &sealed_labels)?;
         datasets.record(connection)?;
         code_free::record(connection, recording.as_ref())?;
         hooks::record(connection, &hooks)?;

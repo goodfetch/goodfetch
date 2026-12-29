@@ -30,8 +30,13 @@
 //! popup's opener or a redirect, is judged the same way by the call that
 //! waited for its navigation, or by the page's next call.
 
+mod pool_state;
+
 use std::sync::Arc;
 use std::time::Duration;
+
+use self::pool_state::PoolStateDetect;
+pub(crate) use self::pool_state::{ObservedPoolState, PoolStateWatch};
 
 use crate::sync::{Ordering, StaticAtomicU8 as AtomicU8};
 
@@ -314,6 +319,9 @@ struct Read {
     /// when requested (ADR 0119).
     #[serde(default)]
     encoding: Option<String>,
+    /// Inline pool Session cookie/storage observation when requested (#1615).
+    #[serde(default)]
+    pool_state: Option<ObservedPoolState>,
 }
 
 /// How a navigation's composed detection read checks the Consent prompt runner
@@ -340,6 +348,7 @@ pub(crate) struct DetectionPlan<'a> {
     pub(crate) consent: ConsentCheck<'a>,
     pub(crate) read_encoding: bool,
     pub(crate) loader: Option<&'a str>,
+    pub(crate) pool_state: PoolStateWatch,
 }
 
 /// The result of a navigation's one composed detection read (ADR 0140's C4).
@@ -380,6 +389,17 @@ impl NavigationRead {
     pub(crate) fn take_encoding(&mut self) -> Option<String> {
         self.read.encoding.take()
     }
+
+    /// Whether `page_check.js` executed for this navigation.
+    pub(crate) fn ran(&self) -> bool {
+        self.ran
+    }
+
+    /// Takes the inline pool Session cookie/storage observation read inside
+    /// `page_check.js`, if any (#1615).
+    pub(crate) fn take_pool_state(&mut self) -> Option<ObservedPoolState> {
+        self.read.pool_state.take()
+    }
 }
 
 /// Borrowed wall-detection rules serialized directly into `page_check.js`'s
@@ -400,6 +420,8 @@ struct DetectArgument<'a> {
     wall_rules: Option<WallRules<'a>>,
     check_consent: bool,
     read_encoding: bool,
+    #[serde(flatten)]
+    pool_state: PoolStateDetect,
 }
 
 /// Runs a navigation's one composed detection read for `judging` and
@@ -490,6 +512,7 @@ pub(crate) async fn detect(
         wall_rules,
         check_consent,
         read_encoding: plan.read_encoding,
+        pool_state: plan.pool_state.into(),
     };
     // A navigation's judgement, the Page's own work: no call's read.
     let read = Reads::of(CdpPage::of(judging.driver))
@@ -806,6 +829,7 @@ pub(crate) async fn is_login_page_for_refetch(
         wall_rules: None,
         check_consent: false,
         read_encoding: false,
+        pool_state: PoolStateDetect::default(),
     };
     let Ok(Some(read)) = Reads::of(CdpPage::of(driver))
         .in_page_if_readable::<_, Read>(READ, &argument, "wall.refetch_login_check")
@@ -838,6 +862,7 @@ async fn read_robots(judging: &Judging<'_>) -> Result<Vec<String>, CallError> {
         wall_rules: None,
         check_consent: false,
         read_encoding: false,
+        pool_state: PoolStateDetect::default(),
     };
     let read = Reads::of(CdpPage::of(judging.driver))
         .in_page_if_readable::<_, Read>(READ, &argument, judging.operation.unwrap_or(NEXT_CALL))

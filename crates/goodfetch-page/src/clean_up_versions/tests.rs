@@ -470,6 +470,7 @@ async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
                                     inputs: BTreeMap::new(),
                                     ended_by: EndedBy::Driver,
                                     initialize: None,
+                                    initialize_sealed: None,
                                     policy_version: None,
                                     weakened: Vec::new(),
                                     binding: None,

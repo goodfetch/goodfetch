@@ -186,10 +186,11 @@ use crate::robots_txt::OwnCopies;
 use crate::run_files::{self, KeepError, KeptExport, RunFiles};
 use crate::run_identity::{self, RunIdentity, StopAsker};
 use crate::run_index::RunIndex;
-use crate::run_key::{KeyError, RunKey, StoredKey};
+use crate::run_key::{KeyError, RunKey, Sealed, StoredKey};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
-    Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
+    Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, SecretColumn,
+    Syncing,
 };
 use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
@@ -459,6 +460,53 @@ pub(crate) type ForwardAnswer<'a> = Pin<Box<dyn Future<Output = ForwardedCall> +
 /// transaction that records the Run.
 pub type Initialize = Box<dyn FnOnce(&Connection) -> rusqlite::Result<()> + Send>;
 
+/// Synchronous sealer passed to [`InitializeSealed`] inside `Opening::begin`
+/// so initial secret columns commit in the same SQLite transaction as `runs`
+/// and `run_key` (ADR 0015; #1615).
+pub struct InitialSeal<'a> {
+    key: Option<&'a RunKey>,
+}
+
+impl<'a> InitialSeal<'a> {
+    pub(super) const fn with_key(key: &'a RunKey) -> Self {
+        Self { key: Some(key) }
+    }
+
+    pub(super) const fn unsealed() -> Self {
+        Self { key: None }
+    }
+
+    /// Seals `plaintext` for `column` and `row` under the starting Run's data
+    /// key, or returns an unsealed payload when `security.field_encryption` is
+    /// off (ADR 0016).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunKey::seal`].
+    pub fn seal(
+        &self,
+        column: &SecretColumn,
+        row: &str,
+        plaintext: &[u8],
+    ) -> Result<Sealed, KeyError> {
+        match self.key {
+            Some(key) => Ok(Sealed::new(key.seal(
+                column.table,
+                column.column,
+                row,
+                plaintext,
+            )?)),
+            None => Ok(Sealed::unsealed(plaintext)),
+        }
+    }
+}
+
+/// Builds a new Run's initial row writer after sealing any sensitive columns
+/// under the Run's newly generated data key so `runs`, `run_key`, and sealed
+/// declarations commit in one atomic SQLite transaction (ADR 0015; #1615).
+pub type InitializeSealed =
+    Box<dyn FnOnce(&InitialSeal<'_>) -> Result<Initialize, KeyError> + Send>;
+
 /// Who ends a Run that finishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndedBy {
@@ -570,6 +618,10 @@ pub struct Start {
     pub ended_by: EndedBy,
     /// Its first rows of the composition's tables.
     pub initialize: Option<Initialize>,
+    /// Sealed initial row writer run inside the same initial SQLite
+    /// transaction as `runs` and `run_key` when a start declares sensitive
+    /// columns (ADR 0015; #1615).
+    pub initialize_sealed: Option<InitializeSealed>,
     /// The version of the Operator policy its settings resolved under,
     /// which its Run report names (ADR 0028).
     pub policy_version: Option<String>,
@@ -6908,17 +6960,21 @@ impl Registry {
     /// the registry alone sets. Its charging has read nothing yet: a new
     /// Run takes the one its start read its Limits with, and a resumed one
     /// reads them next.
-    fn new_run(&mut self, args: NewRunArgs<'_>) -> (LiveRun, watch::Sender<bool>) {
-        let folder = &self.folder(args.run_id);
-        let progress = self.progress(
+    fn live_progress(&mut self, args: &NewRunArgs<'_>) -> Progress {
+        self.progress(
             args.run_id,
             Progressing::live(
                 args.state.epoch(),
                 Lifecycle::Running,
                 None,
-                args.run_instance,
+                args.run_instance.clone(),
             ),
-        );
+        )
+    }
+
+    fn new_run(&mut self, args: NewRunArgs<'_>) -> (LiveRun, watch::Sender<bool>) {
+        let folder = &self.folder(args.run_id);
+        let progress = self.live_progress(&args);
         let resolved = args.settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
@@ -6938,6 +6994,7 @@ impl Registry {
         });
         let (identity, stop) = self.build_run_identity(
             args.run_id,
+            args.run_instance,
             folder,
             args.settings,
             args.tags,
@@ -6984,31 +7041,34 @@ impl Registry {
             sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
             behind_gateway: args.behind_gateway,
         });
-        let run = LiveRun {
-            shared: Arc::new(Shared {
-                stop,
-                essential_write_failed,
-                end,
-                plugins,
-                charging,
-                keys,
-                warnings,
-                governor,
-                progress,
-                politeness,
-                own_robots_txt: OwnCopies::new(args.state.clone()),
-                files,
-                trace,
-                entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
-                send_window,
-            }),
-            identity,
-            state: args.state,
-            owner,
-            trace_owner,
-            engine: self.setup.engine.clone(),
-        };
-        (run, let_finish)
+        let shared = Arc::new(Shared {
+            stop,
+            essential_write_failed,
+            end,
+            plugins,
+            charging,
+            keys,
+            warnings,
+            governor,
+            progress,
+            politeness,
+            own_robots_txt: OwnCopies::new(args.state.clone()),
+            files,
+            trace,
+            entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
+            send_window,
+        });
+        (
+            LiveRun {
+                shared,
+                identity,
+                state: args.state,
+                owner,
+                trace_owner,
+                engine: self.setup.engine.clone(),
+            },
+            let_finish,
+        )
     }
 
     /// Builds a live Run's finish trigger, [`RunEnd`], and [`RunSendWindow`].
@@ -7045,6 +7105,7 @@ impl Registry {
     fn build_run_identity(
         &self,
         run_id: &RunId,
+        run_instance: Option<RunInstance>,
         folder: &Path,
         settings: Option<RunSettings>,
         tags: &Tags,
@@ -7067,7 +7128,8 @@ impl Registry {
             owner: Arc::clone(owner),
         });
         let identity = identity
-            .with_browsers_path(self.setup.engine.home().browsers_path().map(Path::to_owned));
+            .with_browsers_path(self.setup.engine.home().browsers_path().map(Path::to_owned))
+            .with_run_instance(run_instance);
         (identity, stop)
     }
 
@@ -8062,6 +8124,8 @@ impl Registry {
             audit: self.setup.engine.audit().clone(),
             limit_scope_readers: Arc::clone(&self.setup.limit_scope_readers),
             plugins_folder: self.setup.engine.home().plugins(),
+            settings: self.setup.engine.settings().clone(),
+            engine_secrets: self.setup.secrets.clone(),
         })
     }
 

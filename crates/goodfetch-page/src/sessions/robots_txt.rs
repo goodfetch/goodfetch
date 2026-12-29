@@ -215,6 +215,7 @@ impl Reader {
             read: browser_fetch::BodyRead::Streamed,
             placeholders: None,
             observer: None,
+            set_cookie_observed: None,
         };
         let (driver, document_continued) = engine_page.fetch_parts();
         let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;

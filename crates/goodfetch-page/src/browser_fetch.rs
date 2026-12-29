@@ -462,12 +462,14 @@ fn cut_with_observation(
     response: PageResponse,
     bytes: &[u8],
     observation: FetchObservation,
+    has_set_cookie: bool,
 ) -> Fetched {
     let body = cut_body(&response, bytes);
     Fetched {
         response,
         body,
         observation,
+        has_set_cookie,
     }
 }
 
@@ -496,6 +498,10 @@ pub(crate) struct Request<'a> {
     /// Optional page response observer to notify of completed `page.request`
     /// hops (e.g. Foxhound WARC capture under `warc.content: all`).
     pub(crate) observer: Option<&'a crate::page_value::Observer>,
+    /// Optional caller-owned flag set as soon as any hop (including a 3xx
+    /// redirect hop before a later error) observes a `Set-Cookie` header
+    /// (#1615).
+    pub(crate) set_cookie_observed: Option<&'a AtomicBool>,
 }
 
 /// How a request's body is read, once its response arrived.
@@ -520,6 +526,10 @@ pub(crate) struct Fetched {
     pub(crate) response: PageResponse,
     pub(crate) body: Body,
     pub(crate) observation: FetchObservation,
+    /// Whether any hop in this fetch observed a `Set-Cookie` header (via
+    /// response headers on any 3xx/final hop or `ResponseReceivedExtraInfo`;
+    /// #1615).
+    pub(crate) has_set_cookie: bool,
 }
 
 /// A response's body, as it arrived.
@@ -545,6 +555,7 @@ pub(crate) enum Opened {
     Paused {
         response: PageResponse,
         forwarded: bool,
+        has_set_cookie: bool,
         pending: Box<PendingBody>,
     },
 }
@@ -571,17 +582,21 @@ impl PendingBody {
     /// Continues the paused response without draining its `Fetch` body pipe
     /// first, waits for Chromium's network completion, and reads the raw
     /// decoded body via `Network.getResponseBody` on `LoadingFinished` (#4467).
+    /// Also returns whether any `Set-Cookie` header was observed before or
+    /// during body reading, even when reading returns `Err` (#1615).
     pub(crate) async fn read(
         mut self,
         driver: &PageDriver,
         document_continued: &mut bool,
-    ) -> Result<Body, CallError> {
+    ) -> (Result<Body, CallError>, bool) {
         let page = CdpPage::of(driver);
         self.network
             .continue_response(&page, &self.paused, document_continued)
             .await;
-        self.wait_for_finish(driver, &page, document_continued)
-            .await
+        let result = self
+            .wait_for_finish(driver, &page, document_continued)
+            .await;
+        (result, self.network.set_cookie_observed)
     }
 
     /// Follows `self.events` until `LoadingFinished`, `LoadingFailed`, or
@@ -653,6 +668,7 @@ impl PendingBody {
                 limits: &self.limits,
                 caching: self.caching.as_ref(),
                 observer: None,
+                set_cookie_observed: None,
             }
             .event(event)
             .await
@@ -702,11 +718,21 @@ struct NetworkLoad {
     recording_request: Option<CacheRequest>,
     /// Raw response header list of `answered`, for `mode: "record"` capture.
     recording_headers: Vec<(String, String)>,
+    /// Whether any hop (including 3xx redirects or `ResponseReceivedExtraInfo`)
+    /// carried a `Set-Cookie` header (#1615).
+    set_cookie_observed: bool,
 }
 
 impl NetworkLoad {
     fn ours(&self, network_id: &str) -> bool {
         self.id.as_ref().map(NetworkId::as_str) == Some(network_id)
+    }
+
+    fn note_set_cookie(&mut self, external: Option<&AtomicBool>) {
+        self.set_cookie_observed = true;
+        if let Some(flag) = external {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     /// Hand a whole response to Blink without draining the Fetch body pipe.
@@ -738,6 +764,7 @@ struct BodyReader<'a> {
     limits: &'a Limits,
     caching: Option<&'a Arc<Caching>>,
     observer: Option<&'a crate::page_value::Observer>,
+    set_cookie_observed: Option<&'a AtomicBool>,
 }
 
 impl BodyReader<'_> {
@@ -745,12 +772,18 @@ impl BodyReader<'_> {
     /// belong only to an answered request on this network ID.
     async fn event(&mut self, event: HopEvent) -> Option<Result<Fetched, CallError>> {
         match event {
-            HopEvent::ResponseHeaderBytes {
+            HopEvent::ResponseExtra {
                 network_id,
                 header_encoded,
+                has_set_cookie,
             } => {
                 if self.network.ours(&network_id) {
-                    self.network.header_encoded = Some(header_encoded);
+                    if let Some(header_encoded) = header_encoded {
+                        self.network.header_encoded = Some(header_encoded);
+                    }
+                    if has_set_cookie {
+                        self.network.note_set_cookie(self.set_cookie_observed);
+                    }
                 }
             }
             HopEvent::ResponseReceived {
@@ -870,6 +903,7 @@ impl BodyReader<'_> {
             response,
             body,
             observation: FetchObservation::Live,
+            has_set_cookie: self.network.set_cookie_observed,
         })
     }
 
@@ -938,6 +972,7 @@ pub(crate) async fn open(
                 mut network,
             } = *head;
             let forwarded = is_forwarded(driver, &response);
+            let has_set_cookie = network.set_cookie_observed;
             network.answered = Some(response.clone());
             let pending = Box::new(PendingBody {
                 events,
@@ -951,6 +986,7 @@ pub(crate) async fn open(
             Ok(Opened::Paused {
                 response,
                 forwarded,
+                has_set_cookie,
                 pending,
             })
         }
@@ -1239,6 +1275,7 @@ impl<'a> Load<'a> {
             limits: &self.request.limits,
             caching: self.sender.caching(),
             observer: self.request.observer,
+            set_cookie_observed: self.request.set_cookie_observed,
         }
     }
 
@@ -1537,6 +1574,7 @@ impl<'a> Load<'a> {
                         response,
                         body: Body::Cut { received, expected },
                         observation: FetchObservation::Unknown,
+                        has_set_cookie: self.network.set_cookie_observed,
                     });
                 }
                 Ok(RecordingLookup::Recorded {
@@ -1621,6 +1659,7 @@ impl<'a> Load<'a> {
                 response: response.clone(),
                 body: Body::Whole(Vec::new()),
                 observation,
+                has_set_cookie: self.network.set_cookie_observed,
             })));
         }
         if followed >= self.request.max_redirects {
@@ -1678,6 +1717,7 @@ impl<'a> Load<'a> {
                 response,
                 body: Body::Whole(decoded),
                 observation,
+                has_set_cookie: self.network.set_cookie_observed,
             }),
             Err(BodyFailure::Limit(exceeded)) => Err(exceeded.error()),
             Err(BodyFailure::Corrupt) => Err(network_error(
@@ -1688,7 +1728,12 @@ impl<'a> Load<'a> {
                 &response.url,
                 "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
             )),
-            Err(BodyFailure::Cut) => Ok(cut_with_observation(response, raw, observation)),
+            Err(BodyFailure::Cut) => Ok(cut_with_observation(
+                response,
+                raw,
+                observation,
+                self.network.set_cookie_observed,
+            )),
         }
     }
 
@@ -1785,6 +1830,7 @@ impl<'a> Load<'a> {
                 response,
                 body: Body::Whole(Vec::new()),
                 observation: FetchObservation::Live,
+                has_set_cookie: self.network.set_cookie_observed,
             })));
         }
         if followed >= self.request.max_redirects {
@@ -1820,6 +1866,14 @@ impl<'a> Load<'a> {
             return None;
         }
         let response = self.response_of(&paused);
+        if response
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("set-cookie"))
+        {
+            self.network
+                .note_set_cookie(self.request.set_cookie_observed);
+        }
         let _ = hop_steps::report_proxy_response_refusal(
             self.driver,
             &response.url,
@@ -1882,6 +1936,7 @@ impl<'a> Load<'a> {
                         response,
                         body,
                         observation: FetchObservation::Live,
+                        has_set_cookie: self.network.set_cookie_observed,
                     }))
                 }
                 Err(error) => Err(error),
@@ -2697,6 +2752,7 @@ mod tests {
                 read: BodyRead::Whole,
                 placeholders: None,
                 observer: None,
+                set_cookie_observed: None,
             };
             let mut document_continued = false;
             let (result, (), ()) = tokio::join!(
@@ -2720,7 +2776,7 @@ mod tests {
                             {
                                 Ok(Opened::Ready { fetched, .. }) => Ok(fetched.body),
                                 Ok(Opened::Paused { pending, .. }) => {
-                                    pending.read(&driver, &mut document_continued).await
+                                    pending.read(&driver, &mut document_continued).await.0
                                 }
                                 Err(err) => Err(err),
                             }
@@ -3437,6 +3493,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let mut document_continued = false;
                 let (initial_res, initial_continues, ()) = tokio::join!(
@@ -3512,6 +3569,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let mut document_continued = false;
                 let hop1 = ScriptedHop {
@@ -3610,6 +3668,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let ok_hop = ScriptedHop {
                     url: "http://proxied.test/head".to_owned(),
@@ -3707,6 +3766,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let hop1 = ScriptedHop {
                     url: "http://proxied.test/hop1".to_owned(),
@@ -3834,6 +3894,7 @@ mod tests {
                         read: BodyRead::Whole,
                         placeholders: None,
                         observer: None,
+                        set_cookie_observed: None,
                     };
                     let mut document_continued = false;
                     let mut isolated = false;
@@ -4077,6 +4138,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let session = session_side();
 
@@ -4275,6 +4337,7 @@ mod tests {
                     read: BodyRead::Whole,
                     placeholders: None,
                     observer: None,
+                    set_cookie_observed: None,
                 };
                 let (res, (), ()) = tokio::join!(
                     async {
@@ -4684,6 +4747,7 @@ mod tests {
                 read: BodyRead::Whole,
                 placeholders: None,
                 observer: None,
+                set_cookie_observed: None,
             };
 
             // 1. Lease expires while awaiting hop 1 permit -> `call_cancelled`, 0 sends (`sent_any_hop == false`).

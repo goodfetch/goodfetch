@@ -264,6 +264,37 @@ impl Carried {
         }
     }
 
+    /// Whether `self` carries any non-`HttpOnly` cookie visible to
+    /// `document.cookie` on `origin` (used to detect `<script>` deleting a
+    /// restored cookie on first navigation after resume; #1615).
+    pub(crate) fn has_js_visible_cookie_for_origin(&self, origin: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(origin) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let host_lc = host.to_ascii_lowercase();
+        let trustworthy = parsed.scheme() == "https"
+            || host_lc == "localhost"
+            || host_lc == "127.0.0.1"
+            || host_lc == "[::1]";
+        self.cookies.iter().any(|cookie| {
+            if cookie.http_only == Some(true) {
+                return false;
+            }
+            if cookie.secure == Some(true) && !trustworthy {
+                return false;
+            }
+            let Some(domain) = cookie.domain.as_deref() else {
+                return true;
+            };
+            let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
+            !normalized.is_empty()
+                && (host_lc == normalized || host_lc.ends_with(&format!(".{normalized}")))
+        })
+    }
+
     /// Distinct non-secret domains held by cookies and storage origins.
     pub(crate) fn domains(&self) -> BTreeSet<String> {
         let mut domains = BTreeSet::new();

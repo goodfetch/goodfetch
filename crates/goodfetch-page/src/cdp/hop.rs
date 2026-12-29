@@ -38,13 +38,14 @@ pub(crate) enum HopEvent {
     Paused(PausedRequest),
     /// A request was challenged.
     AuthRequired(AuthChallenge),
-    /// Wire response header bytes of the hop `network_id` from
-    /// `Network.responseReceivedExtraInfo.headersText`, matching the wire
-    /// headers counted by `Network.loadingFinished.encodedDataLength` before
-    /// `Fetch.continueResponse` rewrites response headers.
-    ResponseHeaderBytes {
+    /// Extra response metadata of the hop `network_id` from
+    /// `Network.responseReceivedExtraInfo`: wire header byte length when
+    /// `headersText` is non-empty, plus whether `headers` carried `Set-Cookie`
+    /// (including on HTTP/2 where `headersText` is absent; #1615).
+    ResponseExtra {
         network_id: String,
-        header_encoded: u64,
+        header_encoded: Option<u64>,
+        has_set_cookie: bool,
     },
     /// The response of the hop `network_id` arrived, from the network or,
     /// unless `from_the_network`, from the cache or a service worker, with
@@ -88,15 +89,23 @@ impl HopEvents {
             if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
                 return Some(HopEvent::AuthRequired(AuthChallenge::of(required)));
             }
-            if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>()
-                && let Some(text) = extra.headers_text.as_deref()
-                && !text.is_empty()
-                && let Ok(header_encoded) = u64::try_from(text.len())
-            {
-                return Some(HopEvent::ResponseHeaderBytes {
-                    network_id: extra.request_id,
-                    header_encoded,
-                });
+            if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>() {
+                let header_encoded = extra
+                    .headers_text
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .and_then(|text| u64::try_from(text.len()).ok());
+                let has_set_cookie = extra
+                    .headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("set-cookie"));
+                if header_encoded.is_some() || has_set_cookie {
+                    return Some(HopEvent::ResponseExtra {
+                        network_id: extra.request_id,
+                        header_encoded,
+                        has_set_cookie,
+                    });
+                }
             }
             if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
                 return Some(HopEvent::ResponseReceived {
@@ -382,17 +391,18 @@ mod tests {
                             ),
                         ])
                         .await;
-                    let first = events.next().await.expect("expected ResponseHeaderBytes");
+                    let first = events.next().await.expect("expected ResponseExtra");
                     assert!(
                         matches!(
                             first,
-                            HopEvent::ResponseHeaderBytes {
+                            HopEvent::ResponseExtra {
                                 ref network_id,
-                                header_encoded,
+                                header_encoded: Some(header_encoded),
+                                has_set_cookie: false,
                             } if network_id == "req-1"
                                 && header_encoded == u64::try_from(headers.len()).expect("fits")
                         ),
-                        "expected ResponseHeaderBytes, got {first:?}"
+                        "expected ResponseExtra, got {first:?}"
                     );
                     drop(events);
                     drop(driver);

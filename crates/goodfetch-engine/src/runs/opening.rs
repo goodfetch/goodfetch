@@ -23,6 +23,8 @@ use goodfetch_protocol::run::{
     Lifecycle, LimitScope, Presence, ProgressMessage, RedoneReport, RunId, RunIndexRow, RunKind,
     RunStarted, Tags,
 };
+use goodfetch_protocol::secrets::RUN_STATE_KEY_REFERENCE;
+use goodfetch_protocol::security::SECURITY_FIELD_ENCRYPTION;
 use goodfetch_protocol::settings::WeakenedSetting;
 use serde_json::json;
 
@@ -44,12 +46,13 @@ use crate::governor::{Filesystem, Governor};
 use crate::ledger::{Charging, Refusal};
 use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
+use crate::run_key::{RunKey, StoredKey};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
     self, Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
 };
-use crate::secrets::RunSecrets;
-use crate::settings::RunSettings;
+use crate::secrets::{RunSecrets, Secrets};
+use crate::settings::{RunSettings, Settings, get_or_default};
 use crate::tasks::TaskOwner;
 
 /// What the registry's loop checks to decide whether a Run may resume.
@@ -707,6 +710,8 @@ pub(super) struct OpeningParts {
     pub(super) audit: AuditLog,
     pub(super) limit_scope_readers: Arc<[crate::run_state::LimitScopeReader]>,
     pub(super) plugins_folder: PathBuf,
+    pub(super) settings: Settings,
+    pub(super) engine_secrets: Secrets,
 }
 
 /// What a start or a resume opens its Run with, beside the registry.
@@ -738,6 +743,12 @@ pub(super) struct Opening {
     /// The Goodfetch home's Plugin store folder, read on resume to verify
     /// third-party Plugin digests (ADR 0033).
     plugins_folder: PathBuf,
+    /// The engine's settings, whose host default names the key-encryption key
+    /// when a start seals sensitive initial rows (ADR 0015; #1615).
+    settings: Settings,
+    /// The engine's Secrets, which make the engine's own key-encryption key
+    /// where missing during initial sealing (ADR 0015; #1615).
+    engine_secrets: Secrets,
 }
 
 impl Opening {
@@ -760,6 +771,8 @@ impl Opening {
             audit: parts.audit,
             limit_scope_readers: parts.limit_scope_readers,
             plugins_folder: parts.plugins_folder,
+            settings: parts.settings,
+            engine_secrets: parts.engine_secrets,
         }
     }
 
@@ -844,13 +857,64 @@ impl Opening {
             .map(drop)
     }
 
+    /// Resolves the KEK and seals any sensitive initial rows *before* taking
+    /// the Run's writer lock or creating `run.sqlite` so a missing KEK fails
+    /// cleanly without leaving an unsealed Run on disk, and so `runs`,
+    /// `run_key`, and sealed rows commit in one atomic transaction
+    /// (ADR 0015; #1615).
+    async fn prepare_initial_seal(
+        &self,
+        run_id: &RunId,
+        settings: Option<&RunSettings>,
+        keys: &mut Keys,
+        initialize_sealed: Option<super::InitializeSealed>,
+    ) -> Result<(Option<StoredKey>, Option<super::Initialize>), StartError> {
+        let Some(build_init) = initialize_sealed else {
+            return Ok((None, None));
+        };
+        if !get_or_default::<bool>(
+            settings.map(RunSettings::resolved),
+            &SECURITY_FIELD_ENCRYPTION,
+        ) {
+            let init = build_init(&super::InitialSeal::unsealed())
+                .map_err(|error| self.disk.unavailable(error.to_string()))?;
+            return Ok((None, Some(init)));
+        }
+        let (reference, layer) = super::keys::key_reference(&self.settings, settings).await;
+        let kek = match keys.secrets.held_for(RUN_STATE_KEY_REFERENCE.name).await {
+            Some(kek) => kek,
+            None => super::keys::key_encryption_key(
+                &self.engine_secrets,
+                &keys.secrets,
+                &reference,
+                layer,
+                run_id,
+                super::keys::Making::Yes,
+            )
+            .await
+            .map_err(StartError::Secret)?,
+        };
+        let run_key = RunKey::generate(run_id.clone())
+            .map_err(|error| self.disk.unavailable(error.to_string()))?;
+        let stored = StoredKey {
+            wrapped: run_key
+                .wrap(&kek)
+                .map_err(|error| self.disk.unavailable(error.to_string()))?,
+            key_reference: reference.to_string(),
+        };
+        let init = build_init(&super::InitialSeal::with_key(&run_key))
+            .map_err(|error| self.disk.unavailable(error.to_string()))?;
+        keys.key = Some(run_key);
+        Ok((Some(stored), Some(init)))
+    }
+
     /// Begins the new Run that `start` declares, with `keys`, its `row`
     /// written as its run file opens with `syncing`.
     async fn begin(
         mut self,
         start: Start,
         extra_limit_scopes: Vec<LimitScope>,
-        keys: Keys,
+        mut keys: Keys,
         mut row: RunRow,
         syncing: Syncing,
     ) -> Result<Started, StartError> {
@@ -865,6 +929,24 @@ impl Opening {
                 &extra_limit_scopes,
             )
             .await?;
+        let Start {
+            kind,
+            needs,
+            tags,
+            ended_by,
+            initialize,
+            initialize_sealed,
+            policy_version,
+            weakened,
+            checkpoint_interval,
+            timeout,
+            settings,
+            detached,
+            ..
+        } = start;
+        let (stored_key, sealed_init) = self
+            .prepare_initial_seal(&run_id, settings.as_ref(), &mut keys, initialize_sealed)
+            .await?;
         let lock = self.disk.lock(&mut self.entropy).await?;
         let mut instance_id = [0_u8; 16];
         instance_id[..8].copy_from_slice(&self.entropy.next_u64().to_le_bytes());
@@ -877,25 +959,19 @@ impl Opening {
             .disk
             .open_new(&self.options, self.tables.clone(), &self.writer)
             .await?;
-        let Start {
-            kind,
-            needs,
-            tags,
-            ended_by,
-            initialize,
-            policy_version,
-            weakened,
-            checkpoint_interval,
-            timeout,
-            settings,
-            detached,
-            ..
-        } = start;
         row.started_at = self.disk.point_in_time();
         let (started_at, inputs) = (row.started_at, row.inputs.clone());
         let fixed_settings = row.fixed_settings.clone();
-        self.write_initial_rows(&state, syncing, row, &tags, initialize)
-            .await?;
+        self.write_initial_rows(
+            &state,
+            syncing,
+            row,
+            &tags,
+            stored_key,
+            initialize,
+            sealed_init,
+        )
+        .await?;
         let run = self
             .host
             .activate_started(StartedActivation {
@@ -1212,13 +1288,19 @@ impl Opening {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "writes the Run's initial row, tags, optional wrapped run key, and initializers in one atomic SQLite transaction"
+    )]
     async fn write_initial_rows(
         &self,
         state: &RunState,
         syncing: Syncing,
         row: RunRow,
         tags: &goodfetch_protocol::run::Tags,
+        stored_key: Option<StoredKey>,
         initialize: Option<super::Initialize>,
+        sealed_init: Option<super::Initialize>,
     ) -> Result<(), StartError> {
         let written = tags.clone();
         state
@@ -1229,10 +1311,16 @@ impl Opening {
                         .prepare_cached("INSERT INTO tags (position, tag) VALUES (?1, ?2)")?
                         .execute((i64::try_from(position).unwrap_or(i64::MAX), tag.as_str()))?;
                 }
-                match initialize {
-                    Some(initialize) => initialize(connection),
-                    None => Ok(()),
+                if let Some(stored) = stored_key {
+                    crate::run_key::store(connection, &stored)?;
                 }
+                if let Some(initialize) = initialize {
+                    initialize(connection)?;
+                }
+                if let Some(sealed_init) = sealed_init {
+                    sealed_init(connection)?;
+                }
+                Ok(())
             })
             .await
             .map_err(|error| self.disk.unavailable(error.to_string()))

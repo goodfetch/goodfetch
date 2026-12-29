@@ -2470,6 +2470,7 @@ async fn start_crawl_run(context: &CallContext, run_id: &str) -> goodfetch_engin
             inputs: std::collections::BTreeMap::new(),
             ended_by: goodfetch_engine::runs::EndedBy::Driver,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,

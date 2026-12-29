@@ -623,6 +623,7 @@ impl Pages {
             read: browser_fetch::BodyRead::Whole,
             placeholders: None,
             observer: None,
+            set_cookie_observed: None,
         };
         let mut engine_page = self
             .sessions

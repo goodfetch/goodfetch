@@ -63,8 +63,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use self::check::{
-    CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
-    TAP_EVENTS, Target, TargetIdentity,
+    CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, STATE_JS,
+    Seen, Step, TAP_EVENTS, Target, TargetIdentity,
 };
 use crate::cdp::driver::{GestureSettled, GestureWatch, PageDriver};
 use crate::cdp::{
@@ -281,7 +281,7 @@ where
 static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     let resolve = locator::RESOLVE_JS;
     format!(
-        "async function(arg) {{ {resolve}\n{CHECK}\nreturn await check(arg, resolveLocator); }}"
+        "async function(arg) {{ {resolve}\n{STATE_JS}\n{CHECK}\nreturn await check(arg, resolveLocator); }}"
     )
 });
 
@@ -609,9 +609,16 @@ impl SentMark<'_> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum DisarmOutcome {
-    Landed,
-    Suppressed { observed: String },
-    Uncertain { observed: String },
+    Landed {
+        #[serde(default)]
+        state_changed: bool,
+    },
+    Suppressed {
+        observed: String,
+    },
+    Uncertain {
+        observed: String,
+    },
     Missing,
 }
 
@@ -687,40 +694,48 @@ impl PendingDisarm {
 
     /// Awaits `disarm()` on the same document so subsequent non-guard input is
     /// never cancelled after a non-replacing navigation (download, HTTP 204,
-    /// `window.stop()`).
-    async fn disarm_now(mut self) {
+    /// `window.stop()`), returning whether `document.cookie` or `localStorage`
+    /// mutated since the guard armed (#1615).
+    async fn disarm_now(mut self) -> bool {
         let Some(target) = self.target.take() else {
-            return;
+            return false;
         };
         match target {
             ActiveGuardTarget::Bundle {
                 session: None,
                 object_id,
-            } => {
-                let _ = CdpPage::of(&self.page)
-                    .call_on_handle_no_args::<serde::de::IgnoredAny>(&object_id, CALL_DISARM, false)
-                    .await;
-            }
+            } => matches!(
+                CdpPage::of(&self.page)
+                    .call_on_handle_no_args::<DisarmOutcome>(&object_id, CALL_DISARM, false)
+                    .await,
+                Ok(Ok(Some(DisarmOutcome::Landed {
+                    state_changed: true
+                })))
+            ),
             ActiveGuardTarget::Bundle {
                 session: Some(session),
                 object_id,
-            } => {
-                let _ = self
-                    .page
-                    .call_handle_no_args_in_typed::<serde::de::IgnoredAny>(
+            } => matches!(
+                self.page
+                    .call_handle_no_args_in_typed::<DisarmOutcome>(
                         &session,
                         &object_id,
                         CALL_DISARM,
                         false,
                     )
-                    .await;
-            }
-            ActiveGuardTarget::Context { session, context } => {
-                let _ = self
-                    .page
-                    .call_in_typed::<_, serde::de::IgnoredAny>(&session, context, DISARM, &())
-                    .await;
-            }
+                    .await,
+                Ok(Some(DisarmOutcome::Landed {
+                    state_changed: true
+                }))
+            ),
+            ActiveGuardTarget::Context { session, context } => matches!(
+                self.page
+                    .call_in_typed::<_, DisarmOutcome>(&session, context, DISARM, &())
+                    .await,
+                Ok(Some(DisarmOutcome::Landed {
+                    state_changed: true
+                }))
+            ),
         }
     }
 }
@@ -755,7 +770,7 @@ pub(super) struct PendingSettle {
 /// Resolved post-dispatch gesture outcome after checking navigation/crash
 /// signals when the guard witness disappeared (#4783).
 enum ResolvedOutcome {
-    Landed,
+    Landed { state_changed: bool },
     Suppressed(String),
     Uncertain(String),
 }
@@ -770,14 +785,16 @@ fn resolve_landed(
     watch: &GestureWatch,
 ) -> Result<ResolvedOutcome, CallError> {
     match landed {
-        DisarmOutcome::Landed => Ok(ResolvedOutcome::Landed),
+        DisarmOutcome::Landed { state_changed } => Ok(ResolvedOutcome::Landed { state_changed }),
         DisarmOutcome::Suppressed { observed } => Ok(ResolvedOutcome::Suppressed(observed)),
         DisarmOutcome::Uncertain { observed } => Ok(ResolvedOutcome::Uncertain(observed)),
         DisarmOutcome::Missing => {
             if watch.crashed() {
                 Err(crate::errors::renderer_crashed().non_retryable())
             } else if watch.has_navigated() {
-                Ok(ResolvedOutcome::Landed)
+                Ok(ResolvedOutcome::Landed {
+                    state_changed: false,
+                })
             } else {
                 Ok(ResolvedOutcome::Uncertain(
                     "the guard's witness disappeared before confirming whether the gesture landed"
@@ -799,6 +816,40 @@ pub(crate) enum ElementLanded {
     Uncertain,
 }
 
+/// Outcome of the guard's inline pool-state diff for a completed gesture (#1615).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PoolStateEffect {
+    /// No inline main-frame diff ran (e.g. text `fill`, `press_sequentially`,
+    /// `set_input_files`, `drag_to`, or child-frame/isolated gestures); caller
+    /// checks `PageOwner::pool_state_changed`.
+    #[default]
+    Unchecked,
+    /// Inline guard diff confirmed no `document.cookie` or `localStorage` change.
+    Unchanged,
+    /// Gesture mutated cookie/storage or committed a new document.
+    Changed,
+}
+
+impl PoolStateEffect {
+    pub(super) fn from_inline(state_changed: bool, checked: bool) -> Self {
+        if state_changed {
+            Self::Changed
+        } else if checked {
+            Self::Unchanged
+        } else {
+            Self::Unchecked
+        }
+    }
+
+    fn scoped_to(self, main_frame_checked: bool) -> Self {
+        match self {
+            Self::Changed => Self::Changed,
+            Self::Unchanged if main_frame_checked => Self::Unchanged,
+            Self::Unchanged | Self::Unchecked => Self::Unchecked,
+        }
+    }
+}
+
 /// What an action completed through the guard observed of its target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Acted {
@@ -814,6 +865,9 @@ pub(crate) struct Acted {
     /// For `locator.select_option`, the values of every `<option>` selected
     /// after the call.
     pub(crate) selected_values: Vec<String>,
+    /// Whether the gesture mutated cookie/storage, committed a navigation, or
+    /// still needs a post-gesture `PageOwner::pool_state_changed` check (#1615).
+    pub(crate) pool_state: PoolStateEffect,
 }
 
 async fn sleep_window(clock: &Clock, progress: Option<&Progress>, duration: Duration) {
@@ -1028,7 +1082,7 @@ pub(crate) async fn act(
     let progress = request.window.progress.clone();
     let dispatched = AtomicBool::new(false);
     let outcome: Result<Acted, CallError> = async {
-        let (acted, settle) = tokio::select! {
+        let (mut acted, settle) = tokio::select! {
             biased;
             acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
             () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
@@ -1058,10 +1112,16 @@ pub(crate) async fn act(
                     if let Some(disarm) = disarm.as_mut() {
                         disarm.forget();
                     }
+                    acted.pool_state = PoolStateEffect::Changed;
                 }
                 Ok(GestureSettled::SameDocument) => {
                     if let Some(disarm) = disarm.take() {
-                        disarm.disarm_now().await;
+                        let changed = disarm.disarm_now().await;
+                        acted.pool_state = if changed || acted.pool_state == PoolStateEffect::Changed {
+                            PoolStateEffect::Changed
+                        } else {
+                            PoolStateEffect::Unchanged
+                        };
                     }
                 }
                 Err(error) => {
@@ -1390,6 +1450,7 @@ async fn attempt(
             }
             seen
         };
+        let main_frame_checked = request.locator.frames.is_empty() && !isolated_probed;
         match seen {
             Seen::Unsupported { accepts, found } => {
                 return Err(tracker.map_error(
@@ -1398,7 +1459,15 @@ async fn attempt(
                     budget.spent(),
                 ));
             }
-            Seen::Done => return Ok((Acted::default(), None)),
+            Seen::Done { state_changed } => {
+                return Ok((
+                    Acted {
+                        pool_state: PoolStateEffect::from_inline(state_changed, main_frame_checked),
+                        ..Acted::default()
+                    },
+                    None,
+                ));
+            }
             Seen::FileInputReady => {
                 let Action::SetInputFiles(files) = &request.action else {
                     return Err(tracker.map_error(mismatched(&seen), &request, budget.spent()));
@@ -1426,10 +1495,14 @@ async fn attempt(
                     return Ok((Acted::default(), None));
                 }
             }
-            Seen::Selected { values } => {
+            Seen::Selected {
+                values,
+                state_changed,
+            } => {
                 return Ok((
                     Acted {
                         selected_values: values,
+                        pool_state: PoolStateEffect::from_inline(state_changed, main_frame_checked),
                         ..Acted::default()
                     },
                     None,
@@ -1517,14 +1590,27 @@ async fn attempt(
                     }
                 };
                 match outcome {
-                    PointerOutcome::Landed(settle) => {
+                    PointerOutcome::Landed {
+                        settle,
+                        state_changed,
+                        checked_state,
+                    } => {
                         drop(turn);
                         let settle = if request.handle.is_none() {
                             settle
                         } else {
                             None
                         };
-                        return Ok((Acted::default(), settle));
+                        return Ok((
+                            Acted {
+                                pool_state: PoolStateEffect::from_inline(
+                                    state_changed,
+                                    checked_state && main_frame_checked,
+                                ),
+                                ..Acted::default()
+                            },
+                            settle,
+                        ));
                     }
                     PointerOutcome::Suppressed(observed) => {
                         tracker.clear_tentative();
@@ -1569,7 +1655,10 @@ async fn attempt(
                     }
                 };
                 match outcome {
-                    FocusedOutcome::Done(acted) => return Ok((acted, None)),
+                    FocusedOutcome::Done(mut acted) => {
+                        acted.pool_state = acted.pool_state.scoped_to(main_frame_checked);
+                        return Ok((acted, None));
+                    }
                     FocusedOutcome::Retry => {
                         tracker.clear_tentative();
                     }
@@ -1581,10 +1670,20 @@ async fn attempt(
                             budget.spent() + request.window.spent,
                         ));
                     }
-                    FocusedOutcome::Settle(watch) => {
+                    FocusedOutcome::Settle {
+                        watch,
+                        state_changed,
+                        checked_state,
+                    } => {
                         drop(turn);
                         return Ok((
-                            Acted::default(),
+                            Acted {
+                                pool_state: PoolStateEffect::from_inline(
+                                    state_changed,
+                                    checked_state && main_frame_checked,
+                                ),
+                                ..Acted::default()
+                            },
                             Some(PendingSettle {
                                 watch,
                                 disarm: None,
@@ -1594,7 +1693,13 @@ async fn attempt(
                 }
             }
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
-                return Ok((Acted::default(), None));
+                return Ok((
+                    Acted {
+                        pool_state: PoolStateEffect::from_inline(false, main_frame_checked),
+                        ..Acted::default()
+                    },
+                    None,
+                ));
             }
             Seen::Ready { .. } | Seen::Answer { .. } | Seen::Count { .. } | Seen::Scrolled => {
                 return Err(tracker.map_error(mismatched(&seen), &request, budget.spent()));
@@ -1818,7 +1923,11 @@ enum FocusedOutcome {
     Done(Acted),
     Retry,
     Uncertain(String),
-    Settle(Box<crate::cdp::driver::GestureWatch>),
+    Settle {
+        watch: Box<crate::cdp::driver::GestureWatch>,
+        state_changed: bool,
+        checked_state: bool,
+    },
 }
 
 /// Clock and step deadline shared across focused and pointer dispatch helpers.
@@ -1886,9 +1995,9 @@ async fn perform_focused(
                     perform_fill(turn, request, value.expose_secret(), flags, timing, tracker).await
                 }
                 ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
-                    password_filled: false,
                     needs_human_pause: Some(pending),
-                    selected_values: Vec::new(),
+                    pool_state: PoolStateEffect::Unchanged,
+                    ..Acted::default()
                 })),
             }
         }
@@ -1941,9 +2050,9 @@ async fn perform_focused(
                     .await
                 }
                 ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
-                    password_filled: false,
                     needs_human_pause: Some(pending),
-                    selected_values: Vec::new(),
+                    pool_state: PoolStateEffect::Unchanged,
+                    ..Acted::default()
                 })),
             }
         }
@@ -1988,10 +2097,16 @@ async fn dispatch_press(
         }
     }))
     .await?;
-    if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
-        res?;
-    }
-    Ok(FocusedOutcome::Settle(Box::new(watch)))
+    let (state_changed, checked_state) = match Box::pin(watch.during_epilogue(settled(turn))).await
+    {
+        Some(res) => (res?, true),
+        None => (false, false),
+    };
+    Ok(FocusedOutcome::Settle {
+        watch: Box::new(watch),
+        state_changed,
+        checked_state,
+    })
 }
 
 /// Types `text` character by character as trusted keyboard input with optional
@@ -2022,8 +2137,7 @@ async fn type_sequentially(
         }
         return Ok(FocusedOutcome::Done(Acted {
             password_filled: password,
-            needs_human_pause: None,
-            selected_values: Vec::new(),
+            ..Acted::default()
         }));
     }
     let clock = timing.0;
@@ -2064,8 +2178,7 @@ async fn type_sequentially(
     }
     Ok(FocusedOutcome::Done(Acted {
         password_filled: password,
-        needs_human_pause: None,
-        selected_values: Vec::new(),
+        ..Acted::default()
     }))
 }
 
@@ -2088,7 +2201,10 @@ async fn perform_fill(
     if set_value {
         tracker.mark_tentative();
         return match set_picked(turn, value).await? {
-            PickedOutcome::Set => Ok(FocusedOutcome::Done(Acted::default())),
+            PickedOutcome::Set { state_changed } => Ok(FocusedOutcome::Done(Acted {
+                pool_state: PoolStateEffect::from_inline(state_changed, true),
+                ..Acted::default()
+            })),
             PickedOutcome::GoneBeforeMutation => Ok(FocusedOutcome::Retry),
             PickedOutcome::WorldGone => {
                 tracker.mark_irrevocable();
@@ -2108,30 +2224,49 @@ async fn perform_fill(
     }
     Ok(FocusedOutcome::Done(Acted {
         password_filled: password,
-        needs_human_pause: None,
-        selected_values: Vec::new(),
+        ..Acted::default()
     }))
 }
 
 /// What a pointer action produced before settling any navigation it started.
 enum PointerOutcome {
-    Landed(Option<PendingSettle>),
+    Landed {
+        settle: Option<PendingSettle>,
+        state_changed: bool,
+        checked_state: bool,
+    },
     Suppressed(String),
     Uncertain(String),
+}
+
+/// Post-input disarm and inline-diff state returned by [`finish_pointer`].
+struct PointerDisarm {
+    landed: DisarmOutcome,
+    pending_disarm: Option<PendingDisarm>,
+    checked_state: bool,
 }
 
 /// Maps a resolved gesture outcome onto a [`PointerOutcome`], keeping `watch`
 /// only when it landed and may have started a navigation.
 fn pointer_outcome(
-    (landed, mut pending_disarm): (DisarmOutcome, Option<PendingDisarm>),
+    disarm: PointerDisarm,
     watch: GestureWatch,
     settle: bool,
 ) -> Result<PointerOutcome, CallError> {
+    let PointerDisarm {
+        landed,
+        mut pending_disarm,
+        checked_state,
+    } = disarm;
     match resolve_landed(landed, &watch) {
-        Ok(ResolvedOutcome::Landed) => Ok(PointerOutcome::Landed(settle.then(|| PendingSettle {
-            watch: Box::new(watch),
-            disarm: pending_disarm,
-        }))),
+        Ok(ResolvedOutcome::Landed { state_changed }) => Ok(PointerOutcome::Landed {
+            settle: settle.then(|| PendingSettle {
+                watch: Box::new(watch),
+                disarm: pending_disarm,
+            }),
+            state_changed,
+            checked_state,
+        }),
         Ok(ResolvedOutcome::Suppressed(observed)) => Ok(PointerOutcome::Suppressed(observed)),
         Ok(ResolvedOutcome::Uncertain(observed)) => Ok(PointerOutcome::Uncertain(observed)),
         Err(error) => {
@@ -2304,20 +2439,36 @@ async fn finish_pointer(
     watch: &mut GestureWatch,
     turn: &mut Turn,
     forced: bool,
-) -> Result<(DisarmOutcome, Option<PendingDisarm>), CallError> {
+) -> Result<PointerDisarm, CallError> {
     if forced {
-        if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
-            res?;
-        }
-        Ok((DisarmOutcome::Landed, None))
+        let (state_changed, checked_state) =
+            match Box::pin(watch.during_epilogue(settled(turn))).await {
+                Some(res) => (res?, true),
+                None => (false, false),
+            };
+        Ok(PointerDisarm {
+            landed: DisarmOutcome::Landed { state_changed },
+            pending_disarm: None,
+            checked_state,
+        })
     } else {
         match Box::pin(watch.during_epilogue(landed(turn))).await {
-            Some(res) => Ok((res?, None)),
-            None => Ok((
-                DisarmOutcome::Missing,
-                turn.active_guard_target()
+            Some(res) => {
+                let outcome = res?;
+                let checked_state = matches!(outcome, DisarmOutcome::Landed { .. });
+                Ok(PointerDisarm {
+                    landed: outcome,
+                    pending_disarm: None,
+                    checked_state,
+                })
+            }
+            None => Ok(PointerDisarm {
+                landed: DisarmOutcome::Missing,
+                pending_disarm: turn
+                    .active_guard_target()
                     .map(|target| PendingDisarm::new(page.clone(), target)),
-            )),
+                checked_state: false,
+            }),
         }
     }
 }
@@ -2491,7 +2642,7 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> Eleme
         .call_handle_no_args_in_typed::<DisarmOutcome>(element.session, &bundle, CALL_DISARM, false)
         .await
     {
-        Ok(Some(DisarmOutcome::Landed)) => ElementLanded::Landed,
+        Ok(Some(DisarmOutcome::Landed { .. })) => ElementLanded::Landed,
         Ok(Some(DisarmOutcome::Suppressed { .. })) => ElementLanded::Suppressed,
         Err(Unanswered::WorldGone) => {
             page.worlds()
@@ -2508,12 +2659,19 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> Eleme
 /// input before the events its handling sent, such as the main frame's
 /// request to navigate, so those arrive before this answer (Playwright's
 /// input epilogue). A document gone with the input sent them already.
-async fn settled(turn: &mut Turn) -> Result<(), CallError> {
+#[derive(Deserialize)]
+struct SettledAnswer {
+    #[serde(default)]
+    state_changed: bool,
+}
+
+async fn settled(turn: &mut Turn) -> Result<bool, CallError> {
     match turn
-        .call_guard_no_args::<serde::de::IgnoredAny>(&GUARD_BUNDLE, CALL_SETTLED, false)
+        .call_guard_no_args::<SettledAnswer>(&GUARD_BUNDLE, CALL_SETTLED, false)
         .await
     {
-        Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
+        Ok(Some(answer)) => Ok(answer.state_changed),
+        Ok(None) | Err(Unanswered::WorldGone) => Ok(false),
         Err(Unanswered::Failed(error)) => Err(error),
     }
 }
@@ -2550,13 +2708,15 @@ async fn fill(turn: &mut Turn, value: &str) -> Result<(), CallError> {
 struct ValueSet {
     set: bool,
     gone: bool,
+    #[serde(default)]
+    state_changed: bool,
 }
 
 /// Outcome of `set_value.js` on a picked input (`<input type="date">`,
 /// `color`, `range`, etc.), distinguishing pre-mutation disconnection from a
 /// vanished execution context that may follow `input`/`change` (#4783).
 enum PickedOutcome {
-    Set,
+    Set { state_changed: bool },
     GoneBeforeMutation,
     WorldGone,
 }
@@ -2579,7 +2739,11 @@ async fn set_picked(turn: &mut Turn, value: &str) -> Result<PickedOutcome, CallE
         Err(Unanswered::Failed(error)) => return Err(error),
     };
     match answer {
-        ValueSet { set: true, .. } => Ok(PickedOutcome::Set),
+        ValueSet {
+            set: true,
+            state_changed,
+            ..
+        } => Ok(PickedOutcome::Set { state_changed }),
         ValueSet { gone: true, .. } => Ok(PickedOutcome::GoneBeforeMutation),
         ValueSet { .. } => Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
@@ -2771,7 +2935,7 @@ fn finish_wait_seen(
         | Seen::Scroll { .. }
         | Seen::Focused { .. }
         | Seen::Scrolled
-        | Seen::Done
+        | Seen::Done { .. }
         | Seen::FileInputReady
         | Seen::Selected { .. }
         | Seen::Unsupported { .. }
@@ -3626,7 +3790,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Scroll { .. }
         | Seen::Focused { .. }
         | Seen::Scrolled
-        | Seen::Done
+        | Seen::Done { .. }
         | Seen::FileInputReady
         | Seen::Selected { .. }
         | Seen::Unsupported { .. }

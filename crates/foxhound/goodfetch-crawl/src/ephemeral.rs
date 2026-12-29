@@ -314,6 +314,7 @@ struct EphemeralInitializerArgs {
 
 fn build_ephemeral_initializer(
     args: EphemeralInitializerArgs,
+    sealed_labels: BTreeMap<String, goodfetch_engine::run_key::Sealed>,
 ) -> goodfetch_engine::runs::Initialize {
     let EphemeralInitializerArgs {
         labels,
@@ -331,7 +332,7 @@ fn build_ephemeral_initializer(
     Box::new(move |connection| {
         invariants.record(connection)?;
         Scope::widen(connection, &parsed_url)?;
-        labels::record(connection, &labels)?;
+        labels::record_with_sealed(connection, &labels, &sealed_labels)?;
         datasets.record(connection)?;
         seed_synthetic_work_item(
             connection,
@@ -367,6 +368,30 @@ pub(crate) struct EphemeralRunArgs<'a> {
     pub(crate) operation: &'a str,
 }
 
+fn ephemeral_start_initializers(
+    init_args: EphemeralInitializerArgs,
+) -> (
+    Option<goodfetch_engine::runs::Initialize>,
+    Option<goodfetch_engine::runs::InitializeSealed>,
+) {
+    if labels::has_sensitive(&init_args.labels) {
+        (
+            None,
+            Some(
+                Box::new(move |sealer: &goodfetch_engine::runs::InitialSeal<'_>| {
+                    let ciphertexts = labels::seal_map_initial(sealer, &init_args.labels)?;
+                    Ok(build_ephemeral_initializer(init_args, ciphertexts))
+                }) as goodfetch_engine::runs::InitializeSealed,
+            ),
+        )
+    } else {
+        (
+            Some(build_ephemeral_initializer(init_args, BTreeMap::new())),
+            None,
+        )
+    }
+}
+
 pub(crate) async fn start_ephemeral_run(
     args: EphemeralRunArgs<'_>,
 ) -> Result<StartedEphemeral, CallError> {
@@ -376,7 +401,7 @@ pub(crate) async fn start_ephemeral_run(
         label: args.label.to_owned(),
     };
     let egress = crawl_domain_policy(args.settings.resolved(), true)?;
-    let initialize = build_ephemeral_initializer(EphemeralInitializerArgs {
+    let (initialize, initialize_sealed) = ephemeral_start_initializers(EphemeralInitializerArgs {
         labels: args.labels.clone(),
         datasets: args.datasets.clone(),
         invariants: args.invariants.clone(),
@@ -400,7 +425,8 @@ pub(crate) async fn start_ephemeral_run(
             needs: Product::Foxhound,
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Driver,
-            initialize: Some(initialize),
+            initialize,
+            initialize_sealed,
             policy_version: args.settings.resolved().policy_version().map(str::to_owned),
             weakened: Vec::new(),
             binding: None,

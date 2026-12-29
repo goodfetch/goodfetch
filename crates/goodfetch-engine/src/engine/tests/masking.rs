@@ -383,6 +383,7 @@ async fn start_tagged(params: Value, context: CallContext) -> Result<Value, Call
             inputs: [(StartInput::Seeds, params["seeds"].clone())].into(),
             ended_by: EndedBy::Finish,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,

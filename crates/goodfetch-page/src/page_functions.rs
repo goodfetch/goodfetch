@@ -103,9 +103,25 @@ pub(crate) fn walker_installer() -> &'static str {
 /// `Runtime.callFunctionOn` body invoking the context's installed walker
 /// handle without resending `walk.js`.
 pub(crate) fn prepare(function: &str, arg: Option<&Value>, world: World) -> Prepared {
+    prepare_inner(function, arg, world, false)
+}
+
+/// Like [`prepare`], enabling inline `document.cookie` / `localStorage`
+/// change detection in `walk.js` for `page.evaluate` (#1615).
+pub(crate) fn prepare_for_evaluate(function: &str, arg: Option<&Value>, world: World) -> Prepared {
+    prepare_inner(function, arg, world, true)
+}
+
+fn prepare_inner(function: &str, arg: Option<&Value>, world: World, track_state: bool) -> Prepared {
     match world {
-        World::Main => Prepared::Main(called(function, arg, "undefined")),
-        World::Isolated => Prepared::Isolated(on_handle(function, arg, "undefined", "undefined")),
+        World::Main => Prepared::Main(called(function, arg, "undefined", track_state)),
+        World::Isolated => Prepared::Isolated(on_handle(
+            function,
+            arg,
+            "undefined",
+            "undefined",
+            track_state,
+        )),
     }
 }
 
@@ -129,8 +145,10 @@ pub(crate) fn prepare_empty_locator_all(
 ) -> Prepared {
     let empty_targets = "() => ({ __proto__: null, target: [] })";
     match world {
-        World::Main => Prepared::Main(called(function, arg, empty_targets)),
-        World::Isolated => Prepared::Isolated(on_handle(function, arg, empty_targets, "undefined")),
+        World::Main => Prepared::Main(called(function, arg, empty_targets, true)),
+        World::Isolated => {
+            Prepared::Isolated(on_handle(function, arg, empty_targets, "undefined", true))
+        }
     }
 }
 
@@ -148,6 +166,48 @@ pub(crate) fn prepare_on_locator(
     (locator, matches): (LocatorRef<'_>, Matches),
     test_id_attribute: &str,
     world: World,
+) -> Result<Prepared, CallError> {
+    prepare_on_locator_inner(
+        function,
+        arg,
+        (locator, matches),
+        test_id_attribute,
+        world,
+        false,
+    )
+}
+
+/// Like [`prepare_on_locator`], enabling inline `document.cookie` /
+/// `localStorage` change detection in `walk.js` for `locator.evaluate_all`
+/// (#1615).
+///
+/// # Errors
+///
+/// As [`prepare_on_locator`].
+pub(crate) fn prepare_on_locator_for_evaluate(
+    function: &str,
+    arg: Option<&Value>,
+    (locator, matches): (LocatorRef<'_>, Matches),
+    test_id_attribute: &str,
+    world: World,
+) -> Result<Prepared, CallError> {
+    prepare_on_locator_inner(
+        function,
+        arg,
+        (locator, matches),
+        test_id_attribute,
+        world,
+        true,
+    )
+}
+
+fn prepare_on_locator_inner(
+    function: &str,
+    arg: Option<&Value>,
+    (locator, matches): (LocatorRef<'_>, Matches),
+    test_id_attribute: &str,
+    world: World,
+    track_state: bool,
 ) -> Result<Prepared, CallError> {
     locator::validate(locator)?;
     let selector = Value::String(locator.selector.to_owned()).to_string();
@@ -168,6 +228,7 @@ pub(crate) fn prepare_on_locator(
                 &format!(
                     "({TARGETS})({selector}, JSON.parse({steps_literal}), {one}, {resolve}, JSON.parse({by_literal}), {test_id_literal})"
                 ),
+                track_state,
             ))
         }
         World::Isolated => Prepared::Isolated(on_handle(
@@ -177,6 +238,7 @@ pub(crate) fn prepare_on_locator(
                 "this.targets({selector}, JSON.parse({steps_literal}), {one}, this.resolveLocator, JSON.parse({by_literal}), {test_id_literal})"
             ),
             "undefined",
+            track_state,
         )),
     })
 }
@@ -221,6 +283,7 @@ pub(crate) fn prepare_scroll_collect(
                     "this.targets({selector}, JSON.parse({steps_literal}), false, this.resolveLocator, JSON.parse({by_literal}), {test_id_literal})"
                 ),
                 "this.collect",
+                false,
             )))
         }
     }
@@ -266,23 +329,41 @@ pub(crate) fn collected(evaluated: Evaluated) -> Result<Collected, CallError> {
 
 /// The walker's call for `function` with `arg`, `targets` the expression
 /// of the thunk that finds a locator's matches, or `undefined`.
-fn called(function: &str, arg: Option<&Value>, targets: &str) -> String {
+fn called(function: &str, arg: Option<&Value>, targets: &str, track_state: bool) -> String {
     let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
     let literal = Value::String(text).to_string();
     let given = arg.is_some();
-    format!("({WALK})(() => (\n{function}\n), JSON.parse({literal}), {given}, {targets})")
+    if track_state {
+        format!(
+            "({WALK})(() => (\n{function}\n), JSON.parse({literal}), {given}, {targets}, undefined, 1)"
+        )
+    } else {
+        format!("({WALK})(() => (\n{function}\n), JSON.parse({literal}), {given}, {targets})")
+    }
 }
 
 /// The `Runtime.callFunctionOn` body invoking the context's installed walker
 /// handle (`this`) with `function` bound to `globalThis` (so `this` inside
 /// `function` is `globalThis` and no wrapper locals enter its scope).
-fn on_handle(function: &str, arg: Option<&Value>, targets: &str, wrap: &str) -> String {
+fn on_handle(
+    function: &str,
+    arg: Option<&Value>,
+    targets: &str,
+    wrap: &str,
+    track_state: bool,
+) -> String {
     let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
     let literal = Value::String(text).to_string();
     let given = arg.is_some();
-    format!(
-        "function() {{ return this.walk(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, {targets}, {wrap}); }}"
-    )
+    if track_state {
+        format!(
+            "function() {{ return this.walk(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, {targets}, {wrap}, 1); }}"
+        )
+    } else {
+        format!(
+            "function() {{ return this.walk(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, {targets}, {wrap}); }}"
+        )
+    }
 }
 
 /// What the walker answers.
@@ -304,6 +385,19 @@ struct Walked {
     /// one, when they were not one.
     #[serde(default)]
     missing: Option<u64>,
+}
+
+/// Whether `walk.js` observed a `document.cookie` or `localStorage` mutation
+/// during the evaluated function (including if the function threw or returned
+/// a non-JSON value; #1615).
+pub(crate) fn state_changed(returns: &Returned) -> bool {
+    match returns {
+        Returned::Walked(value) => value
+            .get("state_changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        Returned::NotRun(_) => false,
+    }
 }
 
 /// A locator's selector or regex pattern the page does not parse, and what it said.

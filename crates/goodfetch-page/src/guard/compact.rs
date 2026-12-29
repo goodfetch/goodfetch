@@ -265,8 +265,21 @@ impl<'a> JsCompactor<'a> {
                         || (self.prev2 == b'|' && self.prev == b'|')
                         || (self.prev2 == b'?' && self.prev == b'?')
                         || (self.prev2 == b'=' && self.prev == b'>');
-                    let no_asi_before = matches!(next, b'}' | b')' | b']');
-                    if no_asi_after || no_asi_before {
+                    let no_asi_before = matches!(
+                        next,
+                        b'}' | b')' | b']' | b'.' | b',' | b'?' | b':' | b';' | b'&' | b'|'
+                    );
+                    let in_expr_delim = matches!(
+                        self.top_delim(),
+                        Some(
+                            Delim::ExprParen
+                                | Delim::HeaderParen
+                                | Delim::ForHeaderParen
+                                | Delim::FuncExprParen
+                                | Delim::Bracket
+                        )
+                    );
+                    if no_asi_after || no_asi_before || in_expr_delim {
                         if needs_space(self.prev, next) {
                             self.push(b' ');
                         }

@@ -100,6 +100,7 @@ fn test_streams() -> Contribution {
                         inputs: std::collections::BTreeMap::new(),
                         ended_by: EndedBy::Finish,
                         initialize: None,
+                        initialize_sealed: None,
                         policy_version: None,
                         weakened: Vec::new(),
                         binding: None,

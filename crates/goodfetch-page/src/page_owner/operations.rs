@@ -724,6 +724,38 @@ impl PageOwner {
         self.parts.browser.hiding.applied().await
     }
 
+    /// Returns whether a recent guarded gesture lacking a post-input guard
+    /// call (e.g. text `fill`, `press_sequentially`, `set_input_files`, `drag`)
+    /// mutated `document.cookie` or `localStorage`, reading only the
+    /// already-cached main-frame guard bundle handle directly (0 world
+    /// creations, 0 `PageOwner` channel round trips; #1615).
+    pub(crate) async fn pool_state_changed(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Settled {
+            #[serde(default)]
+            state_changed: bool,
+        }
+
+        let main_frame = self.parts.browser.cdp.main_frame();
+        let Some(bundle) = self.parts.browser.worlds.peek_main_guard_bundle(main_frame) else {
+            return false;
+        };
+        matches!(
+            self.parts
+                .browser
+                .cdp
+                .call_on_handle_no_args::<Settled>(
+                    &bundle,
+                    "function(){return this.settled()}",
+                    false,
+                )
+                .await,
+            Ok(Ok(Some(Settled {
+                state_changed: true
+            })))
+        )
+    }
+
     /// Returns the Consent prompt runner's hidden selectors for extraction.
     pub(crate) fn runner_hidden(&self) -> Vec<String> {
         self.parts.browser.hiding.runner_hidden()

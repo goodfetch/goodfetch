@@ -57,7 +57,7 @@ pub(super) struct Refetcher {
 /// originating navigation from a verification failure that still belongs to
 /// the active call.
 enum SendOutcome {
-    Finished(Result<Fetched, CallError>),
+    Finished(Box<Result<Fetched, CallError>>),
     Abandoned,
 }
 
@@ -138,21 +138,21 @@ impl Refetcher {
         let mut engine_page = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
-                return SendOutcome::Finished(Err(run_stopped(&self.run.identity)));
+                return SendOutcome::Finished(Box::new(Err(run_stopped(&self.run.identity))));
             }
             lost = self.driver.lost() => {
-                return SendOutcome::Finished(Err(lost_error(
+                return SendOutcome::Finished(Box::new(Err(lost_error(
                     lost,
                     &self.page_id.borrow(),
                     &self.session,
-                )));
+                ))));
             }
             () = nav.ended() => {
                 return SendOutcome::Abandoned;
             }
             page = self.open_verification_page(&open, value, open_remaining.as_ref()) => match page {
                 Ok(page) => page,
-                Err(error) => return SendOutcome::Finished(Err(error)),
+                Err(error) => return SendOutcome::Finished(Box::new(Err(error))),
             },
         };
         drop(open);
@@ -182,6 +182,7 @@ impl Refetcher {
             read: browser_fetch::BodyRead::Whole,
             placeholders: None,
             observer: None,
+            set_cookie_observed: None,
         };
         let without_cache = steps.without_cache_and_capture();
         let (driver, document_continued) = engine_page.fetch_parts();
@@ -193,14 +194,14 @@ impl Refetcher {
         let fetched = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
-                SendOutcome::Finished(Err(run_stopped(&self.run.identity)))
+                SendOutcome::Finished(Box::new(Err(run_stopped(&self.run.identity))))
             }
             lost = self.driver.lost() => {
-                SendOutcome::Finished(Err(lost_error(
+                SendOutcome::Finished(Box::new(Err(lost_error(
                     lost,
                     &self.page_id.borrow(),
                     &self.session,
-                )))
+                ))))
             }
             () = nav.ended() => {
                 SendOutcome::Abandoned
@@ -212,7 +213,7 @@ impl Refetcher {
                 &request,
                 sent_any_hop,
                 deadline,
-            ) => SendOutcome::Finished(outcome),
+            ) => SendOutcome::Finished(Box::new(outcome)),
         };
         engine_page.close().await;
         fetched
@@ -295,13 +296,15 @@ impl Refetcher {
         let _ = self.run.charging.settle(reservation, u64::from(sent)).await;
         match outcome {
             SendOutcome::Abandoned => CharsetVerification::Abandoned,
-            SendOutcome::Finished(Ok(fetched)) => verification::document(
-                self.driver.proxy(),
-                self.run.identity.clock().wall(),
-                expected,
-                fetched,
-            ),
-            SendOutcome::Finished(Err(error)) => CharsetVerification::Failed(error),
+            SendOutcome::Finished(boxed) => match *boxed {
+                Ok(fetched) => verification::document(
+                    self.driver.proxy(),
+                    self.run.identity.clock().wall(),
+                    expected,
+                    fetched,
+                ),
+                Err(error) => CharsetVerification::Failed(error),
+            },
         }
     }
 }
@@ -360,6 +363,7 @@ mod tests {
             },
             body,
             observation: FetchObservation::Live,
+            has_set_cookie: false,
         }
     }
 

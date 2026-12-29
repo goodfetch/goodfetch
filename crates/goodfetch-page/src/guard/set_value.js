@@ -14,5 +14,7 @@ function setValue(value) {
   if (element.value !== trimmed) return { set: false, gone: false };
   element.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   element.dispatchEvent(new Event("change", { bubbles: true }));
-  return { set: true, gone: false };
+  return typeof _sd === "function" && _sd()
+    ? { set: true, gone: false, state_changed: true }
+    : { set: true, gone: false };
 }

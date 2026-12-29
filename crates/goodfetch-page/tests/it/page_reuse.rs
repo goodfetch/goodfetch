@@ -557,6 +557,15 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                 json!({ "identifier": format!("script-{next_script}") }),
                 Vec::new(),
             )
+        } else if method == "Runtime.evaluate"
+            && params["expression"]
+                .as_str()
+                .is_some_and(|expr| expr.contains("async function walk("))
+        {
+            (
+                json!({ "result": { "type": "object", "value": { "value": "main-ok" } } }),
+                Vec::new(),
+            )
         } else if session_id.is_some_and(|sid| !session_to_target.contains_key(sid)) {
             // Synthetic OOP iframe / popup sessions injected directly by a test
             // were not created through `Target.attachToTarget`; answer their
@@ -3253,6 +3262,184 @@ fn anonymous_live_pool_page_release_and_close_send_zero_cookie_or_storage_comman
                 spy.commands_of("Runtime.callFunctionOn").len(),
                 eval_before_close,
                 "clean pool page close must send 0 Runtime.callFunctionOn commands"
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+/// Read-only `page.evaluate` calls in both `World::Main` and `World::Isolated`
+/// on a pooled page detect no cookie/storage mutation inline in `walk.js` and
+/// send zero `Storage.getCookies` and zero `READ_PAGE_STORAGE` commands (#1615).
+///
+/// Covers: `story:6-255`
+#[test]
+fn read_only_main_and_isolated_evaluate_on_pooled_page_send_zero_cookie_or_storage_commands() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        home.path(),
+        metrics,
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            let opened = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-ro-eval", "page_reuse": true }),
+                )
+                .await;
+            let page_id = opened["page_id"].as_str().expect("page_id").to_owned();
+
+            let count_storage_reads = |spy: &BrowserSpy| {
+                spy.command_count("Runtime.callFunctionOn", |_, params| {
+                    params["functionDeclaration"]
+                        .as_str()
+                        .is_some_and(|decl| decl.contains("Object.entries(localStorage)"))
+                })
+            };
+
+            let cookies_before = spy.commands_of("Storage.getCookies").len();
+            let storage_before = count_storage_reads(&spy);
+
+            let main_res = client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => 1 + 1",
+                        "world": "main",
+                    }),
+                )
+                .await;
+            assert_eq!(main_res["value"], json!("main-ok"));
+
+            let iso_res = client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => 2 + 2",
+                        "world": "isolated",
+                    }),
+                )
+                .await;
+            assert_eq!(iso_res["value"], json!("ok"));
+
+            assert_eq!(
+                spy.commands_of("Storage.getCookies").len(),
+                cookies_before,
+                "read-only Main and Isolated page.evaluate must send 0 Storage.getCookies commands"
+            );
+            assert_eq!(
+                count_storage_reads(&spy),
+                storage_before,
+                "read-only Main and Isolated page.evaluate must send 0 READ_PAGE_STORAGE commands"
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+/// Post-load `Network.responseReceivedExtraInfo` carrying `Set-Cookie` flushes
+/// cookies on live `Opener::release` inside `counted_as_releasing`: it sends
+/// exactly 1 `Storage.getCookies` command, 0 `READ_PAGE_STORAGE` commands, and
+/// increments `Row::PageReleaseCommands` by 1 (never bypassing the C7 counter)
+/// (#1615).
+///
+/// Covers: `story:6-255`, `setting:crawl.browser.spare_page`
+#[test]
+fn post_load_set_cookie_flushes_on_live_release_inside_counted_as_releasing() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        home.path(),
+        metrics,
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            let opened = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-c7-dirty", "page_reuse": true }),
+                )
+                .await;
+            let page_id = opened["page_id"].as_str().expect("page_id").to_owned();
+
+            // Simulate an async post-load fetch response delivering `Set-Cookie`.
+            spy.inject_event(
+                Some(0),
+                "Network.responseReceivedExtraInfo",
+                json!({
+                    "requestId": "async-fetch-1",
+                    "blockedCookies": [],
+                    "headers": { "Set-Cookie": "late=1; Path=/; HttpOnly" },
+                    "resourceIPAddressSpace": "Public",
+                    "statusCode": 200,
+                }),
+            );
+            cdp_barrier(&mut client, &spy, &page_id, 0, "after-late-set-cookie").await;
+
+            let cookies_before = spy.commands_of("Storage.getCookies").len();
+            let storage_before = spy.command_count("Runtime.callFunctionOn", |_, params| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|decl| decl.contains("Object.entries(localStorage)"))
+            });
+            let release_cmds_before = work.read(Row::PageReleaseCommands);
+
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({
+                        "page_id": page_id,
+                        "reuse": true,
+                        "healthy": true,
+                        "spare_page": "live",
+                    }),
+                )
+                .await;
+            alive_tasks_roundtrip(&mut client).await;
+
+            assert_eq!(
+                spy.commands_of("Storage.getCookies").len() - cookies_before,
+                1,
+                "post-load Set-Cookie must flush via 1 Storage.getCookies on release"
+            );
+            assert_eq!(
+                spy.command_count("Runtime.callFunctionOn", |_, params| {
+                    params["functionDeclaration"]
+                        .as_str()
+                        .is_some_and(|decl| decl.contains("Object.entries(localStorage)"))
+                }) - storage_before,
+                0,
+                "post-load Set-Cookie flush on release must send 0 READ_PAGE_STORAGE commands"
+            );
+            assert_eq!(
+                work.read(Row::PageReleaseCommands) - release_cmds_before,
+                1,
+                "release cookie flush must run inside counted_as_releasing and count 1 release command"
             );
 
             client.close().await;

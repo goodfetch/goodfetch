@@ -457,6 +457,7 @@ async fn store_body(params: StoreBody, context: CallContext) -> Result<BodyHandl
             inputs: std::collections::BTreeMap::new(),
             ended_by: EndedBy::Finish,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,

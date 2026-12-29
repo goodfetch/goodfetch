@@ -56,6 +56,10 @@ pub(super) struct FirstLoad<'a> {
     /// Whether the Consent prompt runner's first pass found a prompt on the
     /// first load's document, with its committed `loaderId` when known.
     pub(super) consent_observed: ConsentObserved,
+    /// Inline pool-state observation read from `page_check.js` on the first load.
+    pub(super) pool_state: Option<recovery::ObservedPoolState>,
+    /// Whether `page_check.js` executed on the first load.
+    pub(super) read_ran: bool,
 }
 
 /// The second load's judged document returned by [`Pages::judged_again_opt`].
@@ -65,6 +69,8 @@ struct RetriedLoad {
     judged: Result<(), CallError>,
     block: Option<Block>,
     consent_observed: ConsentObserved,
+    pool_state: Option<recovery::ObservedPoolState>,
+    read_ran: bool,
 }
 
 /// Navigation destination and wait condition for [`Pages::retry_challenge_without_lists`].
@@ -88,7 +94,15 @@ impl Pages {
         first: FirstLoad<'_>,
         consent_deadline: &ConsentDeadline,
         events: &Events,
-    ) -> Result<(Navigated, ConsentObserved), CallError> {
+    ) -> Result<
+        (
+            Navigated,
+            ConsentObserved,
+            Option<recovery::ObservedPoolState>,
+            bool,
+        ),
+        CallError,
+    > {
         let FirstLoad {
             response,
             judged,
@@ -115,16 +129,15 @@ impl Pages {
         match page.owner.filter_lists_for(&response.url) {
             Lists::On => {
                 if let Some(reason) = reason(block.as_ref(), judged, *touched) {
-                    return self
-                        .again_without_lists(
-                            page_id,
-                            page,
-                            &first,
-                            reason,
-                            consent_deadline,
-                            events,
-                        )
-                        .await;
+                    return Box::pin(self.again_without_lists(
+                        page_id,
+                        page,
+                        &first,
+                        reason,
+                        consent_deadline,
+                        events,
+                    ))
+                    .await;
                 }
             }
             Lists::LearnedOff(domain) => {
@@ -142,6 +155,8 @@ impl Pages {
                 response: Some(first.response),
             },
             first.consent_observed,
+            first.pool_state,
+            first.read_ran,
         ))
     }
 
@@ -335,7 +350,7 @@ impl Pages {
         let DetectedNavigation {
             block,
             consent_observed,
-            read,
+            mut read,
         } = self
             .detect_navigation_with_deadline(
                 page,
@@ -346,6 +361,8 @@ impl Pages {
                 consent_deadline,
             )
             .await?;
+        let pool_state = read.take_pool_state();
+        let read_ran = read.ran();
         let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
         Ok(Some(Box::new(RetriedLoad {
             response,
@@ -353,6 +370,8 @@ impl Pages {
             judged,
             block,
             consent_observed,
+            pool_state,
+            read_ran,
         })))
     }
 
@@ -371,7 +390,15 @@ impl Pages {
         reason: Reason,
         consent_deadline: &ConsentDeadline,
         events: &Events,
-    ) -> Result<(Navigated, ConsentObserved), CallError> {
+    ) -> Result<
+        (
+            Navigated,
+            ConsentObserved,
+            Option<recovery::ObservedPoolState>,
+            bool,
+        ),
+        CallError,
+    > {
         let again = match first.destination {
             Destination::Url(url) => Destination::Url(url),
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
@@ -424,13 +451,20 @@ impl Pages {
         )
         .await;
         let Some(retried) = loaded? else {
-            return Ok((Navigated { response: None }, ConsentObserved::None));
+            return Ok((
+                Navigated { response: None },
+                ConsentObserved::None,
+                None,
+                false,
+            ));
         };
         let RetriedLoad {
             response,
             judged,
             block,
             consent_observed,
+            pool_state,
+            read_ran,
             ..
         } = *retried;
         if judged.is_err() || block.is_some() {
@@ -449,6 +483,8 @@ impl Pages {
                 response: Some(response),
             },
             consent_observed,
+            pool_state,
+            read_ran,
         ))
     }
 

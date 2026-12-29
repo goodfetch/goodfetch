@@ -1290,6 +1290,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
             inputs,
             ended_by: EndedBy::Finish,
             initialize: None,
+            initialize_sealed: None,
             policy_version: settings.resolved().policy_version().map(str::to_owned),
             weakened: settings.resolved().weakened(),
             binding: None,

@@ -15,7 +15,10 @@ function disarm() {
     }
     return { state: "uncertain", observed: state.intercepted };
   }
-  return state.reached
-    ? { state: "landed" }
-    : { state: "uncertain", observed: "the gesture reached no element" };
+  if (state.reached) {
+    return typeof _sd === "function" && _sd()
+      ? { state: "landed", state_changed: true }
+      : { state: "landed" };
+  }
+  return { state: "uncertain", observed: "the gesture reached no element" };
 }

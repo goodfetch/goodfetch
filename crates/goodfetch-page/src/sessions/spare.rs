@@ -188,6 +188,7 @@ pub(super) fn park_spare_page(
     page.admission().set_spare(true);
     page.life.renamed(page_id.clone(), None);
     page.driver.replace_reader(None);
+    *page.last_origin.lock() = None;
     let self_nav = Arc::new(Notify::new());
     #[expect(
         clippy::disallowed_types,

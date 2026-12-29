@@ -726,6 +726,7 @@ async fn capture_run_parts(
                 inputs: std::collections::BTreeMap::new(),
                 ended_by: goodfetch_engine::runs::EndedBy::Finish,
                 initialize: None,
+                initialize_sealed: None,
                 policy_version: None,
                 weakened: Vec::new(),
                 binding: None,

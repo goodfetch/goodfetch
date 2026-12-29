@@ -263,6 +263,7 @@ async fn hold_run(
             inputs,
             ended_by: EndedBy::Driver,
             initialize: None,
+            initialize_sealed: None,
             policy_version: None,
             weakened: Vec::new(),
             binding: None,

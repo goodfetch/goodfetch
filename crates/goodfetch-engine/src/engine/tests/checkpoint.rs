@@ -113,6 +113,7 @@ fn keeping() -> Contribution {
                             inputs: BTreeMap::new(),
                             ended_by: EndedBy::Finish,
                             initialize: None,
+                            initialize_sealed: None,
                             policy_version: None,
                             weakened: Vec::new(),
                             binding,

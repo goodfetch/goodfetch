@@ -546,8 +546,11 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 let pages = evaluating.clone();
                 async move {
                     let world = params.world.unwrap_or_default();
-                    let prepared =
-                        page_functions::prepare(&params.function, params.arg.as_ref(), world);
+                    let prepared = page_functions::prepare_for_evaluate(
+                        &params.function,
+                        params.arg.as_ref(),
+                        world,
+                    );
                     pages
                         .evaluate(
                             &params.page_id,
@@ -566,7 +569,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 async move {
                     let world = params.world.unwrap_or_default();
                     let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
-                    let prepared = page_functions::prepare_on_locator(
+                    let prepared = page_functions::prepare_on_locator_for_evaluate(
                         &params.function,
                         params.arg.as_ref(),
                         (
@@ -1457,6 +1460,7 @@ impl ConsentDeadline {
 /// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
 struct FinishNavTarget<'a> {
     destination: Destination<'a>,
+    navigating: Navigating,
     wait_until: WaitUntil,
     #[expect(
         clippy::option_option,
@@ -1508,6 +1512,9 @@ struct SettledNav {
     consent_observed: ConsentObserved,
     consent_deadline: ConsentDeadline,
     wait_until: WaitUntil,
+    pool_state: Option<recovery::ObservedPoolState>,
+    read_ran: bool,
+    program_navigation: bool,
 }
 
 /// Adds the handlers of the page's reads, `page.content`, `page.formats`,
@@ -1630,7 +1637,8 @@ async fn finish_opened_hop(
 ) -> EngineFetched {
     let (response, body, forwarded, observation) = match opened {
         browser_fetch::Opened::Ready { fetched, forwarded } => {
-            let has_set_cookie = has_set_cookie_header(&fetched.response.headers);
+            let has_set_cookie =
+                fetched.has_set_cookie || has_set_cookie_header(&fetched.response.headers);
             let body = finish_hop_body(
                 sessions,
                 &session,
@@ -1645,9 +1653,10 @@ async fn finish_opened_hop(
         browser_fetch::Opened::Paused {
             response,
             forwarded,
+            has_set_cookie,
             pending,
         } => {
-            let has_set_cookie = has_set_cookie_header(&response.headers);
+            let has_set_cookie = has_set_cookie || has_set_cookie_header(&response.headers);
             (
                 response,
                 FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
@@ -1746,11 +1755,12 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     "the browser closed the request's page",
                 ));
             };
-            let result = crate::cdp::driver::counted_as_hop(async {
+            let (result, late_set_cookie) = crate::cdp::driver::counted_as_hop(async {
                 let (driver, document_continued) = engine_page.fetch_parts();
                 pending.read(driver, document_continued).await
             })
             .await;
+            let has_set_cookie = self.has_set_cookie || late_set_cookie;
             match result {
                 Ok(body) => Ok(finish_hop_body(
                     &self.sessions,
@@ -1758,11 +1768,16 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     engine_page,
                     self.reuse,
                     body,
-                    self.has_set_cookie,
+                    has_set_cookie,
                 )
                 .await),
                 Err(error) => {
                     engine_page.close().await;
+                    if has_set_cookie {
+                        self.sessions
+                            .persist_pool_session_cookies(&self.session)
+                            .await;
+                    }
                     Err(error)
                 }
             }
@@ -2049,7 +2064,10 @@ impl BrowserPages for Opener {
                 set_cookie_observed = owner.take_set_cookie_observed();
             }
             if set_cookie_observed {
-                self.pages.sessions.persist_pool_page_state(page_id).await;
+                self.pages
+                    .sessions
+                    .persist_pool_session_cookies_for_page(page_id)
+                    .await;
             }
             self.pages.sessions.close_page_detached(page_id);
         })
@@ -2067,7 +2085,12 @@ impl BrowserPages for Opener {
                 set_cookie_observed = owner.take_set_cookie_observed();
             }
             if set_cookie_observed {
-                self.pages.sessions.persist_pool_page_state(page_id).await;
+                crate::cdp::driver::counted_as_releasing(
+                    self.pages
+                        .sessions
+                        .persist_pool_session_cookies_for_page(page_id),
+                )
+                .await;
             }
             self.pages
                 .sessions
@@ -2181,6 +2204,7 @@ impl BrowserPages for Opener {
                 .body
                 .as_deref()
                 .map(|b| data_encoding::BASE64.encode(b));
+            let hop_set_cookie = crate::sync::AtomicBool::new(false);
             let sent = browser_fetch::Request {
                 url: &request.url,
                 method: (request.method != "GET").then_some(request.method.as_str()),
@@ -2192,6 +2216,7 @@ impl BrowserPages for Opener {
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
                 observer: None,
+                set_cookie_observed: Some(&hop_set_cookie),
             };
             // A cancelled fetch closes the engine's page as it drops; a clean
             // hop returns it to the Session's kept hop pages under `page_reuse`
@@ -2210,6 +2235,12 @@ impl BrowserPages for Opener {
                 Ok(opened) => opened,
                 Err(error) => {
                     engine_page.close().await;
+                    if hop_set_cookie.load(crate::sync::Ordering::Acquire) {
+                        self.pages
+                            .sessions
+                            .persist_pool_session_cookies(&session)
+                            .await;
+                    }
                     return Err(error);
                 }
             };
@@ -2758,6 +2789,7 @@ impl Pages {
             &page,
             FinishNavTarget {
                 destination,
+                navigating,
                 wait_until,
                 timeout,
                 consent_deadline,
@@ -2870,21 +2902,20 @@ impl Pages {
             self.finish_blocked_navigation(page_id, page, nav, doc, provenance)
                 .await?
         } else {
-            let judged = recovery::judge_with_read(&judging, &response, read).await;
-            let first = blocking_off::FirstLoad {
-                destination: target.destination,
-                wait_until: target.wait_until,
-                timeout: target.timeout,
+            let first = Self::build_unblocked_first_load(
+                &target,
+                &judging,
                 response,
-                judged,
-                block: None,
+                read,
                 touched,
                 consent_observed,
-            };
+            )
+            .await;
             Box::pin(self.settle_navigation(
                 page_id,
                 page,
                 first,
+                target.navigating == Navigating::Program,
                 target.consent_deadline,
                 provenance,
                 events,
@@ -2902,6 +2933,31 @@ impl Pages {
         .await?;
         record_navigation_timeline(page_id, page, operation, target.nav_started, &navigated).await;
         Ok(navigated)
+    }
+
+    async fn build_unblocked_first_load<'a>(
+        target: &FinishNavTarget<'a>,
+        judging: &recovery::Judging<'_>,
+        response: PageResponse,
+        mut read: recovery::NavigationRead,
+        touched: bool,
+        consent_observed: ConsentObserved,
+    ) -> blocking_off::FirstLoad<'a> {
+        let pool_state = read.take_pool_state();
+        let read_ran = read.ran();
+        let judged = recovery::judge_with_read(judging, &response, read).await;
+        blocking_off::FirstLoad {
+            destination: target.destination,
+            wait_until: target.wait_until,
+            timeout: target.timeout,
+            response,
+            judged,
+            block: None,
+            touched,
+            consent_observed,
+            pool_state,
+            read_ran,
+        }
     }
 
     async fn finish_blocked_navigation(
@@ -2953,6 +3009,9 @@ impl Pages {
                 consent_observed,
                 consent_deadline: ConsentDeadline::start_action(page),
                 wait_until,
+                pool_state: None,
+                read_ran: false,
+                program_navigation: true,
             },
             provenance,
             context,
@@ -3047,6 +3106,9 @@ impl Pages {
             consent_observed,
             consent_deadline,
             wait_until,
+            pool_state,
+            read_ran,
+            program_navigation,
         } = settled;
         let NavProvenance {
             blocked_before,
@@ -3089,9 +3151,22 @@ impl Pages {
             .as_ref()
             .is_some_and(|response| has_set_cookie_header(&response.headers))
             || page.owner.take_set_cookie_observed();
-        if saw_set_cookie {
-            self.sessions.persist_pool_page_state(page_id).await;
-        }
+        let page_url = navigated
+            .response
+            .as_ref()
+            .map(|response| response.url.as_str());
+        self.sessions
+            .persist_pool_navigation_state(
+                page_id,
+                page_url,
+                crate::sessions::PoolNavigationObservation {
+                    observed: pool_state,
+                    saw_set_cookie,
+                    read_ran,
+                    program_navigation,
+                },
+            )
+            .await;
         self.sessions
             .persist_page_state(
                 page,
@@ -3170,6 +3245,7 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         first: blocking_off::FirstLoad<'_>,
+        program_navigation: bool,
         consent_deadline: ConsentDeadline,
         provenance: NavProvenance,
         events: &goodfetch_engine::events::Events,
@@ -3178,32 +3254,47 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_observed, consent_deadline) = match Box::pin(
-            self.unless_blocking_broke_it(page_id, page, first, &consent_deadline, events),
-        )
-        .await
-        {
-            Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
-            Err(error) => {
-                page.owner.discard_cached_navigation();
-                let recovered = Box::pin(self.recover_logged_out(
-                    page_id,
-                    page,
-                    destination,
-                    wait_until,
-                    page.driver.navigation_deadline(timeout)?,
-                    error,
-                    Some(events),
-                    Some(context),
-                ))
-                .await?;
-                (
-                    recovered,
-                    ConsentObserved::None,
-                    ConsentDeadline::start_action(page),
-                )
-            }
-        };
+        let (navigated, consent_observed, consent_deadline, pool_state, read_ran, force_capture) =
+            match Box::pin(self.unless_blocking_broke_it(
+                page_id,
+                page,
+                first,
+                &consent_deadline,
+                events,
+            ))
+            .await
+            {
+                Ok((navigated, consent_observed, pool_state, read_ran)) => (
+                    navigated,
+                    consent_observed,
+                    consent_deadline,
+                    pool_state,
+                    read_ran,
+                    program_navigation,
+                ),
+                Err(error) => {
+                    page.owner.discard_cached_navigation();
+                    let recovered = Box::pin(self.recover_logged_out(
+                        page_id,
+                        page,
+                        destination,
+                        wait_until,
+                        page.driver.navigation_deadline(timeout)?,
+                        error,
+                        Some(events),
+                        Some(context),
+                    ))
+                    .await?;
+                    (
+                        recovered,
+                        ConsentObserved::None,
+                        ConsentDeadline::start_action(page),
+                        None,
+                        false,
+                        true,
+                    )
+                }
+            };
         self.complete_settled_navigation(
             page_id,
             page,
@@ -3213,6 +3304,9 @@ impl Pages {
                 consent_observed,
                 consent_deadline,
                 wait_until,
+                pool_state,
+                read_ran,
+                program_navigation: force_capture,
             },
             provenance,
             context,
@@ -3435,40 +3529,14 @@ impl Pages {
         forced_guard.disarm();
         let outcome = outcome?;
         if let Some(pending) = outcome.needs_human_pause.clone() {
-            let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
-                page_id: locator.page_id.clone(),
-                reason: Some(pending.reason),
-                until: None,
-                timeout: None,
-            };
-            if let Err(error) = Box::pin(self.pause_with_origin(
-                pause_params,
-                context.form(),
-                goodfetch_protocol::run::PauseOrigin::Engine {
-                    step: goodfetch_protocol::run::EngineStep::LoginRecovery,
-                },
-            ))
-            .await
-            {
-                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
-                    return Err(crate::code_sources::code_source_unavailable(
-                        &pending.placeholder,
-                        &pending.source_name,
-                        pending.provider,
-                        goodfetch_protocol::secrets::SecretFailure::NoCode,
-                        format!(
-                            "Human pause for `{}` expired without a code: {}",
-                            pending.placeholder,
-                            error.message()
-                        ),
-                    ));
-                }
-                return Err(error);
-            }
+            self.pause_for_pending_code_source(locator.page_id.clone(), pending, context.form())
+                .await?;
         }
         if outcome.password_filled {
             page.page_check.login.note_password_filled();
         }
+        self.persist_pool_state_after_action(&locator.page_id, &page, outcome.pool_state)
+            .await;
         self.sessions
             .persist_page_state(
                 &page,
@@ -3476,6 +3544,71 @@ impl Pages {
             )
             .await?;
         Ok(outcome)
+    }
+
+    async fn pause_for_pending_code_source(
+        &self,
+        page_id: PageId,
+        pending: crate::placeholders::PendingCodePause,
+        form: Form,
+    ) -> Result<(), CallError> {
+        let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
+            page_id,
+            reason: Some(pending.reason),
+            until: None,
+            timeout: None,
+        };
+        if let Err(error) = Box::pin(self.pause_with_origin(
+            pause_params,
+            form,
+            goodfetch_protocol::run::PauseOrigin::Engine {
+                step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+            },
+        ))
+        .await
+        {
+            if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
+                return Err(crate::code_sources::code_source_unavailable(
+                    &pending.placeholder,
+                    &pending.source_name,
+                    pending.provider,
+                    goodfetch_protocol::secrets::SecretFailure::NoCode,
+                    format!(
+                        "Human pause for `{}` expired without a code: {}",
+                        pending.placeholder,
+                        error.message()
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn persist_pool_state_after_action(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        effect: guard::PoolStateEffect,
+    ) {
+        if !self.sessions.should_persist_pool_session(&page.session) {
+            return;
+        }
+        let needs_persist = match effect {
+            guard::PoolStateEffect::Changed => {
+                let _ = page.owner.take_set_cookie_observed();
+                true
+            }
+            guard::PoolStateEffect::Unchanged => page.owner.take_set_cookie_observed(),
+            guard::PoolStateEffect::Unchecked => {
+                page.owner.take_set_cookie_observed()
+                    || page.owner.pool_state_changed().await
+                    || page.owner.take_set_cookie_observed()
+            }
+        };
+        if needs_persist {
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
     }
 
     /// Sends the request `params` names from its page's Session, through
@@ -3505,6 +3638,7 @@ impl Pages {
             placeholders.admit_driver(&page.driver, &params.url, params.post_data.is_some())?;
         }
         let observer = page.owner.response_observer();
+        let hop_set_cookie = crate::sync::AtomicBool::new(false);
         let request = browser_fetch::Request {
             url: &params.url,
             method: params.method.as_deref(),
@@ -3516,6 +3650,7 @@ impl Pages {
             read: browser_fetch::BodyRead::Whole,
             placeholders: placeholders.as_ref(),
             observer: observer.as_ref(),
+            set_cookie_observed: Some(&hop_set_cookie),
         };
         page.sending(PAGE_REQUEST.name).await?;
         if context.acts_for_model() {
@@ -3539,18 +3674,49 @@ impl Pages {
         )
         .await;
         engine_page.close().await;
-        let fetched = fetched.map_err(|error| page.life.withheld(error))?;
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if hop_set_cookie.load(crate::sync::Ordering::Acquire) {
+                    self.sessions
+                        .persist_pool_session_cookies(&page.session)
+                        .await;
+                }
+                return Err(page.life.withheld(error));
+            }
+        };
         // A page a program opened records what the response's robots.txt
         // says, beside the call, never before it (ADR 0086).
         self.sessions
             .read_robots_txt_for_response(&page, steps, &fetched.response.url);
-        let kept = match fetched.body {
+        let kept = Self::store_requested_body(&page, fetched.body, &fetched.response).await?;
+        page.owner
+            .keep_requested_body(fetched.response.request_id.clone(), kept);
+        if hop_set_cookie.load(crate::sync::Ordering::Acquire)
+            || fetched.has_set_cookie
+            || has_set_cookie_header(&fetched.response.headers)
+        {
+            self.sessions
+                .persist_pool_session_cookies(&page.session)
+                .await;
+        }
+        self.sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(PAGE_REQUEST.name),
+            )
+            .await?;
+        Ok(fetched.response)
+    }
+
+    async fn store_requested_body(
+        page: &OpenPage,
+        body: browser_fetch::Body,
+        response: &PageResponse,
+    ) -> Result<Requested, CallError> {
+        match body {
             browser_fetch::Body::Whole(bytes) => {
-                let content_type = fetched
-                    .response
-                    .headers
-                    .get("content-type")
-                    .map(String::as_str);
+                let content_type = response.headers.get("content-type").map(String::as_str);
                 let handle = page
                     .run
                     .files
@@ -3567,28 +3733,14 @@ impl Pages {
                             ),
                         )
                     })?;
-                Requested::Whole(handle)
+                Ok(Requested::Whole(handle))
             }
-            browser_fetch::Body::Cut { received, expected } => Requested::Cut {
-                url: fetched.response.url.clone(),
+            browser_fetch::Body::Cut { received, expected } => Ok(Requested::Cut {
+                url: response.url.clone(),
                 received,
                 expected,
-            },
-        };
-        page.owner
-            .keep_requested_body(fetched.response.request_id.clone(), kept);
-        if has_set_cookie_header(&fetched.response.headers) {
-            self.sessions
-                .persist_pool_session_cookies(&page.session)
-                .await;
+            }),
         }
-        self.sessions
-            .persist_page_state(
-                &page,
-                crate::sessions::PersistContext::after_input(PAGE_REQUEST.name),
-            )
-            .await?;
-        Ok(fetched.response)
     }
 
     /// The Secret placeholders `params` carries, bound through `page`'s
@@ -3674,7 +3826,9 @@ impl Pages {
                 )),
             )
             .await?;
-        if prepared.world() == World::Main {
+        if self.sessions.should_persist_pool_session(&page.session)
+            && (page_functions::state_changed(&returns) || page.owner.take_set_cookie_observed())
+        {
             self.sessions
                 .persist_pool_page_state(&locator.page_id)
                 .await;
@@ -3725,7 +3879,9 @@ impl Pages {
                     .await
             })
             .await?;
-        if prepared.world() == World::Main {
+        if self.sessions.should_persist_pool_session(&page.session)
+            && (page_functions::state_changed(&returns) || page.owner.take_set_cookie_observed())
+        {
             self.sessions.persist_pool_page_state(page_id).await;
         }
         self.sessions
@@ -3969,6 +4125,10 @@ impl Pages {
                 wait_limit,
             }
         };
+        let pool_state = match self.sessions.pool_state_observation(&page.session) {
+            Some(has_saved_state) => recovery::PoolStateWatch::Observe { has_saved_state },
+            None => recovery::PoolStateWatch::Off,
+        };
         let mut read = recovery::detect(
             judging,
             response,
@@ -3977,6 +4137,7 @@ impl Pages {
                 consent,
                 read_encoding,
                 loader: resolved_loader,
+                pool_state,
             },
         )
         .await?;
@@ -4158,6 +4319,7 @@ impl Pages {
                 consent: recovery::ConsentCheck::Off,
                 read_encoding: false,
                 loader: Some(PageEvents::loader_of(&response.request_id)),
+                pool_state: recovery::PoolStateWatch::Off,
             },
         )
         .await

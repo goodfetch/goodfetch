@@ -2314,6 +2314,7 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
                                         inputs: BTreeMap::new(),
                                         ended_by: EndedBy::Finish,
                                         initialize: None,
+                                        initialize_sealed: None,
                                         policy_version: None,
                                         weakened: Vec::new(),
                                         binding: None,

@@ -376,6 +376,10 @@ function prepareRunDirectory(repoRoot: string): string {
   if (existsSync(rootVitest)) {
     symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), linkType);
   }
+  const reactPkg = resolve(repoRoot, "sdks/typescript/collie-live-view-react/node_modules/react");
+  if (existsSync(reactPkg)) {
+    symlinkSync(reactPkg, join(runDir, "node_modules/react"), linkType);
+  }
   return runDir;
 }
 
@@ -532,6 +536,12 @@ export function readSamplesFilterFromEnv(): ReadonlySet<string> | null {
   return new Set(parsed);
 }
 
+function isLiveViewSample(product: DocsSampleProduct, sample: DocsSampleEntry): boolean {
+  return (
+    product === "collie" && (sample.page.includes("live-view") || sample.page.includes("live_view"))
+  );
+}
+
 /**
  * Registers the Vitest integration suite for a Product's extracted TypeScript
  * docs samples, including a fixture check against a real local Proving ground
@@ -646,18 +656,42 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
       });
     }
 
-    for (const sample of samples) {
+    const runSample = async (
+      sample: DocsSampleEntry,
+      testEnv: Parameters<typeof productEnv>[0],
+      provingGroundAddress: string,
+    ): Promise<void> => {
+      expect(sample.file).not.toBeNull();
+      const sourcePath = join(manifestDir, sample.file ?? "");
+      const origin = provingGroundDocsOrigin(provingGroundAddress);
+      const env = productEnv(testEnv, product);
+      await runTypeScriptSample(sourcePath, {
+        origin,
+        repoRoot,
+        env,
+      });
+      executed += 1;
+    };
+
+    const regularSamples = samples.filter((sample) => !isLiveViewSample(product, sample));
+    const liveViewSamples = samples.filter((sample) => isLiveViewSample(product, sample));
+
+    for (const sample of regularSamples) {
       test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround }) => {
-        expect(sample.file).not.toBeNull();
-        const sourcePath = join(manifestDir, sample.file ?? "");
-        const origin = provingGroundDocsOrigin(provingGround.address);
-        const env = productEnv(testEnv, product);
-        await runTypeScriptSample(sourcePath, {
-          origin,
-          repoRoot,
-          env,
-        });
-        executed += 1;
+        await runSample(sample, testEnv, provingGround.address);
+      });
+    }
+
+    for (const group of liveViewSamples.length > 0 ? [liveViewSamples] : []) {
+      describe("live view", () => {
+        test.override("withDaemon", true);
+
+        for (const sample of group) {
+          test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround, daemon }) => {
+            expect(daemon.token).not.toBe("");
+            await runSample(sample, testEnv, provingGround.address);
+          });
+        }
       });
     }
 

@@ -635,6 +635,17 @@ fn redact_persisted_source_value(value: &mut serde_json::Value) -> bool {
             }
             true
         }
+        Some("state_file")
+            if object
+                .get("upload")
+                .is_some_and(serde_json::Value::is_string) =>
+        {
+            object.insert(
+                "upload".to_owned(),
+                serde_json::Value::String(REDACTED_SECRET.to_owned()),
+            );
+            true
+        }
         _ => false,
     }
 }

@@ -127,6 +127,7 @@ details! {
         crate::foxhound::block::BlockedDetails,
         crate::plugin::kinds::PluginHandlerFailedDetails,
     ];
+    crate::accounts::PermissionDeniedDetails => ErrorCode::PERMISSION_DENIED,
     crate::accounts::TokenNotAuthorizedDetails => ErrorCode::TOKEN_NOT_AUTHORIZED,
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
     crate::browser_cache::ArtifactUnavailableOfflineDetails => ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
@@ -200,6 +201,7 @@ details! {
     crate::hostile_input::HeaderValueInvalidDetails => ErrorCode::HEADER_VALUE_INVALID,
     crate::hostile_input::PathUnsafeDetails => ErrorCode::PATH_UNSAFE,
     crate::key_value_store::ValueInvalidDetails => ErrorCode::VALUE_INVALID,
+    crate::live_view::LiveViewGrantInvalidDetails => ErrorCode::LIVE_VIEW_GRANT_INVALID,
     crate::live_view::LiveViewViewerLimitDetails => ErrorCode::LIVE_VIEW_VIEWER_LIMIT,
     crate::mcp::ContinuationCapacityExceededDetails => ErrorCode::CONTINUATION_CAPACITY_EXCEEDED,
     crate::mcp::ContinuationExpiredDetails => ErrorCode::CONTINUATION_EXPIRED,

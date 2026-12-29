@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Goodfetch Collie Live view sample</title>
+    <style>
+      body {
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+        margin: 24px auto;
+        max-width: 960px;
+        padding: 0 16px;
+        color: #111827;
+        background: #ffffff;
+      }
+      form {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: end;
+        margin-bottom: 16px;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 14px;
+        font-weight: 500;
+      }
+      input {
+        min-height: 36px;
+        padding: 6px 10px;
+        font: inherit;
+        border: 1px solid #6b7280;
+        border-radius: 4px;
+      }
+      button {
+        min-height: 36px;
+        padding: 8px 16px;
+        font: inherit;
+        font-weight: 500;
+        color: #ffffff;
+        background: #1d4ed8;
+        border: 1px solid #1e40af;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid #1d4ed8;
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Goodfetch Collie Live view sample</h1>
+      <form id="connect-form">
+        <label>
+          Channel URL
+          <input id="url" name="url" placeholder="ws://127.0.0.1:7878/live-view" required />
+        </label>
+        <label>
+          Session ID
+          <input id="session" name="session" required />
+        </label>
+        <label>
+          Grant token
+          <input id="token" name="token" type="password" required />
+        </label>
+        <button type="submit">Connect</button>
+      </form>
+      <goodfetch-live-view id="viewer"></goodfetch-live-view>
+    </main>
+    <script type="module">
+      import "@goodfetch/collie-live-view";
+
+      const viewer = document.getElementById("viewer");
+      document.getElementById("connect-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        viewer.url = document.getElementById("url").value;
+        viewer.session = document.getElementById("session").value;
+        viewer.token = document.getElementById("token").value;
+      });
+    </script>
+  </body>
+</html>

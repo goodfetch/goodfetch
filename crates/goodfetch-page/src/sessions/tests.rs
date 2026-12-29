@@ -23,6 +23,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -258,6 +259,30 @@ const SEAT_AND_RECORD_CLEAN_RUN_STOP: Operation = Operation {
 const WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP: Operation = Operation {
     name: "test.writer_panic_still_unavailable_and_cleans_up",
     description: "Verifies run-state writer panic keeps run_state_unavailable (even after Run owner cancellation) and seat_and_record still cleans up open.",
+    ..STOPPED_OPEN
+};
+
+const HELD_PAGES_NEWEST: Operation = Operation {
+    name: "test.held_pages_newest",
+    description: "Verifies HeldPages::newest tracks insertion order across page-9 vs page-10, close, and end.",
+    ..STOPPED_OPEN
+};
+
+const FOCUS_WINDOW_BORROWED: Operation = Operation {
+    name: "test.focus_window_borrowed",
+    description: "Verifies Sessions::focus_window succeeds on borrowed cdp_url under default headless=true, picks newest page, and enforces open.life.call.",
+    ..STOPPED_OPEN
+};
+
+const FOCUS_WINDOW_VISIBILITY: Operation = Operation {
+    name: "test.focus_window_visibility",
+    description: "Verifies Sessions::focus_window enforces visibility gating for headless vs headful and display presence.",
+    ..STOPPED_OPEN
+};
+
+const FOCUS_WINDOW_SETTINGS_GATE: Operation = Operation {
+    name: "test.focus_window_settings_gate",
+    description: "Verifies Sessions::focus_window enforces live_view.enabled and live_view.tier machine settings.",
     ..STOPPED_OPEN
 };
 
@@ -982,6 +1007,16 @@ fn engine() -> Engine {
                     &WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP,
                     writer_panic_still_unavailable_and_cleans_up,
                 ))
+                .with_handler(Handler::new(&HELD_PAGES_NEWEST, held_pages_newest))
+                .with_handler(Handler::new(&FOCUS_WINDOW_BORROWED, focus_window_borrowed))
+                .with_handler(Handler::new(
+                    &FOCUS_WINDOW_VISIBILITY,
+                    focus_window_visibility,
+                ))
+                .with_handler(Handler::new(
+                    &FOCUS_WINDOW_SETTINGS_GATE,
+                    focus_window_settings_gate,
+                ))
                 .with_handler(Handler::new(
                     &MODEL_SESSION_PROXY_ISOLATION,
                     model_session_proxy_isolation,
@@ -1011,8 +1046,16 @@ fn engine() -> Engine {
 }
 
 fn dependencies(env: &TestEnv, paused: bool) -> Dependencies {
+    dependencies_with_env(env, paused, BTreeMap::new())
+}
+
+fn dependencies_with_env(
+    env: &TestEnv,
+    paused: bool,
+    environment: BTreeMap<OsString, OsString>,
+) -> Dependencies {
     Dependencies {
-        environment: BTreeMap::new(),
+        environment,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
         home: Home::new(env.home().to_owned()),
         clock: if paused {
@@ -1039,6 +1082,18 @@ fn call(env: &TestEnv, method: &str, params: Value) -> Value {
 /// tests that connect to a loopback [`CertifiedFakeCdp`] WebSocket server.
 fn call_live(env: &TestEnv, method: &str, params: Value) -> Value {
     let [answer] = calls_on(env, [(method, params)], false);
+    answer
+}
+
+/// Like [`call_live`], with explicit engine environment variables (e.g.
+/// `DISPLAY` for Linux display-presence checks).
+fn call_live_with_env(
+    env: &TestEnv,
+    environment: BTreeMap<OsString, OsString>,
+    method: &str,
+    params: Value,
+) -> Value {
+    let [answer] = calls_on_with_env(env, [(method, params)], false, environment);
     answer
 }
 
@@ -1095,6 +1150,15 @@ fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] 
 }
 
 fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: bool) -> [Value; N] {
+    calls_on_with_env(env, sent, paused, BTreeMap::new())
+}
+
+fn calls_on_with_env<const N: usize>(
+    env: &TestEnv,
+    sent: [(&str, Value); N],
+    paused: bool,
+    environment: BTreeMap<OsString, OsString>,
+) -> [Value; N] {
     let engine = engine();
     let rt = if paused {
         goodfetch_test_support::runtime()
@@ -1105,7 +1169,7 @@ fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: boo
             .expect("invariant: runtime starts")
     };
     rt.block_on(async {
-        let deps = dependencies(env, paused);
+        let deps = dependencies_with_env(env, paused, environment);
         let (network, dialer) = transport::in_memory();
         let (served, answers) = tokio::join!(
             engine.run_attached(Network::InMemory(network), deps),
@@ -3712,7 +3776,7 @@ async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<V
     );
     let reimport_s1 = err_code(
         sessions
-            .reimport_source(&s1, &context)
+            .reimport_source(&s1, None, &context)
             .await
             .map(|b| json!(b)),
     );
@@ -5335,7 +5399,8 @@ async fn reimport_source_off_origin_survives_resume(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file1.clone(),
+                    path: Some(state_file1.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -5361,7 +5426,8 @@ async fn reimport_source_off_origin_survives_resume(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file2.clone(),
+                    path: Some(state_file2.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -5430,10 +5496,10 @@ async fn reimport_source_off_origin_survives_resume(
     .unwrap();
 
     let r1 = sessions1
-        .reimport_source(&opened1.session_id, &context)
+        .reimport_source(&opened1.session_id, None, &context)
         .await?;
     let r2 = sessions1
-        .reimport_source(&opened2.session_id, &context)
+        .reimport_source(&opened2.session_id, None, &context)
         .await?;
     drop(sessions1);
 
@@ -6387,7 +6453,8 @@ async fn reimport_source_additive_merge(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file.clone(),
+                    path: Some(state_file.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -6434,7 +6501,7 @@ async fn reimport_source_additive_merge(
     )
     .unwrap();
     let reimported = sessions1
-        .reimport_source(&opened.session_id, &context)
+        .reimport_source(&opened.session_id, None, &context)
         .await?;
     drop(sessions1);
 
@@ -7091,7 +7158,7 @@ async fn strict_http_reopen_persisted_session(
         .await
         .expect_err("session.clear_cookies must refuse under strict_http");
     let reimport_err = sessions2
-        .reimport_source(&opened.session_id, &context)
+        .reimport_source(&opened.session_id, None, &context)
         .await
         .expect_err("session.reimport_source must refuse under strict_http");
     let config = crate::cdp::launch::LocalBrowserConfig {
@@ -7572,6 +7639,543 @@ fn run_state_writer_panic_still_returns_run_state_unavailable_and_cleans_up() {
     assert_eq!(r["end_code"], json!("run_state_unavailable"), "{reply}");
 }
 
+async fn held_pages_newest(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let position = sessions
+        .open_held(
+            &browser,
+            &fresh_source(),
+            (&STANDARD, &super::SessionEmulation::default()),
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let session = super::session_id(&run_id, position);
+    let opened = sessions
+        .new_page(
+            &session,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let sample = sessions.page(&opened.page_id).await?;
+
+    let held = super::HeldPages::owned(run.identity.owner().state_owner());
+    let empty_newest = held.newest().map(|(id, _)| id.0);
+    for n in 1..=10 {
+        assert!(held.hold(PageId(format!("page-{n}")), sample.clone()));
+    }
+    let after_ten = held.newest().map(|(id, _)| id.0);
+    assert!(held.remove(&PageId("page-10".to_owned())).is_some());
+    let after_close_newest = held.newest().map(|(id, _)| id.0);
+    assert!(held.remove(&PageId("page-8".to_owned())).is_some());
+    let after_close_older = held.newest().map(|(id, _)| id.0);
+    assert!(held.remove(&PageId("page-9".to_owned())).is_some());
+    let after_close_next = held.newest().map(|(id, _)| id.0);
+    let _ = held.end();
+    let after_end = held.newest().map(|(id, _)| id.0);
+
+    drop(sample);
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "empty_newest": empty_newest,
+        "after_ten": after_ten,
+        "after_close_newest": after_close_newest,
+        "after_close_older": after_close_older,
+        "after_close_next": after_close_next,
+        "after_end": after_end,
+    }))
+}
+
+/// `HeldPages::newest()` tracks insertion order (`page-10` over lexicographically
+/// greater `page-9`), falls back cleanly when pages close, and clears on `end()`
+/// (Disp B2).
+#[test]
+fn held_pages_newest_tracks_insertion_order_across_close() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.held_pages_newest",
+        json!({ "run_id": "held-pages-newest" }),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "empty_newest": null,
+            "after_ten": "page-10",
+            "after_close_newest": "page-9",
+            "after_close_older": "page-9",
+            "after_close_next": "page-7",
+            "after_end": null,
+        }),
+        "{reply}"
+    );
+}
+
+/// Pure visibility gating for `focus_window`: borrowed browsers are always
+/// visible; headless launched browsers are never visible; headful launched
+/// browsers require a host display on Linux (Disp B2).
+#[test]
+fn focus_window_is_visible_headful_truth_table() {
+    use super::session_pages::is_visible_headful;
+    use crate::cdp::launch::Window;
+
+    assert!(is_visible_headful(true, Window::Headless, true, false));
+    assert!(is_visible_headful(true, Window::Headless, false, false));
+    assert!(is_visible_headful(true, Window::Headful, true, false));
+    assert!(!is_visible_headful(false, Window::Headless, false, true));
+    assert!(!is_visible_headful(false, Window::Headless, true, true));
+    assert!(is_visible_headful(false, Window::Headful, false, false));
+    assert!(!is_visible_headful(false, Window::Headful, true, false));
+    assert!(is_visible_headful(false, Window::Headful, true, true));
+}
+
+async fn focus_window_borrowed(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    // Default Run settings have `browser.headless = true` and test env has no DISPLAY.
+    let run = started(&run_id, &context).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let opened_session = sessions
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::CdpUrl {
+                    url: fake.url().to_owned(),
+                    headers: None,
+                    domains: None,
+                    exclusive: Some(false),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let sid = opened_session.session_id;
+
+    let empty_err = sessions
+        .focus_window(&sid, &context)
+        .await
+        .expect_err("focus_window must refuse Session with no open pages");
+
+    let p1 = sessions
+        .new_page(
+            &sid,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let p2 = sessions
+        .new_page(
+            &sid,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+
+    let focused_newest = sessions.focus_window(&sid, &context).await?;
+    let saw_bring_to_front = fake
+        .received()
+        .iter()
+        .any(|cmd| cmd.method == "Page.bringToFront");
+    let audit_recorded = context
+        .engine()
+        .audit()
+        .export()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry.entry.kind == goodfetch_protocol::live_view::LIVE_VIEW_CONTROL_TAKEN.name
+                && entry.entry.details["session_id"] == json!(sid.0)
+                && entry.entry.details["page_id"] == json!(p2.page_id.0)
+                && entry.entry.details["tier"] == json!("window")
+        });
+
+    sessions.close_page(&p2.page_id, false).await?;
+    let focused_remaining = sessions.focus_window(&sid, &context).await?;
+
+    // Transition Session lifecycle to Closing while still indexed to verify
+    // `open.life.call().await?` rejects calls on closing/closed Sessions.
+    let open = sessions.index.session(&sid).unwrap();
+    let _ = open.life.apply(super::SessionEvent::Close, None)?;
+    drop(open);
+    let closing_err = sessions
+        .focus_window(&sid, &context)
+        .await
+        .expect_err("focus_window must refuse a closing Session via open.life.call()");
+
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "empty_code": empty_err.code(),
+        "p1": p1.page_id.0,
+        "p2": p2.page_id.0,
+        "focused_newest_page": focused_newest.page_id.0,
+        "focused_newest_tier": focused_newest.tier,
+        "saw_bring_to_front": saw_bring_to_front,
+        "audit_recorded": audit_recorded,
+        "focused_remaining_page": focused_remaining.page_id.0,
+        "closing_code": closing_err.code(),
+    }))
+}
+
+/// On a borrowed `cdp_url` Session, `Sessions::focus_window` succeeds even
+/// under default `browser.headless = true` and no `DISPLAY`, focuses the newest
+/// open page, falls back to the prior page after close, and enforces
+/// `open.life.call()` on closing Sessions (Disp B2).
+#[test]
+fn focus_window_borrowed_cdp_succeeds_under_headless_default_and_picks_newest_page() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.focus_window_borrowed",
+        json!({ "run_id": "focus-window-borrowed" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(
+        r["empty_code"],
+        json!(goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams.name()),
+        "{reply}"
+    );
+    assert_eq!(r["focused_newest_page"], r["p2"], "{reply}");
+    assert_eq!(r["focused_newest_tier"], json!("window"), "{reply}");
+    assert_eq!(r["saw_bring_to_front"], json!(true), "{reply}");
+    assert_eq!(r["audit_recorded"], json!(true), "{reply}");
+    assert_eq!(r["focused_remaining_page"], r["p1"], "{reply}");
+    assert_eq!(
+        r["closing_code"],
+        json!(goodfetch_protocol::connection::CLOSED.name),
+        "{reply}"
+    );
+}
+
+async fn focus_window_visibility(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let headless = params["headless"].as_bool().unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": headless } }))
+                .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let position = sessions
+        .open_held(
+            &browser,
+            &fresh_source(),
+            (&STANDARD, &super::SessionEmulation::default()),
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let sid = super::session_id(&run_id, position);
+    // Headless launched browsers trigger an identity warm-up `Page.navigate`
+    // that `CertifiedFakeCdp` does not serve, and `focus_window` checks
+    // visibility before `open.pages.newest()`, so only headful cases open a
+    // page here (we assert the visibility error message on refusal).
+    let expected_page_id = if headless {
+        None
+    } else {
+        Some(
+            sessions
+                .new_page(
+                    &sid,
+                    &Map::new(),
+                    &HeldPlace::default(),
+                    super::PageOpening::own(None),
+                    &context,
+                )
+                .await?
+                .page_id
+                .0,
+        )
+    };
+    let outcome = sessions.focus_window(&sid, &context).await;
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(match outcome {
+        Ok(focused) => json!({
+            "ok": true,
+            "page_id": focused.page_id.0,
+            "expected_page_id": expected_page_id,
+            "tier": focused.tier,
+        }),
+        Err(error) => json!({
+            "ok": false,
+            "code": error.code(),
+            "message": error.message(),
+        }),
+    })
+}
+
+/// `Sessions::focus_window` refuses headless Sessions (even with `DISPLAY` set),
+/// refuses headful Sessions on Linux when `!host_has_display()`, and succeeds
+/// on a headful Session with a real display (Disp B2).
+#[test]
+fn focus_window_refuses_headless_and_linux_without_display_and_allows_headful_with_display() {
+    let invalid_params = goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams.name();
+    let with_display = || BTreeMap::from([(OsString::from("DISPLAY"), OsString::from(":99"))]);
+
+    // 1. Headless launched Session refused even when DISPLAY is set.
+    let env_headless = TestEnv::new();
+    let headless_reply = call_live_with_env(
+        &env_headless,
+        with_display(),
+        "test.focus_window_visibility",
+        json!({ "run_id": "focus-window-headless", "headless": true }),
+    );
+    assert_eq!(
+        headless_reply["result"]["ok"],
+        json!(false),
+        "{headless_reply}"
+    );
+    assert_eq!(
+        headless_reply["result"]["code"],
+        json!(invalid_params),
+        "{headless_reply}"
+    );
+    assert!(
+        headless_reply["result"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("no visible headful desktop browser window")),
+        "{headless_reply}"
+    );
+
+    // 2. Headful launched Session on Linux without DISPLAY refused.
+    #[cfg(target_os = "linux")]
+    {
+        let env_no_display = TestEnv::new();
+        let no_display_reply = call_live_with_env(
+            &env_no_display,
+            BTreeMap::new(),
+            "test.focus_window_visibility",
+            json!({ "run_id": "focus-window-no-display", "headless": false }),
+        );
+        assert_eq!(
+            no_display_reply["result"]["ok"],
+            json!(false),
+            "{no_display_reply}"
+        );
+        assert_eq!(
+            no_display_reply["result"]["code"],
+            json!(invalid_params),
+            "{no_display_reply}"
+        );
+        assert!(
+            no_display_reply["result"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("no visible headful desktop browser window")),
+            "{no_display_reply}"
+        );
+    }
+
+    // 3. Headful launched Session with DISPLAY succeeds.
+    let env_headful = TestEnv::new();
+    let headful_reply = call_live_with_env(
+        &env_headful,
+        with_display(),
+        "test.focus_window_visibility",
+        json!({ "run_id": "focus-window-headful", "headless": false }),
+    );
+    assert_eq!(
+        headful_reply["result"]["ok"],
+        json!(true),
+        "{headful_reply}"
+    );
+    assert_eq!(
+        headful_reply["result"]["page_id"], headful_reply["result"]["expected_page_id"],
+        "{headful_reply}"
+    );
+    assert_eq!(
+        headful_reply["result"]["tier"],
+        json!("window"),
+        "{headful_reply}"
+    );
+}
+
+async fn focus_window_settings_gate(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let opened = sessions
+        .new_session(
+            NewSessionParams {
+                run_id,
+                source: Some(Some(SessionSource::CdpUrl {
+                    url: fake.url().to_owned(),
+                    headers: None,
+                    domains: None,
+                    exclusive: Some(false),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let _ = sessions
+        .new_page(
+            &opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let err = sessions
+        .focus_window(&opened.session_id, &context)
+        .await
+        .expect_err("focus_window must refuse under disabled live_view settings");
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(json!({
+        "code": err.code(),
+        "details": err.details(),
+    }))
+}
+
+fn write_test_user_configuration(env: &TestEnv, settings_body: &str) {
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let files =
+        goodfetch_engine::settings::SettingsFiles::of(&Home::new(env.home().to_owned()), &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        format!("version = \"0.1\"\n\n[settings]\n{settings_body}"),
+    )
+    .unwrap();
+}
+
+/// `Sessions::focus_window` refuses with `capability_unavailable` when
+/// `live_view.enabled = false` or `live_view.tier = "screencast"` (Disp B2).
+#[test]
+fn focus_window_refuses_disabled_live_view_and_screencast_tier_with_capability_unavailable() {
+    let env_disabled = TestEnv::new();
+    write_test_user_configuration(&env_disabled, "live_view.enabled = false\n");
+    let disabled_reply = call_live(
+        &env_disabled,
+        "test.focus_window_settings_gate",
+        json!({ "run_id": "focus-window-disabled" }),
+    );
+    assert_eq!(
+        disabled_reply["result"]["code"],
+        json!("capability_unavailable"),
+        "{disabled_reply}"
+    );
+    assert_eq!(
+        disabled_reply["result"]["details"]["key"],
+        json!("live_view.enabled"),
+        "{disabled_reply}"
+    );
+    assert_eq!(
+        disabled_reply["result"]["details"]["kind"],
+        json!("live_view"),
+        "{disabled_reply}"
+    );
+    assert_eq!(
+        disabled_reply["result"]["details"]["layer"],
+        json!("user_configuration"),
+        "{disabled_reply}"
+    );
+
+    let env_screencast = TestEnv::new();
+    write_test_user_configuration(&env_screencast, "live_view.tier = \"screencast\"\n");
+    let screencast_reply = call_live(
+        &env_screencast,
+        "test.focus_window_settings_gate",
+        json!({ "run_id": "focus-window-screencast" }),
+    );
+    assert_eq!(
+        screencast_reply["result"]["code"],
+        json!("capability_unavailable"),
+        "{screencast_reply}"
+    );
+    assert_eq!(
+        screencast_reply["result"]["details"]["key"],
+        json!("live_view.tier"),
+        "{screencast_reply}"
+    );
+    assert_eq!(
+        screencast_reply["result"]["details"]["kind"],
+        json!("live_view"),
+        "{screencast_reply}"
+    );
+    assert_eq!(
+        screencast_reply["result"]["details"]["layer"],
+        json!("user_configuration"),
+        "{screencast_reply}"
+    );
+}
+
 fn write_approved_proxy_config(env: &TestEnv, with_caller_password: bool) {
     let config_dir =
         Home::new(env.home().to_owned()).per_major(&ProductVersion::parse("1.4.0").unwrap());
@@ -7995,7 +8599,8 @@ async fn pool_session_state_persists_across_resume(
     let imported_pool = pooled_of(
         "imported.session-1",
         Some(Some(SessionSource::StateFile {
-            path: state_file.clone(),
+            path: Some(state_file.clone()),
+            upload: None,
             format: None,
             key: None,
             domains: None,

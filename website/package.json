@@ -23,6 +23,8 @@
     "@docusaurus/types": "3.10.2",
     "@easyops-cn/docusaurus-search-local": "0.55.3",
     "@goodfetch/collie": "workspace:*",
+    "@goodfetch/collie-live-view": "workspace:*",
+    "@goodfetch/collie-live-view-react": "workspace:*",
     "@goodfetch/foxhound": "workspace:*",
     "@goodfetch/test-support": "workspace:*",
     "@mdx-js/react": "3.1.1",

@@ -205,6 +205,7 @@ preferences = []
 
 # Which of `consent`'s own modules may import which.
 [submodules.consent]
+control = []
 frames = []
 gpc = []
 messages = []
@@ -236,7 +237,7 @@ identity = []
 input = []
 lend = []
 locator_actions = []
-pause = ["blocked"]
+pause = ["arrival", "blocked"]
 plugin_extractor = []
 recovery_ladder = ["arrival"]
 scroll_collect = []
@@ -266,4 +267,5 @@ stream = ["fs"]
 
 # Which of `recovery`'s own modules may import which.
 [submodules.recovery]
+errors = []
 pool_state = []

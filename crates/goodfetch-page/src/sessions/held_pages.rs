@@ -23,6 +23,8 @@ pub(super) struct HeldPages {
 #[derive(Default)]
 struct Held {
     pages: BTreeMap<PageId, OpenPage>,
+    /// Open page IDs in insertion order (oldest first, newest last).
+    order: Vec<PageId>,
     /// Set once the Session ended: it takes in no page after.
     ended: bool,
 }
@@ -78,13 +80,24 @@ impl HeldPages {
             drop(opened);
             return false;
         }
-        held.pages.insert(page, opened);
+        if held.pages.insert(page.clone(), opened).is_none() {
+            held.order.push(page);
+        }
         true
     }
 
     /// The page `page`.
     pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
         self.held().pages.get(page).cloned()
+    }
+
+    /// The most recently opened page still held, in insertion order.
+    pub(super) fn newest(&self) -> Option<(PageId, OpenPage)> {
+        let held = self.held();
+        held.order
+            .iter()
+            .rev()
+            .find_map(|id| held.pages.get(id).map(|page| (id.clone(), page.clone())))
     }
 
     /// Every page, by ID.
@@ -112,7 +125,9 @@ impl HeldPages {
 
     /// The page `page` goes.
     pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.remove(page)
+        let mut held = self.held();
+        held.order.retain(|id| id != page);
+        held.pages.remove(page)
     }
 
     /// The Session ends: it takes in no page after, and every page it held
@@ -122,6 +137,7 @@ impl HeldPages {
         let pages = {
             let mut held = self.held();
             held.ended = true;
+            held.order.clear();
             std::mem::take(&mut held.pages)
         };
         pages.into_iter().collect()

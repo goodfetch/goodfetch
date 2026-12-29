@@ -730,8 +730,8 @@ fn human_pause_appears_in_needs_you_with_challenge_step_and_passes_only_by_page_
     assert!(
         item1["actions"]
             .as_array()
-            .is_some_and(|actions| actions.contains(&json!("page.pause_answer"))),
-        "expected page.pause_answer action in {item1}"
+            .is_some_and(|actions| actions.contains(&json!("human_pause.answer"))),
+        "expected human_pause.answer action in {item1}"
     );
     person_id += 1;
     let progress = person.call(

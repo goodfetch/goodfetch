@@ -22,8 +22,8 @@ use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId, RunInstance};
 use tokio::sync::OnceCell;
 
 use super::{
-    BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key, session_closed,
-    session_id,
+    BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key,
+    notify_session_opened, session_closed, session_id,
 };
 use crate::cdp::live_view::WatchedTabs;
 use crate::errors::page_closed;
@@ -568,7 +568,7 @@ impl Index {
             entries.sessions.insert(session.clone(), Arc::clone(&open));
             (open, extra)
         };
-        self.watched.session_opened(session);
+        notify_session_opened(&self.watched, session, &result.0);
         Ok(result)
     }
 
@@ -605,8 +605,8 @@ impl Index {
             entries.sessions.insert(session.clone(), Arc::clone(&open));
             RelayedOpen::Opened(session, open)
         };
-        if let RelayedOpen::Opened(session, _) = &outcome {
-            self.watched.session_opened(session);
+        if let RelayedOpen::Opened(session, open) = &outcome {
+            notify_session_opened(&self.watched, session, open);
         }
         Ok(outcome)
     }
@@ -669,8 +669,8 @@ impl Index {
             entries.runs.insert(run_id.clone(), runs);
             registered
         };
-        for (session, _, _) in &registered {
-            self.watched.session_opened(session);
+        for (session, open, _) in &registered {
+            notify_session_opened(&self.watched, session, open);
         }
         Some(registered)
     }
@@ -704,8 +704,9 @@ impl Index {
 
     /// The Session `open`, named `session`, ends: records it closed in its
     /// Run when `record_closed`, releases `borrowed_key` if held, and removes
-    /// it and its pages from the membership table. Notifies [`WatchedTabs`]
-    /// and drops removed `Arc<Session>` handles strictly outside the lock.
+    /// it and its pages from the membership table. Releases Live view control,
+    /// notifies [`WatchedTabs`], and drops removed `Arc<Session>` handles
+    /// strictly outside the lock.
     pub(super) fn session_ended(
         &self,
         session: &SessionId,
@@ -713,6 +714,7 @@ impl Index {
         borrowed_key: Option<String>,
         record_closed: bool,
     ) {
+        open.live_view_control.release();
         let (removed_session, removed_holders) = {
             let mut entries = self.entries();
             if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
@@ -805,7 +807,8 @@ impl Index {
                 removed_panicked,
             )
         };
-        for (session, _) in &ended {
+        for (session, open) in &ended {
+            open.live_view_control.release();
             self.watched.session_closed(session);
         }
         let had_uploads = removed_uploads.is_some();
@@ -924,6 +927,7 @@ impl Index {
     pub(super) fn remove_page(&self, page: &PageId) -> Option<OpenPage> {
         let holder = self.entries().pages.remove(page)?;
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
@@ -955,6 +959,7 @@ impl Index {
         };
         let holder = holder?;
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
@@ -982,6 +987,7 @@ impl Index {
             holder
         };
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }

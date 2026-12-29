@@ -284,3 +284,45 @@ impl Drop for GovernedBrowser {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_to_back_person_releases_are_never_dropped() {
+        goodfetch_test_support::runtime().block_on(async {
+            let browsers = Browsers::default();
+            let mut rx = browsers.subscribe_person_holds();
+            let b1 = browsers.join(1, 1001);
+            let b2 = browsers.join(2, 1002);
+            b1.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::Person,
+            });
+            b2.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::Person,
+            });
+            let before_release = *rx.borrow_and_update();
+
+            // First release advances generation; simulate receiver busy while
+            // second release happens before receiver polls `changed()`.
+            b1.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::None,
+            });
+            rx.changed().await.unwrap();
+            assert_eq!(*rx.borrow_and_update(), before_release + 1);
+
+            // Second release while receiver is busy (before awaiting `changed()`).
+            b2.report(BrowserUse {
+                open_pages: 1,
+                held: PageHold::None,
+            });
+            // `changed()` must resolve immediately without losing the wakeup.
+            rx.changed().await.unwrap();
+            assert_eq!(*rx.borrow_and_update(), before_release + 2);
+        });
+    }
+}
